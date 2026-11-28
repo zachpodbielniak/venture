@@ -15,6 +15,7 @@
 
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 static gchar *
@@ -387,6 +388,12 @@ test_bounded(void)
  * Each body is the renderer's own input cap. Under two seconds, and the
  * text comes back escaped rather than as a link, except the bare address
  * which is a link on purpose.
+ *
+ * The bound is this thread's CPU time, not wall time: rendering is pure
+ * computation in the calling thread, so CPU time does not grow when the
+ * machine is busy (a parallel make test pushed wall time past 2 s on a
+ * 0.1 s render). The quadratic scans this guards against took 20 s and
+ * more of CPU on these bodies, so 2 s still catches them.
  */
 static gchar *
 repeat_to(
@@ -415,6 +422,17 @@ repeat_to(
 	return text;
 }
 
+static gdouble
+thread_cpu_seconds(void)
+{
+	struct timespec now;
+
+	if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now) != 0)
+		g_error("clock_gettime(CLOCK_THREAD_CPUTIME_ID) failed");
+
+	return (gdouble)now.tv_sec + (gdouble)now.tv_nsec / 1e9;
+}
+
 static gchar *
 render_within(
 	const gchar	*name,
@@ -422,15 +440,16 @@ render_within(
 	const VentureMarkdownOptions *options,
 	gdouble		 limit
 ){
-	g_autoptr(GTimer) timer = g_timer_new();
+	gdouble started;
 	gchar *html;
 	gdouble elapsed;
 
+	started = thread_cpu_seconds();
 	html = venture_markdown_to_html(text, options);
-	elapsed = g_timer_elapsed(timer, NULL);
+	elapsed = thread_cpu_seconds() - started;
 
 	if (elapsed >= limit)
-		g_error("%s rendered in %.3fs (limit %.1fs)", name, elapsed, limit);
+		g_error("%s rendered in %.3fs of CPU (limit %.1fs)", name, elapsed, limit);
 
 	assert_only_own_tags(html);
 
