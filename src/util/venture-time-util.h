@@ -170,6 +170,29 @@ venture_time_is_calendar_date(
 	GDateTime	*date
 );
 
+/**
+ * venture_time_precedes:
+ * @date: the event being judged
+ * @earliest: (nullable): the event it must not precede
+ * @zone: (nullable): the business zone, used when @earliest is a calendar date
+ *
+ * A calendar date names a business day, stored as midnight UTC, not the
+ * instant of that midnight. An event on that day does not precede it, which
+ * is what makes a timestamp from earlier the same morning valid east of UTC,
+ * where the day's encoded midnight is still ahead of the clock. A real
+ * timestamp precedes another real timestamp only when it is earlier.
+ * A calendar date is read as its UTC year-month-day; a real timestamp is
+ * read as the year-month-day in @zone (the process zone when @zone is %NULL).
+ *
+ * Returns: %TRUE if @date is earlier than the day or instant @earliest names
+ */
+gboolean
+venture_time_precedes(
+	GDateTime	*date,
+	GDateTime	*earliest,
+	GTimeZone	*zone
+);
+
 G_END_DECLS
 
 #endif /* VENTURE_TIME_UTIL_H */

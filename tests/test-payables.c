@@ -1398,6 +1398,168 @@ test_business_zone_date(Fixture *f, gconstpointer unused)
 	status(f, b, "paid");
 }
 
+/* venture_time_now() reads the UTC clock; nothing in the service replaces it.
+ * Near the end of a UTC day (a faketime run at 23:59:50, or a real one) the
+ * instant below is a few seconds before that midnight. Earlier in the day
+ * that stamp would be in the future, so the payment is a few seconds ago:
+ * the same boundary once the business date has rolled ahead of UTC, because
+ * that day's encoded midnight is still later than the payment. */
+static GDateTime *
+boundary_instant(GDateTime *now)
+{
+	g_autoptr(GTimeZone) utc = NULL;
+	g_autoptr(GDateTime) pre = NULL;
+
+	utc = g_time_zone_new_utc();
+	pre = g_date_time_new(utc, g_date_time_get_year(now), g_date_time_get_month(now),
+		g_date_time_get_day_of_month(now), 23, 59, 40.0);
+	g_assert_nonnull(pre);
+	if (g_date_time_compare(pre, now) > 0)
+		return g_date_time_add_seconds(now, -5);
+	return g_steal_pointer(&pre);
+}
+
+static void
+actor_of(VentureActor *actor)
+{
+	actor->kind = VENTURE_ACTOR_KIND_USER;
+	actor->name = "payables-test";
+	actor->prompt = NULL;
+	actor->request_id = NULL;
+	actor->approved_by = NULL;
+}
+
+static void
+approve_business_today(Fixture *f, VentureEntity *b)
+{
+	g_autoptr(VentureEntity) ev = NULL;
+	g_autoptr(GError) error = NULL;
+	VentureActor actor;
+
+	actor_of(&actor);
+	ev = venture_payables_service_prepare_action(venture_payables_service_get(f->db),
+		venture_entity_get_id(b), "approve", NULL, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(ev);
+	g_assert_true(venture_database_save(f->db, ev, &actor, &error));
+	g_assert_no_error(error);
+}
+
+static void
+pay_at(Fixture *f, VentureEntity *b, GDateTime *when, gboolean accept, const gchar *fragment)
+{
+	g_autoptr(VentureEntity) p = NULL;
+	g_autoptr(GError) error = NULL;
+	VentureActor actor;
+	gboolean ok;
+
+	actor_of(&actor);
+	p = payment(f, b, "10 USD", "2026-01-02");
+	g_object_set(p, "date", when, NULL);
+	ok = venture_database_save(f->db, p, &actor, &error);
+	if (accept)
+	{
+		g_assert_no_error(error);
+		g_assert_true(ok);
+		return;
+	}
+	g_assert_false(ok);
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
+	g_assert_nonnull(error->message);
+	g_assert_nonnull(strstr(error->message, fragment));
+	g_test_message("refused: %s", error->message);
+}
+
+/* A timestamp a few seconds before UTC midnight is on today's business date
+ * both sides of UTC. East of UTC that date is stored as tomorrow's midnight,
+ * which is still ahead of the timestamp; the payment is not in the future
+ * and must be accepted. A timestamp after the clock must still be refused.
+ * West of UTC, the UTC midnight itself is tomorrow's calendar date once the
+ * clock has passed it and the business date has not, and that stays refused. */
+static void
+test_midnight_boundary(Fixture *f, gconstpointer unused)
+{
+	static const gchar *const zones[] = {
+		"America/New_York", "Europe/Berlin", "Pacific/Kiritimati"
+	};
+	g_autoptr(GDateTime) now = venture_time_now();
+	g_autoptr(GDateTime) boundary = NULL;
+	g_autoptr(GDateTime) ahead = NULL;
+	g_autoptr(GTimeZone) utc = NULL;
+	g_autoptr(GDateTime) midnight = NULL;
+	gsize i;
+
+	(void)unused;
+	g_assert_nonnull(now);
+	boundary = boundary_instant(now);
+	ahead = g_date_time_add_seconds(now, 120);
+	g_assert_nonnull(boundary);
+	g_assert_nonnull(ahead);
+	g_assert_false(venture_time_is_calendar_date(boundary));
+
+	/* 10:00 and 15:00 the same day stay in instant order. */
+	{
+		g_autoptr(GDateTime) ten = venture_time_from_string("2026-01-15T10:00:00Z", NULL);
+		g_autoptr(VentureEntity) b = NULL;
+		g_autoptr(VentureEntity) ev = NULL;
+
+		g_assert_nonnull(ten);
+		g_object_set(f->config, "locale-timezone", "America/New_York", NULL);
+		b = bill(f, "MID-ORDER");
+		ev = event(f, b, "approve", "2026-01-15T15:00:00Z");
+		save(f, ev);
+		pay_at(f, b, ten, FALSE, "must not precede the source event");
+	}
+
+	/* An approval stored as a real instant still orders by instant. */
+	{
+		g_autoptr(GDateTime) instant = g_date_time_add_seconds(now, -1);
+		g_autoptr(GDateTime) earlier = g_date_time_add_seconds(now, -45);
+		g_autoptr(VentureEntity) b = NULL;
+		g_autofree gchar *stamp = NULL;
+		g_autoptr(VentureEntity) ev = NULL;
+
+		g_assert_false(venture_time_is_calendar_date(instant));
+		g_object_set(f->config, "locale-timezone", "America/New_York", NULL);
+		b = bill(f, "MID-INST");
+		stamp = g_date_time_format(instant, "%Y-%m-%dT%H:%M:%SZ");
+		ev = event(f, b, "approve", stamp);
+		save(f, ev);
+		pay_at(f, b, earlier, FALSE, "must not precede the source event");
+	}
+
+	for (i = 0; i < G_N_ELEMENTS(zones); i++)
+	{
+		g_autoptr(VentureEntity) b = NULL;
+		g_autofree gchar *number = g_strdup_printf("MID-%" G_GSIZE_FORMAT, i);
+
+		g_object_set(f->config, "locale-timezone", zones[i], NULL);
+		b = bill(f, number);
+		approve_business_today(f, b);
+		pay_at(f, b, boundary, TRUE, NULL);
+		pay_at(f, b, ahead, FALSE, "A financial event cannot be dated in the future");
+	}
+
+	utc = g_time_zone_new_utc();
+	midnight = g_date_time_new(utc, g_date_time_get_year(now), g_date_time_get_month(now),
+		g_date_time_get_day_of_month(now), 0, 0, 0.0);
+	g_assert_nonnull(midnight);
+	if (g_date_time_compare(midnight, now) < 0)
+	{
+		g_autoptr(GDateTime) today = NULL;
+		g_autoptr(VentureEntity) b = NULL;
+
+		g_object_set(f->config, "locale-timezone", "America/New_York", NULL);
+		today = venture_payables_service_today(venture_payables_service_get(f->db));
+		if (g_date_time_compare(midnight, today) > 0)
+		{
+			b = bill(f, "MID-TRUNC");
+			approve_business_today(f, b);
+			pay_at(f, b, midnight, FALSE, "A financial event cannot be dated in the future");
+		}
+	}
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1430,5 +1592,6 @@ main(int argc, char **argv)
 	g_test_add_func("/payables/disabled-migration-restart", test_disabled_migration);
 	g_test_add("/payables/organization-uniqueness", Fixture, NULL, setup, test_organization_uniqueness, teardown);
 	g_test_add("/payables/business-zone-date", Fixture, NULL, setup, test_business_zone_date, teardown);
+	g_test_add("/payables/midnight-boundary", Fixture, NULL, setup, test_midnight_boundary, teardown);
 	return g_test_run();
 }

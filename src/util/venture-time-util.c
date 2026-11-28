@@ -346,3 +346,66 @@ venture_time_is_calendar_date(
 	       (0 == g_date_time_get_minute(utc)) &&
 	       (0.0 == g_date_time_get_seconds(utc));
 }
+
+static gint
+calendar_day_cmp(
+	GDateTime	*day,
+	GDateTime	*other
+){
+	gint year;
+	gint month;
+	gint day_of_month;
+	gint other_year;
+	gint other_month;
+	gint other_day;
+
+	year = g_date_time_get_year(day);
+	month = g_date_time_get_month(day);
+	day_of_month = g_date_time_get_day_of_month(day);
+	other_year = g_date_time_get_year(other);
+	other_month = g_date_time_get_month(other);
+	other_day = g_date_time_get_day_of_month(other);
+
+	if (year != other_year)
+		return (year < other_year) ? -1 : 1;
+	if (month != other_month)
+		return (month < other_month) ? -1 : 1;
+	if (day_of_month != other_day)
+		return (day_of_month < other_day) ? -1 : 1;
+	return 0;
+}
+
+gboolean
+venture_time_precedes(
+	GDateTime	*date,
+	GDateTime	*earliest,
+	GTimeZone	*zone
+){
+	g_autoptr(GTimeZone) local = NULL;
+	g_autoptr(GDateTime) earliest_utc = NULL;
+	g_autoptr(GDateTime) on_day = NULL;
+
+	if ((NULL == date) || (NULL == earliest))
+		return FALSE;
+
+	/* Two real timestamps keep instant order, so 10:00 still precedes an
+	 * approval stored at 15:00 the same day. */
+	if (!venture_time_is_calendar_date(earliest))
+		return g_date_time_compare(date, earliest) < 0;
+
+	if (NULL == zone)
+		zone = local = g_time_zone_new_local();
+
+	earliest_utc = g_date_time_to_utc(earliest);
+	/* A calendar date's day is the UTC day it encodes. Converting that
+	 * midnight into the business zone would name the day before. */
+	if (venture_time_is_calendar_date(date))
+		on_day = g_date_time_to_utc(date);
+	else
+		on_day = g_date_time_to_timezone(date, zone);
+
+	if ((NULL == earliest_utc) || (NULL == on_day))
+		return g_date_time_compare(date, earliest) < 0;
+
+	return calendar_day_cmp(on_day, earliest_utc) < 0;
+}

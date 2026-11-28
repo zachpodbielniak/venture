@@ -45,6 +45,10 @@ part: an evening acceptance in New York on a UTC host is
 still issued for the New York date. Quote acceptance, record creation, audit
 and progress-billing activity retain their precise timestamps. A same-day
 manual receipt is therefore valid; a previous-day receipt remains forbidden.
+A receipt timestamp from earlier the same business day does not precede an
+invoice issued as today's calendar date, east of UTC included, where that
+date's encoded midnight is still ahead of the receipt. A real issue timestamp
+still precedes an earlier real receipt on that day.
 Explicit future timestamps and tomorrow's date are refused on both sides of
 UTC: east of it, today's calendar date is still allowed when its encoded UTC
 midnight is later than the current instant; west of it, tomorrow's calendar

@@ -183,4 +183,11 @@ that day.
 Payables applies the same date check as receivables: today's business date
 is accepted on either side of UTC (east of UTC its encoded midnight is still
 ahead of the clock), and a calendar date after the business date is refused,
-as is any instant in the future.
+as is any instant in the future. An approval stored as that calendar day is
+the day, not the instant of its encoded midnight: a payment timestamp on the
+same business day does not precede it, including east of UTC where that
+midnight is still ahead of the clock. A timestamp on an earlier business day
+does, and a real timestamp still precedes a later real timestamp. The UTC
+midnight that encodes tomorrow stays refused in a zone west of UTC after
+that midnight has passed; a demo must not send it by truncating "now" to
+the second.

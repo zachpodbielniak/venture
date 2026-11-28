@@ -347,14 +347,28 @@ business_today(VenturePayablesService *self)
 	return venture_settlement_service_today(venture_settlement_service_get(self->database));
 }
 
+static GTimeZone *
+business_zone(VenturePayablesService *self)
+{
+	g_autofree gchar *name = NULL;
+
+	g_object_get(venture_settlement_service_get(self->database), "timezone", &name, NULL);
+	return venture_time_get_timezone(name);
+}
+
 static gboolean
 check_date(VenturePayablesService *self, GDateTime *date, GDateTime *earliest, GError **error)
 {
 	g_autoptr(GDateTime) now = NULL;
 	g_autoptr(GDateTime) today = NULL;
+	g_autoptr(GTimeZone) zone = NULL;
 
 	now = venture_time_now();
-	if (date == NULL || (earliest != NULL && g_date_time_compare(date, earliest) < 0))
+	zone = business_zone(self);
+	/* A calendar-dated approval names its business day. A payment from
+	 * earlier that same day is not before it, even east of UTC where the
+	 * day's encoded midnight is still ahead of the payment. */
+	if (date == NULL || (earliest != NULL && venture_time_precedes(date, earliest, zone)))
 		return refuse(error, VENTURE_ERROR_VALIDATION, "The date must not precede the source event");
 	/* The receivables rule: a calendar date is midnight UTC on the business
 	 * date. East of UTC today's encoded midnight is later than the current
@@ -378,7 +392,7 @@ check_amount(const VentureMoney *amount, GError **error)
 }
 
 static gboolean
-check_rows_not_later(GPtrArray *records, GDateTime *date, GError **error)
+check_rows_not_later(GPtrArray *records, GDateTime *date, GTimeZone *zone, GError **error)
 {
 	guint i;
 
@@ -387,7 +401,7 @@ check_rows_not_later(GPtrArray *records, GDateTime *date, GError **error)
 		g_autoptr(GDateTime) event_date = NULL;
 
 		g_object_get(g_ptr_array_index(records, i), "date", &event_date, NULL);
-		if (event_date != NULL && g_date_time_compare(event_date, date) > 0)
+		if (event_date != NULL && venture_time_precedes(date, event_date, zone))
 			return refuse(error, VENTURE_ERROR_VALIDATION, "A settlement cannot precede a later event on the same bill");
 	}
 	return TRUE;
@@ -400,11 +414,13 @@ check_bill_chronology(VenturePayablesService *self, gint64 bill_id, GDateTime *d
 	g_autoptr(GPtrArray) allocations = NULL;
 	guint i;
 
+	g_autoptr(GTimeZone) zone = business_zone(self);
+
 	events = find_rows(self, VENTURE_TYPE_VENDOR_BILL_EVENT, "bill-id", bill_id, NULL, error);
-	if (events == NULL || !check_rows_not_later(events, date, error))
+	if (events == NULL || !check_rows_not_later(events, date, zone, error))
 		return FALSE;
 	allocations = find_rows(self, VENTURE_TYPE_BILL_PAYMENT_ALLOCATION, "bill-id", bill_id, NULL, error);
-	if (allocations == NULL || !check_rows_not_later(allocations, date, error))
+	if (allocations == NULL || !check_rows_not_later(allocations, date, zone, error))
 		return FALSE;
 	for (i = 0; i < allocations->len; i++)
 	{
@@ -412,7 +428,7 @@ check_bill_chronology(VenturePayablesService *self, gint64 bill_id, GDateTime *d
 
 		refunds = find_rows(self, VENTURE_TYPE_BILL_REFUND, "allocation-id",
 			venture_entity_get_id(g_ptr_array_index(allocations, i)), NULL, error);
-		if (refunds == NULL || !check_rows_not_later(refunds, date, error))
+		if (refunds == NULL || !check_rows_not_later(refunds, date, zone, error))
 			return FALSE;
 	}
 	return TRUE;

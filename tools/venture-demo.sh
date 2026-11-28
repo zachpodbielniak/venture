@@ -515,19 +515,6 @@ month_start () {
     date -u -d "$(date -u +%Y-%m-01) -$1 months" +%Y-%m-%d
 }
 
-# A timestamp for the financial services, which refuse an event dated
-# before the document it settles or after the present moment. A bill
-# approved during this run can therefore only be paid now.
-now () {
-    # The services compare against sub-second timestamps: an event
-    # stamped at 12:00:01.8 is not preceded by "12:00:01", which is what
-    # truncating to the second would send. Waiting a second first means
-    # the truncated value is always strictly after the event and still
-    # not in the future.
-    sleep 1
-    date -u +%Y-%m-%dT%H:%M:%SZ
-}
-
 # The default organisation's id: the press and the studio's entity.
 #
 # Every lookup below that reads the books is scoped to it. The demo also
@@ -883,9 +870,12 @@ seed_payables () {
     ctl bill approve "${small}" > /dev/null || die "could not approve bill HC-9080"
 
     # Part of the printer's bill is paid, which leaves the rest on the
-    # aging report where a demo can see it. A payables event cannot be
-    # dated before the approval it follows, and the approval is now.
-    ctl bill pay "${bill}" amount=1000.00 date="$(now)" method=transfer \
+    # aging report where a demo can see it. The date is omitted so the
+    # payment takes the business day, the same day the approval just
+    # took. An explicit UTC time truncated to the second can be exactly
+    # the next UTC midnight, and a zone west of UTC still calls that
+    # tomorrow.
+    ctl bill pay "${bill}" amount=1000.00 method=transfer \
         reference=BACS-77 > /dev/null || die "could not pay bill MP-3312"
 
     # The printer over-charged for carriage on an earlier job and owes it

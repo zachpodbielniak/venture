@@ -2365,6 +2365,125 @@ test_whole_issue_approval(Fixture *f, gconstpointer data)
 	g_assert_cmpuint(evidence->len, ==, 2);
 }
 
+/* Same boundary as payables. venture_time_now() is the UTC clock. Near the
+ * end of a UTC day the payment is 23:59:40Z; earlier it is a few seconds
+ * ago, which is the same case once the business date has rolled ahead of
+ * UTC and that day's encoded midnight is still later than the payment. */
+static GDateTime *
+boundary_instant(GDateTime *now)
+{
+	g_autoptr(GTimeZone) utc = NULL;
+	g_autoptr(GDateTime) pre = NULL;
+
+	utc = g_time_zone_new_utc();
+	pre = g_date_time_new(utc, g_date_time_get_year(now), g_date_time_get_month(now),
+		g_date_time_get_day_of_month(now), 23, 59, 40.0);
+	g_assert_nonnull(pre);
+	if (g_date_time_compare(pre, now) > 0)
+		return g_date_time_add_seconds(now, -5);
+	return g_steal_pointer(&pre);
+}
+
+static VentureEntity *
+issue_on(Fixture *f, const gchar *number, const gchar *issued)
+{
+	return invoice_new(f, number, issued, "100 USD");
+}
+
+static void
+recv_pay(Fixture *f, VentureEntity *invoice, GDateTime *when, gboolean accept, const gchar *fragment)
+{
+	g_autoptr(VentureEntity) payment = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *stamp = NULL;
+	gboolean ok;
+
+	stamp = g_date_time_format(when, "%Y-%m-%dT%H:%M:%SZ");
+	g_assert_nonnull(stamp);
+	payment = payment_new(f, venture_entity_get_id(invoice), "10 USD", stamp);
+	ok = venture_database_save(f->database, payment, NULL, &error);
+	if (accept)
+	{
+		g_assert_no_error(error);
+		g_assert_true(ok);
+		return;
+	}
+	g_assert_false(ok);
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
+	g_assert_nonnull(error->message);
+	g_assert_nonnull(strstr(error->message, fragment));
+	g_test_message("refused: %s", error->message);
+}
+
+static void
+test_midnight_boundary(Fixture *f, gconstpointer data)
+{
+	static const gchar *const zones[] = {
+		"America/New_York", "Europe/Berlin", "Pacific/Kiritimati"
+	};
+	g_autoptr(GDateTime) now = venture_time_now();
+	g_autoptr(GDateTime) boundary = NULL;
+	g_autoptr(GDateTime) ahead = NULL;
+	g_autoptr(GTimeZone) utc = NULL;
+	g_autoptr(GDateTime) midnight = NULL;
+	gsize i;
+
+	(void)data;
+	g_assert_nonnull(now);
+	boundary = boundary_instant(now);
+	ahead = g_date_time_add_seconds(now, 120);
+	g_assert_nonnull(boundary);
+	g_assert_nonnull(ahead);
+	g_assert_false(venture_time_is_calendar_date(boundary));
+
+	/* 10:00 still precedes a 15:00 issue stored as a real timestamp. */
+	{
+		g_autoptr(GDateTime) ten = venture_time_from_string("2026-01-15T10:00:00Z", NULL);
+		g_autoptr(VentureEntity) invoice = NULL;
+
+		g_assert_nonnull(ten);
+		g_object_set(f->config, "locale-timezone", "America/New_York", NULL);
+		invoice = issue_on(f, "MID-ORDER", "2026-01-15T15:00:00Z");
+		recv_pay(f, invoice, ten, FALSE, "must not precede the source event");
+	}
+
+	for (i = 0; i < G_N_ELEMENTS(zones); i++)
+	{
+		g_autoptr(VentureEntity) invoice = NULL;
+		g_autoptr(GDateTime) today = NULL;
+		g_autofree gchar *day = NULL;
+		g_autofree gchar *number = g_strdup_printf("MID-%" G_GSIZE_FORMAT, i);
+
+		g_object_set(f->config, "locale-timezone", zones[i], NULL);
+		today = venture_settlement_service_today(venture_settlement_service_get(f->database));
+		g_assert_nonnull(today);
+		day = g_date_time_format(today, "%Y-%m-%d");
+		invoice = issue_on(f, number, day);
+		recv_pay(f, invoice, boundary, TRUE, NULL);
+		recv_pay(f, invoice, ahead, FALSE, "A financial event cannot be dated in the future");
+	}
+
+	utc = g_time_zone_new_utc();
+	midnight = g_date_time_new(utc, g_date_time_get_year(now), g_date_time_get_month(now),
+		g_date_time_get_day_of_month(now), 0, 0, 0.0);
+	g_assert_nonnull(midnight);
+	if (g_date_time_compare(midnight, now) < 0)
+	{
+		g_autoptr(GDateTime) today = NULL;
+		g_autoptr(VentureEntity) invoice = NULL;
+		g_autofree gchar *day = NULL;
+
+		g_object_set(f->config, "locale-timezone", "America/New_York", NULL);
+		today = venture_settlement_service_today(venture_settlement_service_get(f->database));
+		if (g_date_time_compare(midnight, today) > 0)
+		{
+			day = g_date_time_format(today, "%Y-%m-%d");
+			invoice = issue_on(f, "MID-TRUNC", day);
+			recv_pay(f, invoice, midnight, FALSE, "A financial event cannot be dated in the future");
+		}
+	}
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2420,6 +2539,7 @@ main(int argc, char **argv)
 	ADD("module-switch", test_module_switch);
 	ADD("immutable-history", test_immutable_history);
 	ADD("external-id-per-organization", test_external_id_per_organization);
+	ADD("midnight-boundary", test_midnight_boundary);
 	for (i = 0; refusals[i] != NULL; i++)
 	{
 		g_autofree gchar *path = NULL;

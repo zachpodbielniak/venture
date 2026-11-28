@@ -654,8 +654,13 @@ check_date(VentureSettlementService *self, GDateTime *date, GDateTime *earliest,
 	g_autoptr(GDateTime) now = NULL;
 	g_autoptr(GDateTime) today = NULL;
 
+	g_autoptr(GTimeZone) zone = NULL;
+
 	now = venture_time_now();
-	if (date == NULL || (earliest != NULL && g_date_time_compare(date, earliest) < 0))
+	zone = venture_time_get_timezone(self->timezone);
+	/* Same day-rule as payables: a calendar date is the business day, so a
+	 * timestamp from earlier that day does not precede it. */
+	if (date == NULL || (earliest != NULL && venture_time_precedes(date, earliest, zone)))
 		return refuse(error, VENTURE_ERROR_VALIDATION, "The date must not precede the source event");
 	/* A calendar date is midnight UTC on the business zone's date. East of
 	 * UTC today's encoded midnight is later than the current instant, so
@@ -679,7 +684,7 @@ check_amount(const VentureMoney *amount, GError **error)
 }
 
 static gboolean
-check_rows_not_later(GPtrArray *records, GDateTime *date, GError **error)
+check_rows_not_later(GPtrArray *records, GDateTime *date, GTimeZone *zone, GError **error)
 {
 	guint i;
 
@@ -688,7 +693,7 @@ check_rows_not_later(GPtrArray *records, GDateTime *date, GError **error)
 		g_autoptr(GDateTime) event_date = NULL;
 
 		g_object_get(g_ptr_array_index(records, i), "date", &event_date, NULL);
-		if (event_date != NULL && g_date_time_compare(event_date, date) > 0)
+		if (event_date != NULL && venture_time_precedes(date, event_date, zone))
 			return refuse(error, VENTURE_ERROR_VALIDATION, "A settlement cannot precede a later event on the same invoice");
 	}
 	return TRUE;
@@ -701,11 +706,13 @@ check_invoice_chronology(VentureSettlementService *self, gint64 invoice_id, GDat
 	g_autoptr(GPtrArray) allocations = NULL;
 	guint i;
 
+	g_autoptr(GTimeZone) zone = venture_time_get_timezone(self->timezone);
+
 	events = find_rows(self, VENTURE_TYPE_INVOICE_EVENT, "invoice-id", invoice_id, NULL, error);
-	if (events == NULL || !check_rows_not_later(events, date, error))
+	if (events == NULL || !check_rows_not_later(events, date, zone, error))
 		return FALSE;
 	allocations = find_rows(self, VENTURE_TYPE_PAYMENT_ALLOCATION, "invoice-id", invoice_id, NULL, error);
-	if (allocations == NULL || !check_rows_not_later(allocations, date, error))
+	if (allocations == NULL || !check_rows_not_later(allocations, date, zone, error))
 		return FALSE;
 	for (i = 0; i < allocations->len; i++)
 	{
@@ -713,7 +720,7 @@ check_invoice_chronology(VentureSettlementService *self, gint64 invoice_id, GDat
 
 		refunds = find_rows(self, VENTURE_TYPE_REFUND, "allocation-id",
 			venture_entity_get_id(g_ptr_array_index(allocations, i)), NULL, error);
-		if (refunds == NULL || !check_rows_not_later(refunds, date, error))
+		if (refunds == NULL || !check_rows_not_later(refunds, date, zone, error))
 			return FALSE;
 	}
 	return TRUE;
