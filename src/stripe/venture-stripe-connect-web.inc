@@ -8,7 +8,9 @@
  *   POST /webhooks/stripe/connect                                 platform events
  *
  * The two API routes act as the calling person: only an owner or admin of
- * the business passes (the same check as the Stripe settings page).
+ * the business passes (the same check as the Stripe settings page). With
+ * the Stripe module off, GET still answers {"state":"not_connected"}: no
+ * payment processor is a state a caller shows, not an error.
  */
 
 static const gchar *
@@ -33,10 +35,13 @@ venture_web_stripe_connect(HtmxRequest *request, GHashTable *params, gpointer us
 	gsize length = 0;
 	const gchar *bytes = body ? g_bytes_get_data(body, &length) : NULL;
 	gint64 organization_id = 0;
+	gboolean enabled;
 	VentureActor actor;
 	HtmxResponse *response = venture_web_api_require(self, request, VENTURE_USER_ROLE_VIEWER);
 	if (response) return response;
-	if (!venture_context_module_enabled(self->context, "stripe"))
+	enabled = venture_context_module_enabled(self->context, "stripe");
+	/* With the module off, the state is still answered: not connected. */
+	if (!enabled && htmx_request_get_method(request) != HTMX_METHOD_GET)
 	{
 		g_set_error_literal(&error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND, "Stripe module is disabled");
 		return venture_web_error_response(error);
@@ -49,7 +54,9 @@ venture_web_stripe_connect(HtmxRequest *request, GHashTable *params, gpointer us
 	principal = venture_auth_authenticate(self->auth, request);
 	venture_auth_to_actor(principal, &actor);
 	scope = venture_access_policy_enter(venture_database_get_access_policy(database), principal);
-	if (htmx_request_get_method(request) == HTMX_METHOD_GET)
+	if (!enabled)
+		result = venture_stripe_connect_status_off(database, organization_id, &error);
+	else if (htmx_request_get_method(request) == HTMX_METHOD_GET)
 		result = venture_stripe_connect_status(database, organization_id, stripe_connect_transport(self), &actor, &error);
 	else
 	{

@@ -249,9 +249,12 @@ test_connect_refusals(Fixture *f, gconstpointer data)
 		g_assert_null(answer); g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND);
 		g_assert_nonnull(strstr(error->message, "Stripe Connect is not configured"));
 		g_clear_error(&error);
+		/* The state is still a state: no processor is not_connected, not
+		 * the 404 a caller had to read as an error (Venture ticket #255). */
 		answer = venture_stripe_connect_status(f->database, f->organization_id, STRIPE_TRANSPORT(transport), NULL, &error);
-		g_assert_null(answer); g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND);
-		g_clear_error(&error);
+		g_assert_no_error(error);
+		assert_connect_answer(answer, "not_connected", NULL);
+		g_clear_pointer(&answer, json_node_unref);
 		g_assert_false(connect_event(f, transport, "{\"id\":\"evt_off\",\"type\":\"account.updated\",\"livemode\":false,\"account\":\"acct_connectA\",\"data\":{\"object\":{}}}", CONNECT_WEBHOOK, &error));
 		g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND);
 		g_assert_cmpuint(transport->calls, ==, 0);
@@ -320,6 +323,64 @@ test_connect_refusals(Fixture *f, gconstpointer data)
 		"https://app.example.test/cancel", STRIPE_TRANSPORT(transport), NULL, &error);
 	g_assert_null(answer); g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
 	g_assert_cmpuint(transport->calls, ==, 0);
+}
+
+/* Pasted keys with Connect off are ready: they need no platform key. */
+static void
+test_connect_off_keys(Fixture *f, gconstpointer data)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GObject) object = g_object_new(fake_transport_get_type(), NULL);
+	FakeTransport *transport = (FakeTransport *)object;
+	g_autoptr(JsonNode) keys = binding_settings("whsec_original");
+	g_autoptr(VentureIntegrationConnection) connection = NULL;
+	g_autoptr(JsonNode) answer = NULL;
+	g_autoptr(GBytes) key = g_bytes_new_static("01234567890123456789012345678901", 32);
+	guint calls;
+	(void)data;
+	g_assert_true(venture_integration_service_set_key(venture_integration_service_get(f->database), key, &error));
+	connection = venture_stripe_settings_configure(f->database, f->organization_id, keys, 0, 0,
+		STRIPE_TRANSPORT(transport), NULL, &error);
+	g_assert_no_error(error); g_assert_nonnull(connection);
+	calls = transport->calls;
+	answer = venture_stripe_connect_status(f->database, f->organization_id, STRIPE_TRANSPORT(transport), NULL, &error);
+	g_assert_no_error(error);
+	assert_connect_answer(answer, "ready", "keys");
+	g_assert_cmpuint(transport->calls, ==, calls);
+}
+
+/* The Stripe module off: not_connected to an owner or admin, a refusal to
+ * anybody else and for a business that is not there. Stripe is not asked. */
+static void
+test_connect_status_off(Fixture *f, gconstpointer data)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) answer = NULL;
+	g_autoptr(VentureUser) user = venture_user_new();
+	g_autoptr(VentureOrganizationMembership) membership = venture_organization_membership_new();
+	VentureAuthPrincipal principal;
+	(void)data;
+	answer = venture_stripe_connect_status_off(f->database, f->organization_id, &error);
+	g_assert_no_error(error);
+	assert_connect_answer(answer, "not_connected", NULL);
+	g_clear_pointer(&answer, json_node_unref);
+	answer = venture_stripe_connect_status_off(f->database, 9000000001, &error);
+	g_assert_null(answer); g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND);
+	g_clear_error(&error);
+	memset(&principal, 0, sizeof(principal));
+	g_object_set(user, "username", "connect-off-viewer", "role", VENTURE_USER_ROLE_EDITOR, "active", TRUE, NULL);
+	save(f, VENTURE_ENTITY(user));
+	venture_entity_set_organization_id(VENTURE_ENTITY(membership), f->organization_id);
+	g_object_set(membership, "user-id", venture_entity_get_id(VENTURE_ENTITY(user)),
+		"role", VENTURE_ORGANIZATION_ROLE_FINANCE, "active", TRUE, NULL);
+	save(f, VENTURE_ENTITY(membership));
+	principal.user_id = venture_entity_get_id(VENTURE_ENTITY(user));
+	principal.role = VENTURE_USER_ROLE_EDITOR; principal.name = (gchar *)"connect-off-viewer"; principal.authenticated = TRUE;
+	{
+		g_autoptr(VentureAccessScope) scope = venture_access_policy_enter(venture_database_get_access_policy(f->database), &principal);
+		answer = venture_stripe_connect_status_off(f->database, f->organization_id, &error);
+		g_assert_null(answer); g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_PERMISSION_DENIED);
+	}
 }
 
 /* The three words from charges_enabled, stored when they change. */

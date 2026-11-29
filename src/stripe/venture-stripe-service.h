@@ -193,12 +193,25 @@ JsonNode *venture_stripe_connect_start(VentureDatabase *database, gint64 organiz
  * @actor: (nullable): audit actor for a stored state change
  * @error: (out) (optional): refusal
  *
- * Reads a connect account from Stripe with the platform key; charges_enabled
+ * A business with no Stripe connection is not_connected, and pasted keys
+ * are ready, whether or not stripe.connect.* is configured. A connect
+ * account is read from Stripe with the platform key; charges_enabled
  * gives ready, otherwise needs_more. A changed state is stored.
  * Returns: (transfer full) (nullable): {"state":"not_connected"|"needs_more"|"ready","mode":null|"connect"|"keys"}
  */
 JsonNode *venture_stripe_connect_status(VentureDatabase *database, gint64 organization_id,
 	StripeTransport *transport, const VentureActor *actor, GError **error);
+/**
+ * venture_stripe_connect_status_off: (skip)
+ * @database: storage
+ * @organization_id: the business, administered by the caller (owner or admin)
+ * @error: (out) (optional): refusal
+ *
+ * The state when the Stripe module is off: the installation takes no card
+ * payments, so every business is not_connected. Asks nothing of Stripe.
+ * Returns: (transfer full) (nullable): {"state":"not_connected","mode":null}
+ */
+JsonNode *venture_stripe_connect_status_off(VentureDatabase *database, gint64 organization_id, GError **error);
 /**
  * venture_stripe_connect_webhook: (skip)
  * @database: storage

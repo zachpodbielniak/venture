@@ -407,15 +407,17 @@ venture_stripe_connect_status(VentureDatabase *database, gint64 organization_id,
 	g_autofree gchar *environment = NULL;
 	const gchar *state;
 	if (!settings_manage(database, organization_id, error)) return NULL;
+	if (!connect_current(database, organization_id, &current, &settings, error)) return NULL;
+	/* No processor connected is a state, not a refusal: with Connect off
+	 * too, the business takes no card payments. */
+	if (!current) return connect_answer("not_connected", NULL, NULL);
+	/* Pasted keys that were verified and are enabled take payments. */
+	if (!connect_mode(settings)) return connect_answer("ready", "keys", NULL);
 	if (!connect_platform_load(database, &platform, error)) return NULL;
 	environment = g_strdup(platform.environment);
 	client = connect_client(database, &platform, transport, error);
 	connect_platform_clear(&platform);
 	if (!client) return NULL;
-	if (!connect_current(database, organization_id, &current, &settings, error)) return NULL;
-	if (!current) return connect_answer("not_connected", NULL, NULL);
-	/* Pasted keys that were verified and are enabled take payments. */
-	if (!connect_mode(settings)) return connect_answer("ready", "keys", NULL);
 	object = json_node_get_object(settings);
 	if (!connect_same_environment(environment, settings_string(object, "environment"), error)) return NULL;
 	read = stripe_request_new(STRIPE_CONNECT_ACCOUNT_RETRIEVE);
@@ -438,6 +440,13 @@ venture_stripe_connect_status(VentureDatabase *database, gint64 organization_id,
 		if (!connect_store(database, current, settings, actor, error)) return NULL;
 	}
 	return connect_answer(state, "connect", NULL);
+}
+
+JsonNode *
+venture_stripe_connect_status_off(VentureDatabase *database, gint64 organization_id, GError **error)
+{
+	if (!settings_administer(database, organization_id, FALSE, error)) return NULL;
+	return connect_answer("not_connected", NULL, NULL);
 }
 
 /* The enabled connect-mode Stripe connection for @account in @environment,
