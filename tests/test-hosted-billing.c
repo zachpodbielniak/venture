@@ -591,6 +591,53 @@ static void test_prepaid_terms(Fixture *f, gconstpointer annual)
 #include "test-hosted-publication.inc"
 #include "test-hosted-switch.inc"
 
+/* A business signed up for the enrollment cost test, by @n. */
+static gint64 signed_up(Fixture *f, guint n)
+{
+	g_autofree gchar *body = g_strdup_printf("{\"idempotency_key\":\"enroll-cost-%u\",\"email\":\"owner%u@example.test\","
+		"\"issuer\":\"https://id.example.test\",\"subject\":\"enroll-cost-%u\",\"business_name\":\"Business %u\","
+		"\"first_name\":\"Alex\",\"last_name\":\"Example\"}", n, n, n, n);
+	g_autoptr(JsonNode) business = call(f, "/api/v1/lightsite/signups", body, 201);
+	return json_object_get_int_member(json_node_get_object(business), "organization_id");
+}
+
+/* What one enrollment sends and builds, as statements and streamed rows. */
+static void enroll_cost(Fixture *f, gint64 business, guint64 *statements, guint64 *rows)
+{
+	g_autofree gchar *body = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT ",\"plan_price_id\":%" G_GINT64_FORMAT "}",
+		business, f->price);
+	g_autoptr(JsonNode) answer = NULL;
+	guint64 sent = venture_database_get_statement_count(f->db), built = venture_database_get_streamed_row_count(f->db);
+	answer = call(f, "/api/v1/lightsite/billing/enroll", body, 201);
+	*statements = venture_database_get_statement_count(f->db) - sent;
+	*rows = venture_database_get_streamed_row_count(f->db) - built;
+}
+
+/* Enrollment answers the sign-up's plan step inside the daemon's and the
+ * ui's 10 s timeouts, on a hosted install whose one loop serves every
+ * business. Its own work must not grow with the install: the twelfth
+ * business enrolls in the same statements, building the same rows, as the
+ * second. (Past the timeout on staging it was queued behind other work on
+ * that loop; that is not this route's to fix, but this keeps the route
+ * from adding to it.) */
+static void test_enroll_cost_is_local(Fixture *f, gconstpointer unused)
+{
+	guint64 first_statements, first_rows, later_statements, later_rows;
+	guint i;
+	(void)unused;
+	enroll_cost(f, f->business, &first_statements, &first_rows);
+	enroll_cost(f, signed_up(f, 0), &first_statements, &first_rows);
+	for (i = 1; i <= 10; i++) {
+		guint64 ignored_statements, ignored_rows;
+		enroll_cost(f, signed_up(f, i), &ignored_statements, &ignored_rows);
+	}
+	enroll_cost(f, signed_up(f, 11), &later_statements, &later_rows);
+	g_test_message("enroll: %" G_GUINT64_FORMAT " statements and %" G_GUINT64_FORMAT " rows second, "
+		"%" G_GUINT64_FORMAT " and %" G_GUINT64_FORMAT " twelfth", first_statements, first_rows, later_statements, later_rows);
+	g_assert_cmpuint(later_statements, ==, first_statements);
+	g_assert_cmpuint(later_rows, ==, first_rows);
+}
+
 int main(int argc, char **argv)
 {
 	g_test_init(&argc, &argv, NULL);
@@ -614,6 +661,7 @@ int main(int argc, char **argv)
 	g_test_add("/hosted-billing/cancel-published-prepaid", Fixture, "annual", setup, test_cancel_published_prepaid, teardown);
 	g_test_add("/hosted-billing/prepaid-monthly-refused", Fixture, NULL, setup, test_prepaid_terms, teardown);
 	g_test_add("/hosted-billing/enrollment", Fixture, NULL, setup, test_enrollment, teardown);
+	g_test_add("/hosted-billing/enroll-cost-is-local", Fixture, NULL, setup, test_enroll_cost_is_local, teardown);
 	g_test_add("/hosted-billing/activation", Fixture, NULL, setup, test_activation, teardown);
 	g_test_add("/hosted-billing/publish-without-card", Fixture, NULL, setup, test_publish_without_card, teardown);
 	g_test_add("/hosted-billing/publication-time", Fixture, NULL, setup, test_publication_time, teardown);
