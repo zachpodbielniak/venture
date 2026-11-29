@@ -36,3 +36,7 @@ __pycache__/
 
 # Secrets for compose.deploy.yaml. compose.env.example is the tracked one.
 /compose.env
+
+# Claude Code agent worktrees: never commit one (one committed in
+# libre-query-language broke every recursive submodule update).
+.claude/worktrees/
