@@ -2349,6 +2349,96 @@ fail:
 /* Fees still pending on invoices the sweep no longer visits (paid, void,
  * disputed) are cancelled: an announced fee on a paid invoice is never
  * charged. */
+/* One pending fee's invoice: when the sweep no longer visits it, its
+ * pending fees are cancelled. FALSE only on a failure that stops the sweep. */
+static gboolean
+settle_fee_invoice(VentureLateFeeService *self, gint64 organization_id, gint64 id, GDateTime *as_of, GHashTable *seen,
+	GPtrArray *keep, gboolean dry_run, JsonArray *plan, VentureLateFeeSweepTally *tally, const VentureActor *actor,
+	GError **error)
+{
+	gint64 *stored;
+	g_autoptr(VentureEntity) invoice = NULL;
+	gint status = 0;
+	if (g_hash_table_contains(seen, &id))
+		return TRUE;
+	stored = g_new(gint64, 1);
+	*stored = id;
+	g_ptr_array_add(keep, stored);
+	g_hash_table_add(seen, stored);
+	invoice = venture_database_get(self->database, VENTURE_TYPE_INVOICE, id, NULL);
+	if (invoice == NULL)
+		return TRUE;
+	g_object_get(invoice, "status", &status, NULL);
+	if (status == VENTURE_INVOICE_STATUS_SENT || status == VENTURE_INVOICE_STATUS_PARTIALLY_PAID)
+		return TRUE;
+	{
+		g_auto(Case) c;
+		gboolean wrote = FALSE;
+		memset(&c, 0, sizeof(c));
+		if (!case_open(self, &c, invoice, as_of, error))
+			return FALSE;
+		if (c.fees == NULL)
+			c.fees = fees_of(self, id, organization_id);
+		if (!venture_database_begin(self->database, error))
+			return FALSE;
+		if (!cancel_pending(self, &c, 0, "settled", dry_run, plan, tally, actor, &wrote, error))
+		{
+			venture_database_rollback(self->database);
+			return FALSE;
+		}
+		if (dry_run)
+			venture_database_rollback(self->database);
+		else if (!venture_database_commit(self->database, error))
+			return FALSE;
+	}
+	return TRUE;
+}
+
+/* One page of the stage below: at most @scan pending fees after fee
+ * @after, in id order. *@next is the last fee read when more may follow,
+ * else 0. A sweep page bounded this way holds the thread for a bounded
+ * time however many fees wait. */
+gboolean
+venture_late_fee_service_sweep_settled_page(VentureLateFeeService *self, gint64 organization_id, GDateTime *as_of,
+	gint64 after, guint scan, gint64 *next, guint *read, gboolean dry_run, JsonArray *plan,
+	VentureLateFeeSweepTally *tally, const VentureActor *actor, GError **error)
+{
+	g_autoptr(GHashTable) seen = g_hash_table_new(g_int64_hash, g_int64_equal);
+	g_autoptr(GPtrArray) keep = g_ptr_array_new_with_free_func(g_free);
+	g_autoptr(VentureQuery) query = NULL;
+	g_autoptr(GPtrArray) rows = NULL;
+	g_autoptr(GPtrArray) states = NULL;
+	guint i;
+	*next = 0;
+	*read = 0;
+	if (!module_on() || scan == 0)
+		return TRUE;
+	query = venture_query_new(VENTURE_TYPE_LATE_FEE);
+	venture_query_set_organization(query, organization_id);
+	states = g_ptr_array_new_with_free_func(g_free);
+	g_ptr_array_add(states, g_strdup(ST_SCHEDULED));
+	g_ptr_array_add(states, g_strdup(ST_AWAITING));
+	g_ptr_array_add(states, g_strdup(ST_PROPOSED));
+	if (!venture_query_add_filter(query, "status", VENTURE_FILTER_OP_IN, states, error))
+		return FALSE;
+	if (after > 0 && !venture_query_add_filter_int(query, "id", VENTURE_FILTER_OP_GT, after, error))
+		return FALSE;
+	if (!venture_query_add_order(query, "id", VENTURE_SORT_ASCENDING, error))
+		return FALSE;
+	venture_query_set_limit(query, scan);
+	rows = venture_database_find(self->database, query, error);
+	if (rows == NULL)
+		return FALSE;
+	for (i = 0; i < rows->len; i++)
+		if (!settle_fee_invoice(self, organization_id, number(g_ptr_array_index(rows, i), "invoice-id"), as_of, seen, keep,
+			dry_run, plan, tally, actor, error))
+			return FALSE;
+	*read = rows->len;
+	if (rows->len == scan)
+		*next = venture_entity_get_id(g_ptr_array_index(rows, rows->len - 1));
+	return TRUE;
+}
+
 gboolean
 venture_late_fee_service_sweep_settled(VentureLateFeeService *self, gint64 organization_id, GDateTime *as_of,
 	gboolean dry_run, JsonArray *plan, VentureLateFeeSweepTally *tally, const VentureActor *actor, GError **error)
@@ -2382,42 +2472,9 @@ venture_late_fee_service_sweep_settled(VentureLateFeeService *self, gint64 organ
 			break;
 		for (i = 0; i < rows->len; i++)
 		{
-			gint64 id = number(g_ptr_array_index(rows, i), "invoice-id");
-			gint64 *stored;
-			g_autoptr(VentureEntity) invoice = NULL;
-			gint status = 0;
-			if (g_hash_table_contains(seen, &id))
-				continue;
-			stored = g_new(gint64, 1);
-			*stored = id;
-			g_ptr_array_add(keep, stored);
-			g_hash_table_add(seen, stored);
-			invoice = venture_database_get(self->database, VENTURE_TYPE_INVOICE, id, NULL);
-			if (invoice == NULL)
-				continue;
-			g_object_get(invoice, "status", &status, NULL);
-			if (status == VENTURE_INVOICE_STATUS_SENT || status == VENTURE_INVOICE_STATUS_PARTIALLY_PAID)
-				continue;
-			{
-				g_auto(Case) c;
-				gboolean wrote = FALSE;
-				memset(&c, 0, sizeof(c));
-				if (!case_open(self, &c, invoice, as_of, error))
-					return FALSE;
-				if (c.fees == NULL)
-					c.fees = fees_of(self, id, organization_id);
-				if (!venture_database_begin(self->database, error))
-					return FALSE;
-				if (!cancel_pending(self, &c, 0, "settled", dry_run, plan, tally, actor, &wrote, error))
-				{
-					venture_database_rollback(self->database);
-					return FALSE;
-				}
-				if (dry_run)
-					venture_database_rollback(self->database);
-				else if (!venture_database_commit(self->database, error))
-					return FALSE;
-			}
+			if (!settle_fee_invoice(self, organization_id, number(g_ptr_array_index(rows, i), "invoice-id"), as_of, seen,
+				keep, dry_run, plan, tally, actor, error))
+				return FALSE;
 		}
 		after = venture_entity_get_id(g_ptr_array_index(rows, rows->len - 1));
 		if (rows->len < 1000)

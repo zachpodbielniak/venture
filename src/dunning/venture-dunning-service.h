@@ -61,6 +61,35 @@ JsonNode *venture_dunning_service_sweep_detailed(VentureDunningService *self, gi
 	GDateTime *as_of, guint limit, gboolean dry_run, const VentureActor *actor, GError **error);
 
 /**
+ * venture_dunning_service_sweep_page:
+ * @self: the service
+ * @organization_id: one legal entity
+ * @as_of: (nullable): the sweep day; %NULL means now
+ * @limit: at most this many invoices acted on; 0 means 100, capped at 1000
+ * @scan: at most this many open invoices and pending late fees read, quiet
+ *   or not; 0 means no bound; capped at 1000
+ * @cursor: (nullable): where the previous page said to go on, or %NULL or
+ *   "" to start a pass
+ * @dry_run: plan only: write nothing and return the plan
+ * @actor: (nullable): audit actor
+ * @error: (out) (optional): refusal, a cursor no sweep answered, or a
+ *   failure before any invoice was read
+ *
+ * One page of a sweep: what venture_dunning_service_sweep_detailed() does,
+ * over the open invoices after @cursor in id order and then the late fees
+ * still pending on settled invoices, reading no more than @scan rows. The
+ * answer adds =scanned= and =cursor=: the string to pass to the next page,
+ * or null once the pass is complete. A large book swept a page at a time
+ * holds the server for a bounded time per call, where one whole pass reads
+ * every open invoice past its first step.
+ *
+ * Returns: (transfer full) (nullable): the answer, or %NULL when refused
+ */
+JsonNode *venture_dunning_service_sweep_page(VentureDunningService *self, gint64 organization_id,
+	GDateTime *as_of, guint limit, guint scan, const gchar *cursor, gboolean dry_run, const VentureActor *actor,
+	GError **error);
+
+/**
  * venture_dunning_service_retry:
  * @self: the service
  * @event: a failed, dead or uncertain dunning_event

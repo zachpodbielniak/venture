@@ -4,7 +4,7 @@
 static gint
 venture_cli_command_dunning(VentureCli *cli, gchar **args, GError **error)
 {
-	static const gchar *const typed[] = { "organization_id", "limit", "dry_run", NULL };
+	static const gchar *const typed[] = { "organization_id", "limit", "scan", "dry_run", NULL };
 	g_autoptr(JsonNode) body = NULL;
 	g_autoptr(JsonNode) result = NULL;
 	g_autofree gchar *path = NULL;
@@ -13,7 +13,7 @@ venture_cli_command_dunning(VentureCli *cli, gchar **args, GError **error)
 	if (g_strv_length(args) < 2 || g_strcmp0(args[1], "sweep") != 0)
 	{
 		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,
-			"usage: dunning sweep [as_of=DATE] [organization_id=N] [limit=N] [dry_run=true]");
+			"usage: dunning sweep [as_of=DATE] [organization_id=N] [limit=N] [scan=N] [cursor=TEXT] [dry_run=true]");
 		return -1;
 	}
 	body = venture_cli_values_from_args(args, 2);
