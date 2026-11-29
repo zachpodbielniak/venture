@@ -554,6 +554,46 @@ static gchar *cli(ServerFixture *s, const gchar *const *args, gboolean expect_su
 	g_free(result.err);
 	return result.out;
 }
+/* Paging over REST: scan bounds the rows one call reads and
+ * cursor resumes where the last page stopped, so a caller sweeping a large
+ * book holds a one-thread server for a bounded time per call. */
+static JsonNode *sweep_rest(ServerFixture *s, const gchar *body)
+{
+	g_autofree gchar *out = NULL;
+	g_autoptr(JsonNode) response = NULL;
+	JsonNode *answer;
+	g_assert_cmpuint(request(s, "/api/v1/dunning_policy/0/actions/sweep", body, &out), ==, 200);
+	response = json_from_string(out, NULL);
+	g_assert_nonnull(response);
+	answer = json_from_string(json_object_get_string_member(json_node_get_object(response), "last_sweep"), NULL);
+	g_assert_nonnull(answer);
+	return answer;
+}
+static void test_sweep_page_rest(ServerFixture *s, gconstpointer unused)
+{
+	Fixture *f = &s->base;
+	g_autoptr(JsonNode) first = NULL, second = NULL;
+	g_autofree gchar *body = NULL;
+	g_autoptr(GPtrArray) events = NULL;
+	JsonObject *page;
+	(void)unused;
+	issued_invoice(f, "INV-DUN-2");
+	/* One row a page: the first page reads one invoice and says where to go on. */
+	first = sweep_rest(s, "{\"as_of\":\"2026-01-07\",\"scan\":1}");
+	page = json_node_get_object(first);
+	g_assert_cmpint(json_object_get_int_member(page, "scanned"), ==, 1);
+	g_assert_cmpint(json_object_get_int_member(page, "invoices"), ==, 1);
+	g_assert_true(json_object_has_member(page, "cursor"));
+	g_assert_false(json_object_get_null_member(page, "cursor"));
+	body = g_strdup_printf("{\"as_of\":\"2026-01-07\",\"scan\":1,\"cursor\":\"%s\"}", json_object_get_string_member(page, "cursor"));
+	second = sweep_rest(s, body);
+	page = json_node_get_object(second);
+	g_assert_cmpint(json_object_get_int_member(page, "invoices"), ==, 1);
+	events = rows(f, "dunning_event");
+	g_assert_cmpuint(events->len, ==, 2);
+	/* A cursor no sweep answered is refused. */
+	g_assert_cmpuint(request(s, "/api/v1/dunning_policy/0/actions/sweep", "{\"as_of\":\"2026-01-07\",\"cursor\":\"nope\"}", NULL), >=, 400);
+}
 static void test_surfaces(ServerFixture *s, gconstpointer unused)
 {
 	Fixture *f = &s->base;
@@ -1658,5 +1698,6 @@ int main(int argc, char **argv)
 	g_test_add("/dunning/migration-columns", Fixture, NULL, setup, test_migration_columns, teardown);
 	g_test_add_func("/dunning/migrate-disabled", test_migrate_disabled);
 	g_test_add("/dunning/surfaces", ServerFixture, NULL, server_setup, test_surfaces, server_teardown);
+	g_test_add("/dunning/sweep-page-rest", ServerFixture, NULL, server_setup, test_sweep_page_rest, server_teardown);
 	return g_test_run();
 }
