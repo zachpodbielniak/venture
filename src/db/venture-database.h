@@ -633,6 +633,22 @@ venture_database_get_statement_count(
 );
 
 /**
+ * venture_database_get_streamed_row_count:
+ * @self: a #VentureDatabase
+ *
+ * How many rows venture_database_find_each() has built and handed on since
+ * this handle was opened. A row-by-row list read is one statement however
+ * many rows its cursor walks, so the statement count cannot see a list that
+ * reads every business to show one; this can.
+ *
+ * Returns: the running count
+ */
+guint64
+venture_database_get_streamed_row_count(
+	VentureDatabase	 *self
+);
+
+/**
  * venture_database_has_transaction:
  * @self: database
  *

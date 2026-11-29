@@ -1515,6 +1515,32 @@ walk_visible(VentureAccessPolicy *self, VentureQuery *query, GPtrArray *result, 
 	members = member_organizations(self, venture_query_get_entity_type(query));
 	venture_query_set_limit(all, 0);
 	venture_query_set_offset(all, 0);
+	/* visible_walk_row() passes over every row outside @members before it
+	 * judges anything, so the cursor need not read them at all. On a hosted
+	 * install, where decided_by_organization() never answers, this is what
+	 * keeps an owner's one-row read of their own business from building
+	 * every other business on the install, twice (the page and its total).
+	 * A membership of organization zero would admit the unfiled rows the IN
+	 * cannot name, so that reader keeps the full walk. */
+	if (NULL != members && !g_hash_table_contains(members, &(gint64){ 0 }))
+	{
+		g_autoptr(GPtrArray) values = g_ptr_array_new_with_free_func(g_free);
+		GHashTableIter iter;
+		gpointer key;
+
+		if (0 == g_hash_table_size(members))
+		{
+			if (NULL != count)
+				*count = 0;
+			return TRUE;
+		}
+		g_hash_table_iter_init(&iter, members);
+		while (g_hash_table_iter_next(&iter, &key, NULL))
+			g_ptr_array_add(values, g_strdup_printf("%" G_GINT64_FORMAT, *(gint64 *)key));
+		if (!venture_query_add_filter(all, organization_column(venture_query_get_entity_type(query)),
+		                              VENTURE_FILTER_OP_IN, values, error))
+			return FALSE;
+	}
 
 	walk.policy = self;
 	walk.members = members;
