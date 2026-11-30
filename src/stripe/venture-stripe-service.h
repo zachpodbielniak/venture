@@ -186,6 +186,36 @@ JsonNode *venture_stripe_connect_start(VentureDatabase *database, gint64 organiz
 	const gchar *return_url, const gchar *refresh_url, const gchar *success_url, const gchar *cancel_url,
 	StripeTransport *transport, const VentureActor *actor, GError **error);
 /**
+ * VentureStripeConnectPrefill: (skip)
+ * @business_url: (nullable): the business's HTTPS website
+ * @mcc: (nullable): its four-digit merchant category code
+ * @product_description: (nullable): what it sells, 1 to 500 characters
+ * @support_phone: (nullable): where its customers call, any form
+ *   venture_phone_normalize() reads
+ *
+ * What a new connected account is created with, so Stripe's onboarding
+ * asks the owner less. The owner still confirms each on Stripe's page.
+ */
+typedef struct {
+	const gchar *business_url, *mcc, *product_description, *support_phone;
+} VentureStripeConnectPrefill;
+/**
+ * venture_stripe_connect_start_prefill: (skip)
+ * @prefill: (nullable): the caller's prefill; each field it leaves %NULL
+ *   comes from the organization record when that has one Stripe takes
+ *   (its website, as HTTPS, and its phone, read in its telephony country)
+ *
+ * As venture_stripe_connect_start(). The prefill goes only with the
+ * account made the first time; a malformed caller field is refused with
+ * %VENTURE_ERROR_VALIDATION before any call, a record field Stripe would
+ * refuse is left out.
+ * Returns: (transfer full) (nullable): {"state","mode":"connect","url"}
+ */
+JsonNode *venture_stripe_connect_start_prefill(VentureDatabase *database, gint64 organization_id,
+	const gchar *return_url, const gchar *refresh_url, const gchar *success_url, const gchar *cancel_url,
+	const VentureStripeConnectPrefill *prefill, StripeTransport *transport, const VentureActor *actor,
+	GError **error);
+/**
  * venture_stripe_connect_status: (skip)
  * @database: storage
  * @organization_id: the business, administered by the caller (owner or admin)

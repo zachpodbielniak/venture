@@ -231,6 +231,65 @@ test_connect_create(Fixture *f, gconstpointer data)
 	g_test_message("Connect: one v2 account (%s), two onboarding links", transport->create_key);
 }
 
+/* Prefill (#263): what the organization record already holds goes to
+ * Stripe with the new account, so its onboarding asks the owner less.
+ * The caller may add or override each field; a malformed one from the
+ * caller is refused before any call, one from the record is left out. */
+static void
+test_connect_prefill(Fixture *f, gconstpointer data)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GObject) object = g_object_new(fake_transport_get_type(), NULL);
+	FakeTransport *transport = (FakeTransport *)object;
+	g_autoptr(JsonNode) answer = NULL, second = NULL, refused = NULL;
+	g_autoptr(VentureEntity) organization = NULL, other_record = NULL;
+	gint64 other, third, customer, product;
+	VentureStripeConnectPrefill given = { "https://site.example.test/", "1711", "Home plumbing repairs", NULL };
+	VentureStripeConnectPrefill bad = { NULL, "17x1", NULL, NULL };
+	(void)data;
+	connect_platform(f);
+	organization = venture_database_get(f->database, VENTURE_TYPE_ORGANIZATION, f->organization_id, &error);
+	g_assert_no_error(error);
+	g_object_set(organization, "name", "Example Plumbing", "website", "plumbing.example.test",
+		"phone", "(614) 555-0100", NULL);
+	save(f, organization);
+	answer = connect_start(f, f->organization_id, transport, "https://app.example.test/pay/done", &error);
+	g_assert_no_error(error);
+	assert_connect_answer(answer, "needs_more", "connect");
+	g_assert_cmpstr(transport->create_body, ==, "{\"display_name\":\"Example Plumbing\","
+		"\"dashboard\":\"full\",\"identity\":{\"country\":\"us\"},"
+		"\"defaults\":{\"responsibilities\":{\"fees_collector\":\"stripe\",\"losses_collector\":\"stripe\"},"
+		"\"profile\":{\"business_url\":\"https://plumbing.example.test\"}},"
+		"\"configuration\":{\"merchant\":{\"support\":{\"phone\":\"+16145550100\"},"
+		"\"capabilities\":{\"card_payments\":{\"requested\":true}}}}}");
+	/* A record Stripe would refuse is left out; the caller's fields win. */
+	other = connect_second_business(f, "Other Plumbing", "other-plumbing", &customer, &product);
+	other_record = venture_database_get(f->database, VENTURE_TYPE_ORGANIZATION, other, &error);
+	g_assert_no_error(error);
+	g_object_set(other_record, "website", "http://plumbing.example.test", "phone", "555-0100", NULL);
+	save(f, other_record);
+	transport->connect_id = "acct_connectB";
+	second = venture_stripe_connect_start_prefill(f->database, other,
+		"https://app.example.test/r", "https://app.example.test/f", "https://app.example.test/s",
+		"https://app.example.test/c", &given, STRIPE_TRANSPORT(transport), NULL, &error);
+	g_assert_no_error(error); g_assert_nonnull(second);
+	g_assert_cmpstr(transport->create_body, ==, "{\"display_name\":\"Other Plumbing\","
+		"\"dashboard\":\"full\",\"identity\":{\"country\":\"us\"},"
+		"\"defaults\":{\"responsibilities\":{\"fees_collector\":\"stripe\",\"losses_collector\":\"stripe\"},"
+		"\"profile\":{\"business_url\":\"https://site.example.test/\",\"product_description\":\"Home plumbing repairs\"}},"
+		"\"configuration\":{\"merchant\":{\"mcc\":\"1711\","
+		"\"capabilities\":{\"card_payments\":{\"requested\":true}}}}}");
+	g_assert_cmpuint(transport->account_creates, ==, 2);
+	/* A malformed field from the caller: refused, nothing sent. */
+	third = connect_second_business(f, "Third Plumbing", "third-plumbing", &customer, &product);
+	refused = venture_stripe_connect_start_prefill(f->database, third,
+		"https://app.example.test/r", "https://app.example.test/f", "https://app.example.test/s",
+		"https://app.example.test/c", &bad, STRIPE_TRANSPORT(transport), NULL, &error);
+	g_assert_null(refused);
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
+	g_assert_cmpuint(transport->account_creates, ==, 2);
+}
+
 /* A business on pasted keys is refused, and nothing is sent or changed. */
 static void
 test_connect_refusals(Fixture *f, gconstpointer data)
@@ -580,6 +639,23 @@ test_connect_charges_and_webhooks(Fixture *f, gconstpointer data)
 		}
 		g_clear_pointer(&body, g_free);
 		g_assert_cmpuint(connect_http(server, "POST", path, NULL, "{\"return_url\":\"https://app.example.test/r\"}", &body), ==, 422);
+		g_clear_pointer(&body, g_free);
+		/* An optional prefill object of the four fields is taken; anything else in it is not. */
+		g_assert_cmpuint(connect_http(server, "POST", path, NULL,
+			"{\"return_url\":\"https://app.example.test/r\",\"refresh_url\":\"https://app.example.test/f\","
+			"\"success_url\":\"https://app.example.test/s\",\"cancel_url\":\"https://app.example.test/c\","
+			"\"prefill\":{\"business_url\":\"https://site.example.test/\",\"mcc\":\"1711\","
+			"\"product_description\":\"Home plumbing repairs\",\"support_phone\":\"+16145550100\"}}", &body), ==, 200);
+		g_clear_pointer(&body, g_free);
+		g_assert_cmpuint(connect_http(server, "POST", path, NULL,
+			"{\"return_url\":\"https://app.example.test/r\",\"refresh_url\":\"https://app.example.test/f\","
+			"\"success_url\":\"https://app.example.test/s\",\"cancel_url\":\"https://app.example.test/c\","
+			"\"prefill\":{\"ssn\":\"000000000\"}}", &body), ==, 422);
+		g_clear_pointer(&body, g_free);
+		g_assert_cmpuint(connect_http(server, "POST", path, NULL,
+			"{\"return_url\":\"https://app.example.test/r\",\"refresh_url\":\"https://app.example.test/f\","
+			"\"success_url\":\"https://app.example.test/s\",\"cancel_url\":\"https://app.example.test/c\","
+			"\"prefill\":{\"mcc\":\"17x1\"}}", &body), ==, 422);
 		g_clear_pointer(&body, g_free);
 		g_test_expect_message("Venture", G_LOG_LEVEL_MESSAGE,
 			"Stripe webhook refused with 400 for Connect: Stripe Connect webhook signature is invalid*");

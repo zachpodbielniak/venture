@@ -63,6 +63,9 @@ venture_web_stripe_connect(HtmxRequest *request, GHashTable *params, gpointer us
 		JsonNode *root;
 		JsonObject *object;
 		const gchar *return_url, *refresh_url, *success_url, *cancel_url;
+		VentureStripeConnectPrefill prefill = { NULL, NULL, NULL, NULL };
+		JsonNode *given;
+		guint size = 4;
 		/* An escaped NUL would silently cut a URL once it is a C string. */
 		if (!bytes || !length || length > 4096 || memchr(bytes, '\0', length) ||
 			g_strstr_len(bytes, (gssize)length, "\\u0000") || !json_parser_load_from_data(parser, bytes, (gssize)length, NULL))
@@ -74,17 +77,37 @@ venture_web_stripe_connect(HtmxRequest *request, GHashTable *params, gpointer us
 		refresh_url = stripe_connect_member(object, "refresh_url");
 		success_url = stripe_connect_member(object, "success_url");
 		cancel_url = stripe_connect_member(object, "cancel_url");
-		if (json_object_get_size(object) != 4 || !return_url || !refresh_url || !success_url || !cancel_url)
+		/* An optional prefill object of the four string fields, no other. */
+		given = json_object_get_member(object, "prefill");
+		if (given)
+		{
+			static const gchar *const names[] = { "business_url", "mcc", "product_description", "support_phone" };
+			const gchar **slots[] = { &prefill.business_url, &prefill.mcc, &prefill.product_description, &prefill.support_phone };
+			JsonObject *fields;
+			guint i, found = 0;
+			if (!JSON_NODE_HOLDS_OBJECT(given)) goto malformed;
+			fields = json_node_get_object(given);
+			for (i = 0; i < G_N_ELEMENTS(names); i++)
+			{
+				if (!json_object_has_member(fields, names[i])) continue;
+				if (!(*slots[i] = stripe_connect_member(fields, names[i]))) goto malformed;
+				found++;
+			}
+			if (found != json_object_get_size(fields)) goto malformed;
+			size = 5;
+		}
+		if (json_object_get_size(object) != size || !return_url || !refresh_url || !success_url || !cancel_url)
 			goto malformed;
-		result = venture_stripe_connect_start(database, organization_id, return_url, refresh_url,
-			success_url, cancel_url, stripe_connect_transport(self), &actor, &error);
+		result = venture_stripe_connect_start_prefill(database, organization_id, return_url, refresh_url,
+			success_url, cancel_url, &prefill, stripe_connect_transport(self), &actor, &error);
 	}
 	response = result ? venture_web_json_response(result, 200) : venture_web_error_response(error);
 	htmx_response_add_header(response, "Cache-Control", "no-store");
 	return response;
 malformed:
 	g_set_error_literal(&error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION,
-		"Expected a JSON object of exactly return_url, refresh_url, success_url and cancel_url (HTTPS strings)");
+		"Expected a JSON object of exactly return_url, refresh_url, success_url and cancel_url (HTTPS strings), "
+		"and optionally prefill: an object of business_url, mcc, product_description and support_phone strings");
 	return venture_web_error_response(error);
 }
 

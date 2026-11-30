@@ -1263,7 +1263,7 @@ test_dependency_pin(void)
 		const gchar *head[] = { "git", "-C", "deps/stripe-glib", "rev-parse", "HEAD", NULL };
 		g_assert_true(g_spawn_sync(NULL, (gchar **)head, NULL, G_SPAWN_SEARCH_PATH,
 			NULL, NULL, &out, NULL, &status, &error));
-		g_assert_cmpstr(g_strstrip(out), ==, "c15395e49831574ff488f40d278af967e8d95241");
+		g_assert_cmpstr(g_strstrip(out), ==, "2626b9d491bdc40c14384af638e8517a3a69dd0b");
 	}
 }
 
@@ -1636,6 +1636,7 @@ main(int argc, char **argv)
 	g_test_add("/stripe/fiber/count", Fixture, NULL, set_up, test_fiber_count, tear_down);
 	g_test_add("/stripe/hosted-money-back-late", Fixture, "money-back-late", set_up, test_hosted_saved_card, tear_down);
 	g_test_add("/stripe/connect/create", Fixture, NULL, set_up, test_connect_create, tear_down);
+	g_test_add("/stripe/connect/prefill", Fixture, NULL, set_up, test_connect_prefill, tear_down);
 	g_test_add("/stripe/connect/refuse-keys", Fixture, "keys", set_up, test_connect_refusals, tear_down);
 	g_test_add("/stripe/connect/refuse-viewer", Fixture, "viewer", set_up, test_connect_refusals, tear_down);
 	g_test_add("/stripe/connect/refuse-http", Fixture, "http", set_up, test_connect_refusals, tear_down);

@@ -634,7 +634,7 @@ stripe-glib would sleep between retries on the caller's stack, which for a web r
 - a =Retry-After= over ten minutes ends the retries and returns that answer;
 - a pause that cannot fit before the deadline ends the operation with a typed timeout ("Provider deadline exhausted"), keeping its idempotency key.
 
-A fiber (a route that answers from one, see [[file:architecture.org][Waiting on Stripe]]) waits out the pause yielded on a timeout source, so the server keeps serving; a plain caller, or a fiber with a transaction open, sleeps through it as before. stripe-glib's =StripeResponse= is opaque, so the network send is VENTURE's own (=src/stripe/venture-stripe-http.inc=): a copy of the library's soup transport (=src/providers/stripe-soup.c= at stripe-glib commit =c15395e49831574ff488f40d278af967e8d95241=, the one =deps/stripe-glib= is pinned to), unchanged in what it sends and bounds (private context, one absolute timer at the deadline, no redirects, at most 4 MiB of body, no NUL), with the status and =Retry-After= kept for the retries. It exists only until stripe-glib exports a status and a =Retry-After= getter on =StripeResponse=; then it is deleted and the send goes through =stripe_soup_transport_new()= again. An injected transport -- a test's offline one -- answers opaquely and is never retried.
+A fiber (a route that answers from one, see [[file:architecture.org][Waiting on Stripe]]) waits out the pause yielded on a timeout source, so the server keeps serving; a plain caller, or a fiber with a transaction open, sleeps through it as before. stripe-glib's =StripeResponse= is opaque, so the network send is VENTURE's own (=src/stripe/venture-stripe-http.inc=): a copy of the library's soup transport (=src/providers/stripe-soup.c= at stripe-glib commit =2626b9d491bdc40c14384af638e8517a3a69dd0b=, the one =deps/stripe-glib= is pinned to), unchanged in what it sends and bounds (private context, one absolute timer at the deadline, no redirects, at most 4 MiB of body, no NUL), with the status and =Retry-After= kept for the retries. It exists only until stripe-glib exports a status and a =Retry-After= getter on =StripeResponse=; then it is deleted and the send goes through =stripe_soup_transport_new()= again. An injected transport -- a test's offline one -- answers opaquely and is never retried.
 
 Each retry is still announced as stripe-glib announced its own: =stripe.request.retried= on the client's =event= signal, with the same fields (=operation=, =status=, =duration_ms=, =response_bytes=, =attempt=, and =request_id= when safe), so the audit log records it as before. Every Stripe call VENTURE makes goes through =venture_stripe_execute()=, which tells the transport the operation it is carrying.
 
@@ -753,7 +753,20 @@ Both API routes act as the calling person. Only an owner or admin of the
 organization passes, the same check as the Stripe settings page.
 
 =POST /api/v1/organizations/{org}/stripe/connect= takes exactly
-={"return_url", "refresh_url", "success_url", "cancel_url"}=, all HTTPS.
+={"return_url", "refresh_url", "success_url", "cancel_url"}=, all HTTPS, and
+optionally =prefill=: an object of =business_url= (HTTPS), =mcc= (four
+digits), =product_description= (1 to 500 characters) and =support_phone=
+(any form the telephony reader takes), each optional and no other member.
+
+The new account is made with that prefill, so Stripe's onboarding asks the
+owner less (on a test account, url, product description, MCC, support phone
+and statement descriptor leave the requirements: 15 fields to 10). A field
+the caller leaves out comes from the organization record when Stripe takes
+it: =website= (=https://= added to a bare host; any other scheme is left
+out) and =phone= (read in =telephony_country=). A malformed caller field is
+422 before any Stripe call; a record field Stripe would refuse is left out.
+The prefill goes only with the account made the first time. The owner still
+confirms each field on Stripe's page.
 
 - No Stripe connection: Venture makes the account and stores the connection
   (provider =stripe=, the =acct_= account, the configured environment,
