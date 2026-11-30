@@ -383,6 +383,58 @@ test_connect_status_off(Fixture *f, gconstpointer data)
 	}
 }
 
+/* The Stripe module off, through the route: GET answers not_connected to
+ * the owner and refuses a viewer, POST still says the module is disabled,
+ * and Stripe is not asked. The daemon reads this state before an invoice's
+ * pay link and for Money, so a 404 here stopped both (Venture ticket #255). */
+static void
+test_connect_status_off_http(Fixture *f, gconstpointer data)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GObject) object = g_object_new(fake_transport_get_type(), NULL);
+	FakeTransport *transport = (FakeTransport *)object;
+	g_autoptr(VentureStripeService) installed = NULL;
+	g_autoptr(VentureWebServer) server = NULL;
+	g_autoptr(VentureApiToken) token = NULL;
+	g_autofree gchar *state = NULL, *body = NULL, *secret = NULL;
+	g_autofree gchar *path = g_strdup_printf("/api/v1/organizations/%" G_GINT64_FORMAT "/stripe/connect", f->organization_id);
+	(void)data;
+	installed = venture_stripe_service_new(f->database, f->organization_id, STRIPE_TRANSPORT(transport), &error);
+	g_assert_no_error(error);
+	venture_context_set_stripe_service(f->context, installed);
+	venture_config_set_module_enabled(f->config, "stripe", FALSE);
+	server = start_server(f, &state);
+	g_assert_cmpuint(connect_http(server, "GET", path, NULL, NULL, &body), ==, 200);
+	{
+		g_autoptr(JsonNode) read = json_from_string(body, &error);
+		g_assert_no_error(error);
+		assert_connect_answer(read, "not_connected", NULL);
+	}
+	g_clear_pointer(&body, g_free);
+	g_assert_cmpuint(connect_http(server, "POST", path, NULL,
+		"{\"return_url\":\"https://app.example.test/r\",\"refresh_url\":\"https://app.example.test/f\","
+		"\"success_url\":\"https://app.example.test/s\",\"cancel_url\":\"https://app.example.test/c\"}", &body), ==, 404);
+	g_assert_nonnull(strstr(body, "Stripe module is disabled"));
+	g_clear_pointer(&body, g_free);
+	venture_web_server_stop(server);
+	g_clear_object(&server);
+	venture_test_remove_tree(state);
+	g_clear_pointer(&state, g_free);
+	/* A viewer of the business is refused, as with the module on. */
+	token = venture_api_token_new();
+	venture_entity_set_organization_id(VENTURE_ENTITY(token), f->organization_id);
+	g_object_set(token, "name", "connect-off-viewer", "role", VENTURE_USER_ROLE_VIEWER, "user-id", (gint64)0, NULL);
+	secret = venture_api_token_generate(token);
+	g_assert_nonnull(secret);
+	save(f, VENTURE_ENTITY(token));
+	server = start_server_auth(f, &state);
+	g_assert_cmpuint(http_request_bearer(server, "GET", path, NULL, NULL, NULL, secret), ==, 403);
+	venture_web_server_stop(server);
+	venture_test_remove_tree(state);
+	venture_config_set_module_enabled(f->config, "stripe", TRUE);
+	g_assert_cmpuint(transport->calls, ==, 0);
+}
+
 /* The three words from charges_enabled, stored when they change. */
 static void
 test_connect_status(Fixture *f, gconstpointer data)

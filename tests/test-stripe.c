@@ -1643,6 +1643,7 @@ main(int argc, char **argv)
 	g_test_add("/stripe/connect/status", Fixture, NULL, set_up, test_connect_status, tear_down);
 	g_test_add("/stripe/connect/off-keys", Fixture, NULL, set_up, test_connect_off_keys, tear_down);
 	g_test_add("/stripe/connect/status-off", Fixture, NULL, set_up, test_connect_status_off, tear_down);
+	g_test_add("/stripe/connect/status-off-http", Fixture, NULL, set_up, test_connect_status_off_http, tear_down);
 	g_test_add("/stripe/connect/webhooks", Fixture, NULL, set_up, test_connect_charges_and_webhooks, tear_down);
 	g_test_add("/stripe/connect/webhooks-http", Fixture, "http", set_up, test_connect_charges_and_webhooks, tear_down);
 	g_test_add("/stripe/connect/slow", Fixture, "slow", set_up, test_connect_charges_and_webhooks, tear_down);
