@@ -826,6 +826,62 @@ test_http_approve_names_record(Fixture *f, gconstpointer data)
 	venture_test_remove_tree(dir);
 }
 
+/*
+ * The composer is a write like any other: ?stage=1 proposes it, and a
+ * caller whose writes need approval cannot compose around that. Approval
+ * composes exactly what was staged, header, lines and send.
+ */
+static void
+test_http_compose_stages(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureWebServer) server = NULL;
+	g_autoptr(JsonObject) spec = invoice_spec(f, TRUE);
+	g_autoptr(JsonNode) node = json_node_new(JSON_NODE_OBJECT);
+	g_autoptr(VentureEntity) invoice = NULL;
+	g_autoptr(VentureUser) viewer = venture_user_new();
+	g_autoptr(VentureEntity) member = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *dir = NULL, *owner = NULL, *reply = NULL, *id = NULL, *json = NULL;
+	g_autofree gchar *proposer = NULL, *quote = NULL;
+	gint64 record;
+	gint status;
+	(void)data;
+	server = staging_server(f, &dir, &owner);
+	json_node_take_object(node, json_object_ref(spec));
+	json = venture_json_to_string(node, FALSE);
+	g_assert_cmpuint(http_request_full(server, "POST", "/api/v1/invoices/compose?stage=1", json, owner, NULL, &reply), ==, 202);
+	g_assert_cmpuint(count_documents(f, VENTURE_TYPE_INVOICE), ==, 0);
+	g_assert_cmpuint(count_documents(f, VENTURE_TYPE_INVOICE_LINE), ==, 0);
+	id = staged_id(reply);
+	record = approve_record(server, owner, id, "invoice");
+	g_assert_cmpuint(count_documents(f, VENTURE_TYPE_INVOICE), ==, 1);
+	g_assert_cmpuint(count_documents(f, VENTURE_TYPE_INVOICE_LINE), ==, 1);
+	invoice = venture_database_get(f->db, VENTURE_TYPE_INVOICE, record, NULL);
+	g_assert_nonnull(invoice);
+	g_object_get(invoice, "status", &status, NULL);
+	g_assert_cmpint(status, ==, VENTURE_INVOICE_STATUS_SENT);
+	/* A quote stages the same way. */
+	g_clear_pointer(&reply, g_free);
+	quote = g_strdup_printf("{\"company_id\":%" G_GINT64_FORMAT ",\"currency\":\"USD\","
+		"\"lines\":[{\"description\":\"Repair\",\"quantity\":1,\"unit_price\":\"125 USD\"}]}", f->company);
+	g_assert_cmpuint(http_request_full(server, "POST", "/api/v1/quotes/compose?stage=1", quote, owner, NULL, &reply), ==, 202);
+	g_assert_cmpuint(count_documents(f, VENTURE_TYPE_QUOTE), ==, 0);
+	/* A member whose writes are proposed is staged without asking. */
+	g_object_set(viewer, "username", "proposer", "role", VENTURE_USER_ROLE_EDITOR, "active", TRUE, NULL);
+	g_assert_true(venture_user_set_password(viewer, "correct-horse-battery", 100000, &error));
+	save(f, VENTURE_ENTITY(viewer));
+	member = g_object_new(VENTURE_TYPE_ORGANIZATION_MEMBERSHIP, "user-id", venture_entity_get_id(VENTURE_ENTITY(viewer)),
+		"organization-id", f->org, "role", VENTURE_ORGANIZATION_ROLE_VIEWER, "active", TRUE, NULL);
+	save(f, member);
+	g_assert_cmpuint(http_request_full(server, "POST", "/login",
+		"username=proposer&password=correct-horse-battery", NULL, &proposer, NULL), ==, 302);
+	g_clear_pointer(&reply, g_free);
+	g_assert_cmpuint(http_request_full(server, "POST", "/api/v1/invoices/compose", json, proposer, NULL, &reply), ==, 202);
+	g_assert_cmpuint(count_documents(f, VENTURE_TYPE_INVOICE), ==, 1);
+	venture_web_server_stop(server);
+	venture_test_remove_tree(dir);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -844,5 +900,6 @@ main(int argc, char **argv)
 	g_test_add("/documents/http-compose-quote-link-no-base", Fixture, NULL, setup, test_http_compose_quote_link, teardown);
 	g_test_add("/documents/http-staged-invoice-sends", Fixture, NULL, setup, test_http_staged_invoice_sends, teardown);
 	g_test_add("/documents/http-approve-names-record", Fixture, NULL, setup, test_http_approve_names_record, teardown);
+	g_test_add("/documents/http-compose-stages", Fixture, NULL, setup, test_http_compose_stages, teardown);
 	return g_test_run();
 }

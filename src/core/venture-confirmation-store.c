@@ -65,6 +65,12 @@ struct _VentureConfirmation
 	 * names, so a caller learns the id of the record it asked for. */
 	VentureEntity *result;
 
+	/* A staged composition: the document type ("invoice" or "quote") and
+	 * its organization. The composer's JSON is the diff, and approval
+	 * hands it to the composer a direct call would have reached. */
+	gchar *compose;
+	gint64 compose_organization;
+
 	/*
 	 * The repository the store that made this belongs to, so the JSON can
 	 * say whose token asked. Weak: the database owns the store and the
@@ -95,6 +101,7 @@ venture_confirmation_finalize(GObject *object)
 	g_clear_object(&self->result);
 	g_free(self->deal_move_note);
 	g_free(self->record_action);
+	g_free(self->compose);
 	g_clear_pointer(&self->parameters, g_hash_table_unref);
 	g_weak_ref_clear(&self->database);
 
@@ -775,6 +782,110 @@ venture_confirmation_store_stage_send(
 		error);
 }
 
+VentureConfirmation *
+venture_confirmation_store_stage_compose(
+	VentureConfirmationStore	 *self,
+	VentureEntity			 *document,
+	gint64				  organization_id,
+	JsonObject			 *spec,
+	const VentureActor		 *origin,
+	const gchar			 *via,
+	GError				**error
+){
+	g_autoptr(JsonNode) node = json_node_new(JSON_NODE_OBJECT);
+	g_autoptr(JsonNode) diff = NULL;
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *fingerprint = NULL;
+	g_autoptr(GDateTime) now = NULL;
+	VentureConfirmation *confirmation;
+	VentureAccessPolicy *policy;
+	const gchar *type;
+	GHashTableIter iter;
+	gpointer value;
+
+	g_return_val_if_fail(VENTURE_IS_CONFIRMATION_STORE(self), NULL);
+	g_return_val_if_fail(VENTURE_IS_INVOICE(document) || VENTURE_IS_QUOTE(document), NULL);
+	g_return_val_if_fail(NULL != spec, NULL);
+
+	type = venture_entity_get_entity_name(document);
+	if (!venture_orgaccess_check_proposal(self->database, document,
+	                                      VENTURE_AUDIT_ACTION_CREATE, via, error))
+		return NULL;
+
+	/* The card owns a copy: the caller's object is the request's. */
+	json_node_set_object(node, spec);
+	text = venture_json_to_string(node, FALSE);
+	diff = venture_json_parse(text, error);
+	if (NULL == diff)
+		return NULL;
+	fingerprint = venture_confirmation_diff_fingerprint(diff);
+
+	venture_confirmation_store_sweep(self);
+
+	/* An identical retry is the card already waiting, as for a create. */
+	g_hash_table_iter_init(&iter, self->pending);
+	while (g_hash_table_iter_next(&iter, NULL, &value))
+	{
+		VentureConfirmation *existing = value;
+		g_autofree gchar *waiting = NULL;
+
+		if (0 != g_strcmp0(existing->compose, type) ||
+		    existing->compose_organization != organization_id ||
+		    0 != g_strcmp0(existing->origin, origin ? origin->name : NULL))
+			continue;
+		waiting = venture_confirmation_diff_fingerprint(existing->diff);
+		if (0 != g_strcmp0(waiting, fingerprint))
+			continue;
+		existing->restaged = TRUE;
+		return existing;
+	}
+
+	if ((self->limit > 0) &&
+	    ((gint64)g_hash_table_size(self->pending) >= self->limit))
+	{
+		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT,
+		            "There are already %" G_GINT64_FORMAT " changes waiting "
+		            "for a decision, which is the configured limit "
+		            "(ai.confirmation_limit). Approve or reject some before "
+		            "staging more.", self->limit);
+		return NULL;
+	}
+
+	confirmation = g_object_new(VENTURE_TYPE_CONFIRMATION, NULL);
+	g_weak_ref_set(&confirmation->database, self->database);
+	confirmation->id = venture_generate_token(8);
+	confirmation->summary = g_strdup_printf("%s %s",
+		venture_json_object_get_bool(spec, "send", FALSE) ? "Compose and send" : "Compose",
+		type);
+	confirmation->action = VENTURE_AUDIT_ACTION_CREATE;
+	confirmation->diff = g_steal_pointer(&diff);
+	confirmation->staged = g_object_ref(document);
+	confirmation->via = g_strdup(via);
+	confirmation->compose = g_strdup(type);
+	confirmation->compose_organization = organization_id;
+	policy = venture_database_get_access_policy(self->database);
+	if (NULL != venture_access_policy_get_actor(policy))
+	{
+		confirmation->proposer_user_id = venture_access_policy_get_actor(policy)->user_id;
+		confirmation->proposer_token_id = venture_access_policy_get_actor(policy)->token_id;
+	}
+	if (NULL != origin)
+	{
+		confirmation->origin_kind = origin->kind;
+		confirmation->origin = g_strdup(origin->name);
+		confirmation->prompt = g_strdup(origin->prompt);
+	}
+	now = venture_time_now();
+	confirmation->created_at = g_date_time_ref(now);
+	confirmation->expires_at = g_date_time_add_seconds(now,
+		(gdouble)self->ttl_seconds);
+
+	g_hash_table_insert(self->pending, g_strdup(confirmation->id),
+	                    confirmation);
+
+	return confirmation;
+}
+
 static gint
 venture_confirmation_compare_created(
 	gconstpointer	a,
@@ -983,6 +1094,18 @@ venture_confirmation_store_approve_as(
 			confirmation->deal_stage_id, confirmation->deal_move_note, &actor, &local_error);
 		ok = NULL != moved;
 		made = VENTURE_ENTITY(g_steal_pointer(&moved));
+	}
+	else if (NULL != confirmation->compose)
+	{
+		VentureDocumentService *documents = venture_document_service_get(self->database);
+		JsonObject *spec = json_node_get_object(confirmation->diff);
+
+		made = (0 == g_strcmp0(confirmation->compose, "quote"))
+			? venture_document_service_compose_quote(documents,
+				confirmation->compose_organization, spec, &actor, &local_error)
+			: venture_document_service_compose_invoice(documents,
+				confirmation->compose_organization, spec, &actor, &local_error);
+		ok = NULL != made;
 	}
 	else if (g_strcmp0(confirmation->via, "lead-convert") == 0)
 	{

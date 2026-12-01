@@ -528,8 +528,8 @@ staged a create learns the id it would have had from a direct =201=:
   "record": { "type": "expense", "id": 42 } }
 #+end_src
 
-=record= is the record created, changed or deleted, or the record a staged
-action answered with.
+=record= is the record created, changed or deleted, the document a staged
+composition made (see below), or the record a staged action answered with.
 It is absent when approval wrote no record with an id of its own, and on a
 reject.
 
@@ -541,7 +541,21 @@ transition to =sent= the composer's =send= makes, dated the invoice's
 =issued_at= or today. A send that is refused (an invoice with nothing on it
 has no amount to send) is a =422= and leaves no draft behind. With
 =?stage=1= the card's diff shows ="send": true=, and approving it saves and
-sends exactly as the direct write would.
+sends exactly as the direct write would. An invoice with lines is
+composed instead, and composing stages too.
+
+** Staging a composition
+
+=POST /api/v1/invoices/compose= and =/api/v1/quotes/compose= take
+=?stage=1= like the generic writes. The reply is the same =202=; the card's
+=summary= is =Compose invoice= or =Compose and send invoice=, its =type=
+the document's, and its =diff= the composer's JSON as sent. Approving it
+runs the composer on that JSON, so header, lines and send happen together
+as they would have without staging, and the approve reply's =record= is the
+new invoice or quote. A caller whose writes are proposed rather than made
+(an organization viewer, or a token minted with that role) is staged on
+these routes without asking, as on the generic ones: the composer is never a
+way round the queue.
 
 ** How long a card waits, and how many
 

@@ -15,6 +15,10 @@ API composition accepts =organization_id= in the JSON body or query string.
 It validates that organization and files the invoice or quote there. Without
 an explicit id, it uses the active browser organization or the server default.
 
+With =?stage=1=, or for a caller whose writes need approval, the call
+composes nothing: it answers =202= with a confirmation, and approving that
+composes the staged JSON, send included (see [[file:api.org::*Staging a composition][Staging a composition]]).
+
 The API reply is the composed record. A quote that the call sent also has a
 top-level =acceptance_url=: the customer link, =/q/<token>= resolved against
 =server-base-url=. A caller that emails the customer itself puts this link in

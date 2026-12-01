@@ -239,6 +239,37 @@ venture_confirmation_store_stage_send(
 );
 
 /**
+ * venture_confirmation_store_stage_compose:
+ * @self: a #VentureConfirmationStore
+ * @document: a new, unsaved invoice or quote in @organization_id, which
+ *   names the record type on the card
+ * @organization_id: the organization the document is composed in
+ * @spec: the composer's JSON: header, lines and whether to send
+ * @origin: (nullable): who is proposing it
+ * @via: (nullable): which surface staged it
+ * @error: (out) (optional): the reason it could not be staged
+ *
+ * Stages a call to the invoice or quote composer. The card's diff is a
+ * copy of @spec, and approving it composes exactly that through
+ * venture_document_service_compose_invoice() or
+ * venture_document_service_compose_quote(): header, lines and send in one
+ * transaction, as the direct call would. An identical retry returns the
+ * card already waiting.
+ *
+ * Returns: (transfer none) (nullable): the staged change, or %NULL
+ */
+VentureConfirmation *
+venture_confirmation_store_stage_compose(
+	VentureConfirmationStore	 *self,
+	VentureEntity			 *document,
+	gint64				  organization_id,
+	JsonObject			 *spec,
+	const VentureActor		 *origin,
+	const gchar			 *via,
+	GError				**error
+);
+
+/**
  * venture_confirmation_store_list_pending:
  * @self: a #VentureConfirmationStore
  *
