@@ -882,6 +882,63 @@ test_http_compose_stages(Fixture *f, gconstpointer data)
 	venture_test_remove_tree(dir);
 }
 
+static guint
+pending_count(Fixture *f)
+{
+	g_autoptr(GPtrArray) pending = venture_confirmation_store_list_pending(venture_context_get_confirmations(f->context));
+	return pending->len;
+}
+
+/*
+ * A send that cannot happen is not staged, and a send refused at approval
+ * leaves its card as it was: still pending, still a create with no record
+ * id, so approving it again does not update a row that was rolled back.
+ */
+static void
+test_http_staged_send_refusals(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureWebServer) server = NULL;
+	g_autoptr(VentureAccountingApprovalRule) rule = venture_accounting_approval_rule_new();
+	g_autofree gchar *dir = NULL, *owner = NULL, *body = NULL, *reply = NULL, *id = NULL, *path = NULL;
+	guint round;
+	(void)data;
+	server = staging_server(f, &dir, &owner);
+	body = g_strdup_printf("{\"number\":\"INV-NOTHING\",\"company_id\":%" G_GINT64_FORMAT ",\"send\":true}", f->company);
+	g_assert_cmpuint(http_request_full(server, "POST", "/api/v1/invoice?stage=1", body, owner, NULL, &reply), ==, 422);
+	g_assert_nonnull(strstr(reply, "no amount"));
+	g_assert_cmpuint(pending_count(f), ==, 0);
+	/* Sendable when staged; refused when approved, after the save has
+	 * given the invoice an id: under a second-actor rule the issue's
+	 * accounting approval cannot begin inside the save's transaction. */
+	g_clear_pointer(&body, g_free);
+	g_clear_pointer(&reply, g_free);
+	body = g_strdup_printf("{\"number\":\"INV-HELD\",\"company_id\":%" G_GINT64_FORMAT ",\"shipping_amount\":\"50 USD\",\"send\":true}", f->company);
+	g_assert_cmpuint(http_request_full(server, "POST", "/api/v1/invoice?stage=1", body, owner, NULL, &reply), ==, 202);
+	id = staged_id(reply);
+	g_object_set(rule, "organization-id", f->org, "action", "post", "require-second-actor", TRUE, NULL);
+	save(f, VENTURE_ENTITY(rule));
+	path = g_strdup_printf("/api/v1/confirmations/%s/approve", id);
+	for (round = 0; round < 2; round++)
+	{
+		VentureConfirmation *card;
+		g_autoptr(JsonNode) json = NULL;
+		guint status;
+		g_clear_pointer(&reply, g_free);
+		status = http_request_full(server, "POST", path, "{}", owner, NULL, &reply);
+		g_test_message("Approval %u: %u %s", round, status, reply);
+		g_assert_cmpuint(status, >=, 400);
+		g_assert_cmpuint(count_documents(f, VENTURE_TYPE_INVOICE), ==, 0);
+		g_assert_cmpuint(pending_count(f), ==, 1);
+		card = venture_confirmation_store_find(venture_context_get_confirmations(f->context), id);
+		g_assert_nonnull(card);
+		json = venture_confirmation_to_json(card);
+		g_assert_false(json_object_has_member(json_node_get_object(json), "record_id"));
+		g_assert_cmpstr(json_object_get_string_member(json_node_get_object(json), "state"), ==, "pending");
+	}
+	venture_web_server_stop(server);
+	venture_test_remove_tree(dir);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -901,5 +958,6 @@ main(int argc, char **argv)
 	g_test_add("/documents/http-staged-invoice-sends", Fixture, NULL, setup, test_http_staged_invoice_sends, teardown);
 	g_test_add("/documents/http-approve-names-record", Fixture, NULL, setup, test_http_approve_names_record, teardown);
 	g_test_add("/documents/http-compose-stages", Fixture, NULL, setup, test_http_compose_stages, teardown);
+	g_test_add("/documents/http-staged-send-refusals", Fixture, NULL, setup, test_http_staged_send_refusals, teardown);
 	return g_test_run();
 }

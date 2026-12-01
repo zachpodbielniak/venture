@@ -777,6 +777,12 @@ venture_confirmation_store_stage_send(
 	g_return_val_if_fail(VENTURE_IS_INVOICE(invoice), NULL);
 	g_return_val_if_fail(!venture_entity_is_persisted(invoice), NULL);
 
+	/* Validated before staging, as every create is: a send that could
+	 * only be refused is not put to anybody. */
+	if (!venture_settlement_service_check_new_send(venture_settlement_service_get(self->database),
+	                                               VENTURE_INVOICE(invoice), error))
+		return NULL;
+
 	return venture_confirmation_store_stage_full(self,
 		VENTURE_AUDIT_ACTION_CREATE, invoice, NULL, origin, via, TRUE,
 		error);

@@ -87,6 +87,23 @@ gboolean venture_settlement_service_save_and_send(VentureSettlementService *self
 	VentureInvoice *invoice, const VentureActor *actor, GError **error);
 
 /**
+ * venture_settlement_service_check_new_send:
+ * @self: the service
+ * @invoice: a new invoice, not yet saved
+ * @error: (out) (optional): the error
+ *
+ * Whether venture_settlement_service_save_and_send() could send @invoice
+ * as it stands, judged without writing: a new invoice has no lines yet,
+ * so it needs a shipping amount or the send would be refused with "The
+ * invoice has no amount". Staging a send checks this first, so nobody is
+ * asked to approve a send that could only fail.
+ *
+ * Returns: TRUE when there is an amount to send
+ */
+gboolean venture_settlement_service_check_new_send(VentureSettlementService *self,
+	VentureInvoice *invoice, GError **error);
+
+/**
  * venture_settlement_service_settle_invoice:
  * @self: the service
  * @invoice_id: the invoice

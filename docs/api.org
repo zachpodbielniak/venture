@@ -541,7 +541,9 @@ transition to =sent= the composer's =send= makes, dated the invoice's
 =issued_at= or today. A send that is refused (an invoice with nothing on it
 has no amount to send) is a =422= and leaves no draft behind. With
 =?stage=1= the card's diff shows ="send": true=, and approving it saves and
-sends exactly as the direct write would. An invoice with lines is
+sends exactly as the direct write would. A send that could only be refused is refused when
+it is staged, with the same =422=, and no card is made. A send refused at
+approval leaves the card as it was, still pending and still a create. An invoice with lines is
 composed instead, and composing stages too.
 
 ** Staging a composition
