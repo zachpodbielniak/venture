@@ -551,7 +551,10 @@ composed instead, and composing stages too.
 =POST /api/v1/invoices/compose= and =/api/v1/quotes/compose= take
 =?stage=1= like the generic writes. The reply is the same =202=; the card's
 =summary= is =Compose invoice= or =Compose and send invoice=, its =type=
-the document's, and its =diff= the composer's JSON as sent. Approving it
+the document's, and its =diff= the composer's JSON as sent. A spec the
+direct call would refuse (a line with no description, quantity or unit
+price, or an invoice date that does not parse) is refused with the same
+status when it is staged, and no card is made. Approving it
 runs the composer on that JSON, so header, lines and send happen together
 as they would have without staging, and the approve reply's =record= is the
 new invoice or quote. A caller whose writes are proposed rather than made

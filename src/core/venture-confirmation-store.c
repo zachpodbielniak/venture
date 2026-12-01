@@ -814,6 +814,11 @@ venture_confirmation_store_stage_compose(
 	g_return_val_if_fail(NULL != spec, NULL);
 
 	type = venture_entity_get_entity_name(document);
+	/* The composer's own checks, so a spec the direct call refuses is
+	 * refused now rather than waiting, unapprovable, for its TTL. */
+	if (!venture_document_service_validate_compose(venture_document_service_get(self->database),
+	                                               G_OBJECT_TYPE(document), organization_id, spec, error))
+		return NULL;
 	if (!venture_orgaccess_check_proposal(self->database, document,
 	                                      VENTURE_AUDIT_ACTION_CREATE, via, error))
 		return NULL;

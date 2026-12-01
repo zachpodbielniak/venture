@@ -285,17 +285,25 @@ lines_of(JsonObject *spec, GError **error)
 	return lines;
 }
 
-static gboolean
-money_from_row(VentureEntity *line, JsonObject *row, const gchar *currency, GError **error)
+static VentureMoney *
+row_unit_price(JsonObject *row, const gchar *currency, GError **error)
 {
 	const gchar *price = venture_json_object_get_string(row, "unit_price", NULL);
-	g_autoptr(VentureMoney) unit = NULL;
 	if (price == NULL)
-		return refuse(error, "each line needs an exact unit_price");
+	{
+		refuse(error, "each line needs an exact unit_price");
+		return NULL;
+	}
 	/* A bare price is in @currency -- the quote's, or the organization's
 	 * book currency on an invoice -- rather than the install's default,
 	 * which put a euro organization's lines in dollars. */
-	unit = venture_money_from_string(price, currency, error);
+	return venture_money_from_string(price, currency, error);
+}
+
+static gboolean
+money_from_row(VentureEntity *line, JsonObject *row, const gchar *currency, GError **error)
+{
+	g_autoptr(VentureMoney) unit = row_unit_price(row, currency, error);
 	if (unit == NULL)
 		return FALSE;
 	g_object_set(line, "unit-price", unit, NULL);
@@ -315,6 +323,42 @@ row_quantity(JsonObject *row)
 	if (JSON_NODE_HOLDS_VALUE(node) && json_node_get_value_type(node) == G_TYPE_DOUBLE)
 		return json_node_get_double(node);
 	return 0;
+}
+
+/* What every line must carry, judged before anything is written so a
+ * staged composition is refused exactly as a direct one would be. A quote
+ * line's quantity is whole; an invoice keeps thousandths. */
+static gboolean
+check_lines(JsonArray *lines, const gchar *currency, gboolean quote, GError **error)
+{
+	guint i;
+	for (i = 0; i < json_array_get_length(lines); i++)
+	{
+		JsonObject *row = json_array_get_object_element(lines, i);
+		const gchar *description = venture_json_object_get_string(row, "description", NULL);
+		gdouble quantity = row_quantity(row);
+		g_autoptr(VentureMoney) unit = NULL;
+		if (description == NULL || description[0] == '\0' || !isfinite(quantity) || quantity <= 0)
+			return refuse(error, quote ? "each quote line needs a description and a positive whole quantity"
+				: "each line needs a description and a positive quantity");
+		if (quote && (quantity >= (gdouble)G_MAXINT64 || floor(quantity) != quantity))
+			return refuse(error, "each quote line needs a description and a positive whole quantity");
+		unit = row_unit_price(row, currency, error);
+		if (unit == NULL)
+			return FALSE;
+	}
+	return TRUE;
+}
+
+/* A quote is in the currency it names, else the organization's book
+ * currency; an invoice is always in the book currency. */
+static gchar *
+document_currency(VentureDocumentService *self, gint64 organization_id, JsonObject *spec, gboolean quote)
+{
+	const gchar *named = quote ? venture_json_object_get_string(spec, "currency", NULL) : NULL;
+	if (!venture_string_is_empty(named))
+		return g_strdup(named);
+	return venture_database_get_book_currency(self->database, organization_id);
 }
 
 /* A calendar date must exist before the first save: fiscal-period checks
@@ -428,11 +472,13 @@ venture_document_service_compose_invoice_impl(VentureDocumentService *self, gint
 		if (lines == NULL || !invoice_dates(spec, today, &issued, &due, error))
 			return NULL;
 	}
+	currency = document_currency(self, organization_id, spec, FALSE);
+	if (!check_lines(lines, currency, FALSE, error))
+		return NULL;
 	if (!venture_database_begin(self->database, error))
 		return NULL;
 	invoice = venture_invoice_new();
 	venture_entity_set_organization_id(VENTURE_ENTITY(invoice), organization_id);
-	currency = venture_database_get_book_currency(self->database, organization_id);
 	number = g_strdup(venture_json_object_get_string(spec, "number", ""));
 	if (number == NULL || number[0] == '\0')
 	{
@@ -458,11 +504,6 @@ venture_document_service_compose_invoice_impl(VentureDocumentService *self, gint
 		g_autoptr(VentureInvoiceLine) line = venture_invoice_line_new();
 		const gchar *description = venture_json_object_get_string(row, "description", NULL);
 		gdouble quantity = row_quantity(row);
-		if (description == NULL || description[0] == '\0' || !isfinite(quantity) || quantity <= 0)
-		{
-			refuse(error, "each line needs a description and a positive quantity");
-			goto fail;
-		}
 		venture_entity_set_organization_id(VENTURE_ENTITY(line), organization_id);
 		g_object_set(line, "invoice-id", venture_entity_get_id(VENTURE_ENTITY(invoice)),
 			"description", description, "quantity", quantity, "position", (gint64)(i + 1),
@@ -484,6 +525,33 @@ fail:
 	return NULL;
 }
 
+gboolean
+venture_document_service_validate_compose(VentureDocumentService *self, GType type,
+	gint64 organization_id, JsonObject *spec, GError **error)
+{
+	g_autoptr(GDateTime) issued = NULL, due = NULL;
+	g_autofree gchar *currency = NULL;
+	gboolean quote;
+	JsonArray *lines;
+
+	g_return_val_if_fail(VENTURE_IS_DOCUMENT_SERVICE(self), FALSE);
+	g_return_val_if_fail(type == VENTURE_TYPE_QUOTE || type == VENTURE_TYPE_INVOICE, FALSE);
+	quote = type == VENTURE_TYPE_QUOTE;
+	lines = lines_of(spec, error);
+	if (lines == NULL)
+		return FALSE;
+	if (!quote)
+	{
+		g_autoptr(GDateTime) today = venture_settlement_service_today(
+			venture_settlement_service_get(self->database));
+
+		if (!invoice_dates(spec, today, &issued, &due, error))
+			return FALSE;
+	}
+	currency = document_currency(self, organization_id, spec, quote);
+	return check_lines(lines, currency, quote, error);
+}
+
 VentureEntity *
 venture_document_service_compose_quote(VentureDocumentService *self, gint64 organization_id,
 	JsonObject *spec, const VentureActor *actor, GError **error)
@@ -498,18 +566,15 @@ venture_document_service_compose_quote(VentureDocumentService *self, gint64 orga
 	lines = lines_of(spec, error);
 	if (lines == NULL)
 		return NULL;
+	/* A quote drafted from a document that names no currency is in the
+	 * organization's book currency, not in "USD". */
+	currency = document_currency(self, organization_id, spec, TRUE);
+	if (!check_lines(lines, currency, TRUE, error))
+		return NULL;
 	if (!venture_database_begin(self->database, error))
 		return NULL;
 	quote = venture_quote_new();
 	venture_entity_set_organization_id(VENTURE_ENTITY(quote), organization_id);
-	/* A quote drafted from a document that names no currency is in the
-	 * organization's book currency, not in "USD". */
-	currency = g_strdup(venture_json_object_get_string(spec, "currency", NULL));
-	if (venture_string_is_empty(currency))
-	{
-		g_free(currency);
-		currency = venture_database_get_book_currency(self->database, organization_id);
-	}
 	number = g_strdup(venture_json_object_get_string(spec, "number", ""));
 	if (number == NULL || number[0] == '\0')
 	{
@@ -531,15 +596,7 @@ venture_document_service_compose_quote(VentureDocumentService *self, gint64 orga
 		JsonObject *row = json_array_get_object_element(lines, i);
 		g_autoptr(VentureQuoteLine) line = venture_quote_line_new();
 		const gchar *description = venture_json_object_get_string(row, "description", NULL);
-		gdouble requested = row_quantity(row);
-		gint64 quantity;
-		if (description == NULL || description[0] == '\0' || !isfinite(requested) ||
-			requested <= 0 || requested >= (gdouble)G_MAXINT64 || floor(requested) != requested)
-		{
-			refuse(error, "each quote line needs a description and a positive whole quantity");
-			goto fail;
-		}
-		quantity = (gint64)requested;
+		gint64 quantity = (gint64)row_quantity(row);
 		venture_entity_set_organization_id(VENTURE_ENTITY(line), organization_id);
 		g_object_set(line, "quote-id", venture_entity_get_id(VENTURE_ENTITY(quote)),
 			"description", description, "quantity", quantity, "position", (gint64)(i + 1),

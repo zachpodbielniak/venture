@@ -939,6 +939,44 @@ test_http_staged_send_refusals(Fixture *f, gconstpointer data)
 	venture_test_remove_tree(dir);
 }
 
+/* A staged composition is refused when the direct one would be, and
+ * leaves no card that could never be approved. */
+static void
+test_http_compose_stage_validates(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureWebServer) server = NULL;
+	g_autofree gchar *dir = NULL, *owner = NULL;
+	const gchar *const lines[] = {
+		"[{\"quantity\":1,\"unit_price\":\"10 USD\"}]",
+		"[{\"description\":\"Work\",\"quantity\":1}]",
+		"[{\"description\":\"Work\",\"quantity\":1,\"unit_price\":\"invalid\"}]",
+		"[]"
+	};
+	const gchar *const routes[] = { "/api/v1/invoices/compose", "/api/v1/quotes/compose" };
+	guint i, r;
+	(void)data;
+	server = staging_server(f, &dir, &owner);
+	for (r = 0; r < G_N_ELEMENTS(routes); r++)
+		for (i = 0; i < G_N_ELEMENTS(lines); i++)
+		{
+			g_autofree gchar *body = g_strdup_printf("{\"company_id\":%" G_GINT64_FORMAT ",\"send\":true,\"lines\":%s}",
+				f->company, lines[i]);
+			g_autofree gchar *staged = g_strconcat(routes[r], "?stage=1", NULL);
+			g_autofree gchar *direct_reply = NULL, *staged_reply = NULL;
+			guint direct = http_request_full(server, "POST", routes[r], body, owner, NULL, &direct_reply);
+			guint held = http_request_full(server, "POST", staged, body, owner, NULL, &staged_reply);
+			g_test_message("%s %s: direct %u, staged %u %s", routes[r], lines[i], direct, held, staged_reply);
+			g_assert_cmpuint(direct, >=, 400);
+			g_assert_cmpuint(direct, <, 500);
+			g_assert_cmpuint(held, ==, direct);
+			g_assert_cmpuint(pending_count(f), ==, 0);
+		}
+	g_assert_cmpuint(count_documents(f, VENTURE_TYPE_INVOICE), ==, 0);
+	g_assert_cmpuint(count_documents(f, VENTURE_TYPE_QUOTE), ==, 0);
+	venture_web_server_stop(server);
+	venture_test_remove_tree(dir);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -959,5 +997,6 @@ main(int argc, char **argv)
 	g_test_add("/documents/http-approve-names-record", Fixture, NULL, setup, test_http_approve_names_record, teardown);
 	g_test_add("/documents/http-compose-stages", Fixture, NULL, setup, test_http_compose_stages, teardown);
 	g_test_add("/documents/http-staged-send-refusals", Fixture, NULL, setup, test_http_staged_send_refusals, teardown);
+	g_test_add("/documents/http-compose-stage-validates", Fixture, NULL, setup, test_http_compose_stage_validates, teardown);
 	return g_test_run();
 }
