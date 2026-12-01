@@ -345,6 +345,34 @@ refund answer, and day thirty-one; =/stripe/hosted-money-back-refund-held=
 and =/stripe/hosted-concurrent= send two at once. All provider calls use
 fixtures.
 
+* Two operations for one customer at once
+
+The hosted routes that reach Stripe (=setup=, =change-card=, =publish=, =first-charge=, =money-back=) answer from a fiber, which yields while Stripe is asked; so do the Stripe record actions. Something else can then run for the same customer while a call is in flight. Each reads what is already done, sends an idempotency key made from it, then records the answer, so two at once send the same key, and Stripe refuses the second with =409=. VENTURE #70 and #78 close this with two fiber holds, taken in one order everywhere.
+
+** The holds and their order
+
+- *The business* (=venture-lightsite-business:<billing>:<business>=, =lightsite_hold()= in =src/billing/venture-lightsite-billing.c=): one hosted operation per business at a time (VENTURE #70).
+- *The customer* (=venture-stripe-party:<billing>:company:<id>=, =stripe_party_hold()= in =src/stripe/venture-stripe-customers.inc=): taken by every Stripe record action (=venture_stripe_service_hold_record()=), the collection sweep, Pay now and Stripe customer creation -- and, since VENTURE #78, by =setup=, =change-card=, =publish= and =first-charge= too (=lightsite_customer_hold()=), right after the business. Before that the two holds never met: a hosted Setup held opening the card page, its key =venture-authorization-<uuid>= in flight, and an =authorize_payment= action on the same subscription reused its reservation and sent the same key; a =publish= held creating the first invoice's collection and a =collect= action on that invoice sent =venture-collection-<uuid>-create=. Either way the second got a =500=. =money-back= takes only the business: its refund keys (=hosted:<business>:money-back:<payment>=) are made nowhere else.
+- *Order:* business, then customer, never the reverse. Nothing that holds a customer asks for a business, so no two stacks wait on each other. =lightsite_hold()= checks it: it refuses, with a critical (fatal in the tests), a stack that already holds a customer (=venture_fiber_holds_prefixed()=).
+
+=test-stripe /stripe/hosted-setup-action-race= and =/stripe/hosted-publish-collect-race= hold the hosted call at Stripe and send the action; =/stripe/hosted-action-setup-race= sends the action first: no key was refused there, because the Setup waited for the customer inside Stripe customer creation, but it had read the reservation before waiting and then saved that stale copy over the action's, which was refused as changed by someone else (=409=).
+
+** Plain stacks: the collection sweep backs off
+
+The Stripe timer (=stripe_collection_tick()= in =src/stripe/venture-stripe-schedule.c=, every five seconds, line 159) runs on a plain stack. A plain stack never waits for a hold, and a Stripe call on it blocks the main loop instead of yielding, so it runs from start to end while a fiber that holds the customer is suspended mid-call. Before #78 its collection sweep went on unguarded and sent the suspended =publish='s collection key (=/stripe/hosted-publish-sweep-race=). Now =venture_stripe_service_collect_due()= skips an authorization whose customer another stack holds (=venture_fiber_hold_busy()=, =venture-stripe-runner.inc:143=) and counts nothing for it.
+
+*How long it waits.* Before it looks at the hold, the sweep has already moved the authorization's next check one minute on and committed it (=venture-stripe-runner.inc:125=), so a skipped customer is looked at again about a minute later (the next tick after that minute, five seconds at most). A hold lasts one hosted operation or record action: a handful of Stripe calls, each bounded by the client's =request_timeout= (thirty seconds unless configured, retries included; =venture-stripe-transport.c=). So one skip costs the customer one minute. It is skipped again only if, a minute later, another operation for the same customer holds it at that moment; there is no hard bound if such operations arrive back to back for ever, but each of them is itself working on that customer's billing -- a =publish= or =collect= collects the same invoice the sweep would have.
+
+** Verification by somebody else: the Setup reads again
+
+The owner back from the hosted page makes =setup= verify the finished Setup with Stripe. Stripe's =checkout.session.completed= webhook, or the timer finishing a deferred one, verifies the same permission on its own stack and holds nothing. When that lands while the hosted Setup's read is in flight, the Setup's own verification finds the record changed and is refused (=venture-stripe-authorization.inc:481=). Before #78 it then took the permission for still pending and asked for a new page, which was refused because the permission was active: an error for an owner whose card was saved. Now a refused verification reads the permission again, and a card saved meanwhile answers =card_ready= (=/stripe/hosted-setup-verify-race=).
+
+** Prepayment: its lease
+
+Prepaid terms (=venture_stripe_service_prepay()= in =src/stripe/venture-stripe-prepay.inc=), reached from =setup=, =publish= and the timer's prepaid tick, take no fiber hold; a lease on the prepayment row keeps a second run out, in this process or another one. The lease cannot be raced: the check and the claim have no yield between them. The run reads the row (=prepay_reserve()=, line 553), returns at once if a lease is current (line 576), then in one serializable transaction reads the row again, refuses if its version moved, writes =lease-until= five minutes on and commits (lines 579-597). None of that calls Stripe, so no fiber is suspended inside it, and the transaction keeps another process out. A second run that meets the lease answers the prepayment as it stands and calls Stripe for nothing.
+
+*Limit.* The lease is a fixed five minutes (line 588) and is not renewed while the run works. A run that holds it longer -- many legs, each Stripe call slow up to its thirty-second deadline -- outlives its lease, and a second run (the timer's next prepaid tick) can then start beside it and send keys the first still has in flight. This is not fixed here; there is no test for it, because the prepaid fake transport cannot hold a call.
+
 * Cancel an enrollment
 
 =POST /api/v1/lightsite/billing/cancel= accepts exactly =organization_id=.
