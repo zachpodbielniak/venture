@@ -674,6 +674,302 @@ test_hosted_card_race(Fixture *f, gconstpointer data)
 	slow_call_clear(&two);
 }
 
+/* --- A hosted operation beside a Stripe record action or sweep (#78) ------- */
+
+/* The Stripe service's hold for the customer company of @subscription, in
+ * the form stripe_party_key() (src/stripe/venture-stripe-customers.inc)
+ * makes it: what the record actions, the collection sweep and, under the
+ * business's own hold, the hosted operations take. */
+static gchar *
+hosted_customer_key(Fixture *f, gint64 subscription)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureAccessScope) internal = venture_access_policy_enter(venture_database_get_access_policy(f->database), NULL);
+	g_autoptr(VentureEntity) record = venture_database_get(f->database, VENTURE_TYPE_CUSTOMER_SUBSCRIPTION, subscription, &error);
+	gint64 company = 0;
+	g_assert_no_error(error);
+	g_assert_nonnull(record);
+	g_object_get(record, "company-id", &company, NULL);
+	g_assert_cmpint(company, >, 0);
+	return g_strdup_printf("venture-stripe-party:%" G_GINT64_FORMAT ":company:%" G_GINT64_FORMAT, f->organization_id, company);
+}
+
+/* A saved, verified card for @business, as test_hosted_card_race() saves one. */
+static void
+hosted_save_card(Fixture *f, VentureStripeService *provider, gint64 business)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) setup = venture_lightsite_billing_setup(f->context, f->organization_id, business, &error);
+	g_autoptr(JsonNode) ready = NULL;
+	g_assert_no_error(error); g_assert_nonnull(setup);
+	{
+		g_autoptr(VentureAccessScope) internal = venture_access_policy_enter(venture_database_get_access_policy(f->database), NULL);
+		g_autoptr(GPtrArray) authorizations = rows(f, "stripe_authorization");
+		g_assert_cmpuint(authorizations->len, ==, 1);
+		g_assert_true(venture_stripe_service_verify_authorization(provider,
+			venture_entity_get_id(g_ptr_array_index(authorizations, 0)), NULL, &error));
+		g_assert_no_error(error);
+	}
+	ready = venture_lightsite_billing_setup(f->context, f->organization_id, business, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(json_object_get_string_member(json_node_get_object(ready), "state"), ==, "card_ready");
+}
+
+/* The one invoice the billing organization has: the first period's. */
+static gint64
+hosted_only_invoice(Fixture *f)
+{
+	g_autoptr(VentureAccessScope) internal = venture_access_policy_enter(venture_database_get_access_policy(f->database), NULL);
+	g_autoptr(GPtrArray) invoices = rows(f, "invoice");
+	g_assert_cmpuint(invoices->len, ==, 1);
+	return venture_entity_get_id(g_ptr_array_index(invoices, 0));
+}
+
+/*
+ * A hosted operation for a business and something else that reaches Stripe
+ * for the same customer, at once (VENTURE #78). The hosted routes hold the
+ * business (lightsite_hold()); the record actions and the collection sweep
+ * hold the customer (stripe_party_hold()). Before #78 the two holds never
+ * met, so these ran side by side:
+ *
+ * setup-action:    a hosted Setup held at Stripe opening the card page, its
+ *                  key (venture-authorization-<uuid>) in flight, then an
+ *                  authorize_payment action on the same subscription. The
+ *                  action reused the Setup's reservation and sent its key:
+ *                  Stripe's 409, a 500 to the action.
+ * action-setup:    the same, the action first. No key was refused: the
+ *                  hosted Setup waited for the customer's hold inside Stripe
+ *                  customer creation. But it had read the reservation
+ *                  before it waited, and then saved that copy over the one
+ *                  the action had updated: refused as changed by someone
+ *                  else, a 409 to the owner.
+ * publish-collect: a hosted publish held at Stripe creating the first
+ *                  invoice's collection (venture-collection-<uuid>-create),
+ *                  then a collect action on that invoice: the same key, the
+ *                  same 409.
+ * publish-sweep:   the same publish, then the collection sweep as the timer
+ *                  runs it (stripe_collection_tick() in
+ *                  venture-stripe-schedule.c): on a plain stack, which never
+ *                  waits. It found the customer's hold taken, went on
+ *                  unguarded and sent the same key. Now it leaves that
+ *                  customer for its next check.
+ *
+ * Every wait here is on something that happened -- a held call, a queued
+ * fiber, an answer -- never on time.
+ */
+static void
+test_hosted_action_race(Fixture *f, gconstpointer data)
+{
+	const gchar *mode = data;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GObject) transport = g_object_new(fake_transport_get_type(), NULL);
+	g_autoptr(VentureStripeService) provider = NULL;
+	g_autoptr(VentureAccessScope) scope = NULL;
+	g_autoptr(JsonNode) enrolled = NULL;
+	g_autoptr(VentureWebServer) server = NULL;
+	g_autoptr(JsonParser) parser = json_parser_new();
+	g_autofree gchar *secret = NULL, *key = NULL, *state_dir = NULL, *body = NULL, *auth = NULL;
+	g_autofree gchar *hosted_path = NULL, *action_path = NULL;
+	FakeTransport *fake = (FakeTransport *)transport;
+	gboolean card = g_str_has_prefix(mode, "setup-") || g_str_has_prefix(mode, "action-");
+	gboolean action_first = g_str_has_prefix(mode, "action-");
+	gboolean sweep = !g_strcmp0(mode, "publish-sweep");
+	SlowCall hosted = { 0 }, action = { 0 };
+	SlowCall *first, *second;
+	RaceWait wait;
+	gboolean queued = FALSE;
+	gint refused, processed = -1;
+	gint64 business, subscription;
+	JsonObject *answer;
+
+	business = hosted_enrolled(f, transport, &provider, &secret, &scope, &enrolled);
+	subscription = json_object_get_int_member(json_node_get_object(enrolled), "subscription_id");
+	key = hosted_customer_key(f, subscription);
+	if (!card) hosted_save_card(f, provider, business);
+	g_object_set(f->config, "lightsite-billing-organization-id", f->organization_id, NULL);
+	server = start_server(f, &state_dir);
+	body = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT "}", business);
+	auth = g_strconcat("Bearer ", secret, NULL);
+	hosted.body = body; hosted.content_type = "application/json";
+	hosted.auth = auth; hosted.host = "example.test";
+	action.method = "POST"; action.content_type = "application/x-www-form-urlencoded";
+	action.auth = auth; action.host = "example.test";
+	fake->hold_method = "POST";
+	if (card) {
+		/* The page the first opens stays open, so the second, once it has
+		 * waited, asks for the same page rather than finding a saved card. */
+		fake->setup_open = TRUE;
+		fake->hold_url = "/checkout/sessions";
+		hosted_path = g_strdup("/api/v1/lightsite/billing/setup");
+		action_path = g_strdup_printf("/api/v1/customer_subscription/%" G_GINT64_FORMAT "/actions/authorize_payment", subscription);
+		action.body = "limit=10+USD";
+	} else {
+		/* The collection's first step: POST /v1/invoices. */
+		fake->hold_url = "/invoices";
+		hosted_path = g_strdup("/api/v1/lightsite/billing/publish");
+	}
+	refused = g_atomic_int_get(&fake->keys_refused);
+	first = action_first ? &action : &hosted;
+	second = action_first ? &hosted : &action;
+	fake_hold(fake, 1);
+	slow_call_start(first, server, action_first ? action_path : hosted_path);
+	fake_wait_held(fake, 1);
+	if (sweep) {
+		/* The timer's stack: no fiber, no actor, no transaction. */
+		g_autoptr(VentureAccessScope) internal = venture_access_policy_enter(venture_database_get_access_policy(f->database), NULL);
+		g_autoptr(GDateTime) now = venture_time_now();
+		g_assert_null(venture_fiber_current());
+		processed = venture_stripe_service_collect_due(provider, now, 10, NULL, &error);
+		g_assert_no_error(error);
+		g_test_message("collection sweep beside a held publish: %d examined, keys refused %d",
+			processed, g_atomic_int_get(&fake->keys_refused) - refused);
+	} else {
+		if (!card) {
+			/* collect takes no parameters; the route wants a body all the same. */
+			action_path = g_strdup_printf("/api/v1/invoice/%" G_GINT64_FORMAT "/actions/collect", hosted_only_invoice(f));
+			action.content_type = "application/json";
+			action.body = "{}";
+		}
+		wait.call = second; wait.fake = fake; wait.hold_key = key;
+		slow_call_start(second, server, action_first ? hosted_path : action_path);
+		run_until(race_settled, &wait);
+		queued = !g_atomic_int_get(&second->done) && venture_fiber_hold_waiting(key) >= 1;
+	}
+	fake_release_all(fake);
+	slow_call_finish(first);
+	if (!sweep) slow_call_finish(second);
+	fake->hold_method = fake->hold_url = NULL;
+	g_test_message("%s: hosted %u, action %u%s; keys refused while in flight %d", mode, hosted.status, action.status,
+		queued ? " (the second waited for the customer's hold)" : "", g_atomic_int_get(&fake->keys_refused) - refused);
+	g_test_message("hosted answered %s; action answered %s", hosted.reply ? hosted.reply : "-", action.reply ? action.reply : "-");
+
+	/* Nobody sent a key still in flight. */
+	g_assert_cmpint(g_atomic_int_get(&fake->keys_refused), ==, refused);
+	g_assert_cmpuint(hosted.status, ==, 200);
+	g_assert_true(json_parser_load_from_data(parser, hosted.reply, -1, &error)); g_assert_no_error(error);
+	answer = json_node_get_object(json_parser_get_root(parser));
+	if (sweep) {
+		/* The sweep left the customer for later, and examined nothing. */
+		g_assert_cmpint(processed, ==, 0);
+	} else {
+		g_assert_true(queued);
+		g_assert_cmpuint(action.status, ==, 200);
+		g_assert_nonnull(action.reply);
+	}
+	if (card) {
+		/* One reservation, one page, both answered with it. */
+		g_autoptr(VentureAccessScope) internal = venture_access_policy_enter(venture_database_get_access_policy(f->database), NULL);
+		g_autoptr(GPtrArray) authorizations = rows(f, "stripe_authorization");
+		const gchar *url = json_object_get_string_member(answer, "url");
+		g_assert_cmpstr(json_object_get_string_member(answer, "state"), ==, "awaiting_card");
+		g_assert_true(g_str_has_prefix(url, "https://checkout.stripe.com/"));
+		g_assert_nonnull(strstr(action.reply, url));
+		g_assert_cmpuint(authorizations->len, ==, 1);
+	} else {
+		/* One collection for the first invoice, asked for once. */
+		g_autoptr(VentureAccessScope) internal = venture_access_policy_enter(venture_database_get_access_policy(f->database), NULL);
+		g_autoptr(GPtrArray) attempts = rows(f, "stripe_checkout");
+		g_assert_cmpint(json_object_get_int_member(answer, "invoice_id"), ==, hosted_only_invoice(f));
+		g_assert_cmpuint(attempts->len, ==, 1);
+		g_assert_cmpuint(fake->payment_calls, ==, 1);
+	}
+	if (sweep) {
+		/* Its next check, once publication is done, finds nothing to send. */
+		g_autoptr(VentureAccessScope) internal = venture_access_policy_enter(venture_database_get_access_policy(f->database), NULL);
+		g_autoptr(GDateTime) later = g_date_time_add_minutes(venture_time_now(), 2);
+		guint calls = fake->payment_calls;
+		g_assert_cmpint(venture_stripe_service_collect_due(provider, later, 10, NULL, &error), >=, 0);
+		g_assert_no_error(error);
+		g_assert_cmpint(g_atomic_int_get(&fake->keys_refused), ==, refused);
+		g_assert_cmpuint(fake->payment_calls, ==, calls);
+	}
+	g_assert_cmpuint(venture_fiber_hold_waiting(key), ==, 0);
+	slow_call_clear(&hosted);
+	slow_call_clear(&action);
+	venture_web_server_stop(server);
+	venture_test_remove_tree(state_dir);
+}
+
+/*
+ * The owner back from the hosted page while the card is saved by somebody
+ * else (VENTURE #78): the hosted Setup is held at Stripe reading the
+ * finished Setup session (verify), and meanwhile the permission is
+ * verified on a plain stack -- as the timer finishes a deferred
+ * checkout.session.completed (stripe_deferred_event_tick()), or a webhook
+ * verifies one, neither of which holds anything. The hosted Setup's own
+ * verification then found the record changed and was refused; it took the
+ * permission for still pending, asked for a new page for it, and was
+ * refused again because it was active: an error for an owner whose card
+ * was saved. Now it reads the permission again and answers card_ready.
+ */
+static void
+test_hosted_verify_race(Fixture *f, gconstpointer data)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GObject) transport = g_object_new(fake_transport_get_type(), NULL);
+	g_autoptr(VentureStripeService) provider = NULL;
+	g_autoptr(VentureAccessScope) scope = NULL;
+	g_autoptr(JsonNode) enrolled = NULL, setup = NULL;
+	g_autoptr(VentureWebServer) server = NULL;
+	g_autoptr(JsonParser) parser = json_parser_new();
+	g_autofree gchar *secret = NULL, *state_dir = NULL, *body = NULL, *auth = NULL, *status = NULL;
+	FakeTransport *fake = (FakeTransport *)transport;
+	SlowCall hosted = { 0 };
+	gint refused;
+	gint64 business, authorization;
+	(void)data;
+
+	business = hosted_enrolled(f, transport, &provider, &secret, &scope, &enrolled);
+	/* The page is opened; the owner finishes it at Stripe. */
+	setup = venture_lightsite_billing_setup(f->context, f->organization_id, business, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(json_object_get_string_member(json_node_get_object(setup), "state"), ==, "awaiting_card");
+	{
+		g_autoptr(VentureAccessScope) internal = venture_access_policy_enter(venture_database_get_access_policy(f->database), NULL);
+		g_autoptr(GPtrArray) authorizations = rows(f, "stripe_authorization");
+		g_assert_cmpuint(authorizations->len, ==, 1);
+		authorization = venture_entity_get_id(g_ptr_array_index(authorizations, 0));
+	}
+	g_object_set(f->config, "lightsite-billing-organization-id", f->organization_id, NULL);
+	server = start_server(f, &state_dir);
+	body = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT "}", business);
+	auth = g_strconcat("Bearer ", secret, NULL);
+	hosted.body = body; hosted.content_type = "application/json";
+	hosted.auth = auth; hosted.host = "example.test";
+	refused = g_atomic_int_get(&fake->keys_refused);
+	/* The hosted Setup's read of the finished session. */
+	fake->hold_method = "GET";
+	fake->hold_url = "/checkout/sessions/cs_";
+	fake_hold(fake, 1);
+	slow_call_start(&hosted, server, "/api/v1/lightsite/billing/setup");
+	fake_wait_held(fake, 1);
+	{
+		/* The timer's stack: no fiber, no actor, no transaction. */
+		g_autoptr(VentureAccessScope) internal = venture_access_policy_enter(venture_database_get_access_policy(f->database), NULL);
+		g_assert_null(venture_fiber_current());
+		g_assert_true(venture_stripe_service_verify_authorization(provider, authorization, NULL, &error));
+		g_assert_no_error(error);
+	}
+	fake_release_all(fake);
+	slow_call_finish(&hosted);
+	fake->hold_method = fake->hold_url = NULL;
+	g_test_message("hosted Setup beside a verification on a plain stack: %u %s", hosted.status, hosted.reply ? hosted.reply : "");
+	g_assert_cmpuint(hosted.status, ==, 200);
+	g_assert_cmpint(g_atomic_int_get(&fake->keys_refused), ==, refused);
+	g_assert_true(json_parser_load_from_data(parser, hosted.reply, -1, &error)); g_assert_no_error(error);
+	g_assert_cmpstr(json_object_get_string_member(json_node_get_object(json_parser_get_root(parser)), "state"), ==, "card_ready");
+	{
+		g_autoptr(VentureAccessScope) internal = venture_access_policy_enter(venture_database_get_access_policy(f->database), NULL);
+		g_autoptr(GPtrArray) authorizations = rows(f, "stripe_authorization");
+		g_assert_cmpuint(authorizations->len, ==, 1);
+		g_object_get(g_ptr_array_index(authorizations, 0), "status", &status, NULL);
+		g_assert_cmpstr(status, ==, "active");
+	}
+	slow_call_clear(&hosted);
+	venture_web_server_stop(server);
+	venture_test_remove_tree(state_dir);
+}
+
 static void
 test_hosted_saved_card(Fixture *f, gconstpointer data)
 {
