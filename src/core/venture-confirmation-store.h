@@ -98,6 +98,20 @@ GType
 venture_confirmation_get_entity_type(VentureConfirmation *self);
 
 /**
+ * venture_confirmation_get_result:
+ * @self: a #VentureConfirmation
+ *
+ * Retrieves the record approving @self wrote: the record created, changed
+ * or deleted, or the one a staged action answered with. Hold a reference
+ * to @self across the approval to read it, since an approved change leaves
+ * the queue.
+ *
+ * Returns: (transfer none) (nullable): the record, or %NULL before approval
+ */
+VentureEntity *
+venture_confirmation_get_result(VentureConfirmation *self);
+
+/**
  * venture_confirmation_to_json:
  * @self: a #VentureConfirmation
  *

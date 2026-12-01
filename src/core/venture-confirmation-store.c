@@ -61,6 +61,10 @@ struct _VentureConfirmation
 	 * and sends it, as the direct write would have. */
 	gboolean send;
 
+	/* The record approval wrote, once it has: what the approve reply
+	 * names, so a caller learns the id of the record it asked for. */
+	VentureEntity *result;
+
 	/*
 	 * The repository the store that made this belongs to, so the JSON can
 	 * say whose token asked. Weak: the database owns the store and the
@@ -88,6 +92,7 @@ venture_confirmation_finalize(GObject *object)
 	g_clear_pointer(&self->expires_at, g_date_time_unref);
 	g_clear_object(&self->staged);
 	g_clear_object(&self->original);
+	g_clear_object(&self->result);
 	g_free(self->deal_move_note);
 	g_free(self->record_action);
 	g_clear_pointer(&self->parameters, g_hash_table_unref);
@@ -143,6 +148,14 @@ venture_confirmation_get_entity_type(VentureConfirmation *self)
 		return G_TYPE_INVALID;
 
 	return G_OBJECT_TYPE(self->staged);
+}
+
+VentureEntity *
+venture_confirmation_get_result(VentureConfirmation *self)
+{
+	g_return_val_if_fail(VENTURE_IS_CONFIRMATION(self), NULL);
+
+	return self->result;
 }
 
 JsonNode *
@@ -884,6 +897,7 @@ venture_confirmation_store_approve_as(
 	GError				**error
 ){
 	g_autoptr(GError) local_error = NULL;
+	g_autoptr(VentureEntity) made = NULL;
 	VentureConfirmation *confirmation;
 	VentureActor actor;
 	gboolean ok;
@@ -928,11 +942,17 @@ venture_confirmation_store_approve_as(
 		return FALSE;
 
 	if (confirmation->via != NULL && g_str_has_prefix(confirmation->via, "quote-discount:"))
+	{
 		ok = venture_quote_service_decide_discount(venture_database_get_quote_service(self->database),
 			confirmation->staged, confirmation->proposer_user_id, TRUE, NULL, &actor, &local_error);
+		made = g_object_ref(confirmation->staged);
+	}
 	else
 	if (NULL != confirmation->via && g_str_has_prefix(confirmation->via, "orgaccess:journal-post:"))
+	{
 		ok = venture_orgaccess_apply_post(self->database, confirmation->original, confirmation->via, &actor, role, &local_error);
+		made = g_object_ref(confirmation->original);
+	}
 	else
 	if (NULL != confirmation->record_action)
 	{
@@ -949,6 +969,8 @@ venture_confirmation_store_approve_as(
 				type, venture_entity_get_id(current), confirmation->record_action,
 				confirmation->parameters, &actor, role, &local_error);
 		ok = NULL != result;
+		if (ok)
+			g_set_object(&confirmation->result, result);
 		/* An action proposal describes one attempt against a particular state. */
 		g_hash_table_remove(self->pending, confirmation_id);
 		if (!ok) g_propagate_error(error, g_steal_pointer(&local_error));
@@ -960,16 +982,19 @@ venture_confirmation_store_approve_as(
 			venture_database_get_deal_service(self->database), VENTURE_DEAL(confirmation->original),
 			confirmation->deal_stage_id, confirmation->deal_move_note, &actor, &local_error);
 		ok = NULL != moved;
+		made = VENTURE_ENTITY(g_steal_pointer(&moved));
 	}
 	else if (g_strcmp0(confirmation->via, "lead-convert") == 0)
 	{
 		ok = venture_lead_service_apply_staged(venture_database_get_lead_service(self->database),
 			confirmation->staged, &actor, &local_error);
+		made = g_object_ref(confirmation->staged);
 	}
 	else if (VENTURE_AUDIT_ACTION_DELETE == confirmation->action)
 	{
 		ok = venture_database_delete(self->database, confirmation->staged,
 		                             &actor, &local_error);
+		made = g_object_ref(confirmation->staged);
 	}
 	else if (confirmation->activity_completion)
 	{
@@ -979,6 +1004,7 @@ venture_confirmation_store_approve_as(
 		completed = venture_activity_service_complete(venture_database_get_activity_service(self->database),
 			confirmation->staged, outcome, &actor, &local_error);
 		ok = completed != NULL;
+		made = g_steal_pointer(&completed);
 	}
 	else
 	{
@@ -994,10 +1020,12 @@ venture_confirmation_store_approve_as(
 			                        &actor, &local_error);
 		if (setting)
 			venture_settings_write_end();
+		made = g_object_ref(confirmation->staged);
 	}
 
 	if (ok)
 	{
+		g_set_object(&confirmation->result, made);
 		confirmation->state = VENTURE_CONFIRMATION_STATE_APPROVED;
 		g_hash_table_remove(self->pending, confirmation_id);
 		return TRUE;

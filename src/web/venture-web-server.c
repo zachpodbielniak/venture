@@ -25493,6 +25493,8 @@ venture_web_api_decide(
 	const gchar *id;
 	gboolean ok;
 	g_autoptr(JsonNode) body = NULL;
+	g_autoptr(VentureConfirmation) decided = NULL;
+	VentureEntity *made;
 	const gchar *reason;
 
 	self = user_data;
@@ -25542,6 +25544,11 @@ venture_web_api_decide(
 	reason = htmx_request_get_form_value(request, "reason");
 	if (body != NULL && JSON_NODE_HOLDS_OBJECT(body))
 		reason = venture_json_object_get_string(json_node_get_object(body), "reason", "");
+	/* Held across the decision, which drops it from the queue, so the
+	 * reply can name the record approval wrote. */
+	decided = venture_confirmation_store_find(store, id);
+	if (NULL != decided)
+		g_object_ref(decided);
 	ok = approve
 		? venture_confirmation_store_approve_as(store, id,
 			principal->name, principal->role, &error)
@@ -25565,6 +25572,17 @@ venture_web_api_decide(
 	json_builder_add_string_value(builder, id);
 	json_builder_set_member_name(builder, "state");
 	json_builder_add_string_value(builder, approve ? "approved" : "rejected");
+	made = (approve && NULL != decided) ? venture_confirmation_get_result(decided) : NULL;
+	if (NULL != made && venture_entity_get_id(made) > 0)
+	{
+		json_builder_set_member_name(builder, "record");
+		json_builder_begin_object(builder);
+		json_builder_set_member_name(builder, "type");
+		json_builder_add_string_value(builder, venture_entity_get_entity_name(made));
+		json_builder_set_member_name(builder, "id");
+		json_builder_add_int_value(builder, venture_entity_get_id(made));
+		json_builder_end_object(builder);
+	}
 	json_builder_end_object(builder);
 	node = json_builder_get_root(builder);
 

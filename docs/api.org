@@ -520,6 +520,19 @@ Rejecting discards the change and records the refusal in the audit trail —
 knowing what an agent proposed and was denied is as useful as knowing what it
 did.
 
+The approve reply names the record the approval wrote, so a caller that
+staged a create learns the id it would have had from a direct =201=:
+
+#+begin_src json
+{ "id": "a3f9c118", "state": "approved",
+  "record": { "type": "expense", "id": 42 } }
+#+end_src
+
+=record= is the record created, changed or deleted, or the record a staged
+action answered with.
+It is absent when approval wrote no record with an id of its own, and on a
+reject.
+
 ** Creating an invoice and sending it
 
 A new invoice's body may carry ="send": true=. It is not a field but an
