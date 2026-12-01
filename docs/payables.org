@@ -190,4 +190,9 @@ midnight is still ahead of the clock. A timestamp on an earlier business day
 does, and a real timestamp still precedes a later real timestamp. The UTC
 midnight that encodes tomorrow stays refused in a zone west of UTC after
 that midnight has passed; a demo must not send it by truncating "now" to
-the second.
+the second. That spelling, =YYYY-MM-DDT00:00:00Z=, is how VENTURE writes a
+calendar date, so it is read as one. The instant at that midnight is
+accepted when it is spelled as an instant -- =YYYY-MM-DDT00:00:00.000Z=, an
+offset, an epoch or =now= -- and is stored and returned as
+=YYYY-MM-DDT00:00:00.000000Z=; the refusal names that spelling. See
+[[file:api.org::*Calendar dates and instants][Calendar dates and instants]] (VENTURE #80).
