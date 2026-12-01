@@ -1707,6 +1707,10 @@ test_midnight_instant_api(Fixture *f, gconstpointer unused)
 		day = venture_time_to_date_string(paid_at, new_york);
 		g_assert_cmpstr(day, ==, new_york_yesterday);
 	}
+	/* The server's state directory, as test_surfaces() leaves nothing
+	 * behind for test-litter to find. */
+	venture_web_server_stop(server);
+	venture_test_remove_tree(state_dir);
 }
 
 /* Read @text and say whether it came back a calendar date. */
