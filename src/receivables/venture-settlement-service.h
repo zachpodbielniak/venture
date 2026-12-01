@@ -70,6 +70,23 @@ gboolean venture_settlement_service_transition(VentureSettlementService *self,
 	const VentureActor *actor, GError **error);
 
 /**
+ * venture_settlement_service_save_and_send:
+ * @self: the service
+ * @invoice: a new or draft invoice
+ * @actor: (nullable): the audit actor
+ * @error: (out) (optional): the error
+ *
+ * Saves @invoice and sends it in one transaction, as a write whose body
+ * says "send": true asks: the transition to sent the composer's send
+ * makes, dated the invoice's issue date or, when it has none, today. A
+ * refused send rolls the save back with it.
+ *
+ * Returns: TRUE on success
+ */
+gboolean venture_settlement_service_save_and_send(VentureSettlementService *self,
+	VentureInvoice *invoice, const VentureActor *actor, GError **error);
+
+/**
  * venture_settlement_service_settle_invoice:
  * @self: the service
  * @invoice_id: the invoice

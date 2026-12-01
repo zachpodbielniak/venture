@@ -680,6 +680,98 @@ test_http_compose_quote_link(Fixture *f, gconstpointer data)
 	venture_test_remove_tree(dir);
 }
 
+/* A server that needs a login, with an owner signed in: the approver. */
+static VentureWebServer *
+staging_server(Fixture *f, gchar **dir, gchar **owner)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureUser) user = venture_user_new();
+	VentureWebServer *server;
+
+	*dir = g_dir_make_tmp("venture-documents-stage-XXXXXX", NULL);
+	g_object_set(user, "username", "approver", "role", VENTURE_USER_ROLE_OWNER, "active", TRUE, NULL);
+	g_assert_true(venture_user_set_password(user, "correct-horse-battery", 100000, &error));
+	save(f, VENTURE_ENTITY(user));
+	g_object_set(f->config, "state-dir", *dir, "server-bind-address", "127.0.0.1",
+		"server-port", (gint64)0, "security-require-auth", TRUE, NULL);
+	server = venture_web_server_new(f->context, &error);
+	g_assert_no_error(error);
+	g_assert_true(venture_web_server_start(server, &error));
+	g_assert_cmpuint(http_request_full(server, "POST", "/login",
+		"username=approver&password=correct-horse-battery", NULL, owner, NULL), ==, 302);
+	g_assert_nonnull(*owner);
+	return server;
+}
+
+static JsonObject *
+reply_object(const gchar *reply)
+{
+	g_autoptr(JsonParser) parser = json_parser_new();
+	g_autoptr(GError) error = NULL;
+	g_assert_nonnull(reply);
+	g_assert_true(json_parser_load_from_data(parser, reply, -1, &error));
+	g_assert_no_error(error);
+	return json_object_ref(json_node_get_object(json_parser_get_root(parser)));
+}
+
+/* The id of the confirmation a 202 reply carries. */
+static gchar *
+staged_id(const gchar *reply)
+{
+	g_autoptr(JsonObject) object = reply_object(reply);
+	g_assert_cmpstr(json_object_get_string_member(object, "status"), ==, "awaiting_approval");
+	return g_strdup(json_object_get_string_member(
+		json_object_get_object_member(object, "confirmation"), "id"));
+}
+
+/*
+ * A staged invoice whose body says send is sent when it is approved, as
+ * the same body sent without ?stage=1 is: staging holds the write back,
+ * it does not change what the write is.
+ */
+static void
+test_http_staged_invoice_sends(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureWebServer) server = NULL;
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_INVOICE);
+	g_autoptr(GPtrArray) invoices = NULL;
+	g_autofree gchar *dir = NULL, *owner = NULL, *body = NULL, *reply = NULL, *id = NULL, *path = NULL;
+	g_autofree gchar *direct = NULL;
+	gint status;
+	guint i;
+	(void)data;
+	server = staging_server(f, &dir, &owner);
+	body = g_strdup_printf("{\"number\":\"INV-STAGED\",\"company_id\":%" G_GINT64_FORMAT ",\"shipping_amount\":\"50 USD\",\"send\":true}", f->company);
+	g_assert_cmpuint(http_request_full(server, "POST", "/api/v1/invoice?stage=1", body, owner, NULL, &reply), ==, 202);
+	g_assert_cmpuint(count_documents(f, VENTURE_TYPE_INVOICE), ==, 0);
+	id = staged_id(reply);
+	g_clear_pointer(&reply, g_free);
+	path = g_strdup_printf("/api/v1/confirmations/%s/approve", id);
+	{
+		guint code = http_request_full(server, "POST", path, "{}", owner, NULL, &reply);
+		if (code != 200)
+			g_test_message("Approval: %s", reply);
+		g_assert_cmpuint(code, ==, 200);
+	}
+	/* And the direct write it stands in for. */
+	direct = g_strdup_printf("{\"number\":\"INV-DIRECT\",\"company_id\":%" G_GINT64_FORMAT ",\"shipping_amount\":\"50 USD\",\"send\":true}", f->company);
+	g_assert_cmpuint(http_request_full(server, "POST", "/api/v1/invoice", direct, owner, NULL, NULL), ==, 201);
+	invoices = venture_database_find(f->db, query, NULL);
+	g_assert_cmpuint(invoices->len, ==, 2);
+	for (i = 0; i < invoices->len; i++)
+	{
+		g_object_get(g_ptr_array_index(invoices, i), "status", &status, NULL);
+		g_assert_cmpint(status, ==, VENTURE_INVOICE_STATUS_SENT);
+	}
+	/* A send that is refused leaves no draft behind it. */
+	g_clear_pointer(&direct, g_free);
+	direct = g_strdup_printf("{\"number\":\"INV-EMPTY\",\"company_id\":%" G_GINT64_FORMAT ",\"send\":true}", f->company);
+	g_assert_cmpuint(http_request_full(server, "POST", "/api/v1/invoice", direct, owner, NULL, NULL), ==, 422);
+	g_assert_cmpuint(count_documents(f, VENTURE_TYPE_INVOICE), ==, 2);
+	venture_web_server_stop(server);
+	venture_test_remove_tree(dir);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -696,5 +788,6 @@ main(int argc, char **argv)
 	g_test_add("/documents/http-compose-organization", Fixture, NULL, setup, test_http_compose_organization, teardown);
 	g_test_add("/documents/http-compose-quote-link", Fixture, "https://quotes.example.test", setup, test_http_compose_quote_link, teardown);
 	g_test_add("/documents/http-compose-quote-link-no-base", Fixture, NULL, setup, test_http_compose_quote_link, teardown);
+	g_test_add("/documents/http-staged-invoice-sends", Fixture, NULL, setup, test_http_staged_invoice_sends, teardown);
 	return g_test_run();
 }

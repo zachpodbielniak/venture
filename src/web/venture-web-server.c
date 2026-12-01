@@ -4615,6 +4615,7 @@ venture_web_api_write(
 	g_autoptr(GError) error = NULL;
 	g_autofree gchar *before_reply_alias = NULL, *after_reply_alias = NULL;
 	VentureActor actor;
+	gboolean send;
 
 	if (!created && VENTURE_IS_MAIL_ACCOUNT(record))
 		g_object_get(record, "reply-alias-prefix", &before_reply_alias, NULL);
@@ -4713,6 +4714,26 @@ venture_web_api_write(
 	if (venture_access_policy_requires_approval(venture_database_get_access_policy(venture_context_get_database(self->context)), principal, "write", record, &error)) stage = TRUE;
 	if (NULL != error) return venture_web_error_response(error);
 
+	/* "send": true on a new invoice is not a field but an instruction:
+	 * save it and send it, as the composer's send does. Staged or not,
+	 * it is the same write. */
+	send = created && VENTURE_IS_INVOICE(record) && JSON_NODE_HOLDS_OBJECT(body) &&
+		venture_json_object_get_bool(json_node_get_object(body), "send", FALSE);
+
+	venture_auth_to_actor(principal, &actor);
+
+	if (stage && send)
+	{
+		VentureConfirmation *confirmation;
+
+		confirmation = venture_confirmation_store_stage_send(
+			venture_context_get_confirmations(self->context), record,
+			&actor, "rest-api", &error);
+		if (NULL == confirmation)
+			return venture_web_error_response(error);
+		return venture_web_staged_response(confirmation);
+	}
+
 	if (stage)
 	{
 		return venture_web_api_stage(self, record, original, principal,
@@ -4720,10 +4741,12 @@ venture_web_api_write(
 			        : VENTURE_AUDIT_ACTION_UPDATE);
 	}
 
-	venture_auth_to_actor(principal, &actor);
-
-	if (!venture_database_save(venture_context_get_database(self->context),
-	                           record, &actor, &error))
+	if (!(send
+	      ? venture_settlement_service_save_and_send(
+	            venture_settlement_service_get(venture_context_get_database(self->context)),
+	            VENTURE_INVOICE(record), &actor, &error)
+	      : venture_database_save(venture_context_get_database(self->context),
+	                              record, &actor, &error)))
 		return venture_web_error_response(error);
 
 	node = venture_serializable_to_json(VENTURE_SERIALIZABLE(record), FALSE);

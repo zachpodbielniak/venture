@@ -201,6 +201,30 @@ venture_confirmation_store_stage(
 );
 
 /**
+ * venture_confirmation_store_stage_send:
+ * @self: a #VentureConfirmationStore
+ * @invoice: a new invoice, built and not saved
+ * @origin: (nullable): who is proposing it
+ * @via: (nullable): which surface staged it
+ * @error: (out) (optional): the reason it could not be staged
+ *
+ * Stages the create of @invoice as venture_confirmation_store_stage()
+ * does, and says on the card that approving it also sends it: approval
+ * goes through venture_settlement_service_save_and_send(), the path the
+ * same write made without staging takes.
+ *
+ * Returns: (transfer none) (nullable): the staged change, or %NULL
+ */
+VentureConfirmation *
+venture_confirmation_store_stage_send(
+	VentureConfirmationStore	 *self,
+	VentureEntity			 *invoice,
+	const VentureActor		 *origin,
+	const gchar			 *via,
+	GError				**error
+);
+
+/**
  * venture_confirmation_store_list_pending:
  * @self: a #VentureConfirmationStore
  *

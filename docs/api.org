@@ -520,6 +520,16 @@ Rejecting discards the change and records the refusal in the audit trail —
 knowing what an agent proposed and was denied is as useful as knowing what it
 did.
 
+** Creating an invoice and sending it
+
+A new invoice's body may carry ="send": true=. It is not a field but an
+instruction: the invoice is saved and sent in one transaction, the
+transition to =sent= the composer's =send= makes, dated the invoice's
+=issued_at= or today. A send that is refused (an invoice with nothing on it
+has no amount to send) is a =422= and leaves no draft behind. With
+=?stage=1= the card's diff shows ="send": true=, and approving it saves and
+sends exactly as the direct write would.
+
 ** How long a card waits, and how many
 
 A change waits =ai.confirmation_ttl= seconds (an hour by default) and is then

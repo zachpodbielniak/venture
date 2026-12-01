@@ -1946,6 +1946,32 @@ venture_settlement_service_transition(VentureSettlementService *self,
 	return ok;
 }
 
+gboolean
+venture_settlement_service_save_and_send(VentureSettlementService *self,
+	VentureInvoice *invoice, const VentureActor *actor, GError **error)
+{
+	g_autoptr(GDateTime) issued = NULL;
+
+	g_return_val_if_fail(VENTURE_IS_SETTLEMENT_SERVICE(self), FALSE);
+	g_return_val_if_fail(VENTURE_IS_INVOICE(invoice), FALSE);
+	g_object_get(invoice, "issued-at", &issued, NULL);
+	if (issued == NULL)
+	{
+		issued = venture_settlement_service_today(self);
+		g_object_set(invoice, "issued-at", issued, NULL);
+	}
+	if (!venture_database_begin(self->database, error))
+		return FALSE;
+	if (!venture_database_save(self->database, VENTURE_ENTITY(invoice), actor, error) ||
+		!venture_settlement_service_transition(self, invoice, "sent", issued, actor, error) ||
+		!venture_database_commit(self->database, error))
+	{
+		venture_database_rollback(self->database);
+		return FALSE;
+	}
+	return TRUE;
+}
+
 static VentureEntity *
 payment_credit(VentureSettlementService *self, gint64 payment_id, GError **error)
 {

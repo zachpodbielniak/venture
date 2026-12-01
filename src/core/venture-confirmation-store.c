@@ -57,6 +57,10 @@ struct _VentureConfirmation
 	 */
 	gboolean restaged;
 
+	/* A staged invoice create whose body said "send": approval saves
+	 * and sends it, as the direct write would have. */
+	gboolean send;
+
 	/*
 	 * The repository the store that made this belongs to, so the JSON can
 	 * say whose token asked. Weak: the database owns the store and the
@@ -511,14 +515,15 @@ venture_confirmation_summarise(
 	                       venture_entity_get_entity_name(record), label);
 }
 
-VentureConfirmation *
-venture_confirmation_store_stage(
+static VentureConfirmation *
+venture_confirmation_store_stage_full(
 	VentureConfirmationStore	 *self,
 	VentureAuditAction		  action,
 	VentureEntity			 *staged,
 	VentureEntity			 *original,
 	const VentureActor		 *origin,
 	const gchar			 *via,
+	gboolean			  send,
 	GError				**error
 ){
 	g_autoptr(JsonNode) diff = NULL;
@@ -551,6 +556,10 @@ venture_confirmation_store_stage(
 	case VENTURE_AUDIT_ACTION_CREATE:
 		diff = venture_serializable_to_json(VENTURE_SERIALIZABLE(staged),
 		                                    FALSE);
+		/* The approver reads that it will be sent, and a retry with
+		 * and one without are two different changes. */
+		if (send)
+			json_object_set_boolean_member(json_node_get_object(diff), "send", TRUE);
 		break;
 
 	case VENTURE_AUDIT_ACTION_DELETE:
@@ -687,6 +696,7 @@ venture_confirmation_store_stage(
 	confirmation->id = venture_generate_token(8);
 	confirmation->summary = g_steal_pointer(&summary);
 	confirmation->action = action;
+	confirmation->send = send;
 	confirmation->diff = (NULL != diff) ? json_node_ref(diff) : NULL;
 	confirmation->staged = g_object_ref(staged);
 	confirmation->original = (NULL != original) ? g_object_ref(original) : NULL;
@@ -720,6 +730,36 @@ venture_confirmation_store_stage(
 	                    confirmation);
 
 	return confirmation;
+}
+
+VentureConfirmation *
+venture_confirmation_store_stage(
+	VentureConfirmationStore	 *self,
+	VentureAuditAction		  action,
+	VentureEntity			 *staged,
+	VentureEntity			 *original,
+	const VentureActor		 *origin,
+	const gchar			 *via,
+	GError				**error
+){
+	return venture_confirmation_store_stage_full(self, action, staged,
+		original, origin, via, FALSE, error);
+}
+
+VentureConfirmation *
+venture_confirmation_store_stage_send(
+	VentureConfirmationStore	 *self,
+	VentureEntity			 *invoice,
+	const VentureActor		 *origin,
+	const gchar			 *via,
+	GError				**error
+){
+	g_return_val_if_fail(VENTURE_IS_INVOICE(invoice), NULL);
+	g_return_val_if_fail(!venture_entity_is_persisted(invoice), NULL);
+
+	return venture_confirmation_store_stage_full(self,
+		VENTURE_AUDIT_ACTION_CREATE, invoice, NULL, origin, via, TRUE,
+		error);
 }
 
 static gint
@@ -946,8 +986,12 @@ venture_confirmation_store_approve_as(
 
 		if (setting)
 			venture_settings_write_begin();
-		ok = venture_database_save(self->database, confirmation->staged,
-		                           &actor, &local_error);
+		ok = confirmation->send
+			? venture_settlement_service_save_and_send(
+				venture_settlement_service_get(self->database),
+				VENTURE_INVOICE(confirmation->staged), &actor, &local_error)
+			: venture_database_save(self->database, confirmation->staged,
+			                        &actor, &local_error);
 		if (setting)
 			venture_settings_write_end();
 	}
