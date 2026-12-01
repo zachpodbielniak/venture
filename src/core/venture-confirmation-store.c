@@ -1155,6 +1155,24 @@ venture_confirmation_store_approve_as(
 		if (setting)
 			venture_settings_write_end();
 		made = g_object_ref(confirmation->staged);
+		/* A staged quote action (send, accept, revise...) answers with
+		 * the quote it acted on, or the revision it made: the action
+		 * row is the service's evidence, not the caller's record. */
+		if (ok && VENTURE_IS_QUOTE_ACTION(confirmation->staged))
+		{
+			gint64 quote_id = 0, result_id = 0;
+			VentureEntity *quote;
+
+			g_object_get(confirmation->staged, "quote-id", &quote_id,
+			             "result-quote-id", &result_id, NULL);
+			quote = venture_database_get(self->database, VENTURE_TYPE_QUOTE,
+			                             (0 != result_id) ? result_id : quote_id, NULL);
+			if (NULL != quote)
+			{
+				g_object_unref(made);
+				made = quote;
+			}
+		}
 	}
 
 	if (ok)

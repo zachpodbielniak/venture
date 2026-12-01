@@ -977,6 +977,67 @@ test_http_compose_stage_validates(Fixture *f, gconstpointer data)
 	venture_test_remove_tree(dir);
 }
 
+/*
+ * A staged quote whose body says send is sent when it is approved, as an
+ * invoice is: composed with "send": true, or sent by the quote's own send
+ * action. Either way the approve reply names the quote, not the action
+ * record that carried the send. A plain create cannot send a quote.
+ */
+static void
+test_http_staged_quote_sends(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureWebServer) server = NULL;
+	g_autoptr(VentureEntity) quote = NULL;
+	g_autofree gchar *dir = NULL, *owner = NULL, *reply = NULL, *id = NULL, *body = NULL, *path = NULL;
+	gint64 record, draft;
+	gint state = 0;
+	(void)data;
+	server = staging_server(f, &dir, &owner);
+	/* A plain quote create carries no lines, so its send could only be
+	 * refused: it is, staged or not, instead of saving a silent draft. */
+	body = g_strdup_printf("{\"number\":\"Q-BARE\",\"company_id\":%" G_GINT64_FORMAT ",\"currency\":\"USD\",\"send\":true}", f->company);
+	g_assert_cmpuint(http_request_full(server, "POST", "/api/v1/quote", body, owner, NULL, NULL), ==, 422);
+	g_assert_cmpuint(http_request_full(server, "POST", "/api/v1/quote?stage=1", body, owner, NULL, NULL), ==, 422);
+	g_assert_cmpuint(count_documents(f, VENTURE_TYPE_QUOTE), ==, 0);
+	g_clear_pointer(&body, g_free);
+	body = g_strdup_printf("{\"company_id\":%" G_GINT64_FORMAT ",\"currency\":\"USD\",\"send\":true,"
+		"\"lines\":[{\"description\":\"Repair\",\"quantity\":1,\"unit_price\":\"125 USD\"}]}", f->company);
+	g_assert_cmpuint(http_request_full(server, "POST", "/api/v1/quotes/compose?stage=1", body, owner, NULL, &reply), ==, 202);
+	g_assert_cmpuint(count_documents(f, VENTURE_TYPE_QUOTE), ==, 0);
+	id = staged_id(reply);
+	record = approve_record(server, owner, id, "quote");
+	quote = venture_database_get(f->db, VENTURE_TYPE_QUOTE, record, NULL);
+	g_assert_nonnull(quote);
+	g_object_get(quote, "status", &state, NULL);
+	g_assert_cmpint(state, ==, VENTURE_QUOTE_SENT);
+	/* A draft sent by its send action, staged. */
+	g_clear_pointer(&body, g_free);
+	g_clear_pointer(&reply, g_free);
+	g_clear_pointer(&id, g_free);
+	g_clear_object(&quote);
+	body = g_strdup_printf("{\"company_id\":%" G_GINT64_FORMAT ",\"currency\":\"USD\","
+		"\"lines\":[{\"description\":\"Survey\",\"quantity\":1,\"unit_price\":\"80 USD\"}]}", f->company);
+	g_assert_cmpuint(http_request_full(server, "POST", "/api/v1/quotes/compose", body, owner, NULL, &reply), ==, 200);
+	{
+		g_autoptr(JsonObject) made = reply_object(reply);
+		draft = json_object_get_int_member(made, "id");
+	}
+	g_clear_pointer(&reply, g_free);
+	path = g_strdup_printf("/api/v1/quotes/%" G_GINT64_FORMAT "/send?stage=1", draft);
+	g_assert_cmpuint(http_request_full(server, "POST", path, "{}", owner, NULL, &reply), ==, 202);
+	quote = venture_database_get(f->db, VENTURE_TYPE_QUOTE, draft, NULL);
+	g_object_get(quote, "status", &state, NULL);
+	g_assert_cmpint(state, ==, VENTURE_QUOTE_DRAFT);
+	id = staged_id(reply);
+	g_assert_cmpint(approve_record(server, owner, id, "quote"), ==, draft);
+	g_clear_object(&quote);
+	quote = venture_database_get(f->db, VENTURE_TYPE_QUOTE, draft, NULL);
+	g_object_get(quote, "status", &state, NULL);
+	g_assert_cmpint(state, ==, VENTURE_QUOTE_SENT);
+	venture_web_server_stop(server);
+	venture_test_remove_tree(dir);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -998,5 +1059,6 @@ main(int argc, char **argv)
 	g_test_add("/documents/http-compose-stages", Fixture, NULL, setup, test_http_compose_stages, teardown);
 	g_test_add("/documents/http-staged-send-refusals", Fixture, NULL, setup, test_http_staged_send_refusals, teardown);
 	g_test_add("/documents/http-compose-stage-validates", Fixture, NULL, setup, test_http_compose_stage_validates, teardown);
+	g_test_add("/documents/http-staged-quote-sends", Fixture, NULL, setup, test_http_staged_quote_sends, teardown);
 	return g_test_run();
 }

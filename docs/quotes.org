@@ -131,7 +131,9 @@ The assistant uses its generated create tool with =type=quote_action=,
 =quote_id=, =action=, =expected_version= and, for acceptance, =accepted_by=.
 The expected version is the quote's latest =version=, not its =revision=.
 The ordinary confirmation store holds the request until approval; approval
-calls the same service and refuses a quote changed since staging.
+calls the same service and refuses a quote changed since staging. The
+approve reply's =record= names the quote (the new one for a revision), so
+an approved staged send answers with the quote that was sent.
 =venturectl --stage create quote_action ...= offers the same mechanism.
 Action records and acceptance events cannot be replayed or rewritten.
 

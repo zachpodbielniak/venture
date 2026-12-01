@@ -4720,6 +4720,17 @@ venture_web_api_write(
 	send = created && VENTURE_IS_INVOICE(record) && JSON_NODE_HOLDS_OBJECT(body) &&
 		venture_json_object_get_bool(json_node_get_object(body), "send", FALSE);
 
+	/* A quote is sent with its lines, which this write cannot carry, so
+	 * its send could only be refused: say so rather than save a draft. */
+	if (created && VENTURE_IS_QUOTE(record) && JSON_NODE_HOLDS_OBJECT(body) &&
+	    venture_json_object_get_bool(json_node_get_object(body), "send", FALSE))
+	{
+		venture_set_error_validation(&error, "send",
+			"A quote is sent with its lines: compose it with POST /api/v1/quotes/compose "
+			"and \"send\": true, or send a saved draft with POST /api/v1/quotes/:id/send");
+		return venture_web_error_response(error);
+	}
+
 	venture_auth_to_actor(principal, &actor);
 
 	if (stage && send)
