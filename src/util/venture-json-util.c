@@ -100,13 +100,27 @@ venture_json_node_from_value(const GValue *value)
 	{
 		GDateTime *when;
 		g_autofree gchar *text = NULL;
+		g_autoptr(GDateTime) in_utc = NULL;
 
 		when = g_value_get_boxed(value);
 
 		if (NULL == when)
 			return json_node_new(JSON_NODE_NULL);
 
-		text = g_date_time_format_iso8601(when);
+		/* An instant tagged at midnight UTC (venture_time_as_instant())
+		 * is written the way storage writes it, with its fraction spelled
+		 * out, so an archive restore, a federation peer or a client
+		 * reading it back gets the instant and not the calendar date that
+		 * "...T00:00:00Z" names. Converting to UTC drops the tag, which is
+		 * what tells the two apart here. Every other value is written as
+		 * it always was. */
+		in_utc = g_date_time_to_utc(when);
+
+		if ((NULL != in_utc) && !venture_time_is_calendar_date(when) &&
+		    venture_time_is_calendar_date(in_utc))
+			text = venture_time_to_string(when);
+		else
+			text = g_date_time_format_iso8601(when);
 
 		return json_node_init_string(json_node_alloc(), text);
 	}
