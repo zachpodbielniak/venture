@@ -73,6 +73,7 @@ stripe_action_invoke(VentureAction *action, VentureEntity *entity, GHashTable *p
 	 * refuses: the customer's, the Setup's, a collection's. Held for the
 	 * whole action, so the second waits for the first and then finds its
 	 * work done. The services below take the same hold again and count. */
+	/* Lock order: business (src/billing/ lightsite_hold()), then customer; this is the customer. */
 	hold = venture_stripe_service_hold_record(service, entity);
 	if (!g_strcmp0(name, "payment_link"))
 	{

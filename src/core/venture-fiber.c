@@ -451,6 +451,52 @@ venture_fiber_hold_waiting(const gchar *key)
 	return (NULL != hold) ? g_queue_get_length(&hold->waiters) : 0;
 }
 
+/*
+ * Whether a stack other than the calling one holds @key: what a caller
+ * venture_fiber_hold() answered %NULL asks to tell "there is nothing to
+ * hold here" (no fibers, a transaction open) from "somebody else is part
+ * way through this". A plain stack that meets a fiber's hold cannot wait
+ * for it, but it can leave the work for later rather than run beside it.
+ * FALSE off the fibers' thread, where no hold is ever taken.
+ */
+gboolean
+venture_fiber_hold_busy(const gchar *key)
+{
+	VentureFiberHold *hold;
+
+	g_return_val_if_fail(NULL != key, FALSE);
+	if (NULL == fiber_holds || NULL == fiber_owner() || g_thread_self() != fiber_owner())
+		return FALSE;
+	hold = g_hash_table_lookup(fiber_holds, key);
+	return NULL != hold && !hold_is_mine(hold);
+}
+
+/*
+ * Whether the calling stack holds any key that starts with @prefix: for a
+ * caller that takes two kinds of hold in a fixed order to check, cheaply,
+ * that it is not taking the first kind while it already has the second.
+ * A stack holds a handful of keys at most, so the walk costs nothing.
+ */
+gboolean
+venture_fiber_holds_prefixed(const gchar *prefix)
+{
+	GHashTableIter iter;
+	gpointer value;
+
+	g_return_val_if_fail(NULL != prefix, FALSE);
+	if (NULL == fiber_holds || NULL == fiber_owner() || g_thread_self() != fiber_owner())
+		return FALSE;
+	g_hash_table_iter_init(&iter, fiber_holds);
+	while (g_hash_table_iter_next(&iter, NULL, &value))
+	{
+		VentureFiberHold *hold = value;
+
+		if (g_str_has_prefix(hold->key, prefix) && hold_is_mine(hold))
+			return TRUE;
+	}
+	return FALSE;
+}
+
 /* Lets @hold go: to the first fiber waiting for it, if one is. */
 void
 venture_fiber_release(VentureFiberHold *hold)

@@ -89,6 +89,27 @@ venture_fiber_release(VentureFiberHold *hold);
 guint
 venture_fiber_hold_waiting(const gchar *key);
 
+/*
+ * venture_fiber_hold_busy:
+ * @key: a key venture_fiber_hold() was given
+ *
+ * Returns: %TRUE when a stack other than the caller's holds @key; for a
+ *   plain stack venture_fiber_hold() answered %NULL, which then leaves its
+ *   work for later instead of running beside the holder
+ */
+gboolean
+venture_fiber_hold_busy(const gchar *key);
+
+/*
+ * venture_fiber_holds_prefixed:
+ * @prefix: the start of a family of keys
+ *
+ * Returns: %TRUE when the calling stack holds a key starting with @prefix;
+ *   for asserting a lock order between two families of holds
+ */
+gboolean
+venture_fiber_holds_prefixed(const gchar *prefix);
+
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(VentureFiberHold, venture_fiber_release)
 
 G_END_DECLS

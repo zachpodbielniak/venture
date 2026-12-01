@@ -475,6 +475,7 @@ stripe_checkout_create(VentureStripeService *self, gint64 invoice_id, GDateTime 
 
 	/* Before anything is read: a second Checkout for this customer waits
 	 * here for the first, then finds its session (stripe_party_hold()). */
+	/* Lock order: business (src/billing/ lightsite_hold()), then customer; this is the customer. */
 	hold = stripe_invoice_hold(self, invoice_id);
 	for (round = 0; round < STRIPE_STALE_ROUNDS; round++)
 	{

@@ -353,6 +353,7 @@ JsonNode *
 venture_lightsite_billing_setup(VentureContext *context, gint64 billing, gint64 business, GError **error)
 {
 	g_autoptr(VentureFiberHold) hold = NULL;
+	g_autoptr(VentureFiberHold) customer_hold = NULL;
 	g_autoptr(GError) discarded = NULL;
 	VentureDatabase *db = venture_context_get_database(context);
 	g_autoptr(VentureAccessScope) internal = NULL;
@@ -378,6 +379,10 @@ venture_lightsite_billing_setup(VentureContext *context, gint64 billing, gint64 
 	if (!prepare(db, billing, NULL, error)) return NULL;
 	internal = venture_access_policy_enter(venture_database_get_access_policy(db), NULL);
 	if (!business_valid(db, billing, business, error)) return NULL;
+	/* Lock order: business, then customer. The customer as the Stripe
+	 * record actions and the collection sweep hold it
+	 * (lightsite_customer_hold()); declared after @hold, so let go first. */
+	customer_hold = lightsite_customer_hold(db, billing, business);
 	cancellation = enrollment_read(db, billing, business, "cancel", error);
 	if (error && *error) return NULL;
 	if (cancellation && json_object_get_boolean_member(json_node_get_object(cancellation), "no_charge")) {
@@ -423,6 +428,22 @@ venture_lightsite_billing_setup(VentureContext *context, gint64 billing, gint64 
 			if (!provider) return NULL;
 			if (venture_stripe_service_verify_authorization(provider, venture_entity_get_id(permission), &actor, &unverified)) {
 				g_free(status); status = g_strdup("active");
+			} else {
+				/* Somebody else may have saved the card while this asked
+				 * Stripe: Stripe's checkout.session.completed webhook, or
+				 * the timer finishing a deferred one, which verify on their
+				 * own stacks and hold nothing. The record then changed under
+				 * this verification, which is refused as such -- and this
+				 * went on to ask for a new page for a permission that is no
+				 * longer pending, which is refused too: an error for an
+				 * owner whose card is saved (VENTURE #78). So read what it
+				 * is now; a card saved meanwhile is a card ready. */
+				g_autoptr(VentureEntity) now = enrollment_permission(db, billing, subscription, error);
+				if (error && *error) return NULL;
+				if (now && venture_entity_get_id(now) == venture_entity_get_id(permission)) {
+					g_free(status); status = NULL;
+					g_object_get(now, "status", &status, NULL);
+				}
 			}
 		}
 	}
@@ -449,6 +470,7 @@ JsonNode *
 venture_lightsite_billing_change_card(VentureContext *context, gint64 billing, gint64 business, GError **error)
 {
 	g_autoptr(VentureFiberHold) hold = NULL;
+	g_autoptr(VentureFiberHold) customer_hold = NULL;
 	g_autoptr(GError) discarded = NULL;
 	VentureDatabase *db = venture_context_get_database(context);
 	g_autoptr(VentureAccessScope) internal = NULL;
@@ -467,6 +489,10 @@ venture_lightsite_billing_change_card(VentureContext *context, gint64 billing, g
 	if (!prepare(db, billing, NULL, error)) return NULL;
 	internal = venture_access_policy_enter(venture_database_get_access_policy(db), NULL);
 	if (!business_valid(db, billing, business, error)) return NULL;
+	/* Lock order: business, then customer. The customer as the Stripe
+	 * record actions and the collection sweep hold it
+	 * (lightsite_customer_hold()); declared after @hold, so let go first. */
+	customer_hold = lightsite_customer_hold(db, billing, business);
 	cancellation = enrollment_read(db, billing, business, "cancel", error);
 	if (*error) return NULL;
 	if (cancellation) {
@@ -513,6 +539,7 @@ first_charge(VentureContext *context, gint64 billing, gint64 business,
 	gboolean published, GDateTime *published_at, GError **error)
 {
 	g_autoptr(VentureFiberHold) hold = NULL;
+	g_autoptr(VentureFiberHold) customer_hold = NULL;
 	g_autoptr(GError) discarded = NULL;
 	VentureDatabase *db = venture_context_get_database(context);
 	g_autoptr(VentureAccessScope) internal = NULL;
@@ -540,6 +567,10 @@ first_charge(VentureContext *context, gint64 billing, gint64 business,
 	if (!prepare(db, billing, NULL, error)) return NULL;
 	internal = venture_access_policy_enter(venture_database_get_access_policy(db), NULL);
 	if (!business_valid(db, billing, business, error)) return NULL;
+	/* Lock order: business, then customer. The customer as the Stripe
+	 * record actions and the collection sweep hold it
+	 * (lightsite_customer_hold()); declared after @hold, so let go first. */
+	customer_hold = lightsite_customer_hold(db, billing, business);
 	/* Bind financial consent before the serializable business transaction. */
 	operation = venture_accounting_operation_begin(db, "hosted.first-charge", NULL, NULL,
 		g_variant_new("(xb)", business, published), billing, &actor, error);
