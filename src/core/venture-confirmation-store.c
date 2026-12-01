@@ -47,6 +47,11 @@ struct _VentureConfirmation
 	gboolean activity_completion;
 	gint64 deal_stage_id;
 	gchar *deal_move_note;
+	/* A staged sequence enrollment transition (pause, resume, exit or
+	 * goal) and its reason: approval makes it through the sequence
+	 * service, as the direct call does. */
+	gchar *sequence_action;
+	gchar *sequence_reason;
 	gchar *record_action;
 	GHashTable *parameters;
 
@@ -100,6 +105,8 @@ venture_confirmation_finalize(GObject *object)
 	g_clear_object(&self->original);
 	g_clear_object(&self->result);
 	g_free(self->deal_move_note);
+	g_free(self->sequence_action);
+	g_free(self->sequence_reason);
 	g_free(self->record_action);
 	g_free(self->compose);
 	g_clear_pointer(&self->parameters, g_hash_table_unref);
@@ -684,6 +691,9 @@ venture_confirmation_store_stage_full(
 		 * more of the fields, not fewer -- but keep the one card.
 		 */
 		existing->restaged = TRUE;
+		/* What approval runs is the newest attempt's; a transition
+		 * says so again after this returns. */
+		g_clear_pointer(&existing->sequence_action, g_free);
 		g_set_object(&existing->staged, staged);
 		g_set_object(&existing->original, original);
 		g_free(existing->via);
@@ -1106,6 +1116,22 @@ venture_confirmation_store_approve_as(
 		ok = NULL != moved;
 		made = VENTURE_ENTITY(g_steal_pointer(&moved));
 	}
+	else if (NULL != confirmation->sequence_action)
+	{
+		ok = venture_sequence_service_transition(venture_sequence_service_get(self->database),
+			venture_entity_get_organization_id(confirmation->staged),
+			venture_entity_get_id(confirmation->staged), confirmation->sequence_action,
+			confirmation->sequence_reason, &actor, &local_error);
+		/* Committed: the reply names the enrollment as it now is, or as
+		 * staged if it cannot be read back. */
+		if (ok)
+		{
+			made = venture_database_get(self->database, VENTURE_TYPE_SEQUENCE_ENROLLMENT,
+				venture_entity_get_id(confirmation->staged), NULL);
+			if (NULL == made)
+				made = g_object_ref(confirmation->staged);
+		}
+	}
 	else if (NULL != confirmation->compose)
 	{
 		VentureDocumentService *documents = venture_document_service_get(self->database);
@@ -1370,6 +1396,50 @@ venture_confirmation_store_stage_deal_move(VentureConfirmationStore *self,
 		confirmation->deal_stage_id = stage_id;
 		g_free(confirmation->deal_move_note);
 		confirmation->deal_move_note = g_strdup(note);
+	}
+	return confirmation;
+}
+
+VentureConfirmation *
+venture_confirmation_store_stage_sequence_transition(VentureConfirmationStore *self,
+	VentureEntity *enrollment, const gchar *action, const gchar *reason,
+	const VentureActor *origin, const gchar *via, GError **error)
+{
+	g_autoptr(VentureEntity) staged = NULL;
+	VentureConfirmation *confirmation;
+	gint status, target;
+	g_return_val_if_fail(VENTURE_IS_SEQUENCE_ENROLLMENT(enrollment), NULL);
+	g_object_get(enrollment, "status", &status, NULL);
+	/* The transitions venture_sequence_service_transition() makes, from
+	 * the states it makes them from: one it would refuse is not staged. */
+	if (g_strcmp0(action, "pause") == 0)
+		target = 1;
+	else if (g_strcmp0(action, "resume") == 0)
+		target = 0;
+	else if (g_strcmp0(action, "exit") == 0 || g_strcmp0(action, "goal") == 0)
+		target = 3;
+	else
+		target = -1;
+	if (target < 0 || status > 1)
+	{
+		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT,
+			"This enrollment cannot perform that transition");
+		return NULL;
+	}
+	staged = g_object_new(VENTURE_TYPE_SEQUENCE_ENROLLMENT, NULL);
+	venture_entity_copy_properties_from(staged, enrollment, FALSE);
+	g_object_set(staged, "status", target, NULL);
+	if (target == 3)
+		g_object_set(staged, "exit-reason", venture_string_is_empty(reason) ? action : reason,
+			"next-run-at", NULL, NULL);
+	confirmation = venture_confirmation_store_stage(self, VENTURE_AUDIT_ACTION_UPDATE,
+		staged, enrollment, origin, via, error);
+	if (NULL != confirmation)
+	{
+		g_free(confirmation->sequence_action);
+		confirmation->sequence_action = g_strdup(action);
+		g_free(confirmation->sequence_reason);
+		confirmation->sequence_reason = g_strdup(reason);
 	}
 	return confirmation;
 }

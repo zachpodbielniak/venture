@@ -409,6 +409,26 @@ VentureConfirmation *venture_confirmation_store_stage_deal_move(
 	const gchar *note, const VentureActor *actor, const gchar *via, GError **error);
 
 /**
+ * venture_confirmation_store_stage_sequence_transition:
+ * @self: the confirmation queue
+ * @enrollment: persisted sequence enrollment
+ * @action: pause, resume, exit or goal
+ * @reason: (nullable): explanation, the exit reason of an exit
+ * @origin: (nullable): requester
+ * @via: entry point
+ * @error: (out) (optional): refusal
+ *
+ * Stages the transition as an update of @enrollment whose diff shows the
+ * status it would take. Approval makes it through
+ * venture_sequence_service_transition(), the path the direct call takes,
+ * and the approved card's result is the enrollment.
+ * Returns: (transfer none) (nullable): the pending proposal
+ */
+VentureConfirmation *venture_confirmation_store_stage_sequence_transition(
+	VentureConfirmationStore *self, VentureEntity *enrollment, const gchar *action,
+	const gchar *reason, const VentureActor *origin, const gchar *via, GError **error);
+
+/**
  * venture_confirmation_store_reject_with_reason:
  * @self: queue
  * @id: confirmation identifier

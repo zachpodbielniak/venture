@@ -532,7 +532,8 @@ staged a create learns the id it would have had from a direct =201=:
 composition made (see below), or the record a staged action answered with.
 A staged quote action (=POST /api/v1/quotes/:id/send?stage=1= and the like)
 names the quote it acted on, or the new quote a revision made, not the
-=quote_action= row that carried it.
+=quote_action= row that carried it. A staged sequence enrollment pause,
+resume, exit or goal names the enrollment.
 It is absent when approval wrote no record with an id of its own, and on a
 reject.
 
@@ -969,7 +970,7 @@ These editor actions belong to =sequences=, which requires =crm=:
 | Method | Path | Body and result |
 |--------+------+-----------------|
 | POST | /api/v1/sequence/:id/enroll | Enrollment fields, including =contact_id=; returns the scheduled enrollment (201). =?stage=1= stages it (202). |
-| POST | /api/v1/sequence_enrollment/:id/pause | Pause future steps. |
+| POST | /api/v1/sequence_enrollment/:id/pause | Pause future steps. =?stage=1= stages it (202), as for =resume=, =exit= and =goal=; the approve reply names the enrollment. |
 | POST | /api/v1/sequence_enrollment/:id/resume | Resume a paused enrollment without discarding delivery history. |
 | POST | /api/v1/sequence_enrollment/:id/exit | Exit and cancel pending deliveries. |
 | POST | /api/v1/sequence_enrollment/:id/goal | Record an explicitly met goal and exit. |

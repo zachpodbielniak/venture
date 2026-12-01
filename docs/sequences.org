@@ -149,6 +149,16 @@ flag; an inbound interaction satisfies a reply goal. A won deal satisfies a
 =deal_won= goal. Goal satisfaction stops future steps even when the
 corresponding optional exit switch is false.
 
+Each of these takes =?stage=1= as other writes do: the reply is a =202=
+card whose diff is the enrollment's new =status= (and, for =/exit= and
+=/goal=, its =exit_reason=), nothing changes until it is approved, and
+approval makes the transition through the same service call as the direct
+route. A transition the enrollment cannot make (resuming one that has
+exited) is refused when it is staged and no card is made. The approve reply
+names the enrollment, ={"type": "sequence_enrollment", "id": N}=. A caller
+whose writes are proposed is staged here without asking, as on the generic
+routes, and one who may not change the enrollment is refused either way.
+
 * Reporting and upgrades
 
 =sequence_performance= reports current outcomes for the cohort enrolled in
