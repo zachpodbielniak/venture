@@ -131,8 +131,12 @@ venture_web_sequence_action(HtmxRequest *request, GHashTable *params, gpointer d
 			g_set_error_literal(&error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND, "Sequence record does not exist");
 		return venture_web_error_response(error);
 	}
-	/* A transition is a write: ?stage=1 proposes it, and a caller whose
-	 * writes are proposed is staged without asking. */
+	/* A transition is an update, and ?stage=1 is what stages it. The
+	 * policy check stays for the same reason it stays on the generic
+	 * update path: if a policy ever proposes updates, they stage here
+	 * too. Today no role proposes an update (viewer writes are proposed
+	 * only for records not yet persisted, and an enrollment always is),
+	 * so this call only refuses a caller who may not write it. */
 	if (principal != NULL &&
 		venture_access_policy_requires_approval(venture_database_get_access_policy(venture_context_get_database(self->context)),
 			principal, "write", enrollment, &error))

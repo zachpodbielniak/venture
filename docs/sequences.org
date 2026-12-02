@@ -155,9 +155,10 @@ card whose diff is the enrollment's new =status= (and, for =/exit= and
 approval makes the transition through the same service call as the direct
 route. A transition the enrollment cannot make (resuming one that has
 exited) is refused when it is staged and no card is made. The approve reply
-names the enrollment, ={"type": "sequence_enrollment", "id": N}=. A caller
-whose writes are proposed is staged here without asking, as on the generic
-routes, and one who may not change the enrollment is refused either way.
+names the enrollment, ={"type": "sequence_enrollment", "id": N}=. Only
+=?stage=1= stages a transition. The access policy still decides who may
+make it: a caller with no right to change the enrollment is refused either
+way, staged or direct.
 
 * Reporting and upgrades
 
