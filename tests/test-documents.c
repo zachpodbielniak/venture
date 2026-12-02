@@ -1038,6 +1038,43 @@ test_http_staged_quote_sends(Fixture *f, gconstpointer data)
 	venture_test_remove_tree(dir);
 }
 
+/*
+ * A staged revise of a sent quote answers, on approval, with the revision
+ * it made: a new quote whose parent is the one revised, not the original.
+ */
+static void
+test_http_staged_quote_revise(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureWebServer) server = NULL;
+	g_autoptr(VentureEntity) revision = NULL;
+	g_autofree gchar *dir = NULL, *owner = NULL, *reply = NULL, *id = NULL, *body = NULL, *path = NULL;
+	gint64 sent, made, parent = 0;
+	(void)data;
+	server = staging_server(f, &dir, &owner);
+	body = g_strdup_printf("{\"company_id\":%" G_GINT64_FORMAT ",\"currency\":\"USD\",\"send\":true,"
+		"\"lines\":[{\"description\":\"Repair\",\"quantity\":1,\"unit_price\":\"125 USD\"}]}", f->company);
+	g_assert_cmpuint(http_request_full(server, "POST", "/api/v1/quotes/compose", body, owner, NULL, &reply), ==, 200);
+	{
+		g_autoptr(JsonObject) composed = reply_object(reply);
+		sent = json_object_get_int_member(composed, "id");
+	}
+	g_assert_cmpint(sent, >, 0);
+	g_clear_pointer(&reply, g_free);
+	path = g_strdup_printf("/api/v1/quotes/%" G_GINT64_FORMAT "/revise?stage=1", sent);
+	g_assert_cmpuint(http_request_full(server, "POST", path, "{}", owner, NULL, &reply), ==, 202);
+	g_assert_cmpuint(count_documents(f, VENTURE_TYPE_QUOTE), ==, 1);
+	id = staged_id(reply);
+	made = approve_record(server, owner, id, "quote");
+	g_assert_cmpint(made, !=, sent);
+	g_assert_cmpuint(count_documents(f, VENTURE_TYPE_QUOTE), ==, 2);
+	revision = venture_database_get(f->db, VENTURE_TYPE_QUOTE, made, NULL);
+	g_assert_nonnull(revision);
+	g_object_get(revision, "parent-id", &parent, NULL);
+	g_assert_cmpint(parent, ==, sent);
+	venture_web_server_stop(server);
+	venture_test_remove_tree(dir);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1060,5 +1097,6 @@ main(int argc, char **argv)
 	g_test_add("/documents/http-staged-send-refusals", Fixture, NULL, setup, test_http_staged_send_refusals, teardown);
 	g_test_add("/documents/http-compose-stage-validates", Fixture, NULL, setup, test_http_compose_stage_validates, teardown);
 	g_test_add("/documents/http-staged-quote-sends", Fixture, NULL, setup, test_http_staged_quote_sends, teardown);
+	g_test_add("/documents/http-staged-quote-revise", Fixture, NULL, setup, test_http_staged_quote_revise, teardown);
 	return g_test_run();
 }
