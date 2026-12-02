@@ -963,6 +963,8 @@ test_staged_transitions(Fixture *f, gconstpointer unused)
 	g_autoptr(GError) error = NULL;
 	g_autofree gchar *state = g_dir_make_tmp("venture-sequence-stage-XXXXXX", NULL);
 	g_autofree gchar *base = NULL, *path = NULL, *reply = NULL, *id = NULL;
+	GPtrArray *pending = NULL;
+	guint before;
 	gint64 enrolled;
 	(void)unused;
 	save(f, row);
@@ -1001,7 +1003,13 @@ test_staged_transitions(Fixture *f, gconstpointer unused)
 	g_clear_pointer(&reply, g_free);
 	g_clear_pointer(&path, g_free);
 	path = g_strdup_printf("/api/v1/sequence_enrollment/%" G_GINT64_FORMAT "/resume?stage=1", enrolled);
+	pending = venture_confirmation_store_list_pending(venture_context_get_confirmations(f->context));
+	before = pending->len;
+	g_clear_pointer(&pending, g_ptr_array_unref);
 	g_assert_cmpuint(http(owner, base, "POST", path, "{}", &reply), ==, 409);
+	pending = venture_confirmation_store_list_pending(venture_context_get_confirmations(f->context));
+	g_assert_cmpuint(pending->len, ==, before);
+	g_clear_pointer(&pending, g_ptr_array_unref);
 	venture_web_server_stop(server);
 	venture_test_remove_tree(state);
 }
