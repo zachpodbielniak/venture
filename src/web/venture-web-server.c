@@ -6579,9 +6579,11 @@ venture_web_datetime_local(VentureWebServer *self, GDateTime *when)
 
 /*
  * What a datetime box posted -- YYYY-MM-DDTHH:MM, optionally :SS, no zone --
- * as an ISO instant, reading the wall time in the business's zone. NULL for
- * anything else (a bare date, an ISO string with its own zone, a word like
- * "today"), which the ordinary parser reads as it always has.
+ * as an ISO instant, reading the wall time in the business's zone. At midnight
+ * UTC the fraction is spelled out, because "...T00:00:00Z" names a calendar
+ * date (VENTURE #93). NULL for anything else (a bare date, an ISO string with
+ * its own zone, a word like "today"), which the ordinary parser reads as it
+ * always has.
  */
 static gchar *
 venture_web_datetime_from_local(VentureWebServer *self, const gchar *text)
@@ -6589,6 +6591,7 @@ venture_web_datetime_from_local(VentureWebServer *self, const gchar *text)
 	gint year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
 	gint consumed = 0;
 	g_autoptr(GDateTime) local = NULL;
+	g_autoptr(GDateTime) instant = NULL;
 
 	if (NULL == text)
 		return NULL;
@@ -6608,7 +6611,34 @@ venture_web_datetime_from_local(VentureWebServer *self, const gchar *text)
 	                        hour, minute, (gdouble)second);
 	if (NULL == local)
 		return NULL;
-	return venture_time_to_string(local);
+	instant = venture_time_as_instant(local);
+	return venture_time_to_string(instant);
+}
+
+/*
+ * Whether a datetime box came back exactly as it was drawn over a calendar
+ * date. The box cannot say "date", so reading it would turn that date into an
+ * instant; the caller leaves the stored value alone instead.
+ */
+static gboolean
+venture_web_datetime_left_date(
+	VentureWebServer	*self,
+	VentureEntity		*record,
+	const gchar		*name,
+	const gchar		*submitted
+){
+	g_auto(GValue) value = G_VALUE_INIT;
+	g_autofree gchar *drawn = NULL;
+	GDateTime *when;
+
+	if (!venture_entity_get_field(record, name, &value) ||
+	    !G_VALUE_HOLDS(&value, G_TYPE_DATE_TIME))
+		return FALSE;
+	when = g_value_get_boxed(&value);
+	if ((NULL == when) || !venture_time_is_calendar_date(when))
+		return FALSE;
+	drawn = venture_web_datetime_local(self, when);
+	return 0 == g_strcmp0(drawn, submitted);
 }
 
 static void
@@ -11346,9 +11376,14 @@ venture_web_apply_form(
 			g_autofree gchar *instant = NULL;
 
 			/* A datetime box posts wall time with no zone; it is the
-			 * business's wall time. A date alone is read as before. */
+			 * business's wall time. A date alone is read as before.
+			 * An untouched box over a calendar date changes nothing. */
 			if (VENTURE_FIELD_KIND_DATETIME == venture_field_spec_get_kind(spec))
+			{
+				if (venture_web_datetime_left_date(self, record, name, submitted))
+					continue;
 				instant = venture_web_datetime_from_local(self, submitted);
+			}
 			if (!venture_entity_set_field_from_string(record, name,
 			                                          instant != NULL ? instant : submitted,
 			                                          error))
