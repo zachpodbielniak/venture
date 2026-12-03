@@ -36,5 +36,4 @@ src/marketing/venture-deliverability-dns.c	gio_lookup	PENDING: private context, 
 src/plugin/venture-exec.c	venture_exec_run	PENDING: private context, bounded by the plugin timeout; feeds run it on a GTask thread, but automation (venture_plugin_manager_run_exec) runs it on the main thread
 
 # --- Nested runs of the default context: the #98 defect, not yet converted --
-src/core/venture-federation-client.c	fed_http	PENDING: a nested GMainLoop on the default context, 15 s bound; reached from the federation page and federation sync
 src/printing/venture-printer.c	venture_printer_exchange	PENDING: a GMainLoop on the thread-default context, which on the main thread is the default one; reached from the printing routes
