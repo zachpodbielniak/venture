@@ -27,22 +27,21 @@ src/forge/venture-work-service.c	venture_work_service_thread	the forge agent thr
 src/feeds/venture-data-source-provider.c	venture_feed_request_http_send	synchronous fetch for providers, on a private context; providers run on the series worker or a GTask fetch thread (func_provider_thread, feed_exec_thread), never the main thread
 src/stripe/venture-stripe-http.inc	http_send	private context; a fiber's Stripe call runs it on a pooled thread (attempt_yielding); only a plain-stack caller (CLI, tests, support scope, open transaction) runs it on the main thread, which then blocks without nesting
 
-# --- Known violation, ticketed (TICKET-PODO-ASYNC) ------------------------
+# --- Known violation, ticketed (VENTURE ticket #119) ------------------------
 # Not an exception: a wait on the main thread that #98 says should not be
 # there, kept as an interim because removing it would silently break rules
 # that pipe an exec handler's answer on ({pipe->count}). It goes when
 # podomation can let a handler answer later and resume the pipe from the
-# main loop (TICKET-PODO-ASYNC). No route calls it directly; a rule fired by
+# main loop (VENTURE ticket #119). No route calls it directly; a rule fired by
 # a save (an entity event) runs it inside that save's request.
-src/plugin/venture-exec.c	venture_exec_run	KNOWN VIOLATION (TICKET-PODO-ASYNC): an exec plugin's automation handler (venture_plugin_manager_run_exec) blocks the main thread on its private context for up to the manifest timeout, because podomation runs handlers synchronously; it nests nothing. Feeds run the same call on a GTask thread, which blocks nobody
+src/plugin/venture-exec.c	venture_exec_run	KNOWN VIOLATION (VENTURE ticket #119): an exec plugin's automation handler (venture_plugin_manager_run_exec) blocks the main thread on its private context for up to the manifest timeout, because podomation runs handlers synchronously; it nests nothing. Feeds run the same call on a GTask thread, which blocks nobody
 
 # Known violations with no line of their own: each waits through the
 # plain-stack branch of venture_fiber_wait_end() (listed above), blocking
 # the main thread on a private context that nests nothing, because its
-# caller is not on a fiber. Each is ticketed (placeholders, replaced at
-# landing):
+# caller is not on a fiber. Each is ticketed in VENTURE:
 #
-# TICKET-AUTH-BEARER: a trusted identity provider's access token presented
+# VENTURE ticket #120: a trusted identity provider's access token presented
 #   as a bearer is verified inside venture_auth_authenticate(), which the
 #   request pipeline runs before any route -- and so before any fiber.
 #   Bound: 5 s per request (verify_bounded(), JWKS fetch included; the
@@ -51,11 +50,11 @@ src/plugin/venture-exec.c	venture_exec_run	KNOWN VIOLATION (TICKET-PODO-ASYNC): 
 #   venture_tenant_service_identity_principal() ->
 #   src/oidc/venture-oidc-verifier.c verify_bounded(). Hosted mode only.
 #
-# TICKET-OCR-STAGED: an OCR step staged for approval and approved through
+# VENTURE ticket #121: an OCR step staged for approval and approved through
 #   POST /api/v1/confirmations/:id/approve (or the chat confirm route) runs
 #   on that route's plain stack, not through the action route's fiber.
 #   Bound: the OCR deadline, 30 s at most (ocr.timeout).
 #
-# TICKET-OCR-PROBE: identifying the OCR engine (tesseract --version) when
+# VENTURE ticket #122: identifying the OCR engine (tesseract --version) when
 #   the configuration is applied -- at start, or on a reload a request may
 #   cause. Bound: 2 s (venture_ocr_local_new()).
