@@ -1373,6 +1373,10 @@ expired orphan files, and erasure/retention removes a response's files and
 documents. A failed file removal keeps its row and quota so cleanup can be
 retried. No background upload-cleanup thread is introduced.
 
+A configured scanner executable (=forms.scanner_executable=) is waited for
+without blocking the server: the public form post answers from a fiber,
+which yields while the scanner runs, its deadline kept (ticket #98).
+
 A host may install a synchronous optional scanner with
 =venture_forms_set_upload_scanner()=. It runs after size/type checks and before
 disk writes; refusal or scanner error refuses the file. The callback must not

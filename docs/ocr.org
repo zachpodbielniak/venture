@@ -56,7 +56,10 @@ no text layer is rasterized and sent to Tesseract.
 Native PDF parsing and image decoding happen on the calling thread within
 the file/page/raster bounds. The process deadline applies to Tesseract
 page extraction, not a hard real-time deadline for those library calls.
-Identifying the executable (--version) uses its own two-second budget, so
+A step's Tesseract run is waited for without blocking the server: the
+=step= actions declare =waits-on-provider=, so the action route answers
+from a fiber that yields while the engine works (ticket #98). Identifying
+the executable (--version) uses its own two-second budget, so
 a short page deadline can still construct the engine. Use modest batches
 on a busy server. There is no automatic background worker: continue a job
 or batch explicitly, or invoke its ordinary action from automation.

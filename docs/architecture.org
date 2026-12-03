@@ -172,8 +172,39 @@ On a plain stack -- a test, a command-line tool, a fiber with a transaction open
 | =POST /api/v1/feeds/:id/push?wait=1= | nested run of the default context | fiber; =venture_feeds_service_wait_push_async()= answers it when the run is written, at its timeout, or when the service stops |
 | data source =test= action | private context on the dispatch, inside the action's transaction | the action declares =waits-on-provider= and opens no transaction (=service-transaction=), so the action route answers it from a fiber, which yields for the fetch |
 | =POST /webhooks/:id/test=, =POST /api/v1/webhooks/:id/test= | nested =GMainLoop= on the default context | fiber, yielding for the send |
+| =POST /bankfeed/:id/sync=, =POST /api/v1/bankfeed/:id/sync=, the settings page's "Sync and test" | nested run of the default context (the route), or of the thread-default one (=venture_bankfeed_service_sync()=) | fiber; =venture_bankfeed_service_sync()= waits for =_sync_async()= the fiber's way |
+| bank feed and shop reads through =venture_bank_feed_transport_get()= (Teller, Shopify) | the HTTP transport's synchronous GET iterated the thread-default context | the HTTP transport is asynchronous only; the synchronous GET waits for it the fiber's way, and =POST /api/v1/commerce/import= and the commerce settings' "Test connection" answer from a fiber |
+| =POST /api/v1/federation=, =POST /federation/pull=, =POST /federation/replicas/:id/sync= | nested =GMainLoop= on the default context, up to 15 s per exchange | fiber; each exchange is a task waited for the fiber's way, its 15 s bound and 1 MiB cap kept |
+| printer status, test page and =POST /print/:type/:id= (both forms) | =GMainLoop= on the thread-default context, which on the main thread is the default one | fiber; the exchange is a task, its deadline kept |
+| a public form post's upload scan | private context on the main thread, up to the scanner's deadline | the post already answered from a fiber; the scan now yields |
+| an OCR step (=ocr_job= and =ocr_batch= =step= actions) | private context on the main thread, up to the OCR deadline | the step actions declare =waits-on-provider=, so the action route answers from a fiber, which yields for the engine |
+| OIDC sign-in, linking, the callback, and the hosted sign-in and callback | private context on the main thread (discovery, token exchange, 5 s each; ID token check, 5 s) | fiber; a hosted identity route's fiber keeps the control scope its dispatch had |
+| the deliverability page, its feedback-secret post and =GET /api/v1/marketing/domain-health= | private context on the main thread, up to the resolver deadline per record | fiber, yielding for each TXT lookup |
 
-=make test= runs =tools/check-main-loop-waits.sh= (=make main-loop-check=): every =g_main_context_iteration()= or =g_main_loop_run()= under =src/= must be in a function listed in =tools/main-loop-waits.allow= with its reason, and every entry must still match a call. The list holds the process's own loop, worker threads' loops, the fiber wait's private-context branch, and -- marked PENDING -- the request-reachable waits not yet converted. =tests/test-parallel.c= =/parallel/push-wait-leaves-reads-free= holds a push open with =?wait=1= and requires a record GET to be answered within a second.
+Work the main thread does by itself waits no longer either. A timer or an automation handler that has to wait runs as a fiber of its own (=venture_fiber_spawn()=), which keeps its own reader state and tenant scope between turns as a request's fiber does, or is asynchronous outright:
+
+| Work | Now |
+|------+-----|
+| federation reconnect (=sync_tick()=) | each tick's sync runs on a spawned fiber; a tick that finds the last still waiting on its peer leaves it be |
+| =venture->bankfeed_sync(ORG)= | starts =venture_bankfeed_service_sync_due_async()= and answers ={'queued': true}= at once; the outcome is logged |
+| =venture->commerce_import(ORG [, CONNECTOR])= | the import runs on a spawned fiber; answers ={'queued': true}= at once; the outcome is logged |
+| an exec plugin's automation handler | *known violation, ticketed (TICKET-PODO-ASYNC)*: see below |
+
+*The one exception: an exec automation handler blocks the main loop.* A rule step provided by an exec plugin (=venture->NAME= from a plugin manifest's =automation_handler=) runs the plugin's program and waits for it on the main thread, for up to the manifest's =timeout=. Nothing else of the main loop runs nested inside that wait, but nothing else runs at all: every request, timer and read worker waits with it -- including the request whose save fired the rule, when the rule hangs off an entity event. It stays because podomation runs handlers synchronously and rules pipe the answer on (={pipe->count}=); answering ={'queued'}= instead would silently break those rules. Keep exec handler timeouts short, and do slow work in a data source or a feed instead. It is listed in =tools/main-loop-waits.allow= under "Known violation, ticketed" and goes when podomation can let a handler answer later and resume the pipe from the main loop (TICKET-PODO-ASYNC).
+
+Three smaller waits still block the main thread on a private context, because their caller is not on a fiber; each is listed and ticketed in the allow-list's "Known violation" section:
+
+| Wait | Bound | Why it is not on a fiber |
+|------+-------+--------------------------|
+| a hosted identity provider's bearer token, verified while the request is authenticated | 5 s (keys are cached; a first request or a key rotation waits) | authentication runs in the request pipeline, before any route and so before any fiber |
+| an OCR step approved through =/api/v1/confirmations/:id/approve= | the OCR deadline (30 s at most) | approval runs on its route's plain stack, not through the action route |
+| identifying the OCR engine (=tesseract --version=) | 2 s | it runs when the configuration is applied |
+
+Where no fiber can be had -- a command-line tool, which never sets fibers up -- spawned work runs on the caller's stack, and its waits block on a private context as any plain stack's do.
+
+A call made on a plain stack whose far end this same process serves -- a test whose fake provider, printer or second server runs on the default context -- would wait forever on its private context. Such a test makes the call on a fiber (=venture_test_on_fiber()= in =tests/venture-test-fiber.h=).
+
+=make test= runs =tools/check-main-loop-waits.sh= (=make main-loop-check=): every =g_main_context_iteration()= or =g_main_loop_run()= under =src/= must be in a function listed in =tools/main-loop-waits.allow= with its reason, and every entry must still match a call. The list holds the process's own loop, worker threads' loops, the fiber wait's private-context branch, and the exec plugin's automation wait above; no request handler's wait is on it. =tests/test-parallel.c= =/parallel/push-wait-leaves-reads-free= holds a push open with =?wait=1= and requires a record GET to be answered within a second; every other converted wait has the same proof, through =tests/venture-test-held.h= (a far end that holds until let go, a record GET timed beside it): =/bankfeed/held/*=, =/commerce/held/*=, =/federation/held/*=, =/printing/held/status=, =/forms/held/upload-scanner=, =/ocr/held/step=, =/oidc/held/sign-in= and =/deliverability/held/dns=.
 
 *** What a fiber carries across a yield
 

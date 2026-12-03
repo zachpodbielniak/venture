@@ -113,28 +113,39 @@ batch, including the connection's last-sync stamp.
 
 * Scheduling
 
-Automation can call the same function the page uses:
+Automation starts the same import the page runs, asynchronously:
 
 #+begin_src text
 pod bank_hour = cron->new("0 * * * *");
 bank_hour->on_schedule => venture->bankfeed_sync("1");
 #+end_src
 
+The call answers ={'queued': true}= at once; the import goes on without
+waiting in place, its outcome is logged, and it is raised as the
+=bankfeed_synced= event with the rows imported (see [[file:automation.org::*Bank and shop import events][Automating VENTURE]]). The
+call once answered =imported= itself.
+
 =venturectl bankfeed sync ID= and =POST /api/v1/bankfeed/:id/sync= take an
-optional =period_start= / =period_end=. The web page is =/bankfeed=.
+optional =period_start= / =period_end=. The web page is =/bankfeed=. The
+route answers from a fiber, which yields while the provider answers.
 
 * Provider lifetime and asynchronous contract
 
 Every provider used by service sync implements =fetch_async= and returns a
 =GTask= containing an owned array of owned JSON objects. Synchronous-only
 plugins are refused by that path. Completion and database application stay
-on the caller's main context. Sync and scheduled-sync entry points dispatch
-the same async operation while iterating that context. Providers must allow
-reentrancy during this wait. All actor strings are copied before returning.
+on the caller's main context. The synchronous =venture_bankfeed_service_sync()=
+and =_sync_due()= wait for the same async operation the fiber's way: on a
+fiber (the routes) the fiber yields, on a plain stack (=venturectl=, tests)
+a private context runs only that sync; neither iterates the default context,
+which once ran every other request nested inside one bank read (ticket #98).
+The scheduled import uses =venture_bankfeed_service_sync_due_async()=.
+All actor strings are copied before returning.
 
 The HTTP transport refuses redirects, including redirects carrying custom
-Shopify authorization headers. Its synchronous adapter dispatches async I/O;
-no request or scheduled import blocks the event loop on a socket read.
+Shopify authorization headers. It is asynchronous only; its synchronous
+adapter (=venture_bank_feed_transport_get()=) waits for it the fiber's way,
+so no request or scheduled import blocks the event loop on a socket read.
 
 Connection records select the legal entity for each sync, and their bank
 account must belong to that same entity. The web handler also requires the

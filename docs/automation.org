@@ -80,8 +80,8 @@ source module".
 | =mail_sync=         | Fetch new mail from the mailboxes               |
 | =recurring_run=     | Raise the recurring documents that are due      |
 | =collections_run=   | Collect the payments that are due               |
-| =bankfeed_sync=     | Fetch new bank transactions                     |
-| =commerce_import=   | Import orders from the connected shops          |
+| =bankfeed_sync=     | Start fetching new bank transactions; answers =queued= at once |
+| =commerce_import=   | Start importing orders from the connected shops; answers =queued= at once |
 | =report_packs_run=  | Deliver the report packs that are due           |
 | =dunning_sweep=     | Send the overdue-invoice reminders              |
 | =backups_run=       | Take the backups that are due                   |
@@ -116,7 +116,13 @@ sets podomation's handler timeout to zero for this; a non-zero timeout
 would run handlers on a worker thread while the main loop spins underneath,
 and VENTURE's handlers write to the database and read a non-atomic cascade
 guard. An exec handler therefore blocks the server for as long as its
-program runs, bounded by its manifest's =timeout=.
+program runs, bounded by its manifest's =timeout= -- the one wait left on
+the main thread after ticket #98, a known violation ticketed for removal
+(see [[file:architecture.org::*No request handler waits in place][No request handler waits in place]]). Keep exec handler timeouts short.
+
+Built-ins whose work waits on a far end do not hold the server: they start
+it and answer at once, and say how it went with an event (next section but
+one).
 
 ** A plugin's events
 
@@ -161,6 +167,31 @@ feeds->feed_failed => ntfy->publish("trading", "Source {event->data_source_id} f
 #+end_src
 
 A failed run is also visible on =/feeds= and from =venturectl feeds runs ID=, so the event is for being told, not for finding out.
+
+** Bank and shop import events
+
+=bankfeed_sync("ORG")= and =commerce_import("ORG" [, "CONNECTOR"])= start
+their import and answer at once with ={'queued': true}=; the import goes on
+without holding the server (ticket #98). *This changed:* both once answered
+=imported= -- the rows imported -- after waiting for every provider in a
+nested run of the main loop, so a rule that piped on it (={pipe->imported}=)
+now finds nothing there. What they answered is raised as an event when the
+import ends:
+
+- =bankfeed_synced= after =bankfeed_sync=: =organization_id=, =status= (=ok= or =failed=), =imported= (rows, 0 on failure), =error= (empty unless failed).
+- =commerce_imported= after =commerce_import=: the same, plus =connector=.
+
+A rule that used the old answer -- =bank_hour->on_schedule => venture->bankfeed_sync("1") | log->write_info("{pipe->imported} rows");= -- starts the import and binds the rest to the event instead:
+
+#+begin_src
+pod bank_hour = cron->new("0 * * * *");
+bank_hour->on_schedule => venture->bankfeed_sync("1");
+pod bank = venture->new();
+bank->bankfeed_synced => log->write_info("{event->imported} rows ({event->status})");
+#+end_src
+
+Both are registered with the built-ins, whatever modules are on, and raised
+from the main loop, outside any transaction.
 
 * Worked examples
 
