@@ -21,6 +21,9 @@ src/main.c	main	the server's outermost main loop: every other wait is measured a
 # --- The one wait a request may make, on a plain stack ---------------------
 src/core/venture-fiber.c	venture_fiber_wait_end	plain-stack branch of the fiber wait: iterates a private context that dispatches only the awaited call and its own timers, never the default context (a fiber yields instead); for tests, command-line tools and support-scope requests
 
+# --- Opening a database ----------------------------------------------------
+src/db/venture-database.c	venture_database_start_worker	once per database, when it is opened: iterates a private context until orm-glib's connection worker has started (orm-glib has no call that only starts it), dispatching nothing but that one no-op job; never the default context, and bounded by a thread start (VENTURE #98 step 2)
+
 # --- Loops of threads that are not the main thread ------------------------
 src/feeds/venture-series-worker.c	worker_thread	the feeds worker thread runs its own context's loop and drains it on the way out; never the main thread
 src/forge/venture-work-service.c	venture_work_service_thread	the forge agent thread runs its own context's loop; never the main thread
