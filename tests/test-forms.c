@@ -17,6 +17,7 @@
 #include <sys/resource.h>
 #include <signal.h>
 #include <libsoup/soup.h>
+#include "venture-test-held.h"
 #include "venture-test-util.h"
 #include <libxml/HTMLparser.h>
 #include <libxml/tree.h>
@@ -5313,6 +5314,83 @@ test_upload_external_scanner(Fixture *f, gconstpointer data)
 	g_assert_cmpint(count(f, VENTURE_TYPE_FORM_SUBMISSION), ==, 1);
 }
 
+/* --- A scanner taking its time holds nobody else (ticket #98) ----------- */
+
+typedef struct
+{
+	gchar *started;		/* the scanner touches it once it runs */
+	gchar *release;		/* the test touches it to let the scanner finish */
+} HeldScan;
+
+
+static void
+held_scan_release(gpointer data)
+{
+	HeldScan *scan = data;
+	g_assert_true(g_file_set_contents(scan->release, "", 0, NULL));
+}
+
+/*
+ * Breaks if a public form post waits on the upload scanner in place:
+ * while the scanner holds the file, a record GET by another client must be
+ * answered within a second, and the submission is still accepted once the
+ * scanner passes it. The scan once blocked the main thread on a private
+ * context for up to the scanner's deadline.
+ */
+static void
+test_upload_scanner_leaves_reads_free(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureEntity) form = upload_form(f);
+	g_autoptr(GError) error = NULL;
+	g_autoptr(SoupMultipart) multipart = soup_multipart_new("multipart/form-data");
+	g_autoptr(SoupMessageHeaders) headers = soup_message_headers_new(SOUP_MESSAGE_HEADERS_REQUEST);
+	g_autoptr(GDateTime) now = venture_time_now(), issued = g_date_time_add_seconds(now, -60);
+	g_autoptr(GBytes) file = g_bytes_new("hello", 5), body = NULL;
+	g_autofree gchar *token = venture_forms_get_string(form, "public-token");
+	g_autofree gchar *ticket = venture_forms_ticket_new(form, issued);
+	g_autofree gchar *scanner = NULL, *script = NULL, *path = NULL, *read_path = NULL, *text = NULL;
+	g_autofree gchar *base = NULL;
+	VentureTestHeld held;
+	HeldScan scan;
+	SoupMessage *post;
+	(void)data;
+	f->open = TRUE; start_http(f);
+	memset(&held, 0, sizeof held);
+	memset(&scan, 0, sizeof scan);
+	scan.started = g_build_filename(f->state_dir, "scan-started", NULL);
+	scan.release = g_build_filename(f->state_dir, "scan-release", NULL);
+	scanner = g_build_filename(f->state_dir, "scanner", NULL);
+	script = g_strdup_printf("#!/bin/sh\ncat >/dev/null\n: > '%s'\n"
+		"i=0; while [ ! -e '%s' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done\nexit 0\n",
+		scan.started, scan.release);
+	g_assert_true(g_file_set_contents(scanner, script, -1, &error));
+	g_assert_no_error(error);
+	g_assert_cmpint(g_chmod(scanner, 0700), ==, 0);
+	g_object_set(f->config, "forms-scanner-executable", scanner, "forms-scanner-timeout-ms", (gint64)20000, NULL);
+
+	soup_multipart_append_form_string(multipart, VENTURE_FORMS_TICKET, ticket);
+	soup_multipart_append_form_string(multipart, "email", "files@example.test");
+	soup_multipart_append_form_file(multipart, "attachment", "file.txt", "image/png", file);
+	soup_multipart_to_message(multipart, headers, &body);
+	text = g_strndup(g_bytes_get_data(body, NULL), g_bytes_get_size(body));
+
+	base = g_strdup_printf("http://127.0.0.1:%u", f->port);
+	path = g_strdup_printf("/pub/form/%s", token);
+	read_path = g_strdup_printf("/api/v1/form/%" G_GINT64_FORMAT, venture_entity_get_id(form));
+	held.base_url = base;
+	held.read_path = read_path;
+	held.release = held_scan_release;
+	held.release_data = &scan;
+	venture_test_held_watch_file(&held, scan.started);
+	post = venture_test_held_run(&held, "POST", path,
+		soup_message_headers_get_one(headers, "Content-Type"), text, "form upload scan");
+	g_assert_cmpuint(soup_message_get_status(post), <, 400);
+	g_assert_cmpint(count(f, VENTURE_TYPE_FORM_SUBMISSION), ==, 1);
+	venture_test_held_clear(&held);
+	g_free(scan.started);
+	g_free(scan.release);
+}
+
 static void
 test_upload_http(Fixture *f, gconstpointer data)
 {
@@ -5711,6 +5789,7 @@ main(int argc, char **argv)
 	g_test_add("/forms/portable-prices", Fixture, NULL, setup, test_portable_prices, teardown);
 	g_test_add("/forms/upload-write-failure", Fixture, NULL, setup, test_upload_write_failure, teardown);
 	g_test_add("/forms/upload-external-scanner", Fixture, NULL, setup, test_upload_external_scanner, teardown);
+	g_test_add("/forms/held/upload-scanner", Fixture, NULL, setup, test_upload_scanner_leaves_reads_free, teardown);
 	g_test_add("/forms/static-submission-retry", Fixture, NULL, setup, test_static_submission_retry, teardown);
 	g_test_add("/forms/submission-retry", Fixture, NULL, setup, test_submission_retry, teardown);
 	g_test_add("/forms/upload-storage-failure", Fixture, NULL, setup, test_upload_storage_failure, teardown);
