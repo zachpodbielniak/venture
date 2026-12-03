@@ -4,6 +4,7 @@
  * It reads public DNS only; it cannot see what the relay actually signs,
  * so a pass here is necessary, not sufficient (docs/deliverability.org). */
 #include <venture.h>
+#include "core/venture-fiber-private.h"
 #include <string.h>
 
 #define LOOKUP_TIMEOUT_MS 5000
@@ -35,50 +36,44 @@ static void gio_iface_init(VentureDnsResolverInterface *iface);
 G_DEFINE_FINAL_TYPE_WITH_CODE(VentureGioDnsResolver, venture_gio_dns_resolver, G_TYPE_OBJECT,
 	G_IMPLEMENT_INTERFACE(VENTURE_TYPE_DNS_RESOLVER, gio_iface_init))
 
-typedef struct {
-	GMainLoop *loop;
-	GList *records;
-	GError *error;
-	gboolean done;
-} Lookup;
-
-static void lookup_done(GObject *source, GAsyncResult *result, gpointer data)
-{
-	Lookup *lookup = data;
-	lookup->records = g_resolver_lookup_records_finish(G_RESOLVER(source), result, &lookup->error);
-	lookup->done = TRUE;
-	g_main_loop_quit(lookup->loop);
-}
 static gboolean lookup_timeout(gpointer data)
 {
 	g_cancellable_cancel(G_CANCELLABLE(data));
 	return G_SOURCE_REMOVE;
 }
-/* The lookup runs on GResolver's worker and finishes on a private main
- * context: the server's own loop is not iterated underneath a request,
- * and the deadline cancels a resolver that never answers. */
+/*
+ * The lookup runs on GResolver's worker and is waited for the fiber's way
+ * (venture_fiber_wait_begin()): the deliverability page and its API answer
+ * from a fiber, which yields while DNS answers; a plain stack blocks on a
+ * private context that runs only this lookup. The deadline cancels a
+ * resolver that never answers. It once blocked the main thread on a
+ * private loop for as long as DNS took (ticket #98).
+ */
 static gchar **gio_lookup(VentureDnsResolver *resolver, const gchar *name, GCancellable *cancellable, GError **error)
 {
 	VentureGioDnsResolver *self = VENTURE_GIO_DNS_RESOLVER(resolver);
-	g_autoptr(GMainContext) context = g_main_context_new();
+	g_autoptr(GMainContext) waited_on = NULL;
+	g_autoptr(GAsyncResult) result = NULL;
 	g_autoptr(GCancellable) deadline = g_cancellable_new();
 	g_autoptr(GSource) timer = NULL;
 	g_autoptr(GPtrArray) out = g_ptr_array_new_with_free_func(g_free);
-	Lookup lookup = { NULL, NULL, NULL, FALSE };
+	struct { GList *records; GError *error; } lookup = { NULL, NULL };
+	VentureFiberWait *wait;
 	gulong forwarded = 0;
 	GList *item;
-	g_main_context_push_thread_default(context);
-	lookup.loop = g_main_loop_new(context, FALSE);
+	wait = venture_fiber_wait_begin(NULL);
+	waited_on = g_main_context_ref_thread_default();
 	timer = g_timeout_source_new(self->timeout_ms);
 	g_source_set_callback(timer, lookup_timeout, deadline, NULL);
-	g_source_attach(timer, context);
+	g_source_set_static_name(timer, "venture-dns-deadline");
+	g_source_attach(timer, waited_on);
 	if (cancellable) forwarded = g_cancellable_connect(cancellable, G_CALLBACK(g_cancellable_cancel), deadline, NULL);
-	g_resolver_lookup_records_async(g_resolver_get_default(), name, G_RESOLVER_RECORD_TXT, deadline, lookup_done, &lookup);
-	while (!lookup.done) g_main_loop_run(lookup.loop);
+	g_resolver_lookup_records_async(g_resolver_get_default(), name, G_RESOLVER_RECORD_TXT, deadline,
+		venture_fiber_wait_ready, wait);
+	result = venture_fiber_wait_end(wait);
+	lookup.records = g_resolver_lookup_records_finish(g_resolver_get_default(), result, &lookup.error);
 	g_source_destroy(timer);
 	if (cancellable) g_cancellable_disconnect(cancellable, forwarded);
-	g_main_loop_unref(lookup.loop);
-	g_main_context_pop_thread_default(context);
 	if (lookup.error) {
 		g_propagate_error(error, lookup.error);
 		return NULL;

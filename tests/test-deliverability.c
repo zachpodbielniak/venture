@@ -8,6 +8,7 @@
 #include "venture-test-accounting.h"
 #include "venture-test-util.h"
 #include <libsoup/soup.h>
+#include "venture-test-held.h"
 
 #define FIXTURE(name) VENTURE_TEST_FIXTURES "/deliverability/" name
 #define SECRET "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -1080,6 +1081,137 @@ static void test_http(Fixture *f, gconstpointer data)
 	venture_test_remove_tree(directory);
 }
 
+/* --- A domain check waiting on DNS holds nobody else (ticket #98) ------- */
+
+/* The process's resolver, held: its first TXT lookup answers only when the
+ * test lets it; the rest answer "not found" at once. */
+typedef struct { GResolver parent; GTask *task; VentureTestHeld *held; guint calls; } HeldResolver;
+typedef struct { GResolverClass parent; } HeldResolverClass;
+GType held_resolver_get_type(void);
+G_DEFINE_TYPE(HeldResolver, held_resolver, G_TYPE_RESOLVER)
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(HeldResolver, g_object_unref)
+static void held_resolver_cancelled(GCancellable *cancellable, gpointer data);
+static void
+held_resolver_lookup_records_async(GResolver *resolver, const gchar *rrname, GResolverRecordType type,
+	GCancellable *cancellable, GAsyncReadyCallback callback, gpointer user_data)
+{
+	HeldResolver *self = (HeldResolver *)resolver;
+	g_autoptr(GTask) task = g_task_new(resolver, cancellable, callback, user_data);
+	(void)rrname; (void)type;
+	if (++self->calls > 1)
+	{
+		g_task_return_new_error(task, G_RESOLVER_ERROR, G_RESOLVER_ERROR_NOT_FOUND, "No TXT record");
+		return;
+	}
+	self->task = g_steal_pointer(&task);
+	/* A deadline that cancels the lookup ends it, as a real resolver's
+	 * would: without this a base that waits in place would hang here. */
+	if (cancellable != NULL)
+		g_cancellable_connect(cancellable, G_CALLBACK(held_resolver_cancelled), self, NULL);
+	venture_test_held_reached(self->held);
+}
+static void
+held_resolver_cancelled(GCancellable *cancellable, gpointer data)
+{
+	HeldResolver *self = data;
+	GTask *task = g_steal_pointer(&self->task);
+	(void)cancellable;
+	if (task == NULL) return;
+	g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Lookup cancelled");
+	g_object_unref(task);
+}
+static GList *
+held_resolver_lookup_records_finish(GResolver *resolver, GAsyncResult *result, GError **error)
+{
+	(void)resolver;
+	return g_task_propagate_pointer(G_TASK(result), error);
+}
+static void
+held_resolver_release(gpointer data)
+{
+	HeldResolver *self = data;
+	GTask *task = g_steal_pointer(&self->task);
+	if (task == NULL) return;
+	g_task_return_new_error(task, G_RESOLVER_ERROR, G_RESOLVER_ERROR_NOT_FOUND, "No TXT record");
+	g_object_unref(task);
+}
+static void
+held_resolver_class_init(HeldResolverClass *klass)
+{
+	GResolverClass *resolver = G_RESOLVER_CLASS(klass);
+	resolver->lookup_records_async = held_resolver_lookup_records_async;
+	resolver->lookup_records_finish = held_resolver_lookup_records_finish;
+}
+static void held_resolver_init(HeldResolver *self) { (void)self; }
+
+/*
+ * Breaks if the domain-health check waits on DNS in place: while the first
+ * TXT lookup is held, a record GET by another client must be answered
+ * within a second, and the check still answers. The lookup once blocked
+ * the main thread on a private loop for as long as DNS took.
+ */
+static void
+test_held_dns(void)
+{
+	g_autoptr(VentureConfig) config = venture_config_new();
+	g_autoptr(VentureDatabase) db = NULL;
+	g_autoptr(VentureContext) context = NULL;
+	g_autoptr(VentureWebServer) server = NULL;
+	g_autoptr(VentureGioDnsResolver) gio = venture_gio_dns_resolver_new(10000);
+	g_autoptr(GResolver) previous = g_resolver_get_default();
+	g_autoptr(HeldResolver) resolver = g_object_new(held_resolver_get_type(), NULL);
+	g_autoptr(VentureEntity) company = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *directory = g_dir_make_tmp("venture-deliverability-held-XXXXXX", NULL);
+	g_autofree gchar *uri = NULL, *bearer = NULL, *read_path = NULL, *path = NULL, *answer = NULL;
+	VentureTestHeld held;
+	SoupMessage *check;
+	gint64 org;
+
+	g_object_set(config, "state-dir", directory, "server-bind-address", "127.0.0.1", "server-port", (gint64)0,
+		"security-require-auth", TRUE, "server-read-workers", (gint64)2, NULL);
+	uri = g_strdup_printf("sqlite://%s/venture.db", directory);
+	db = venture_database_new(uri, &error);
+	g_assert_no_error(error);
+	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_no_error(error);
+	context = venture_context_new(config, db);
+	org = venture_context_get_default_organization_id(context);
+	company = g_object_new(VENTURE_TYPE_COMPANY, "name", "Read beside DNS", "organization-id", org, NULL);
+	g_assert_true(venture_database_save(db, company, NULL, &error));
+	g_assert_no_error(error);
+	bearer = venture_test_held_bearer(db, "held-owner");
+	venture_deliverability_set_resolver(db, VENTURE_DNS_RESOLVER(gio));
+	server = venture_web_server_new(context, &error);
+	g_assert_no_error(error);
+	g_assert_true(venture_web_server_start(server, &error));
+	g_assert_no_error(error);
+
+	memset(&held, 0, sizeof held);
+	resolver->held = &held;
+	g_resolver_set_default(G_RESOLVER(resolver));
+	read_path = g_strdup_printf("/api/v1/company/%" G_GINT64_FORMAT, venture_entity_get_id(company));
+	path = g_strdup_printf("/api/v1/marketing/domain-health?organization_id=%" G_GINT64_FORMAT "&domain=example.com", org);
+	held.base_url = venture_web_server_get_base_url(server);
+	held.read_path = read_path;
+	held.authorization = bearer;
+	held.release = held_resolver_release;
+	held.release_data = resolver;
+	check = venture_test_held_run(&held, "GET", path, NULL, NULL, "domain health");
+	answer = venture_test_held_text(&held);
+	g_resolver_set_default(previous);
+	g_assert_cmpuint(soup_message_get_status(check), ==, 200);
+	g_assert_nonnull(strstr(answer, "\"spf\""));
+	venture_test_held_clear(&held);
+
+	venture_deliverability_set_resolver(db, NULL);
+	venture_web_server_stop(server);
+	g_clear_object(&server);
+	g_clear_object(&context);
+	while (g_main_context_iteration(NULL, FALSE)) { }
+	venture_test_remove_tree(directory);
+}
+
 int main(int argc, char **argv)
 {
 	g_test_init(&argc, &argv, NULL);
@@ -1101,5 +1233,6 @@ int main(int argc, char **argv)
 	g_test_add_func("/deliverability/machine-reason", test_machine_reason);
 	g_test_add("/deliverability/report", Fixture, NULL, setup, test_report, teardown);
 	g_test_add("/deliverability/http", Fixture, NULL, setup, test_http, teardown);
+	g_test_add_func("/deliverability/held/dns", test_held_dns);
 	return g_test_run();
 }

@@ -241,7 +241,7 @@ venture_web_deliverability_page_with(VentureWebServer *self, HtmxRequest *reques
 }
 
 static HtmxResponse *
-venture_web_deliverability_page(HtmxRequest *request, GHashTable *params, gpointer data)
+venture_web_deliverability_page_perform(HtmxRequest *request, GHashTable *params, gpointer data)
 {
 	VentureWebServer *self = data;
 	g_autoptr(GError) error = NULL;
@@ -260,7 +260,7 @@ venture_web_deliverability_page(HtmxRequest *request, GHashTable *params, gpoint
 
 /* POST /marketing/deliverability/secret: a new secret, shown once. */
 static HtmxResponse *
-venture_web_deliverability_secret(HtmxRequest *request, GHashTable *params, gpointer data)
+venture_web_deliverability_secret_perform(HtmxRequest *request, GHashTable *params, gpointer data)
 {
 	VentureWebServer *self = data;
 	g_autoptr(GError) error = NULL;
@@ -290,7 +290,7 @@ venture_web_deliverability_secret(HtmxRequest *request, GHashTable *params, gpoi
 
 /* GET /api/v1/marketing/domain-health?organization_id=&domain=&selector= */
 static HtmxResponse *
-venture_web_api_deliverability_domain(HtmxRequest *request, GHashTable *params, gpointer data)
+venture_web_api_deliverability_domain_perform(HtmxRequest *request, GHashTable *params, gpointer data)
 {
 	VentureWebServer *self = data;
 	g_autoptr(GError) error = NULL;
@@ -527,6 +527,24 @@ venture_web_deliverability_hook(HtmxRequest *request, GHashTable *params, gpoint
 	if (g_error_matches(error, VENTURE_ERROR, VENTURE_ERROR_PERMISSION_DENIED)) htmx_response_set_status(response, 401);
 	return response;
 }
+
+/*
+ * The pages and the API that check a sending domain read public DNS, which
+ * may take the resolver's whole deadline per record: they answer from a
+ * fiber (venture_web_answer_later()), whose lookups yield while DNS
+ * answers (ticket #98).
+ */
+#define VENTURE_WEB_DELIVERABILITY_LATER(name) \
+	static HtmxResponse * \
+	name(HtmxRequest *request, GHashTable *params, gpointer data) \
+	{ \
+		if (venture_web_waits_later(data)) \
+			return venture_web_answer_later(data, request, params, name##_perform); \
+		return name##_perform(request, params, data); \
+	}
+VENTURE_WEB_DELIVERABILITY_LATER(venture_web_deliverability_page)
+VENTURE_WEB_DELIVERABILITY_LATER(venture_web_deliverability_secret)
+VENTURE_WEB_DELIVERABILITY_LATER(venture_web_api_deliverability_domain)
 
 static void
 venture_deliverability_pages_register(VentureWebServer *self)
