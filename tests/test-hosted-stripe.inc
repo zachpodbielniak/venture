@@ -970,6 +970,204 @@ test_hosted_verify_race(Fixture *f, gconstpointer data)
 	venture_test_remove_tree(state_dir);
 }
 
+/*
+ * The timer's deferred-event step, not a direct verify (VENTURE #89).
+ * The webhook leaves checkout.session.completed as "verifying" and does
+ * not read Stripe. The hosted Setup is then held inside its own read of
+ * that session, under the business and the customer. The collection
+ * source (stripe_collection_tick(), venture-stripe-schedule.c) is made
+ * ready on the plain stack -- no fiber, no actor, no transaction -- and
+ * must finish that event while the holds are still taken. The Setup,
+ * once the read is released, answers card_ready, and the permission is
+ * still the one version that step wrote: the owner's answer does not
+ * carry the version conflict.
+ */
+static void
+test_hosted_setup_timer_race(Fixture *f, gconstpointer data)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GObject) transport = g_object_new(fake_transport_get_type(), NULL);
+	g_autoptr(VentureStripeService) provider = NULL;
+	g_autoptr(VentureAccessScope) scope = NULL;
+	g_autoptr(JsonNode) enrolled = NULL, setup = NULL;
+	g_autoptr(VentureWebServer) server = NULL;
+	g_autoptr(JsonParser) parser = json_parser_new();
+	g_autofree gchar *secret = NULL, *state_dir = NULL, *body = NULL, *auth = NULL;
+	g_autofree gchar *key = NULL, *business_key = NULL, *session = NULL, *reference = NULL;
+	g_autofree gchar *status = NULL, *event_body = NULL, *intent = NULL, *sig = NULL;
+	g_autofree gchar *result = NULL;
+	g_autoptr(GBytes) raw = NULL;
+	FakeTransport *fake = (FakeTransport *)transport;
+	SlowCall hosted = { 0 };
+	VentureAccessScope *quiet = NULL;
+	GSource *timer = NULL;
+	const gchar *suffix;
+	gint refused;
+	gint64 business, subscription, version, give_up;
+	guint source_id, calls_before, ticker;
+	(void)data;
+
+	business = hosted_enrolled(f, transport, &provider, &secret, &scope, &enrolled);
+	subscription = json_object_get_int_member(json_node_get_object(enrolled), "subscription_id");
+	key = hosted_customer_key(f, subscription);
+	business_key = lightsite_hold_key(f, business);
+	setup = venture_lightsite_billing_setup(f->context, f->organization_id, business, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(json_object_get_string_member(json_node_get_object(setup), "state"), ==, "awaiting_card");
+	{
+		g_autoptr(VentureAccessScope) internal = venture_access_policy_enter(venture_database_get_access_policy(f->database), NULL);
+		g_autoptr(GPtrArray) authorizations = rows(f, "stripe_authorization");
+		VentureEntity *permission;
+
+		g_assert_cmpuint(authorizations->len, ==, 1);
+		permission = g_ptr_array_index(authorizations, 0);
+		g_object_get(permission, "session-id", &session, "status", &status, NULL);
+		reference = g_strdup(venture_entity_get_uuid(permission));
+	}
+	g_assert_cmpstr(status, ==, "pending");
+	g_assert_true(g_str_has_prefix(session, "cs_setup"));
+	g_clear_pointer(&status, g_free);
+	/* Answered before any provider read. The event stays "verifying"
+	 * until the timer, not this test, finishes it. */
+	calls_before = fake->calls;
+	suffix = session + strlen("cs_setup");
+	intent = g_strdup_printf("seti_offline%s", suffix);
+	event_body = g_strdup_printf("{\"id\":\"evt_timer_setup\",\"type\":\"checkout.session.completed\",\"livemode\":false,\"data\":{\"object\":{\"id\":\"%s\",\"mode\":\"setup\",\"client_reference_id\":\"%s\",\"setup_intent\":\"%s\"}}}",
+		session, reference, intent);
+	sig = binding_signature(event_body, "whsec_original");
+	raw = g_bytes_new(event_body, strlen(event_body));
+	g_assert_true(venture_stripe_service_handle_webhook(provider, raw, sig, &error));
+	g_assert_no_error(error);
+	g_assert_cmpuint(fake->calls, ==, calls_before);
+	{
+		g_autoptr(VentureAccessScope) internal = venture_access_policy_enter(venture_database_get_access_policy(f->database), NULL);
+		g_autoptr(GPtrArray) events = rows(f, "stripe_event");
+		g_autoptr(GPtrArray) authorizations = rows(f, "stripe_authorization");
+
+		g_assert_cmpuint(events->len, ==, 1);
+		g_assert_cmpuint(authorizations->len, ==, 1);
+		g_object_get(g_ptr_array_index(events, 0), "result", &result, NULL);
+		g_object_get(g_ptr_array_index(authorizations, 0), "status", &status, NULL);
+	}
+	g_assert_cmpstr(result, ==, "verifying");
+	g_assert_cmpstr(status, ==, "pending");
+	g_clear_pointer(&result, g_free);
+	g_clear_pointer(&status, g_free);
+
+	g_object_set(f->config, "lightsite-billing-organization-id", f->organization_id, NULL);
+	server = start_server(f, &state_dir);
+	body = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT "}", business);
+	auth = g_strconcat("Bearer ", secret, NULL);
+	hosted.body = body;
+	hosted.content_type = "application/json";
+	hosted.auth = auth;
+	hosted.host = "example.test";
+	refused = g_atomic_int_get(&fake->keys_refused);
+	/* The hosted Setup's read of the finished session. One ticket: the
+	 * timer's later read of the same session is not held. */
+	fake->hold_method = "GET";
+	fake->hold_url = "/checkout/sessions/cs_";
+	fake_hold(fake, 1);
+	calls_before = fake->calls;
+	slow_call_start(&hosted, server, "/api/v1/lightsite/billing/setup");
+	fake_wait_held(fake, 1);
+	/* The held read has not been answered, so it has not been counted. */
+	g_assert_cmpuint(fake->calls, ==, calls_before);
+	g_assert_true(venture_fiber_hold_busy(business_key));
+	g_assert_true(venture_fiber_hold_busy(key));
+	g_assert_null(venture_fiber_current());
+	g_assert_false(venture_database_has_transaction(f->database));
+
+	/* Yield restored this thread's service token. The timer refuses to
+	 * run while an actor is set, and production's loop has none. Clear
+	 * it only around the tick: this scope writes into the live slot, so
+	 * it has to be gone before the fiber is resumed. */
+	quiet = venture_access_policy_enter(venture_database_get_access_policy(f->database), NULL);
+	g_assert_nonnull(quiet);
+	g_assert_null(venture_access_policy_get_actor(venture_database_get_access_policy(f->database)));
+	g_assert_null(venture_fiber_current());
+	g_assert_false(venture_database_has_transaction(f->database));
+	g_assert_true(venture_context_module_enabled(f->context, "stripe"));
+	g_assert_true(venture_context_module_enabled(f->context, "billing"));
+	g_assert_true(venture_tenant_service_check_operation(venture_tenant_service_get(f->database), TRUE, &error));
+	g_assert_no_error(error);
+	source_id = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(f->context), "stripe-collection-source"));
+	g_assert_cmpuint(source_id, >, 0);
+	timer = g_main_context_find_source_by_id(NULL, source_id);
+	g_assert_nonnull(timer);
+	give_up = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+	ticker = g_timeout_add(20, keep_ticking, NULL);
+	while (TRUE)
+	{
+		g_autoptr(GPtrArray) events = NULL;
+		g_autoptr(GDateTime) attempted = NULL;
+
+		g_assert_cmpint(g_get_monotonic_time(), <, give_up);
+		g_source_set_ready_time(timer, 0);
+		g_main_context_iteration(NULL, TRUE);
+		events = rows(f, "stripe_event");
+		g_assert_cmpuint(events->len, ==, 1);
+		g_free(result);
+		result = NULL;
+		g_object_get(g_ptr_array_index(events, 0), "result", &result, "processed-at", &attempted, NULL);
+		if (!g_strcmp0(result, "processed"))
+			break;
+		/* Still waiting for the tick. A failed attempt is put back to
+		 * "verifying" with a processed-at, and is not due again for a
+		 * minute: that is the conflict, not a tick that has not run. */
+		g_assert_cmpstr(result, ==, "verifying");
+		g_assert_null(attempted);
+	}
+	g_source_remove(ticker);
+	g_assert_cmpuint(fake->calls, ==, calls_before + 1);
+	g_assert_cmpint(fake_held(fake), ==, 1);
+	g_assert_true(venture_fiber_hold_busy(business_key));
+	g_assert_true(venture_fiber_hold_busy(key));
+	{
+		g_autoptr(GPtrArray) authorizations = rows(f, "stripe_authorization");
+
+		g_assert_cmpuint(authorizations->len, ==, 1);
+		g_object_get(g_ptr_array_index(authorizations, 0), "status", &status, NULL);
+		version = venture_entity_get_version(g_ptr_array_index(authorizations, 0));
+	}
+	g_assert_cmpstr(status, ==, "active");
+	g_assert_cmpint(version, >, 0);
+	g_object_unref(quiet);
+	quiet = NULL;
+
+	fake_release_all(fake);
+	slow_call_finish(&hosted);
+	fake->hold_method = NULL;
+	fake->hold_url = NULL;
+	g_test_message("hosted Setup beside the timer's deferred verify: %u %s", hosted.status, hosted.reply ? hosted.reply : "");
+	g_assert_cmpuint(hosted.status, ==, 200);
+	g_assert_cmpint(g_atomic_int_get(&fake->keys_refused), ==, refused);
+	g_assert_true(json_parser_load_from_data(parser, hosted.reply, -1, &error));
+	g_assert_no_error(error);
+	g_assert_cmpstr(json_object_get_string_member(json_node_get_object(json_parser_get_root(parser)), "state"), ==, "card_ready");
+	g_assert_null(strstr(hosted.reply, "Authorization changed"));
+	{
+		g_autoptr(VentureAccessScope) internal = venture_access_policy_enter(venture_database_get_access_policy(f->database), NULL);
+		g_autoptr(GPtrArray) authorizations = rows(f, "stripe_authorization");
+		g_autofree gchar *after = NULL;
+		g_autoptr(GPtrArray) events = rows(f, "stripe_event");
+		g_autofree gchar *event_result = NULL;
+
+		g_assert_cmpuint(authorizations->len, ==, 1);
+		g_assert_cmpuint(events->len, ==, 1);
+		g_object_get(g_ptr_array_index(authorizations, 0), "status", &after, NULL);
+		g_object_get(g_ptr_array_index(events, 0), "result", &event_result, NULL);
+		g_assert_cmpstr(after, ==, "active");
+		g_assert_cmpstr(event_result, ==, "processed");
+		g_assert_cmpint(venture_entity_get_version(g_ptr_array_index(authorizations, 0)), ==, version);
+	}
+	g_assert_false(venture_fiber_hold_busy(key));
+	g_assert_cmpuint(venture_fiber_hold_waiting(key), ==, 0);
+	slow_call_clear(&hosted);
+	venture_web_server_stop(server);
+	venture_test_remove_tree(state_dir);
+}
+
 static void
 test_hosted_saved_card(Fixture *f, gconstpointer data)
 {

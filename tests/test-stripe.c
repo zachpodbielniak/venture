@@ -1632,6 +1632,7 @@ main(int argc, char **argv)
 	g_test_add("/stripe/hosted-publish-collect-race", Fixture, "publish-collect", set_up, test_hosted_action_race, tear_down);
 	g_test_add("/stripe/hosted-publish-sweep-race", Fixture, "publish-sweep", set_up, test_hosted_action_race, tear_down);
 	g_test_add("/stripe/hosted-setup-verify-race", Fixture, NULL, set_up, test_hosted_verify_race, tear_down);
+	g_test_add("/stripe/hosted-setup-timer-race", Fixture, NULL, set_up, test_hosted_setup_timer_race, tear_down);
 	g_test_add("/stripe/fiber/retry-after", Fixture, NULL, set_up, test_fiber_retry_after, tear_down);
 	g_test_add("/stripe/fiber/retry-budget", Fixture, NULL, set_up, test_fiber_retry_budget, tear_down);
 	g_test_add("/stripe/fiber/deadline", Fixture, NULL, set_up, test_fiber_deadline, tear_down);
