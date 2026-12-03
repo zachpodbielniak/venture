@@ -28,7 +28,6 @@ src/feeds/venture-data-source-provider.c	venture_feed_request_http_send	synchron
 src/stripe/venture-stripe-http.inc	http_send	private context; a fiber's Stripe call runs it on a pooled thread (attempt_yielding); only a plain-stack caller (CLI, tests, support scope, open transaction) runs it on the main thread, which then blocks without nesting
 
 # --- Private contexts on the main thread: block it, nest nothing ----------
-src/ocr/venture-ocr-local.c	run_process	PENDING: private context, bounded by the OCR timeout; reachable from OCR on the main thread
 src/oidc/venture-oidc-service.c	http_json	PENDING: private context, 10 s session timeout and a total deadline; runs inside the OIDC login/callback request on the main thread
 src/oidc/venture-oidc-verifier.c	verify_bounded	PENDING: private context, 5 s deadline; runs inside the OIDC callback request on the main thread
 src/marketing/venture-deliverability-dns.c	gio_lookup	PENDING: private context, bounded by the resolver timeout; reachable from the deliverability check on the main thread
