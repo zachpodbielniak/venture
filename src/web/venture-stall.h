@@ -6,7 +6,7 @@
  *
  * A timeout on the default main context stamps a monotonic time, and a
  * thread beside the loop notices when that stamp is late. The HTTP
- * dispatch records which request is on the stack so the one log line can
+ * dispatch records which request is on the stack so both log lines can
  * name it. Counters are process-wide: one default main context, one
  * watcher, however many servers share the process.
  */
@@ -82,8 +82,10 @@ venture_stall_set_dispatch(const gchar *name);
 
 /**
  * venture_stall_stats:
- * @count: (out) (optional): stalls finished since the watcher last started
- * @max_ms: (out) (optional): the longest of those, in milliseconds
+ * @count: (out) (optional): stalls noticed since the watcher last started,
+ *   including one that has not ended
+ * @max_ms: (out) (optional): the longer of the lateness at detection and
+ *   the final duration, in milliseconds
  *
  * The figures /metrics and the health route report. Any thread.
  */

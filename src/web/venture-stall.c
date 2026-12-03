@@ -7,9 +7,11 @@
  * The loop is late when the heartbeat source has not run. A nested loop
  * that keeps dispatching the default context is not late: the source runs.
  * A handler that blocks the thread (a synchronous query, a sleep) is.
- * The warning is one line per stall, written when the loop runs again,
- * with the duration and the request that was in dispatch when the stall
- * was first noticed. Nothing is logged on the polls in between.
+ * The first warning is written when the lateness crosses the threshold,
+ * while the loop is still stopped, and the stall is counted then. A
+ * second line, when the loop runs again, carries the final duration.
+ * The polls in between stay quiet. A stall that never ends has already
+ * been logged and counted.
  */
 
 #include "venture.h"
@@ -68,24 +70,11 @@ venture_stall_route_copy(
 	g_mutex_unlock(&route_lock);
 }
 
-/* One finished stall. The warning is the log; the atomics are what
- * /metrics and the health route read, including from a test that has
- * the warning switched off. */
 static void
-venture_stall_report(
-	gint64		 duration_ms,
-	const gchar	*route
-){
+venture_stall_raise_max(gint64 duration_ms)
+{
 	gint64 prev;
 
-	if (!g_test_initialized() || g_atomic_int_get(&test_logging))
-	{
-		g_warning("main loop stalled for %" G_GINT64_FORMAT " ms during %s",
-		          duration_ms, (NULL != route) ? route : "(none)");
-	}
-
-	/* Max first, then the count with release, so a reader that sees the
-	 * new count also sees this warning and this max. */
 	prev = __atomic_load_n(&stall_max_ms, __ATOMIC_RELAXED);
 
 	while (duration_ms > prev)
@@ -94,8 +83,41 @@ venture_stall_report(
 		                                TRUE, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
 			break;
 	}
+}
 
-	__atomic_fetch_add(&stall_count, (guint64)1, __ATOMIC_RELEASE);
+/* Detection counts the stall and logs it while the loop is still stopped.
+ * The end line only raises the max: a reader that acquire-loads the count
+ * has already synchronized with the detection warning. */
+static void
+venture_stall_notice(
+	gint64		 duration_ms,
+	const gchar	*route,
+	gboolean	 ending
+){
+	const gchar *name;
+
+	name = (NULL != route) ? route : "(none)";
+
+	if (!g_test_initialized() || g_atomic_int_get(&test_logging))
+	{
+		if (ending)
+		{
+			g_warning("main loop stall during %s ended after %"
+			          G_GINT64_FORMAT " ms",
+			          name, duration_ms);
+		}
+		else
+		{
+			g_warning("main loop stalled for more than %"
+			          G_GINT64_FORMAT " ms during %s",
+			          duration_ms, name);
+		}
+	}
+
+	venture_stall_raise_max(duration_ms);
+
+	if (!ending)
+		__atomic_fetch_add(&stall_count, (guint64)1, __ATOMIC_RELEASE);
 }
 
 static gpointer
@@ -146,15 +168,24 @@ venture_stall_thread(gpointer unused)
 		{
 			if (late > threshold)
 			{
+				gint64 late_ms;
+
 				in_stall = TRUE;
 				stall_beat = beat;
 				venture_stall_route_copy(stall_route, sizeof(stall_route));
+				late_ms = late / 1000;
+
+				if (late_ms < 0)
+					late_ms = 0;
+
+				venture_stall_notice(late_ms, stall_route, FALSE);
 			}
 
 			continue;
 		}
 
-		/* Still the same stamp: the loop has not come back. Stay quiet. */
+		/* Still the same stamp: the loop has not come back. The
+		 * detection line was the one warning for this stall. */
 		if (beat == stall_beat)
 			continue;
 
@@ -168,7 +199,7 @@ venture_stall_thread(gpointer unused)
 				duration_us = 0;
 
 			duration_ms = duration_us / 1000;
-			venture_stall_report(duration_ms, stall_route);
+			venture_stall_notice(duration_ms, stall_route, TRUE);
 			in_stall = FALSE;
 		}
 	}

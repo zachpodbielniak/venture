@@ -373,6 +373,18 @@ venture_web_server_install_stall_probe(
 	guint			 block_ms
 );
 
+/**
+ * venture_web_server_stall_probe_busy:
+ *
+ * %TRUE while the stall probe's handler is inside its sleep. Any thread.
+ * %FALSE when the probe was never installed, and again as soon as the
+ * sleep returns, which is still before the main context moves on.
+ *
+ * Returns: whether the probe is holding the main thread
+ */
+gboolean
+venture_web_server_stall_probe_busy(void);
+
 G_END_DECLS
 
 #endif /* VENTURE_WEB_SERVER_H */

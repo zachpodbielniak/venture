@@ -55,8 +55,9 @@ server:
   read_workers: 4
 
   # How late the main-loop heartbeat (every 250 ms) may be, in milliseconds,
-  # before that lateness is one stall. The warning is a single line when the
-  # loop runs again: how long it was stopped, and the request in dispatch.
+  # before that lateness is one stall. The first warning is logged then,
+  # while the loop is still stopped, naming the request in dispatch. A
+  # second line, when the loop runs again, carries the final duration.
   # 250 is one extra heartbeat; 600000 is ten minutes.
   stall_warn_ms: 1000
 

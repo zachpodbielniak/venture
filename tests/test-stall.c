@@ -4,10 +4,11 @@
  * Copyright (C) 2026 Zach Podbielniak
  * SPDX-License-Identifier: AGPL-3.0-or-later
  *
- * A route that sleeps on the main thread is one stall, named in one
- * warning, and then /metrics and /api/v1/health both carry the count and
- * the max. A run that only answers health logs nothing. The route is
- * installed by the test; production never registers it.
+ * A route that sleeps on the main thread is one stall: one warning while
+ * the handler is still asleep, one when the loop runs again, both naming
+ * the route. /metrics and /api/v1/health then carry the count and the max.
+ * A run that only answers health logs nothing. The route is installed by
+ * the test; production never registers it.
  */
 
 #include <venture.h>
@@ -325,7 +326,6 @@ test_stall_one_warning(
 	GThread *thread;
 	guint64 count;
 	gint64 max_ms;
-	gint64 deadline;
 	guint status;
 	g_autofree gchar *health = NULL;
 	g_autofree gchar *metrics = NULL;
@@ -336,7 +336,9 @@ test_stall_one_warning(
 	pump_ms(400);
 
 	g_test_expect_message("Venture", G_LOG_LEVEL_WARNING,
-	                      "*main loop stalled for * ms during GET /__test__/stall*");
+	                      "*main loop stalled for more than * ms during GET /__test__/stall*");
+	g_test_expect_message("Venture", G_LOG_LEVEL_WARNING,
+	                      "*main loop stall during GET /__test__/stall* ended after * ms*");
 
 	memset(&client, 0, sizeof(client));
 	client.port = fixture->port;
@@ -350,23 +352,8 @@ test_stall_one_warning(
 	g_free(client.body);
 	client.body = NULL;
 
-	deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
-	count = 0;
-
-	while (0 == count)
-	{
-		venture_stall_stats(&count, NULL);
-
-		if (0 != count)
-			break;
-
-		if (g_get_monotonic_time() > deadline)
-			g_error("stall was not recorded");
-
-		g_main_context_iteration(NULL, FALSE);
-		g_usleep(10 * 1000);
-	}
-
+	/* The end line follows the heartbeat after the handler returns. */
+	pump_ms(1000);
 	g_test_assert_expected_messages();
 	venture_stall_stats(&count, &max_ms);
 	g_assert_cmpuint(count, >=, 1);
@@ -383,6 +370,97 @@ test_stall_one_warning(
 	g_assert_cmpint(metric_value(metrics, "venture_main_loop_stall_max_milliseconds"), >=, STALL_WARN_MS);
 }
 
+typedef struct
+{
+	gint saw;
+	gint missed;
+} DuringWatch;
+
+/* Runs beside the blocked main thread. The detection warning is sequenced
+ * before the release that publishes the count, so a count observed while
+ * the probe is still asleep means that warning has already been issued.
+ * 82f71d88 keeps the count at 0 until the handler has returned. */
+static gpointer
+during_watch(gpointer data)
+{
+	DuringWatch *watch = data;
+	gint64 deadline;
+	gboolean entered = FALSE;
+
+	deadline = g_get_monotonic_time() + 8 * G_TIME_SPAN_SECOND;
+
+	while (g_get_monotonic_time() < deadline)
+	{
+		guint64 count = 0;
+		gboolean busy;
+
+		venture_stall_stats(&count, NULL);
+		busy = venture_web_server_stall_probe_busy();
+
+		if (busy)
+			entered = TRUE;
+
+		if (entered && (count >= 1) && busy)
+		{
+			g_atomic_int_set(&watch->saw, 1);
+			return NULL;
+		}
+
+		/* The handler came back before the count was visible.
+		 * That is the bug this test exists to catch. */
+		if (entered && !busy)
+		{
+			g_atomic_int_set(&watch->missed, 1);
+			return NULL;
+		}
+
+		g_usleep(5 * 1000);
+	}
+
+	return NULL;
+}
+
+static void
+test_stall_while_blocked(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	StallClient client;
+	GThread *client_thread;
+	GThread *watch_thread;
+	DuringWatch watch;
+
+	(void)user_data;
+
+	venture_stall_set_test_logging(TRUE);
+	pump_ms(400);
+
+	g_test_expect_message("Venture", G_LOG_LEVEL_WARNING,
+	                      "*main loop stalled for more than * ms during GET /__test__/stall*");
+	g_test_expect_message("Venture", G_LOG_LEVEL_WARNING,
+	                      "*main loop stall during GET /__test__/stall* ended after * ms*");
+
+	memset(&watch, 0, sizeof(watch));
+	watch_thread = g_thread_new("stall-during", during_watch, &watch);
+
+	memset(&client, 0, sizeof(client));
+	client.port = fixture->port;
+	client.path = "/__test__/stall";
+	client_thread = g_thread_new("stall-client", stall_client_thread, &client);
+	stall_client_wait(&client);
+
+	g_thread_join(watch_thread);
+	g_thread_join(client_thread);
+
+	g_assert_no_error(client.error);
+	g_free(client.body);
+	g_assert_cmpint(g_atomic_int_get(&watch.saw), ==, 1);
+	g_assert_cmpint(g_atomic_int_get(&watch.missed), ==, 0);
+
+	pump_ms(1000);
+	g_test_assert_expected_messages();
+}
+
 gint
 main(
 	gint	 argc,
@@ -394,6 +472,8 @@ main(
 	           test_stall_quiet, fixture_tear_down);
 	g_test_add("/stall/one-warning", Fixture, "probe", fixture_set_up,
 	           test_stall_one_warning, fixture_tear_down);
+	g_test_add("/stall/while-blocked", Fixture, "probe", fixture_set_up,
+	           test_stall_while_blocked, fixture_tear_down);
 
 	return g_test_run();
 }

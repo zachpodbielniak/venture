@@ -38432,6 +38432,16 @@ venture_web_server_get_port(VentureWebServer *self)
 	return self->port;
 }
 
+/* Non-zero while GET /__test__/stall is inside its sleep. The stall test
+ * reads it from another thread, because the main thread is the one asleep. */
+static gint stall_probe_busy;
+
+gboolean
+venture_web_server_stall_probe_busy(void)
+{
+	return g_atomic_int_get(&stall_probe_busy) > 0;
+}
+
 /* Sleeps on the thread that dispatched it, which is the main thread.
  * Production never registers this; see venture_web_server_install_stall_probe(). */
 static HtmxResponse *
@@ -38447,7 +38457,9 @@ venture_stall_probe_route(
 	(void)params;
 
 	block_ms = GPOINTER_TO_UINT(user_data);
+	g_atomic_int_inc(&stall_probe_busy);
 	g_usleep((gulong)block_ms * 1000UL);
+	(void)g_atomic_int_dec_and_test(&stall_probe_busy);
 
 	response = htmx_response_new_with_content("stalled");
 	htmx_response_set_status(response, 200);

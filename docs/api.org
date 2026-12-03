@@ -478,7 +478,11 @@ are waiting is business activity, behind the viewer role at
 =/api/v1/confirmations=. The exception is the process's own main loop:
 =main_loop_stalls= and =main_loop_stall_max_ms= are how many times it was late
 past =server.stall_warn_ms=, and the longest of those, since the server
-started. They are not the books. See [[file:architecture.org::*Main-loop stalls][Main-loop stalls]].
+started. A stall is counted when it is first noticed, which is while the
+loop is still stopped, and the log line is =main loop stalled for more than N ms during <route>=.
+When the loop runs again a second line names the final duration, =main loop stall during <route> ended after M ms=,
+and the maximum rises to M if M is longer. A stall that never ends is already in the count.
+They are not the books. See [[file:architecture.org::*Main-loop stalls][Main-loop stalls]].
 
 Ask before assuming. =?stage=1= is an unknown query parameter to an older
 build, an unknown parameter on a write route is *ignored*, and the write a
