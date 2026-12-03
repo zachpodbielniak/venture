@@ -3,7 +3,7 @@
 #+authors: Zach Podbielniak
 #+categories: projects docs
 #+created: [2026-08-14]
-#+updated: [2026-09-11]
+#+updated: [2026-12-03]
 #+version: 0.5.0
 
 * Architecture
@@ -104,24 +104,265 @@ So none of them contribute SQL. A filter names a field, an operator from a close
 
 ** Concurrency
 
-Every write, transaction and main-thread read goes through one connection behind a recursive mutex. SQLite admits one writer at a time regardless, and one writer connection leaves no interleaving to get wrong.
+/Status: design (VENTURE #98, part 3). "Today" below is what the code does; everything after it is the decided design and has not been built yet. The conversion order says which step lands what./
 
-Record reads (=GET /api/v1/:type= and =GET /api/v1/:type/:id=) are the exception: they are answered on read worker threads (=server.read_workers=, 4 by default; 0 answers everything on the main thread), so an application using VENTURE as its backend gets several reads at once instead of one at a time.
+The goal is that the main loop never blocks and the main thread never sends a statement. Neither holds today: every write, every transaction and every main-thread read goes through one connection behind a recursive mutex on the main thread, so one slow statement holds every request behind it, health checks included.
 
-The design avoids proving that every line a read touches is thread-safe. VENTURE's registries, configuration, automation engine and signal handlers were written for one thread, and a wrong guess is a crash under load and nowhere else. Instead the workers are fenced:
+*** Today
 
-- *The gate* (=src/core/venture-parallel.c=) is a reader-writer lock the main thread holds at all times except while its outermost main loop sleeps in =poll()=. A worker holds it shared for the part of a job that reads. Jobs therefore run side by side with each other and never beside main-thread code: a write, a timer, a signal handler, or a handler waiting in a nested main loop (which does not open the gate -- which is why no request handler may wait in one; see [[*No request handler waits in place][No request handler waits in place]]). The lock prefers the main thread, so a stream of reads cannot starve writes: once the main thread wants the gate back, no new job enters until it is idle again.
-- *Per-thread reader state.* The access policy's current reader, organization pin and list caches belong to the thread (=venture_access_policy_bind_thread()=). The main thread authenticates the request, checks the roles and builds the query, then snapshots its reader (=venture_access_policy_snapshot()=); the worker judges every row as exactly that reader.
-- *Leased read connections.* =venture_database_enable_parallel_reads()= opens an =OrmConnectionPool= (orm-glib) of read-only connections (=PRAGMA query_only= on SQLite, a =READ ONLY= session on PostgreSQL). A worker leases one for the request; its reads bypass the primary connection and its lock and see committed data only. A write slipping into a worker is refused by the database itself.
-- *Answers built on the main thread.* The handler returns an htmx-glib deferred response; the server pauses the message and goes on serving. The worker reads under the gate, then turns the records into JSON outside it (that touches only the records and fixed class metadata), and the response is built and written on the main thread. Middleware that reads the response afterwards (metrics) registers a completion hook.
+Every write, transaction and main-thread read goes through one connection behind a recursive mutex (=GRecMutex= in =src/db/venture-database.c=). SQLite admits one writer at a time regardless, and one writer connection leaves no interleaving to get wrong. =venture_database_check_thread()= refuses a write from any other thread, because a write sets off =entity-saved=, =entity-deleted= and =audit=, whose handlers (automation, the inbox, webhooks, SLAs, sequences) belong to the main loop.
 
-The two paths share one body (=venture_web_api_list_fetch()= / =_render()=, =venture_web_api_get_answer()=), and =tests/test-parallel.c= holds a worker's answer to the main thread's, byte for byte, along with the gate's guarantees, isolation between concurrent readers of different businesses, reads beside writes and the read-only connections.
+Record reads (=GET /api/v1/:type= and =GET /api/v1/:type/:id=) are the exception: they are answered on read worker threads (=server.read_workers=, 4 by default; 0 answers everything on the main thread), so an application using VENTURE as its backend gets several reads at once instead of one at a time. The workers are fenced rather than proven thread-safe:
 
-Hosted installs keep every request on the main thread (workspace admission and support scopes wrap the handler), and so does an in-memory SQLite database (each of its connections is a different, empty database).
+- *The gate* (=src/core/venture-parallel.c=) is a reader-writer lock the main thread holds at all times except while its outermost main loop sleeps in =poll()=. A worker holds it shared for the part of a job that reads. Jobs run side by side with each other and never beside main-thread code: a write, a timer, a signal handler, or a handler waiting in a nested main loop. The lock prefers the main thread, so a stream of reads cannot starve writes.
+- *Per-thread reader state.* The access policy's current reader, organization pin and list caches belong to the thread (=venture_access_policy_bind_thread()=). The main thread authenticates the request and snapshots its reader (=venture_access_policy_snapshot()=); the worker judges every row as exactly that reader.
+- *Leased read connections.* =venture_database_enable_parallel_reads()= opens an =OrmConnectionPool= of read-only connections (=PRAGMA query_only= on SQLite, a =READ ONLY= session on PostgreSQL). A worker leases one for the request (=venture_database_reader_begin()=) and sees committed data only.
+- *Answers built on the main thread.* The handler returns an htmx-glib deferred response; the worker reads under the gate, renders JSON outside it, and the response is completed on the main thread. =tests/test-parallel.c= holds a worker's answer to the main thread's, byte for byte.
 
-What it buys depends on how long a read takes against the main thread's fixed share of each request (parsing, authentication, the query, writing the answer). Measured on a loaded 24-thread machine, 16 clients, release build: a fifty-row page of companies went from 385 to about 625 requests a second with four workers, and a two-hundred-row page from 115 to 215. More workers than four bought nothing there: the main thread's share is the limit.
+Hosted installs keep every request on the main thread (workspace admission and support scopes wrap the handler), and so does an in-memory SQLite database (each of its connections is a different, empty database). Measured on a loaded 24-thread machine, 16 clients, release build: a fifty-row page of companies went from 385 to about 625 requests a second with four workers, a two-hundred-row page from 115 to 215; more than four workers bought nothing, because the main thread's share was the limit.
 
-Lost updates are prevented at the record level instead: every entity carries a version, an update's =WHERE= clause names the version the caller last saw, and a mismatch affects no rows and raises =VENTURE_ERROR_CONFLICT=.
+Lost updates are prevented at the record level: every entity carries a version, an update's =WHERE= clause names the version the caller last saw, and a mismatch affects no rows and raises =VENTURE_ERROR_CONFLICT=.
+
+What blocks the loop today, then, is every statement a request, timer or signal handler sends from the main thread -- most of them -- and the fixed cost of the gate: a long main-thread write keeps every read worker out.
+
+*** The decision in one paragraph
+
+Handler code stays on the main thread and stays sequential; only the statements move. Every main-loop entry point that can reach the database -- every HTTP request, every timer, every background completion -- runs on a fiber (=src/core/venture-fiber.c=, VENTURE #313/#34/#40). Inside =venture_database_*= a call made from a fiber hands its statement to a thread that owns a connection and yields until the rows are back, using the same wait Part 1 built (=venture_fiber_wait_begin()= / =_ready()= / =_end()=). One /writer turn/, a fiber-aware lock that replaces the recursive mutex, keeps exactly one stack writing at a time and owns the transaction, so writes interleave no more than they do today. Reads that do not hold the turn go to a pool of read-only connections, each on its own thread. The read-worker gate goes away. The ~3,000 call sites do not change; what changes is the database layer, the request pipeline's entry, each timer's entry, and the few callers that hold the raw connection.
+
+*** Thread model
+
+| Thread | Owns | Runs |
+|--------+------+------|
+| Main | the fibers, every registry, every signal, every handler | handler code, building SQL, turning rows into records, rendering pages; never a statement |
+| Writer (one per =VentureDatabase=) | the primary connection | every write, every transaction, every DDL statement and every read made by the stack that holds the writer turn |
+| Readers (=server.read_workers=, default 4) | one read-only connection each | reads made by a stack that does not hold the writer turn |
+| Render pool (what is left of =venture-parallel.c=) | nothing shared | pure-data work on a request's own rows: records to JSON |
+
+The writer and reader threads are not VENTURE code. orm-glib already confines every =OrmConnection= to one worker thread of its own once its first =_async= call is made, runs synchronous calls on that same worker in order, and completes each =GTask= on the caller's thread-default context (=deps/orm-glib/src/engine/orm-connection.h=, "Threading"). So the writer thread is the primary connection's worker, and the readers are the workers of an =OrmConnectionPool='s connections. Those threads run SQL and copy rows; they never touch a registry, a signal, the configuration or the access policy, which is why none of VENTURE's single-threaded code has to be proven thread-safe -- the reason the gate existed.
+
+*One writer, for both backends.* SQLite admits one writer regardless. PostgreSQL does not need it, but keeps it in this design: a single writer turn is what makes the new model write-for-write identical to today's, where nothing else writes between two statements of one request unless that request yields for a provider. A PostgreSQL writer pool (several turns, each a connection, with every read-modify-write inside a =SERIALIZABLE= transaction and a retry on serialization failure) is a separate, later decision; see the open questions.
+
+*Readers.* A stack that does not hold the turn leases one read connection on its first read and keeps it until its request ends or it yields for something other than the database (a fiber parked on Stripe does not sit on a connection). One lease per request gives a list and its total the same snapshot, as the read workers' lease does today. A stack that holds the turn reads through the writer, so it reads its own uncommitted writes -- today's semantics. On SQLite the file is in WAL mode already (=PRAGMA journal_mode=WAL=), so readers never wait for the writer. On PostgreSQL each read connection is a =READ ONLY= session at read committed, as now.
+
+*In-memory SQLite* (every test that does not set =VENTURE_TEST_DB=, 167 test files) cannot give readers their own connection today: each =:memory:= connection is a different, empty database. Decided: an in-memory database is opened as a named in-memory database that several connections of one process share (SQLite's =memdb= VFS, a URI such as =file:/venture-<pid>-<n>?vfs=memdb=), with a busy timeout, so in-memory and file databases take the same paths and the tests exercise the real one. This needs orm-glib to open SQLite with =sqlite3_open_v2(..., SQLITE_OPEN_URI)= (it calls =sqlite3_open()= now, =orm-sqlite-driver.c=). Until that lands, an in-memory database sends reads through the writer: correct and off the main thread, but one at a time, and a read waits while another stack's transaction is open.
+
+*Hosted mode* gets readers in the same step every request becomes a fiber. Hosted is off today only because workspace admission and the support scope wrap the handler on its dispatch; a fiber already carries both (=venture_web_later_swap()= exchanges the tenant request scope, support scope and maintenance depth; the later route keeps the workspace admission until it answers). The executor is per =VentureDatabase=, so it holds whether a workspace has a database of its own or shares one.
+
+*** Caller model: fibers, not GTask, not libdex
+
+| | GTask callbacks at each call site | libdex fibers and futures | venture-fiber yields inside =venture_database_*= |
+|-+-----------------------------------+---------------------------+--------------------------------------------------|
+| Call sites that change | all ~3,000 (2,420 reads, 605 writes, 1,012 transaction calls in 439 files), each split into callbacks | every function on the path to a DB call becomes a fiber body or awaits a future | none; entry points only (pipeline, timers, completions) |
+| Per-request main-thread state | threaded by hand through every callback | needs a swap on every switch, which VENTURE already has only for its own fibers | already swapped (=venture_web_later_swap()=) |
+| Exists and tested in VENTURE | no | no (libdex 1.1 is on Fedora 44, not a VENTURE dependency) | yes: guard pages, ASan switch notes, shutdown count, holds, waits |
+
+Decided: venture-fiber yields at the database layer, with orm-glib's =GTask= API as the transport between threads. GTask is used, but only under the database layer, never by handler authors. libdex is not adopted here: it would be a second coroutine runtime beside venture-fiber, with a second answer to "what may run while I am suspended", and nothing it offers is missing. Replacing venture-fiber with libdex wholesale is a separate question (open questions).
+
+A converted handler is the handler as it is now. The pipeline runs it on a fiber; every database call in it may yield. (The route is illustrative; the calls are the real ones.)
+
+#+begin_src c
+/* A sketch in the shape of venture_web_stripe_checkout(); every call in it
+ * exists today. Nothing in the body changes for #98. */
+static HtmxResponse *
+venture_web_api_invoice_void(
+	HtmxRequest	*request,
+	GHashTable	*params,
+	gpointer	 user_data
+){
+	VentureWebServer *self = user_data;
+	VentureDatabase *db = venture_context_get_database(self->context);
+	g_autoptr(VentureAuthPrincipal) principal = NULL;
+	g_autoptr(VentureEntity) invoice = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	g_autoptr(GError) error = NULL;
+	VentureActor actor;
+	HtmxResponse *gate;
+	gint64 id;
+
+	gate = venture_web_api_require(self, request, VENTURE_USER_ROLE_EDITOR);
+	if (NULL != gate)
+		return gate;
+	principal = venture_auth_authenticate(self->auth, request);
+	venture_auth_to_actor(principal, &actor);
+	id = g_ascii_strtoll(g_hash_table_lookup(params, "id"), NULL, 10);
+
+	/* A POST takes the writer turn at its first database call, so this read
+	 * goes through the writer and nothing else writes until the turn is
+	 * given back: the same order as today. The fiber yields here and the
+	 * main loop answers other requests meanwhile. */
+	invoice = venture_database_get(db, VENTURE_TYPE_INVOICE, id, &error);
+	if (NULL == invoice)
+		return venture_web_error_response(error);
+
+	if (!venture_database_begin(db, &error))	/* yields: BEGIN on the writer */
+		return venture_web_error_response(error);
+	g_object_set(invoice, "status", "void", NULL);
+	/* Yields per statement. entity-saved runs on this fiber, under the
+	 * turn, and its handlers' own statements yield the same way. */
+	if (!venture_database_save(db, invoice, &actor, &error) ||
+	    !venture_database_commit(db, &error))	/* yields: COMMIT */
+	{
+		venture_database_rollback(db);
+		return venture_web_error_response(error);
+	}
+	node = venture_serializable_to_json(VENTURE_SERIALIZABLE(invoice), FALSE);
+	return venture_web_json_response(node, 200);
+}
+#+end_src
+
+What changes is inside the database layer. The shape of one call (the buffered query and its finish are a proposed orm-glib addition, see "What orm-glib needs"; =venture_db_turn_*= and =venture_db_main_wait()= are new and named here, not existing API):
+
+#+begin_src c
+OrmResult *
+venture_database_query_raw(
+	VentureDatabase	 *self,
+	const gchar	 *sql,
+	GList		 *params,
+	GError		**error
+){
+	g_autoptr(GAsyncResult) done = NULL;
+	VentureFiberWait *wait;
+	OrmConnection *connection;
+
+	/* The turn holder reads its own writes through the writer; everybody
+	 * else reads committed rows on a leased read connection. */
+	connection = venture_db_turn_is_mine(self)
+		? self->connection
+		: venture_db_reader_lease(self, error);	/* may yield for a free one */
+	if (NULL == connection)
+		return NULL;
+
+	/* A plain stack -- start-up, a command-line tool, a test body -- has
+	 * no loop to give back and waits, as it always has. One dispatched
+	 * from the main loop is counted, and refused in strict mode. */
+	if (NULL == venture_fiber_current())
+		return venture_db_main_wait(self, connection, sql, params, error);
+
+	wait = venture_fiber_wait_begin(self);
+	orm_connection_query_buffered_async(connection, sql, params,
+	                                    venture_db_cancellable(),
+	                                    venture_fiber_wait_ready, wait);
+	done = venture_fiber_wait_end(wait);	/* yields */
+	return orm_connection_query_buffered_finish(connection, done, error);
+}
+#+end_src
+
+A timer is the other kind of entry point. It starts a fiber and returns; the tick never runs while the previous one's fiber is alive:
+
+#+begin_src c
+static gboolean
+stripe_collection_tick(gpointer data)
+{
+	VentureStripeSchedule *schedule = data;
+
+	/* venture_fiber_spawn() (new): a fiber with the background swap, counted
+	 * for shutdown. A tick that finds the last run still going skips. */
+	if (NULL == schedule->running)
+		schedule->running = venture_fiber_spawn("stripe-collection",
+			stripe_collection_run, stripe_collection_finished, schedule);
+	return G_SOURCE_CONTINUE;
+}
+#+end_src
+
+*** The writer turn
+
+The turn replaces the =GRecMutex=. It is a fiber-aware lock: a fiber that asks for a held turn yields and is woken, in the order it asked, when the holder lets go; nothing polls. It is needed because a mutex cannot be held across a yield -- the next fiber on the same thread would either deadlock on it or, with a recursive mutex, walk straight in as its "owner" -- and the existing mutex is held across whole multi-statement writes (=venture_database_save()= holds it from validation through custom fields and business events to commit).
+
+- *Who takes it, and when.* A request whose method is not =GET= or =HEAD=, every timer and every background completion takes it at its first database call. A =GET= takes it lazily, at its first write or =begin=; its reads before that use a read connection. A route may declare itself either way when its method misleads (a =GET= that writes, such as =GET /pay/:token/checkout=, is declared writing).
+- *Holding it across a yield.* A database yield keeps it. A yield for anything else -- a provider call, a fiber hold, a =venture_fiber_wait_end()= -- gives it back first when no transaction is open, and takes it again at the next write. Those are exactly the points where another writer can run between two statements of one request today, so the interleaving does not grow.
+- *A yield for a provider with a transaction open* keeps the turn. Today that case blocks the main loop for the whole call (the transport refuses to yield inside a transaction); here the loop stays free and only other writers wait, bounded by the provider deadline. No deadlock: a hold is never taken with a transaction open (existing rule), so the holder never waits on a stack that waits on the turn.
+- *Giving it back.* At the end of the request (or tick), after the response is built and before it is written; on an error path; when the fiber is abandoned at shutdown.
+- *A plain stack and the turn.* A plain stack on the main thread cannot wait for a fiber, because the fiber needs the loop the plain stack is holding. When the turn is free it takes it and waits for its statement on a condition variable (the old blocking behaviour, counted). When a fiber holds it, a plain-stack write fails with =VENTURE_ERROR_BUSY= and a =g_critical()=: by the time this can happen (conversion step 5) every main-loop entry point is a fiber, so it is a bug the tests find rather than a deadlock in production.
+
+*** How each guarantee is kept
+
+| Guarantee | Today | With the design |
+|-----------+-------+-----------------|
+| One writer (SQLite) | one connection behind a recursive mutex, on the main thread | one connection on the writer thread; one turn; a statement from a stack without the turn never reaches the writer outside the turn rules |
+| A transaction belongs to one logical request, never interleaved | the mutex is held from =begin= to the outermost =commit=/=rollback=; =transaction_owner= is a =GThread= | the transaction lives in the turn holder's state: depth, the =OrmTransaction=, the rolled-back flag. =venture_database_has_transaction()= answers for the calling stack only. No other stack writes until the outermost end, so nothing interleaves. Part 1's "a wake never resumes a fiber inside somebody else's transaction" falls away: a transaction no longer sits on the main thread for a woken fiber to fall into |
+| Version-checked updates | =WHERE version = ?= | unchanged SQL. Because the turn keeps writers in today's order, a request sees no more conflicts than it does now |
+| Access-policy snapshot per request | the main thread's per-thread state; read workers bind a snapshot | a fiber's access state is already swapped on every switch (=venture_access_policy_exchange()=); the database threads never consult the policy, because the main thread builds the filters into the SQL and judges rows after they come back. =venture_access_policy_bind_thread()= is no longer needed and goes with the gate |
+| Audit actor | passed to =venture_database_save()= and read from the access state on the main thread | unchanged: the audit entry is built on the fiber, under its own swapped state, and saved under its turn. =/stripe/isolation= already checks a fiber's writes after a wait carry its own actor |
+| Request-scoped permits on the database object | twelve =g_object_set_data()= flags (=venture-stripe-action-context=, =venture-accounting-operation=, =venture-accounting-suspended=, =venture-accounting-approval-permit=, =venture-forge-import-permit=, =commerce-identity-permit=, =venture-crm-import-quiet=, =venture-forms-payment-context=, =venture-sales-order-writing=, =venture-purchasing-writing=, =venture-supplier-portal-writing=, =household-reminder-writing=) and the =stripe_write_permit= field | move into a per-stack =VentureDbContext= swapped with the access state, so a permit one request set is never seen by another, even across a provider yield (today a Stripe fiber that yields with =venture-stripe-action-context= set leaves it visible to the next request) |
+| Hosted workspace admission | the pipeline counts the request while its handler runs on the dispatch; a later route keeps its own count | every request is a later route: counted until answered, as the Stripe routes are now |
+| Support scopes | belong to the dispatch, so a support-capability request stays on it and its waits block | the fiber's swap already carries the support scope pointer; it gains a reference so the scope outlives the dispatch, and support requests become fibers like the rest |
+
+Signals. =entity-saved=, =entity-deleted=, =audit= and =transaction-finished= are emitted on the fiber that wrote, under its turn, and their handlers' own statements yield. The "never yield inside a signal emission" rule for fiber authors is relaxed for these four only: while a writer is suspended inside one, the only stacks that can run are read-only ones (they do not hold the turn, so they cannot write, so they cannot emit them). Emitting one without the turn becomes a =g_critical()=.
+
+*** The read-worker gate
+
+Removed. It existed to let worker threads run VENTURE's own read path without proving that path thread-safe; once the only thing off the main thread is SQL on a connection's own thread, there is nothing left for it to fence. With it go =venture_parallel_install()= and its poll hook, =venture_database_reader_begin()= / =_end()= and the thread-bound reader state; the record-read routes become ordinary =GET= fibers, the same as every other route, in hosted mode too.
+
+What is kept is the part that never needed the gate: rendering a request's own records to JSON on another thread (it already ran outside the gate, beside main-thread code). =venture-parallel.c= shrinks to that render pool. Turning rows into records stays on the main thread at first, because record construction touches the entity registry; moving it to the reader threads is an optimisation for after the registries are frozen at start-up (open questions).
+
+*** Inventory
+
+Counted at =f47bee24= with =grep -rhoE= over =src/= (calls, not distinct statements; a VentureQuery helper adds more below each):
+
+| Class | Calls | Files |
+|-------+-------+-------|
+| Reads: =venture_database_get=, =_get_by_uuid=, =_find_one=, =_find=, =_find_each=, =_count=, =_query_raw=, =_sum_money= | 2,420 | |
+| Writes: =_save=, =_delete=, =_restore=, =_purge=, =_execute=, =_save_ledger_transaction= | 605 | |
+| Transactions: =_begin=, =_begin_serializable=, =_commit=, =_rollback= (309 begins) | 1,012 | |
+| Any =venture_database_= call | | 439 |
+| Raw connection: =venture_database_get_connection()= (=OrmInspector= x9, schema column checks, libreventory's store in =src/goods/venture-stock-engine.c=, =orm_connection_in_transaction()= x3 in =src/orgaccess/venture-accounting-approval.c=, backup snapshot DDL x3, =src/periods/venture-period-constraints.c= DDL) | ~25 | 17 |
+| =venture_database_lock_scope()= (=src/core/venture-process-lease.c= x2, =src/orgaccess/venture-accounting-approval.c= x3) | 5 | 2 |
+| =venture_database_has_transaction()= | 63 | 41 |
+| Series store (own SQLite file per data source, hand-written SQL) called outside =src/series/=: marketdata browse 43, accounts 32, alerts 18, oracle 11, mirror 5; feeds worker 30, service 6, web 4; arbitrage strategies 15, books 5 | ~170 | 10 |
+| Request routes: =venture_web_server_add_classified_route()= (245 =GET=, 326 =POST=, 12 other) plus 127 table routes; already fibers: the routes listed under "What runs as a fiber" | ~700 | |
+| Timers and retries that can reach the database (each confirmed in step 4): Stripe collection (=venture-stripe-schedule.c=), mail delivery and booking-reply sync (=venture-mail-delivery.c=), business-event delivery, federation sync, feeds drains (waiting runs, backups), marketdata alerts and mirror retries, arbitrage books retry, AI provider service | about 12 sources | 9 |
+| =entity-saved= / =entity-deleted= handlers (automation, inbox, desk, SLA, dunning, feeds, forge, referrals, sequences, marketdata alerts, AI messages, financial documents) | 20 connections | 15 |
+| Runtime migrations: =venture_database_migrate()= at start-up (=main.c=) and on a restore's temporary database (=venture-backup-schedule-service.c=); the stock engine's own migration; period constraint DDL; column checks before a service's first use | 6 paths | 6 |
+
+Per subsystem (reads / writes / transaction calls), the largest: =web= 194/67/11, =core= 217/53/39, =forms= 134/26/49, =marketdata= 71/14/9, =mail= 70/24/43, =billing= 68/18/46, =goods= 64/6/54, =ai= 60/3/18, =arbitrage= 60/9/25, =tenant= 58/29/48, =receivables= 54/3/3, =report= 52/7/11, =orgaccess= 51/5/26, =marketing= 48/3/42, =stripe= 46/4/82, =payables= 46/7/9. None of these need editing for the yield itself; the subsystem matters for which tests prove each step and for the audits below.
+
+Audits each step carries, because a yield is a new point where other code runs: 38 files both iterate a =GHashTable= and write to the database, each to be checked for a write inside the loop (a yield mid-iteration lets a read-only fiber touch the same table if it is shared); besides the database layer, 5 files both take a =GMutex= or =GRecMutex= and call the database (=venture-work-service.c=, =venture-mail-preview.c=, =venture-settings.c=, =telephony.c=, =venture-web-query.inc=), and none may hold one across a database call.
+
+*** What orm-glib needs
+
+These belong upstream in orm-glib, first, each with its own tests; VENTURE does not reach into orm-glib's private headers.
+
+1. A query that hands back every row: =orm_result_buffer()= exists but is private (=orm-engine-private.h=), and =orm_connection_query_async()= on SQLite returns a result that still steps on the connection's thread as it is read. Proposed: =orm_connection_query_buffered_async()= / =_finish()= (or a =ORM_QUERY_FLAGS_BUFFERED= flag) that reads every row on the worker. Same on =OrmConnectionPool=.
+2. Transactions without blocking: =orm_connection_begin_transaction()=, =orm_transaction_commit()= and =_rollback()= are synchronous. Proposed: =_async= / =_finish= forms, or VENTURE sends =BEGIN= / =COMMIT= through =orm_connection_execute_async()= and keeps its own depth (it already does).
+3. Running a closure on a connection's worker, for the raw-connection callers (inspector, DDL, libreventory): =orm_connection_run_confined()= is private. Proposed: a public =orm_connection_run_async()=.
+4. SQLite URIs: open with =sqlite3_open_v2(..., SQLITE_OPEN_URI)= so a =memdb= name can be shared between connections.
+
+*** Conversion order
+
+Each step builds and passes =make test= on its own, lands on its own, and leaves the server no worse at any point.
+
+1. *orm-glib.* The four additions above, in orm-glib with its tests; VENTURE moves its pin. /Test:/ orm-glib's suite; VENTURE unchanged.
+2. *The executor, still blocking.* Every statement is sent on its connection's worker thread; the main thread waits on it exactly as it waits on SQLite now. In-memory databases open as shared =memdb=. Results are buffered before they cross threads. No behaviour change. /Test:/ the full suite on SQLite and PostgreSQL; a hook records the sending thread and =/database/statements-leave-the-main-thread= asserts none is the main thread.
+3. *The turn and the per-stack context.* The recursive mutex becomes the writer turn; transaction depth, owner and the rolled-back flag, the twelve permits and =stripe_write_permit= move into =VentureDbContext=, swapped by fibers. =venture_database_get_connection()= and =venture_database_lock_scope()= require the turn and become =venture_database_run_on_writer()= for the raw callers (inspector, DDL, libreventory, accounting approval, process lease). Still no yield. /Test:/ =test-database= transactions, =test-venture-fiber=, a permit set by one fiber invisible to another across a provider yield.
+4. *Every main-loop entry point a fiber.* (a) The pipeline answers every route through =venture_web_answer_later()=; =GET= routes take the turn lazily, others eagerly; support-capability requests too. (b) Each timer and retry source in the inventory starts a =venture_fiber_spawn()= fiber and skips a tick while the last is alive. (c) Background completions that write (feeds worker results, mail and bank-feed transports, coding runs) are written from a fiber. Fibers still block on statements. /Test:/ the full suite; per-request fiber overhead measured (stack map per request; a stack pool if it shows); a strict-mode run reports no main-loop-dispatched database call outside a fiber.
+5. *Fibers yield on statements.* The switch in =venture_database_*=. Reads without the turn go to leased read connections, in hosted mode and in memory too. The gate, =reader_begin=/=_end= and =venture_web_read_*= are deleted; =venture-parallel.c= becomes the render pool. A plain-stack write meeting a held turn is =VENTURE_ERROR_BUSY=. /Test:/ the acceptance tests below; =tests/test-parallel.c= rewritten for the new model (its isolation and byte-for-byte cases kept).
+6. *Feeds drains and long writers.* A run drain or migration batch gives the turn back between batches so interactive writes are not held behind a long import (batch size configurable). /Test:/ a 10,000-row drain with a write request answered between batches.
+7. *Series store.* Its readers in marketdata, arbitrage and feeds go through a series read pool and yield (it never touches =VentureDatabase=, so the turn does not apply; its own writer is already the feeds worker). /Test:/ marketdata browse under a slow series store answers health within the bound.
+8. *Strict by default.* A database call dispatched from the main loop outside a fiber is a =g_critical()= (fatal in tests); =make test= runs a check, like =tools/check-main-loop-waits.sh=, that no new one appears. Docs: this section loses "Today".
+
+Order by subsystem inside steps 3-5, smallest blast radius first: =db= and =core= (the layer itself), then =web= record reads and health, then the already-fibered routes (Stripe, forms, Lightsite, feeds push, LQL query), then the remaining routes by module through the pipeline switch, then timers (Stripe, mail, business events, federation, marketdata, arbitrage, feeds), then raw-connection callers (=goods=, =periods=, =backup=, =orgaccess=), then the series store.
+
+*** Tests
+
+- *Slow-statement hook.* =venture_database_set_statement_delay()= (=src/db/venture-database-test-private.h=, added with this design) makes every statement sleep N ms on whichever thread sends it. =/database/statement-delay= checks it applies.
+- *Acceptance: the loop answers.* With a 50 ms delay on a file SQLite database, start a =POST= that sends at least ten statements; while it is in flight, =GET /health= and =GET /api/v1/companies/:id= are each answered within 100 ms. The test also asserts the =POST= took at least ten delays, so a delay that silently stopped applying fails it. Today it fails: health waits for the whole =POST=.
+- *Writes keep their order.* Twenty concurrent =POST=s each read a record and save it with the version they read; the final state and the audit trail are what one-at-a-time would give, in arrival order per writer, and no =CONFLICT= appears that would not have appeared serially.
+- *Transaction isolation.* Fiber A begins, writes X and is held mid-transaction by the delay; fiber B reads X and sees the committed value, and B's write waits until A ends; A rolls back and B never saw A's row. Nested =begin= under the turn still joins the outer transaction.
+- *Permits and actors.* A permit set by one fiber is not seen by a second fiber's save while the first is suspended; the audit actor of each write is its own request's.
+- *Hosted.* Two workspaces at once: neither sees the other's rows, admission counts hold, and a support-capability request runs on a fiber under its scope.
+- *Plain stacks.* Start-up migration and command-line tools still work; a plain-stack write against a held turn is =BUSY= and a =g_critical()=.
+- *Backends.* Every case on in-memory SQLite, file SQLite, and PostgreSQL through =VENTURE_TEST_DB=. Tests assert what is answered while something is held, as =/stripe/*= do, and use the delay only for the latency bound.
+
+*** Risks and open questions for Zach
+
+1. *Write throughput stays where it is.* One turn means writes are as serial as today; what changes is that reads, health and the loop no longer wait for them. Is a PostgreSQL writer pool (several turns, =SERIALIZABLE= plus retry) wanted later, or is one writer the rule for both backends?
+2. *Provider calls inside a transaction.* They keep the turn while they wait: the loop is free, but other writers wait up to the provider deadline (30 s). The alternative is to forbid a provider call inside a transaction and move those calls out. Which?
+3. *orm-glib first.* Steps 2 onward need the four orm-glib additions. Do they go in orm-glib as proposed, or should VENTURE carry a private executor?
+4. *libdex.* Not adopted here; venture-fiber is the one coroutine runtime. Should venture-fiber itself move onto libdex later?
+5. *Main-thread CPU becomes the ceiling.* Turning rows into records moves from the read workers back to the main thread, so large pages may serve fewer requests a second than the 625 measured today until record construction moves to the readers (needs the registries frozen after start-up). Acceptable for the first landing?
+6. *A fiber per request.* An 8 MiB mapped stack per request (lazily committed) and a cap on concurrent fibers, past which the server answers =503= with =Retry-After=. What cap?
+7. *GETs that write.* Lazy turn opens a check-then-act window between a =GET='s reads and its first write that does not exist today. Declaring such routes writing closes it; finding them is part of step 4. Strict alternative: every route takes the turn eagerly except a declared read-only list.
+8. *New yield points.* Hash-table iteration in files that write (38 files) and mutexes in files that call the database (5 files) must be audited per subsystem; a missed one is a crash under load, not in a quiet test.
 
 ** Main-loop stalls
 

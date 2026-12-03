@@ -11,6 +11,7 @@
  */
 
 #include <venture.h>
+#include "db/venture-database-test-private.h"
 
 typedef struct
 {
@@ -1904,6 +1905,48 @@ test_database_inner_rollback_fails_the_outer_commit(
 	                ==, 0);
 }
 
+/* --- Test hooks ---------------------------------------------------------- */
+
+#define TEST_STATEMENT_DELAY_MS (25)
+
+/*
+ * The slow-statement hook (VENTURE #98) slows every statement by at least
+ * its delay, and setting it back to 0 turns it off. Only a lower bound is
+ * asserted: an upper bound would be a timing test on a loaded machine.
+ */
+static void
+test_database_statement_delay(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureQuery) query = NULL;
+	guint64 before;
+	guint64 sent;
+	gint64 started;
+	gint64 elapsed;
+	gint64 count;
+
+	query = venture_query_new(VENTURE_TYPE_ORGANIZATION);
+
+	venture_database_set_statement_delay(fixture->database, TEST_STATEMENT_DELAY_MS);
+	before = venture_database_get_statement_count(fixture->database);
+	started = g_get_monotonic_time();
+	count = venture_database_count(fixture->database, query, &error);
+	elapsed = g_get_monotonic_time() - started;
+	sent = venture_database_get_statement_count(fixture->database) - before;
+	g_assert_no_error(error);
+	g_assert_cmpint(count, >=, 1);
+	g_assert_cmpuint(sent, >=, 1);
+	g_assert_cmpint(elapsed, >=, (gint64)sent * TEST_STATEMENT_DELAY_MS * G_TIME_SPAN_MILLISECOND);
+
+	/* Off again: the same count still answers, and the hook is per database. */
+	venture_database_set_statement_delay(fixture->database, 0);
+	count = venture_database_count(fixture->database, query, &error);
+	g_assert_no_error(error);
+	g_assert_cmpint(count, >=, 1);
+}
+
 /* --- Schema evolution ---------------------------------------------------- */
 
 static void
@@ -2281,6 +2324,8 @@ main(
 	ADD("/database/seeds-chart-of-accounts", test_database_seeds_chart_of_accounts);
 	ADD("/database/seeds-tax-categories-conservatively",
 	    test_database_seeds_tax_categories_conservatively);
+
+	ADD("/database/statement-delay", test_database_statement_delay);
 
 	ADD("/database/save-and-get", test_database_save_and_get);
 	ADD("/database/chat-round-trip", test_database_chat_round_trip);

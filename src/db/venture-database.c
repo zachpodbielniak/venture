@@ -9,6 +9,7 @@
 #include "goods/venture-stock-engine.h"
 #include "core/venture-business-events-private.h"
 #include "db/venture-database-snapshot-private.h"
+#include "db/venture-database-test-private.h"
 #include "sequences/venture-sequence-service-private.h"
 #include "ledger/venture-ledger-private.h"
 #include "db/venture-migrations.h"
@@ -63,6 +64,13 @@ struct _VentureDatabase
 
 	/* Statements sent, for venture_database_get_statement_count(). */
 	guint64			 statements;
+
+	/*
+	 * Test hook: milliseconds every statement sleeps before it is sent
+	 * (venture_database_set_statement_delay()). Read without the lock,
+	 * because a read worker's leased path never takes it. 0 in production.
+	 */
+	guint			 statement_delay_ms;
 
 	/*
 	 * Serialises every operation on the primary connection: every write,
@@ -588,6 +596,43 @@ venture_database_check_thread(
 
 /* --- Parallel reads ------------------------------------------------------ */
 
+/*
+ * Sleeps for the test hook's delay, on whichever thread is sending the
+ * statement: the main thread under the primary connection's lock, or a
+ * read worker on its leased connection. A slow database is then slow
+ * exactly where a real one would be (VENTURE #98).
+ */
+static void
+venture_database_statement_delay(VentureDatabase *self)
+{
+	guint delay_ms;
+
+	delay_ms = __atomic_load_n(&self->statement_delay_ms, __ATOMIC_RELAXED);
+	if (delay_ms > 0)
+		g_usleep((gulong)delay_ms * G_TIME_SPAN_MILLISECOND);
+}
+
+/*
+ * venture_database_set_statement_delay:
+ * @self: a #VentureDatabase
+ * @delay_ms: milliseconds each statement sleeps before it is sent; 0 for none
+ *
+ * Test hook for VENTURE #98: makes every statement sent through @self --
+ * on the primary connection or a read worker's leased one -- take at least
+ * @delay_ms longer, so a test can tell work that waits on the database
+ * from work that does not. Declared in venture-database-test-private.h,
+ * which is neither installed nor introspected.
+ */
+void
+venture_database_set_statement_delay(
+	VentureDatabase	*self,
+	guint		 delay_ms
+){
+	g_return_if_fail(VENTURE_IS_DATABASE(self));
+
+	__atomic_store_n(&self->statement_delay_ms, delay_ms, __ATOMIC_RELAXED);
+}
+
 /* The connections this thread has leased, one per database. */
 typedef struct ReaderLease ReaderLease;
 struct ReaderLease
@@ -753,6 +798,7 @@ venture_database_execute(
 	}
 
 	__atomic_add_fetch(&self->statements, 1, __ATOMIC_RELAXED);
+	venture_database_statement_delay(self);
 	ok = (NULL != params)
 		? orm_connection_execute_with_params(self->connection, sql,
 		                                     params, &local_error)
@@ -792,6 +838,7 @@ venture_database_query_raw(
 		if (NULL != leased)
 		{
 			__atomic_add_fetch(&self->statements, 1, __ATOMIC_RELAXED);
+			venture_database_statement_delay(self);
 			result = (NULL != params)
 				? orm_connection_query_with_params(leased, sql, params, &local_error)
 				: orm_connection_query(leased, sql, &local_error);
@@ -818,6 +865,7 @@ venture_database_query_raw(
 	}
 
 	__atomic_add_fetch(&self->statements, 1, __ATOMIC_RELAXED);
+	venture_database_statement_delay(self);
 	result = (NULL != params)
 		? orm_connection_query_with_params(self->connection, sql, params,
 		                                   &local_error)

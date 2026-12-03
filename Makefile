@@ -304,7 +304,7 @@ PUBLIC_HDRS := \
 	$(filter-out %-print-style.h,$(wildcard src/quotes/*.h)) \
 	$(wildcard src/config/*.h) \
 	$(filter-out %-private.h,$(wildcard src/core/*.h)) \
-	$(wildcard src/db/*.h) \
+	$(filter-out %-private.h,$(wildcard src/db/*.h)) \
 	$(wildcard src/report/*.h) \
 	$(wildcard src/ai/*.h) \
 	$(wildcard src/automation/*.h) \
