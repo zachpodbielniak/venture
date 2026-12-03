@@ -20,7 +20,8 @@
  * reader the pipeline authenticated (the snapshot taken as the route was
  * called, the same thing the read workers judge by), and the tenant
  * request scope, which for these routes -- none of them admits a support
- * capability -- is the plain one. Between turns both are the fiber's own
+ * capability -- is the plain one, marked a control scope for a hosted
+ * identity route as the preflight marks it. Between turns both are the fiber's own
  * (venture_web_later_swap()). Hosted admission keeps counting it until it
  * is answered, and before the answer escapes the hosted lifecycle is
  * checked again and a browser error becomes a page, as the pipeline does
@@ -94,8 +95,17 @@ venture_web_later_run(gpointer data)
 	}
 	http = htmx_context_new(later->request);
 	if (venture_tenant_service_is_enabled(tenant))
+	{
 		support_scope = venture_tenant_service_enter_request(tenant, NULL, NULL,
 			htmx_request_get_path(later->request), NULL);
+		/* A hosted identity route (sign-in, its callback) is a control
+		 * route: the preflight marked the dispatch's scope so, and the
+		 * fiber's own scope is marked the same way. */
+		if (NULL != support_scope)
+			venture_tenant_support_scope_set_control(support_scope,
+			NULL != g_object_get_data(G_OBJECT(later->request), "venture-hosted-control") &&
+			venture_data_class_for_resource(G_OBJECT(later->request)) == VENTURE_DATA_CLASS_PERSONAL);
+	}
 	scope = venture_access_policy_enter_snapshot(venture_database_get_access_policy(database), later->reader);
 	response = later->callback(later->request, later->params, self);
 	g_clear_object(&scope);

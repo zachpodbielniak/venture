@@ -8,6 +8,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "venture-test-accounting.h"
+#include "venture-test-held.h"
 #include "venture-test-util.h"
 
 /* The fixture signs real ID tokens. Only the provider's HTTP server runs on
@@ -24,6 +25,7 @@ typedef struct {
 	guint exchanges;
 	SoupServerMessage *stalled;
 	gboolean stall_discovery, stall_jwks;
+	VentureTestHeld *held;	/* told from this thread when a request stalls */
 	gboolean bad_nonce, bad_audience, bad_issuer, expired, bad_azp, bad_signature, redirect;
 } Provider;
 typedef struct {
@@ -96,6 +98,7 @@ static void provider_handler(SoupServer *server, SoupServerMessage *message, con
 	if ((p->stall_discovery && !strcmp(path, "/.well-known/openid-configuration")) ||
 		(p->stall_jwks && !strcmp(path, "/jwks"))) {
 		p->stalled = g_object_ref(message); soup_server_message_pause(message);
+		if (p->held) venture_test_held_reached(p->held);
 		g_mutex_unlock(&p->mutex); return;
 	}
 	if (p->redirect) soup_server_message_set_redirect(message, 302, "http://127.0.0.1:1/refused");
@@ -818,6 +821,69 @@ static void test_session_expiry_signout(Fixture *f, gconstpointer data)
 	g_assert_cmpuint(probe(auth, "/session", cookie, NULL, NULL), ==, 401);
 	g_test_message("Expired provider sessions and sessions predating local sign-out both return HTTP 401");
 }
+/* --- Sign-in waiting on the provider holds nobody else (ticket #98) ----- */
+
+typedef struct { Fixture *fixture; } HeldSignIn;
+/* On the provider's own thread, which owns the stalled message. */
+static gboolean held_signin_unstall(gpointer data)
+{
+	Provider *p = data;
+	g_mutex_lock(&p->mutex);
+	p->stall_discovery = FALSE;
+	if (p->stalled) { soup_server_message_set_status(p->stalled, 503, NULL); soup_server_message_unpause(p->stalled); g_clear_object(&p->stalled); }
+	g_mutex_unlock(&p->mutex);
+	return G_SOURCE_REMOVE;
+}
+static void held_signin_release(gpointer data)
+{
+	HeldSignIn *signin = data;
+	g_main_context_invoke(signin->fixture->provider.context, held_signin_unstall, &signin->fixture->provider);
+}
+/*
+ * Breaks if sign-in waits on the identity provider in place: while the
+ * provider holds its discovery document, a record GET by another client
+ * must be answered within a second. Discovery once blocked the main
+ * thread on a private context for up to its 5 s deadline.
+ */
+static void test_held_signin(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureWebServer) server = NULL;
+	g_autoptr(VentureEntity) company = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *uuid = NULL, *bearer = NULL, *read_path = NULL, *start = NULL;
+	VentureTestHeld held;
+	HeldSignIn signin;
+	SoupMessage *answer;
+	(void)data;
+	memset(&held, 0, sizeof held);
+	signin.fixture = f;
+	company = g_object_new(VENTURE_TYPE_COMPANY, "name", "Read beside sign-in", "organization-id", f->org, NULL);
+	g_assert_true(venture_database_save(f->db, company, NULL, &error)); g_assert_no_error(error);
+	bearer = venture_test_held_bearer(f->db, "held-owner");
+	g_object_set(f->config, "server-bind-address", "127.0.0.1", "server-port", (gint64)0, NULL);
+	venture_config_set_module_enabled(f->config, "oidc", TRUE);
+	server = venture_web_server_new(f->context, &error); g_assert_no_error(error);
+	g_assert_true(venture_web_server_start(server, &error)); g_assert_no_error(error);
+	g_object_get(f->binding, "uuid", &uuid, NULL);
+	start = g_strdup_printf("/auth/oidc/start?provider=%s", uuid);
+	read_path = g_strdup_printf("/api/v1/company/%" G_GINT64_FORMAT, venture_entity_get_id(company));
+	g_mutex_lock(&f->provider.mutex); f->provider.stall_discovery = TRUE; f->provider.held = &held; g_mutex_unlock(&f->provider.mutex);
+	held.base_url = venture_web_server_get_base_url(server);
+	held.read_path = read_path;
+	held.authorization = bearer;
+	/* Sign-in is for somebody not signed in: only the record GET carries
+	 * the token. */
+	held.held_anonymous = TRUE;
+	held.release = held_signin_release;
+	held.release_data = &signin;
+	answer = venture_test_held_run(&held, "GET", start, NULL, NULL, "OIDC sign-in");
+	/* Let go with a 503, discovery fails: sign-in is refused, not hung. */
+	g_assert_cmpuint(soup_message_get_status(answer), >=, 400);
+	venture_test_held_clear(&held);
+	g_mutex_lock(&f->provider.mutex); f->provider.held = NULL; g_mutex_unlock(&f->provider.mutex);
+	venture_web_server_stop(server);
+}
+
 int main(int argc, char **argv)
 {
 	g_test_init(&argc, &argv, NULL);
@@ -836,6 +902,7 @@ int main(int argc, char **argv)
 	g_test_add("/oidc/mfa-binding-changed-during-completion", Fixture, GINT_TO_POINTER(1), setup, test_mfa_provenance_recovery, teardown);
 	g_test_add("/oidc/reconnect-no-cookie-revival", Fixture, NULL, setup, test_reconnect_no_cookie_revival, teardown);
 	g_test_add("/oidc/discovery-deadline", Fixture, NULL, setup, test_deadline, teardown);
+	g_test_add("/oidc/held/sign-in", Fixture, NULL, setup, test_held_signin, teardown);
 	g_test_add("/oidc/jwks-deadline", Fixture, GINT_TO_POINTER(1), setup, test_deadline, teardown);
 	g_test_add("/oidc/password-failure-budget", Fixture, NULL, setup, test_password_failure_budget, teardown);
 	g_test_add("/oidc/real-keycloak", Fixture, NULL, setup, test_real_keycloak, teardown);

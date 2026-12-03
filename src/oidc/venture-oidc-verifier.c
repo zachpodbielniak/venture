@@ -1,32 +1,40 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture-oidc-verifier-private.h"
+/* venture.h brings JSON-GLib, which may not meet Jansson here: the fiber
+ * wait needs only the database's name. */
+typedef struct _VentureDatabase VentureDatabase;
+#include "core/venture-fiber-private.h"
 #include <oidc-glib.h>
 #include <openssl/crypto.h>
 #include <string.h>
-typedef struct { OidcPrincipal *principal; GError *error; gboolean done; } VerifyResult;
 static gboolean verify_deadline(gpointer data) { g_cancellable_cancel(data); return G_SOURCE_REMOVE; }
-static void verify_complete(GObject *source, GAsyncResult *result, gpointer data)
-{
-	VerifyResult *out = data;
-	out->principal = oidc_verifier_verify_finish(OIDC_VERIFIER(source), result, &out->error);
-	out->done = TRUE;
-}
-/* The library worker owns JWT/HTTP data only. Its completion context is
- * private, so waiting cannot run Venture's database or automation callbacks. */
+/*
+ * The library worker owns JWT/HTTP data only; its answer comes back to the
+ * context the wait runs, bounded by 5 s.
+ *
+ * Waited for the fiber's way (venture_fiber_wait_begin()): on a fiber --
+ * sign-in's callback -- it yields while the keys are fetched and the token
+ * checked, so the server goes on serving. A plain stack (a provider bearer
+ * token checked as a request is authenticated, a test) blocks on a private
+ * context that runs only this verification, so no Venture database or
+ * automation callback ever runs inside it (ticket #98). Never called with a
+ * transaction open.
+ */
 static OidcPrincipal *verify_bounded(GObject *verifier, const gchar *issuer, const gchar *token, GError **error)
 {
-	g_autoptr(GMainContext) context = g_main_context_new();
+	g_autoptr(GMainContext) waited_on = NULL;
+	g_autoptr(GAsyncResult) result = NULL;
 	g_autoptr(GCancellable) cancel = g_cancellable_new();
 	g_autoptr(GSource) deadline = g_timeout_source_new(5000);
-	VerifyResult out;
-	out.principal = NULL; out.error = NULL; out.done = FALSE;
-	g_main_context_push_thread_default(context);
-	g_source_set_callback(deadline, verify_deadline, cancel, NULL); g_source_attach(deadline, context);
-	oidc_verifier_verify_async(OIDC_VERIFIER(verifier), issuer, token, cancel, verify_complete, &out);
-	while (!out.done) g_main_context_iteration(context, TRUE);
-	g_source_destroy(deadline); g_main_context_pop_thread_default(context);
-	if (out.error) g_propagate_error(error, out.error);
-	return out.principal;
+	VentureFiberWait *wait = venture_fiber_wait_begin(NULL);
+	waited_on = g_main_context_ref_thread_default();
+	g_source_set_callback(deadline, verify_deadline, cancel, NULL);
+	g_source_set_static_name(deadline, "venture-oidc-verify-deadline");
+	g_source_attach(deadline, waited_on);
+	oidc_verifier_verify_async(OIDC_VERIFIER(verifier), issuer, token, cancel, venture_fiber_wait_ready, wait);
+	result = venture_fiber_wait_end(wait);
+	g_source_destroy(deadline);
+	return oidc_verifier_verify_finish(OIDC_VERIFIER(verifier), result, error);
 }
 GObject *venture_oidc_verifier_new(const gchar *issuer, const gchar *client_id, const gchar *jwks_uri, GError **error)
 {

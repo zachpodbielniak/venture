@@ -16,7 +16,7 @@ static void venture_hosted_browser_headers(HtmxResponse *response, const gchar *
 	htmx_response_add_header(response, "Cache-Control", "no-store");
 	htmx_response_add_header(response, "Referrer-Policy", "no-referrer");
 }
-static HtmxResponse *venture_hosted_browser_start(HtmxRequest *request, GHashTable *params, gpointer data)
+static HtmxResponse *venture_hosted_browser_start_perform(HtmxRequest *request, GHashTable *params, gpointer data)
 {
 	VentureWebServer *self = data;
 	g_autofree gchar *browser = NULL, *url = NULL, *remote = venture_auth_remote_address(request);
@@ -79,7 +79,7 @@ static gchar *venture_hosted_browser_business(VentureWebServer *self, gint64 ide
 	htmx_cookie_set_max_age(cookie, 60 * 60 * 24 * 365);
 	return htmx_cookie_to_set_cookie(cookie);
 }
-static HtmxResponse *venture_hosted_browser_callback(HtmxRequest *request, GHashTable *params, gpointer data)
+static HtmxResponse *venture_hosted_browser_callback_perform(HtmxRequest *request, GHashTable *params, gpointer data)
 {
 	VentureWebServer *self = data;
 	SoupServerMessage *message = htmx_request_get_message(request);
@@ -109,4 +109,22 @@ static HtmxResponse *venture_hosted_browser_callback(HtmxRequest *request, GHash
 	}
 	venture_hosted_browser_headers(response, NULL);
 	return response;
+}
+
+/*
+ * GET /auth/hosted/start and /auth/hosted/callback talk to the trusted
+ * identity provider: answered from a fiber, whose waits yield while the
+ * provider answers (ticket #98).
+ */
+static HtmxResponse *venture_hosted_browser_start(HtmxRequest *request, GHashTable *params, gpointer data)
+{
+	if (venture_web_waits_later(data))
+		return venture_web_answer_later(data, request, params, venture_hosted_browser_start_perform);
+	return venture_hosted_browser_start_perform(request, params, data);
+}
+static HtmxResponse *venture_hosted_browser_callback(HtmxRequest *request, GHashTable *params, gpointer data)
+{
+	if (venture_web_waits_later(data))
+		return venture_web_answer_later(data, request, params, venture_hosted_browser_callback_perform);
+	return venture_hosted_browser_callback_perform(request, params, data);
 }
