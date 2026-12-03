@@ -1378,7 +1378,7 @@ venture_webhook_test(
 	guard.cancel = cancel;
 	guard.expired = FALSE;
 	waited_on = g_main_context_ref_thread_default();
-	bound = g_timeout_source_new_seconds(VENTURE_WEBHOOK_TIMEOUT + 5);
+	bound = g_timeout_source_new((guint)(VENTURE_WEBHOOK_TIMEOUT + 5) * 1000U);
 	g_source_set_callback(bound, venture_webhook_test_guard, &guard, NULL);
 	g_source_set_static_name(bound, "venture-webhook-test-bound");
 	g_source_attach(bound, waited_on);

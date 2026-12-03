@@ -116,7 +116,7 @@ fed_http(VentureDatabase *database, SoupSession *session, SoupMessage *message, 
 	transfer.error = NULL;
 	soup_message_add_flags(message, SOUP_MESSAGE_NO_REDIRECT);
 	waited_on = g_main_context_ref_thread_default();
-	timer = g_timeout_source_new_seconds(15);
+	timer = g_timeout_source_new(15U * 1000U);
 	g_source_set_callback(timer, fed_timeout, transfer.cancel, NULL);
 	g_source_set_static_name(timer, "venture-federation-bound");
 	g_source_attach(timer, waited_on);

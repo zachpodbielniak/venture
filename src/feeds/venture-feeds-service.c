@@ -2321,8 +2321,13 @@ venture_feeds_service_wait_push_async(
 
 	/* On the context the task answers on, which is the caller's. */
 	context = g_main_context_ref_thread_default();
-	waiter->timeout = g_timeout_source_new_seconds(CLAMP(timeout_seconds, 1,
-	                                                     VENTURE_FEEDS_PUSH_WAIT_SECONDS));
+	/*
+	 * Milliseconds, not g_timeout_source_new_seconds(): a seconds source
+	 * is coalesced to whole-second boundaries and can fire up to a second
+	 * early, so a 1 s wait could answer after 0.8 s.
+	 */
+	waiter->timeout = g_timeout_source_new((guint)CLAMP(timeout_seconds, 1,
+	                                                    VENTURE_FEEDS_PUSH_WAIT_SECONDS) * 1000U);
 	g_source_set_callback(waiter->timeout, feeds_push_wait_expired, waiter, NULL);
 	g_source_set_static_name(waiter->timeout, "venture-feeds-push-wait");
 	g_source_attach(waiter->timeout, context);
@@ -2594,7 +2599,7 @@ venture_feeds_service_test(
 	g_source_attach(deadline, waited_on);
 
 	/* And a bound on the wait itself, past the grace. */
-	give_up = g_timeout_source_new_seconds(call->bound_seconds);
+	give_up = g_timeout_source_new(call->bound_seconds * 1000U);
 	g_source_set_callback(give_up, feeds_test_give_up, g_object_ref(task), g_object_unref);
 	g_source_set_static_name(give_up, "venture-feeds-test-give-up");
 	g_source_attach(give_up, waited_on);
