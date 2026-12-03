@@ -779,3 +779,135 @@ venture_fiber_wait_abandon(VentureFiberWait *wait)
 		wait_unref(wait);
 	wait_unref(wait);
 }
+
+/*
+ * Detached work: a fiber nobody is waiting on.
+ *
+ * Work the main thread does by itself -- a timer, an automation handler --
+ * that has to wait on a far end must not wait in place either: there is no
+ * request to answer later, so it runs as a fiber of its own, started from
+ * the main loop a moment later, and its waits yield like a request's do.
+ *
+ * Between turns the fiber keeps its own reader state and tenant request
+ * scope (it starts with none: no actor, no organization pin, no support
+ * scope), exactly as a request answered later does, so nothing it enters
+ * leaks to whatever runs while it is parked, and nothing of theirs leaks
+ * into it.
+ */
+typedef struct
+{
+	VentureDatabase			*database;	/* (owned) */
+	VentureFiberFunc		 func;
+	gpointer			 data;
+	GDestroyNotify			 destroy;
+	VentureAccessState		*access;
+	VentureTenantSupportScope	*support;	/* not a reference */
+	guint				 maintenance_depth;
+	VentureFiber			*fiber;		/* until it is started */
+} VentureFiberSpawn;
+
+static void
+spawn_free(VentureFiberSpawn *spawn)
+{
+	if (NULL != spawn->destroy)
+		spawn->destroy(spawn->data);
+	g_clear_pointer(&spawn->access, venture_access_state_free);
+	g_clear_object(&spawn->database);
+	g_free(spawn);
+}
+
+/* Puts the fiber's own state in place, or takes it out again. */
+static void
+spawn_swap(gpointer data)
+{
+	VentureFiberSpawn *spawn = data;
+
+	venture_access_policy_exchange(venture_database_get_access_policy(spawn->database), spawn->access);
+	venture_tenant_service_exchange_request(venture_tenant_service_get(spawn->database),
+		&spawn->support, &spawn->maintenance_depth);
+}
+
+static void
+spawn_run(gpointer data)
+{
+	VentureFiberSpawn *spawn = data;
+
+	spawn->func(spawn->data);
+}
+
+static void
+spawn_done(gpointer data)
+{
+	spawn_free(data);
+}
+
+static gboolean
+spawn_start(gpointer data)
+{
+	VentureFiberSpawn *spawn = data;
+	VentureFiber *fiber = spawn->fiber;
+
+	/* The fiber may finish, and free @spawn, before this returns. */
+	spawn->fiber = NULL;
+	venture_fiber_wake(fiber);
+	return G_SOURCE_REMOVE;
+}
+
+/*
+ * venture_fiber_spawn:
+ * @database: the database whose reader state and tenant scope the work
+ *   keeps apart from everybody else's
+ * @func: the work
+ * @data: for @func
+ * @destroy: (nullable): frees @data once @func has returned
+ *
+ * Runs @func on a fiber of its own, started from the main loop at the
+ * default priority after the caller returns, so that every wait in it
+ * yields (venture_fiber_wait_begin()) instead of holding the main loop.
+ *
+ * Where no fiber can be had -- fibers were never set up in this process
+ * (a command-line tool), the caller is not on the thread they run on, or
+ * a stack cannot be mapped -- @func runs here and now on the caller's
+ * stack, where its waits block on a private context as any plain stack's
+ * do.
+ *
+ * Returns: %TRUE when @func was handed to a fiber, %FALSE when it already
+ *   ran on the caller's stack
+ */
+gboolean
+venture_fiber_spawn(
+	VentureDatabase		*database,
+	VentureFiberFunc	 func,
+	gpointer		 data,
+	GDestroyNotify		 destroy
+){
+	VentureFiberSpawn *spawn;
+	GSource *source;
+
+	g_return_val_if_fail(VENTURE_IS_DATABASE(database), FALSE);
+	g_return_val_if_fail(NULL != func, FALSE);
+
+	spawn = g_new0(VentureFiberSpawn, 1);
+	spawn->database = g_object_ref(database);
+	spawn->func = func;
+	spawn->data = data;
+	spawn->destroy = destroy;
+
+	if (NULL != fiber_owner() && g_thread_self() == fiber_owner())
+		spawn->fiber = venture_fiber_new(spawn_run, spawn_done, spawn_swap, spawn);
+	if (NULL == spawn->fiber)
+	{
+		func(data);
+		spawn_free(spawn);
+		return FALSE;
+	}
+	spawn->access = venture_access_state_new();
+
+	source = g_idle_source_new();
+	g_source_set_priority(source, G_PRIORITY_DEFAULT);
+	g_source_set_callback(source, spawn_start, spawn, NULL);
+	g_source_set_static_name(source, "venture-fiber-spawn");
+	g_source_attach(source, g_main_context_default());
+	g_source_unref(source);
+	return TRUE;
+}

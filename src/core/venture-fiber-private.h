@@ -147,6 +147,19 @@ venture_fiber_wait_end(VentureFiberWait *wait);
 void
 venture_fiber_wait_abandon(VentureFiberWait *wait);
 
+/*
+ * Work the main thread does by itself (a timer, an automation handler)
+ * that may wait: run as a fiber of its own, so that its waits yield. See
+ * venture_fiber_spawn() in venture-fiber.c. Needs VentureDatabase.
+ */
+gboolean
+venture_fiber_spawn(
+	VentureDatabase		*database,
+	VentureFiberFunc	 func,
+	gpointer		 data,
+	GDestroyNotify		 destroy
+);
+
 G_END_DECLS
 
 #endif /* VENTURE_FIBER_PRIVATE_H */
