@@ -1,61 +1,56 @@
-# file:line<TAB>why this call is not venture_json_format_instant()
+# file<TAB>function<TAB>calls<TAB>why they are not venture_json_format_instant()
 # JSON a client reads and writes back is not listed: it uses the helper.
-src/arbitrage/venture-arbitrage.c:2577	accounting-consent signature for arbitrage.execute, not JSON output
-src/arbitrage/venture-arbitrage.c:2940	accounting-consent signature for arbitrage.close, not JSON output
-src/arbitrage/venture-arbitrage.c:3260	accounting-consent signature for arbitrage.abandon, not JSON output
-src/assets/venture-asset-service.c:1522	accounting-consent signature for deferral-cancel-invoice, not JSON output
-src/billing/venture-billing-reports.c:91	query filter bound on subscription_event.at, not JSON output
-src/billing/venture-billing-service.c:2127	billing-notice delivery-key, not JSON output
-src/books-import/venture-books-import-service.c:168	human report heading stamp, not a JSON field
-src/commerce/venture-commerce.c:420	Shopify request window, an external API, not VENTURE JSON
-src/commerce/venture-commerce.c:421	Shopify request window, an external API, not VENTURE JSON
-src/commerce/venture-commerce.c:596	accounting-consent signature for a commerce import, not JSON output
-src/commerce/venture-commerce.c:597	accounting-consent signature for a commerce import, not JSON output
-src/cutover/venture-cutover-service.c:248	human cutover report line, not a JSON field
-src/cutover/venture-cutover-service.c:661	human rollback-preflight log line, not a JSON field
-src/equity/venture-equity-service.c:259	accounting-consent signature for a capital posting, not JSON output
-src/feeds/venture-feeds-providers.c:1565	if_modified_since on an external exec feed request, not VENTURE JSON
-src/goods/venture-inventory-service.c:2497	accounting-consent signature for inventory-receive, not JSON output
-src/goods/venture-inventory-service.c:2538	accounting-consent signature for inventory-issue, not JSON output
-src/goods/venture-inventory-service.c:2582	accounting-consent signature for inventory-receive-from, not JSON output
-src/goods/venture-inventory-service.c:2636	accounting-consent signature for inventory-issue-to, not JSON output
-src/goods/venture-inventory-service.c:2688	accounting-consent signature for inventory-restore, not JSON output
-src/goods/venture-inventory-service.c:2728	accounting-consent signature for inventory-transfer, not JSON output
-src/goods/venture-purchasing-service.c:722	accounting-consent signature for purchasing-receive-line, not JSON output
-src/goods/venture-purchasing-service.c:759	accounting-consent signature for purchasing-return-line, not JSON output
-src/goods/venture-sales-order-service.c:462	accounting-consent signature for sales-order-ship-line, not JSON output
-src/goods/venture-sales-order-service.c:499	accounting-consent signature for sales-order-invoice, not JSON output
-src/goods/venture-sales-order-service.c:535	accounting-consent signature for sales-order-invoice-fulfilled, not JSON output
-src/latefees/venture-late-fee-service.c:1726	accounting-consent signature for late_fees.apply, not JSON output
-src/latefees/venture-late-fee-service.c:1892	accounting-consent signature for late_fees.waive, not JSON output
-src/leads/venture-lead-reports.c:21	query filter bound on lead.created-at, not JSON output
-src/leads/venture-lead-reports.c:26	query filter bound on lead.created-at, not JSON output
-src/ledger/venture-posting-service.c:1260	accounting-consent signature for ledger.reverse, not JSON output
-src/ledger/venture-rate-table-policy.c:110	validation error text, not a JSON field
-src/payables/venture-payable-reports.c:59	query filter bound on payable event date, not JSON output
-src/payables/venture-payables-service.c:36	accounting-consent signature helper, not JSON output
-src/payables/venture-payables-service.c:218	query filter bound on payable date, not JSON output
-src/payables/venture-payables-service.c:2324	accounting-consent signature for payables.pay_bills, not JSON output
-src/planner/venture-calendar-view.c:1103	org export generation stamp, not a JSON field
-src/projects/venture-project-service.c:392	accounting-consent signature for project-bill, not JSON output
-src/quotes/venture-quote-report.c:38	query filter bound on quote.issued-at, not JSON output
-src/quotes/venture-quote-report.c:43	query filter bound on quote.issued-at, not JSON output
-src/receivables/venture-receivable-reports.c:59	query filter bound on receivable event date, not JSON output
-src/receivables/venture-settlement-service.c:43	accounting-consent signature helper, not JSON output
-src/receivables/venture-settlement-service.c:243	query filter bound on receivable date, not JSON output
-src/recurring/venture-recurring-service.c:771	accounting-consent signature for recurring.run, not JSON output
-src/recurring/venture-recurring-service.c:1388	internal customer_statement as_of option, not an API field
-src/report/venture-cash-vs-booked.c:183	query filter bound, not JSON output
-src/report/venture-cash-vs-booked.c:192	query filter bound, not JSON output
-src/report/venture-cash-vs-booked.c:777	prose report note, not a JSON field
-src/report/venture-report-pack-delivery.c:343	mail idempotency key, not a JSON field
-src/stripe/venture-stripe-service.c:540	accounting-consent signature for stripe.payout, not JSON output
-src/stripe/venture-stripe-service.c:654	accounting-consent signature for stripe.chargeback, not JSON output
-src/tax/venture-sales-tax-service.c:647	query filter bound on customer_credit.date, not JSON output
-src/util/venture-json-util.c:34	venture_json_format_instant() itself, the one JSON spelling
-src/util/venture-time-util.c:300	venture_time_to_string() for an untagged value, calendar spelling included
-src/web/venture-web-server.c:22330	chat org export #+created header, not a JSON field
-src/backup/venture-accounting-snapshot.inc:755	billing-notice delivery-key rebuilt on snapshot restore, not JSON output
-src/cutover/venture-cutover-payload.inc:825	validation error text naming the cutoff, not a JSON field
-src/cutover/venture-cutover-reconcile.inc:749	human reconcile report heading, not a JSON field
-src/cutover/venture-cutover-rollback.inc:72	period-guard message and dedup key, not a JSON field
+src/arbitrage/venture-arbitrage.c	venture_arbitrage_execute_leg	1	accounting-consent signature for arbitrage.execute, not JSON output
+src/arbitrage/venture-arbitrage.c	venture_arbitrage_close	1	accounting-consent signature for arbitrage.close, not JSON output
+src/arbitrage/venture-arbitrage.c	venture_arbitrage_abandon	1	accounting-consent signature for arbitrage.abandon, not JSON output
+src/assets/venture-asset-service.c	venture_deferral_service_cancel_invoice	1	accounting-consent signature for deferral-cancel-invoice, not JSON output
+src/billing/venture-billing-reports.c	events	1	query filter bound on subscription_event.at, not JSON output
+src/billing/venture-billing-service.c	sweep	1	billing-notice delivery-key, not JSON output
+src/books-import/venture-books-import-service.c	stamp_now	1	human report heading stamp, not a JSON field
+src/commerce/venture-commerce.c	shopify_fetch	2	Shopify request window, an external API, not VENTURE JSON
+src/commerce/venture-commerce.c	venture_commerce_service_import	2	accounting-consent signature for a commerce import, not JSON output
+src/cutover/venture-cutover-service.c	append_plan_report	1	human cutover report line, not a JSON field
+src/cutover/venture-cutover-service.c	record_preflight	1	human rollback-preflight log line, not a JSON field
+src/equity/venture-equity-service.c	venture_capital_service_post	1	accounting-consent signature for a capital posting, not JSON output
+src/feeds/venture-feeds-providers.c	feed_exec_thread	1	if_modified_since on an external exec feed request, not VENTURE JSON
+src/goods/venture-inventory-service.c	venture_inventory_service_receive	1	accounting-consent signature for inventory-receive, not JSON output
+src/goods/venture-inventory-service.c	venture_inventory_service_issue	1	accounting-consent signature for inventory-issue, not JSON output
+src/goods/venture-inventory-service.c	venture_inventory_service_receive_from	1	accounting-consent signature for inventory-receive-from, not JSON output
+src/goods/venture-inventory-service.c	venture_inventory_service_issue_to	1	accounting-consent signature for inventory-issue-to, not JSON output
+src/goods/venture-inventory-service.c	venture_inventory_service_restore	1	accounting-consent signature for inventory-restore, not JSON output
+src/goods/venture-inventory-service.c	venture_inventory_service_transfer	1	accounting-consent signature for inventory-transfer, not JSON output
+src/goods/venture-purchasing-service.c	venture_purchasing_service_receive_line	1	accounting-consent signature for purchasing-receive-line, not JSON output
+src/goods/venture-purchasing-service.c	venture_purchasing_service_return_line	1	accounting-consent signature for purchasing-return-line, not JSON output
+src/goods/venture-sales-order-service.c	venture_sales_order_service_ship_line	1	accounting-consent signature for sales-order-ship-line, not JSON output
+src/goods/venture-sales-order-service.c	venture_sales_order_service_invoice	1	accounting-consent signature for sales-order-invoice, not JSON output
+src/goods/venture-sales-order-service.c	venture_sales_order_service_invoice_fulfilled	1	accounting-consent signature for sales-order-invoice-fulfilled, not JSON output
+src/latefees/venture-late-fee-service.c	apply_fee	1	accounting-consent signature for late_fees.apply, not JSON output
+src/latefees/venture-late-fee-service.c	venture_late_fee_service_waive	1	accounting-consent signature for late_fees.waive, not JSON output
+src/leads/venture-lead-reports.c	leads	2	query filter bound on lead.created-at, not JSON output
+src/ledger/venture-posting-service.c	venture_posting_service_reverse	1	accounting-consent signature for ledger.reverse, not JSON output
+src/ledger/venture-rate-table-policy.c	rate_table_convert	1	validation error text, not a JSON field
+src/payables/venture-payable-reports.c	report_events	1	query filter bound on payable event date, not JSON output
+src/payables/venture-payables-service.c	operation_date	1	accounting-consent signature helper, not JSON output
+src/payables/venture-payables-service.c	find_rows	1	query filter bound on payable date, not JSON output
+src/payables/venture-payables-service.c	venture_payables_service_pay_bills	1	accounting-consent signature for payables.pay_bills, not JSON output
+src/planner/venture-calendar-view.c	venture_calendar_result_to_org	1	org export generation stamp, not a JSON field
+src/projects/venture-project-service.c	venture_project_service_bill	1	accounting-consent signature for project-bill, not JSON output
+src/quotes/venture-quote-report.c	quote_report	2	query filter bound on quote.issued-at, not JSON output
+src/receivables/venture-receivable-reports.c	report_events	1	query filter bound on receivable event date, not JSON output
+src/receivables/venture-settlement-service.c	operation_date	1	accounting-consent signature helper, not JSON output
+src/receivables/venture-settlement-service.c	find_rows_among	1	query filter bound on receivable date, not JSON output
+src/recurring/venture-recurring-service.c	venture_recurring_service_run	1	accounting-consent signature for recurring.run, not JSON output
+src/recurring/venture-recurring-service.c	queue_notice	1	internal customer_statement as_of option, not an API field
+src/report/venture-cash-vs-booked.c	gather_query	2	query filter bound, not JSON output
+src/report/venture-cash-vs-booked.c	venture_cash_vs_booked_report	1	prose report note, not a JSON field
+src/report/venture-report-pack-delivery.c	enqueue_output	1	mail idempotency key, not a JSON field
+src/stripe/venture-stripe-service.c	venture_stripe_service_record_payout	1	accounting-consent signature for stripe.payout, not JSON output
+src/stripe/venture-stripe-service.c	venture_stripe_service_lose_chargeback	1	accounting-consent signature for stripe.chargeback, not JSON output
+src/tax/venture-sales-tax-service.c	sales_tax_return	1	query filter bound on customer_credit.date, not JSON output
+src/util/venture-json-util.c	venture_json_format_instant	1	venture_json_format_instant() itself, the one JSON spelling
+src/util/venture-time-util.c	venture_time_to_string	1	venture_time_to_string() for an untagged value, calendar spelling included
+src/web/venture-web-server.c	venture_web_ui_chat_thread_export	1	chat org export #+created header, not a JSON field
+src/backup/venture-accounting-snapshot.inc	snapshot_restore	1	billing-notice delivery-key rebuilt on snapshot restore, not JSON output
+src/cutover/venture-cutover-payload.inc	require_before_cutoff	1	validation error text naming the cutoff, not a JSON field
+src/cutover/venture-cutover-reconcile.inc	reconcile_run	1	human reconcile report heading, not a JSON field
+src/cutover/venture-cutover-rollback.inc	check_postable	1	period-guard message and dedup key, not a JSON field
