@@ -325,7 +325,7 @@ vendor_statement(VentureContext *context, VentureDateRange *period, JsonObject *
 			opening = venture_money_copy(balance);
 			continue;
 		}
-		date = g_date_time_format_iso8601(row->date);
+		date = venture_json_format_instant(row->date);
 		source = g_strdup_printf("%s #%" G_GINT64_FORMAT, venture_entity_get_entity_name(row->record), venture_entity_get_id(row->record));
 		venture_report_result_begin_row(result);
 		venture_report_result_set_text(result, "date", date);

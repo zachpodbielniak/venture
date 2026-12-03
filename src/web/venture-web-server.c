@@ -19377,7 +19377,7 @@ venture_web_api_whoami(
 			json_builder_set_member_name(builder, "expires_at");
 			if (NULL != expires)
 			{
-				g_autofree gchar *at = g_date_time_format_iso8601(expires);
+				g_autofree gchar *at = venture_json_format_instant(expires);
 
 				json_builder_add_string_value(builder, at);
 			}

@@ -416,7 +416,7 @@ customer_statement(VentureContext *context, VentureDateRange *period, JsonObject
 			opening = venture_money_copy(balance);
 			continue;
 		}
-		date = g_date_time_format_iso8601(row->date);
+		date = venture_json_format_instant(row->date);
 		/* A statement is read by the customer: "Invoice event #1", the
 		 * type as a person names it, never its table name. */
 		{

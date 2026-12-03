@@ -5210,6 +5210,114 @@ test_auth_whoami(
 }
 
 /*
+ * GET /api/v1/whoami writes expires_at by hand. A token that expires at
+ * exactly midnight UTC is an instant; the text a client reads has to be
+ * the instant spelling, and writing that text back has to store an
+ * instant. The bare calendar spelling would come back as a date.
+ */
+static void
+test_auth_whoami_midnight_instant_roundtrip(
+	ServerFixture	*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(GDateTime) midnight = NULL;
+	g_autoptr(GDateTime) instant = NULL;
+	g_autoptr(VentureEntity) token = NULL;
+	g_autoptr(GDateTime) stored = NULL;
+	g_autoptr(JsonParser) parser = NULL;
+	g_autoptr(SoupMessage) message = NULL;
+	g_autoptr(GBytes) bytes = NULL;
+	g_autofree gchar *cookie = NULL;
+	g_autofree gchar *secret = NULL;
+	g_autofree gchar *body = NULL;
+	g_autofree gchar *patch_reply = NULL;
+	g_autofree gchar *patch_body = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *url = NULL;
+	g_autofree gchar *authorization = NULL;
+	const gchar *expires_at;
+	RequestResult outcome = { FALSE, NULL, NULL };
+	gint64 user_id = 0;
+	gint64 token_id;
+	guint status;
+
+	(void)user_data;
+
+	server_fixture_create_member(fixture, "midnight", "m-long-password",
+	                             VENTURE_USER_ROLE_OWNER, &user_id);
+	cookie = server_fixture_login(fixture, "midnight", "m-long-password");
+	secret = server_fixture_mint_token(fixture, cookie,
+	                                   "name=midnight-agent&expires_in_days=30",
+	                                   NULL);
+	g_assert_nonnull(secret);
+
+	g_assert_cmpuint(server_fixture_request_ex(fixture, "GET",
+		"/api/v1/whoami", NULL, secret, NULL, &body, NULL),
+		==, SOUP_STATUS_OK);
+	parser = json_parser_new();
+	g_assert_true(json_parser_load_from_data(parser, body, -1, NULL));
+	token_id = json_object_get_int_member(
+		json_node_get_object(json_parser_get_root(parser)), "token_id");
+
+	/* The clock's midnight, tagged as an instant, not a calendar date. */
+	midnight = g_date_time_new_utc(2027, 1, 1, 0, 0, 0.0);
+	instant = venture_time_as_instant(midnight);
+	token = venture_database_get(fixture->database, VENTURE_TYPE_API_TOKEN,
+	                             token_id, NULL);
+	g_assert_nonnull(token);
+	g_object_set(token, "expires-at", instant, NULL);
+	g_assert_true(venture_database_save(fixture->database, token, NULL, NULL));
+
+	g_free(body);
+	body = NULL;
+	g_assert_cmpuint(server_fixture_request_ex(fixture, "GET",
+		"/api/v1/whoami", NULL, secret, NULL, &body, NULL),
+		==, SOUP_STATUS_OK);
+	g_assert_true(json_parser_load_from_data(parser, body, -1, NULL));
+	expires_at = json_object_get_string_member(
+		json_node_get_object(json_parser_get_root(parser)), "expires_at");
+	g_assert_cmpstr(expires_at, ==, "2027-01-01T00:00:00.000000Z");
+
+	patch_body = g_strdup_printf("{\"expires_at\":\"%s\"}", expires_at);
+	path = g_strdup_printf("/api/v1/api_token/%" G_GINT64_FORMAT, token_id);
+	url = g_strdup_printf("http://127.0.0.1:%u%s", fixture->port, path);
+	authorization = g_strconcat("Bearer ", secret, NULL);
+	bytes = g_bytes_new(patch_body, strlen(patch_body));
+	message = soup_message_new("PATCH", url);
+	soup_message_headers_append(soup_message_get_request_headers(message),
+	                            "Authorization", authorization);
+	soup_message_set_request_body_from_bytes(message, "application/json", bytes);
+	soup_session_send_and_read_async(fixture->session, message,
+	                                 G_PRIORITY_DEFAULT, NULL,
+	                                 server_fixture_request_done, &outcome);
+	while (!outcome.done)
+		g_main_context_iteration(NULL, TRUE);
+	g_assert_no_error(outcome.error);
+	status = soup_message_get_status(message);
+	patch_reply = g_strndup(g_bytes_get_data(outcome.body, NULL),
+	                        g_bytes_get_size(outcome.body));
+	if (SOUP_STATUS_OK != status)
+		g_error("PATCH %s -> %u %s", path, status, patch_reply);
+	g_assert_cmpuint(status, ==, SOUP_STATUS_OK);
+
+	g_free(body);
+	body = NULL;
+	g_assert_cmpuint(server_fixture_request_ex(fixture, "GET",
+		"/api/v1/whoami", NULL, secret, NULL, &body, NULL),
+		==, SOUP_STATUS_OK);
+	g_assert_true(json_parser_load_from_data(parser, body, -1, NULL));
+	g_assert_cmpstr(json_object_get_string_member(
+		json_node_get_object(json_parser_get_root(parser)), "expires_at"),
+		==, "2027-01-01T00:00:00.000000Z");
+
+	g_clear_object(&token);
+	token = venture_database_get(fixture->database, VENTURE_TYPE_API_TOKEN,
+	                             token_id, NULL);
+	g_object_get(token, "expires-at", &stored, NULL);
+	g_assert_false(venture_time_is_calendar_date(stored));
+}
+
+/*
  * POSTs @json to @path as @bearer with an optional Idempotency-Key;
  * returns the status, the new record's id (when the body has one) and
  * whether the answer was a replay.
@@ -9681,6 +9789,9 @@ main(
 	           server_fixture_tear_down);
 	g_test_add("/auth/whoami", ServerFixture, NULL,
 	           server_fixture_set_up, test_auth_whoami,
+	           server_fixture_tear_down);
+	g_test_add("/auth/whoami-midnight-instant-roundtrip", ServerFixture, NULL,
+	           server_fixture_set_up, test_auth_whoami_midnight_instant_roundtrip,
 	           server_fixture_tear_down);
 	g_test_add("/auth/idempotency-key", ServerFixture, NULL,
 	           server_fixture_set_up, test_auth_idempotency_key,

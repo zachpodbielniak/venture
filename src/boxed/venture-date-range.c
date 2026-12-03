@@ -1038,7 +1038,7 @@ venture_date_range_to_json(VentureDateRange *self)
 	{
 		g_autofree gchar *text = NULL;
 
-		text = g_date_time_format_iso8601(self->start);
+		text = venture_json_format_instant(self->start);
 		json_builder_add_string_value(builder, text);
 	}
 	else
@@ -1052,7 +1052,7 @@ venture_date_range_to_json(VentureDateRange *self)
 	{
 		g_autofree gchar *text = NULL;
 
-		text = g_date_time_format_iso8601(self->end);
+		text = venture_json_format_instant(self->end);
 		json_builder_add_string_value(builder, text);
 	}
 	else

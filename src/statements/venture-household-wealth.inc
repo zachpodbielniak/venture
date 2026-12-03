@@ -19,7 +19,7 @@ household_net_worth(Books *books, VentureDateRange *period, GError **error)
 		GDateTime *end = next != NULL && g_date_time_compare(next, books->end) < 0 ? next : books->end;
 		g_autoptr(GDateTime) through = g_date_time_add(end, -1);
 		g_autofree gchar *label = g_date_time_format(month, "%Y-%m");
-		g_autofree gchar *date = g_date_time_format_iso8601(through);
+		g_autofree gchar *date = venture_json_format_instant(through);
 		guint c, i;
 		if (++count > 600)
 		{

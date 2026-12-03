@@ -11,6 +11,29 @@
 #include <stdlib.h>
 #include <string.h>
 
+gchar *
+venture_json_format_instant(GDateTime *when)
+{
+	g_autoptr(GDateTime) in_utc = NULL;
+
+	if (NULL == when)
+		return NULL;
+
+	/* Same test the generic serializer grew for VENTURE #80. Converting
+	 * to UTC drops the instant tag, which is the only thing that tells a
+	 * midnight instant apart from the calendar date stored as that
+	 * midnight. venture_time_to_string() spells the fraction out;
+	 * everything else keeps the ISO 8601 it always had, including the
+	 * bare "T00:00:00Z" of a calendar date. */
+	in_utc = g_date_time_to_utc(when);
+
+	if ((NULL != in_utc) && !venture_time_is_calendar_date(when) &&
+	    venture_time_is_calendar_date(in_utc))
+		return venture_time_to_string(when);
+
+	return g_date_time_format_iso8601(when);
+}
+
 JsonNode *
 venture_json_node_from_value(const GValue *value)
 {
@@ -100,27 +123,15 @@ venture_json_node_from_value(const GValue *value)
 	{
 		GDateTime *when;
 		g_autofree gchar *text = NULL;
-		g_autoptr(GDateTime) in_utc = NULL;
 
 		when = g_value_get_boxed(value);
 
 		if (NULL == when)
 			return json_node_new(JSON_NODE_NULL);
 
-		/* An instant tagged at midnight UTC (venture_time_as_instant())
-		 * is written the way storage writes it, with its fraction spelled
-		 * out, so an archive restore, a federation peer or a client
-		 * reading it back gets the instant and not the calendar date that
-		 * "...T00:00:00Z" names. Converting to UTC drops the tag, which is
-		 * what tells the two apart here. Every other value is written as
-		 * it always was. */
-		in_utc = g_date_time_to_utc(when);
-
-		if ((NULL != in_utc) && !venture_time_is_calendar_date(when) &&
-		    venture_time_is_calendar_date(in_utc))
-			text = venture_time_to_string(when);
-		else
-			text = g_date_time_format_iso8601(when);
+		/* venture_json_format_instant() is the one rule: a tagged
+		 * midnight stays an instant, a calendar date stays a date. */
+		text = venture_json_format_instant(when);
 
 		return json_node_init_string(json_node_alloc(), text);
 	}
