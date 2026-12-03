@@ -5,6 +5,8 @@
 #include <unistd.h>
 #include "venture-test-util.h"
 #include "printing-goldens.h"
+#include "venture-test-fiber.h"
+#include "venture-test-held.h"
 
 /* Whether iconv can open @codepage. Fedora splits CP437/CP858 into
  * glibc-gconv-extra, so a minimal container has CP1252 and not those. */
@@ -330,6 +332,26 @@ fake_incoming(
 	return TRUE;
 }
 
+/* venture_printer_exchange() on a fiber: the fake printer is served by
+ * this process's default context, which a plain stack's wait does not
+ * dispatch (ticket #98: the exchange no longer nests the main loop). */
+typedef struct
+{
+	const VenturePrinter	*printer;
+	GBytes					*bytes;
+	GBytes					*reply;
+	GError					**error;
+} ExchangeCall;
+
+static void
+exchange_on_fiber(
+	gpointer	data
+){
+	ExchangeCall	*call = data;
+
+	call->reply = venture_printer_exchange(call->printer, call->bytes, call->error);
+}
+
 /* Real async loopback capture catches partial writes, status ordering and
  * lifetime errors. A peer accepting without reading must hit one deadline. */
 static void
@@ -381,7 +403,12 @@ test_sender(
 		bytes = g_bytes_new_static(golden[0].bytes, golden[0].length);
 	}
 	start = g_get_monotonic_time();
-	reply = venture_printer_exchange(&printer, bytes, &error);
+	{
+		ExchangeCall	call = { &printer, bytes, NULL, &error };
+
+		venture_test_on_fiber(exchange_on_fiber, &call);
+		reply = call.reply;
+	}
 	end = g_get_monotonic_time();
 	g_assert_cmpint(end - start, <, 5 * G_TIME_SPAN_SECOND);
 
@@ -791,6 +818,130 @@ test_invoice(void)
 
 /* Register socket-free checks independently so transport restrictions cannot hide renderer
  * failures. */
+/* --- A printer taking its time holds nobody else (ticket #98) ------------ */
+
+/* A printer that takes the status query and answers only when let go. */
+typedef struct
+{
+	GSocketConnection	*connection;
+	VentureTestHeld		*held;
+} HeldPrinter;
+
+static gboolean
+held_printer_incoming(
+	GSocketService		*service,
+	GSocketConnection	*connection,
+	GObject				*source,
+	gpointer			data
+){
+	HeldPrinter	*printer = data;
+
+	(void) service;
+	(void) source;
+	printer->connection = g_object_ref(connection);
+	venture_test_held_reached(printer->held);
+	return TRUE;
+}
+
+/* Both status answers at once: online, paper present. */
+static void
+held_printer_release(
+	gpointer	data
+){
+	HeldPrinter		*printer = data;
+	static const guint8	answers[2] = { 0x12, 0x12 };
+
+	if (printer->connection)
+	{
+		g_output_stream_write_all(g_io_stream_get_output_stream(G_IO_STREAM(printer->connection)),
+								  answers, sizeof answers, NULL, NULL, NULL);
+	}
+}
+
+/*
+ * Breaks if a printer status probe waits on the printer in place: while
+ * the printer holds its answer, a record GET by another client must be
+ * answered within a second, and the probe still reports the printer. It
+ * once ran a GMainLoop on the default context for the printer's timeout.
+ */
+static void
+test_held_status(void)
+{
+	g_autoptr(VentureConfig)	config = venture_config_new();
+	g_autoptr(VentureDatabase)	db = NULL;
+	g_autoptr(VentureContext)	context = NULL;
+	g_autoptr(VentureWebServer)	server = NULL;
+	g_autoptr(VentureEntity)	payment = NULL;
+	g_autoptr(GSocketService)	service = g_socket_service_new();
+	g_autoptr(GError)			error = NULL;
+	g_autofree gchar			*state = NULL;
+	g_autofree gchar			*uri = NULL;
+	g_autofree gchar			*yaml = NULL;
+	g_autofree gchar			*read_path = NULL;
+	g_autofree gchar			*answer = NULL;
+	guint16						printer_port;
+	VentureTestHeld				held;
+	HeldPrinter					printer;
+	SoupMessage					*status;
+
+	memset(&held, 0, sizeof held);
+	memset(&printer, 0, sizeof printer);
+	printer.held = &held;
+	{
+		g_autoptr(GInetAddress)		address = g_inet_address_new_from_string("127.0.0.1");
+		g_autoptr(GSocketAddress)	bind = g_inet_socket_address_new(address, 0);
+		g_autoptr(GSocketAddress)	effective = NULL;
+
+		g_socket_listener_add_address(G_SOCKET_LISTENER(service), bind, G_SOCKET_TYPE_STREAM,
+									  G_SOCKET_PROTOCOL_TCP, NULL, &effective, &error);
+		g_assert_no_error(error);
+		printer_port = g_inet_socket_address_get_port(G_INET_SOCKET_ADDRESS(effective));
+	}
+	g_signal_connect(service, "incoming", G_CALLBACK(held_printer_incoming), &printer);
+	state = g_dir_make_tmp("venture-printing-held-XXXXXX", &error);
+	g_assert_no_error(error);
+	/* A file database read on workers, as a served install's is. */
+	g_object_set(config, "state-dir", state, "server-bind-address", "127.0.0.1", "server-port", (gint64) 0,
+				 "security-require-auth", FALSE, "server-read-workers", (gint64) 2, NULL);
+	uri = g_strdup_printf("sqlite://%s/venture.db", state);
+	db = venture_database_new(uri, &error);
+	g_assert_no_error(error);
+	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_no_error(error);
+	context = venture_context_new(config, db);
+	payment = create_payment(db, venture_context_get_default_organization_id(context));
+	yaml = g_strdup_printf("printing: {default: test, printers: [{name: test, host: 127.0.0.1, "
+						   "port: %u, timeout: 10}]}\n",
+						   printer_port);
+	g_assert_true(venture_config_apply_yaml_string(config, yaml, &error));
+	g_assert_no_error(error);
+	server = venture_web_server_new(context, &error);
+	g_assert_no_error(error);
+	g_assert_true(venture_web_server_start(server, &error));
+	g_assert_no_error(error);
+
+	read_path = g_strdup_printf("/api/v1/payment/%" G_GINT64_FORMAT, venture_entity_get_id(payment));
+	held.base_url = venture_web_server_get_base_url(server);
+	held.read_path = read_path;
+	held.release = held_printer_release;
+	held.release_data = &printer;
+	status = venture_test_held_run(&held, "GET", "/api/v1/printers/test/status", NULL, NULL,
+								   "printer status");
+	answer = venture_test_held_text(&held);
+	g_assert_cmpuint(soup_message_get_status(status), ==, 200);
+	g_assert_nonnull(strstr(answer, "online"));
+	venture_test_held_clear(&held);
+
+	g_socket_service_stop(service);
+	g_socket_listener_close(G_SOCKET_LISTENER(service));
+	g_clear_object(&printer.connection);
+	venture_web_server_stop(server);
+	g_clear_object(&server);
+	g_clear_object(&context);
+	g_clear_object(&db);
+	venture_test_remove_tree(state);
+}
+
 int
 main(
 	int		argc,
@@ -808,5 +959,6 @@ main(
 	g_test_add_data_func("/printing/sender/refused", "refused", test_sender);
 	g_test_add_data_func("/printing/sender/stall", "stall", test_sender);
 	g_test_add_data_func("/printing/sender/status", "status", test_sender);
+	g_test_add_func("/printing/held/status", test_held_status);
 	return g_test_run();
 }
