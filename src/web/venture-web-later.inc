@@ -229,3 +229,19 @@ venture_web_later_get_cancellable(HtmxRequest *request)
 	{ \
 		return venture_web_answer_later(data, request, params, handler); \
 	}
+
+/*
+ * Whether a route that waits on a far end answers from a fiber of the main
+ * loop (venture_web_answer_later()): always, except under a support
+ * capability, whose verified scope is this dispatch's alone (see
+ * above and venture_web_api_action_waits()). That one
+ * stays here and its wait blocks on a private context instead -- never a
+ * nested run of the main loop (ticket #98).
+ */
+static gboolean
+venture_web_waits_later(VentureWebServer *self)
+{
+	VentureDatabase *db = venture_context_get_database(self->context);
+
+	return venture_tenant_service_get_support_organization(venture_tenant_service_get(db)) <= 0;
+}

@@ -10,6 +10,7 @@
 #define VENTURE_FIBER_PRIVATE_H
 
 #include <glib.h>
+#include <gio/gio.h>
 
 G_BEGIN_DECLS
 
@@ -111,6 +112,40 @@ gboolean
 venture_fiber_holds_prefixed(const gchar *prefix);
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(VentureFiberHold, venture_fiber_release)
+
+/*
+ * One asynchronous call waited for without a nested main loop: yielded on
+ * a fiber, on a private context on a plain stack. See the "Waits" part of
+ * venture-fiber.c.
+ *
+ *   wait = venture_fiber_wait_begin(database);
+ *   something_async(..., venture_fiber_wait_ready, wait);
+ *   result = venture_fiber_wait_end(wait);
+ *   answer = something_finish(..., result, &error);
+ *   g_object_unref(result);
+ *
+ * Needs VentureDatabase and GAsyncResult: include <venture.h> first.
+ */
+typedef struct _VentureFiberWait VentureFiberWait;
+
+VentureFiberWait *
+venture_fiber_wait_begin(VentureDatabase *database);
+
+gboolean
+venture_fiber_wait_yields(const VentureFiberWait *wait);
+
+void
+venture_fiber_wait_ready(
+	GObject		*source,
+	GAsyncResult	*result,
+	gpointer	 data
+);
+
+GAsyncResult *
+venture_fiber_wait_end(VentureFiberWait *wait);
+
+void
+venture_fiber_wait_abandon(VentureFiberWait *wait);
 
 G_END_DECLS
 

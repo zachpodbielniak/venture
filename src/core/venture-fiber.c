@@ -523,3 +523,259 @@ venture_fiber_release(VentureFiberHold *hold)
 	g_free(hold->key);
 	g_free(hold);
 }
+
+/*
+ * Waits: one asynchronous call, waited for by whoever made it.
+ *
+ * A request handler that has to have an answer before it returns -- a
+ * Test button, a push waited on -- used to run a nested main loop until
+ * the call called back. That loop is the main loop's own, entered from
+ * inside a dispatch: every wait under it ends only after the waits it
+ * starts in turn, the read workers' gate stays shut for the whole of it
+ * (venture-parallel.c lets go only from the outermost loop), and
+ * libsoup's listener, still dispatching, accepts nobody new.
+ *
+ * A wait does it the fiber's way instead. On a fiber it yields, and the
+ * callback wakes it from the main loop -- not while a transaction is
+ * open, which the database says has finished, as for a hold. On a plain
+ * stack (a command-line tool, a test, a request under a support scope,
+ * which must stay on its own dispatch) there is nothing to yield to, so
+ * the call is made on a private context the caller iterates alone: it
+ * blocks, as a synchronous call does, but nothing else of the main
+ * loop's -- no request, no automation -- runs nested inside it, and the
+ * gate's and the listener's accounting is untouched. That loop is the
+ * only one VENTURE runs on behalf of a request, and it is here, once.
+ *
+ * Every call a wait is given must call back by itself, in bounded time:
+ * its own timeout, not the waiter's, is what ends it.
+ */
+struct _VentureFiberWait
+{
+	gint			 refs;
+	VentureFiber		*fiber;		/* %NULL: a plain stack */
+	VentureDatabase		*database;	/* (owned) (nullable) */
+	GMainContext		*context;	/* the private one, plain stacks only */
+	GAsyncResult		*result;	/* (owned) once ready */
+	gulong			 finished;	/* waiting for a transaction's end */
+	gboolean		 ready;
+	gboolean		 parked;	/* the fiber is yielded in _end() */
+	gboolean		 wake_pending;
+	gboolean		 popped;
+};
+
+static void
+wait_unref(VentureFiberWait *wait)
+{
+	if (--wait->refs > 0)
+		return;
+	if (0 != wait->finished)
+		g_signal_handler_disconnect(wait->database, wait->finished);
+	g_clear_object(&wait->result);
+	g_clear_object(&wait->database);
+	g_clear_pointer(&wait->context, g_main_context_unref);
+	g_free(wait);
+}
+
+static void wait_schedule(VentureFiberWait *wait);
+
+static void
+wait_transaction_finished(VentureDatabase *database, gboolean committed, gpointer data)
+{
+	VentureFiberWait *wait = data;
+
+	(void)committed;
+	g_signal_handler_disconnect(database, wait->finished);
+	wait->finished = 0;
+	wait_schedule(wait);
+	/* The reference the handler held passes to the source just made. */
+	wait_unref(wait);
+}
+
+/* The fiber, resumed from the main loop once no transaction is open. */
+static gboolean
+wait_wake(gpointer data)
+{
+	VentureFiberWait *wait = data;
+
+	if (NULL != wait->database && venture_database_has_transaction(wait->database))
+	{
+		wait->refs++;
+		wait->finished = g_signal_connect(wait->database, "transaction-finished",
+			G_CALLBACK(wait_transaction_finished), wait);
+		return G_SOURCE_REMOVE;
+	}
+	wait->wake_pending = FALSE;
+	if (wait->parked)
+		venture_fiber_wake(wait->fiber);
+	return G_SOURCE_REMOVE;
+}
+
+/* At the default priority, as requests are, so a busy loop cannot starve
+ * it as an idle would. The source holds a reference. */
+static void
+wait_schedule(VentureFiberWait *wait)
+{
+	GSource *source = g_idle_source_new();
+
+	wait->refs++;
+	g_source_set_priority(source, G_PRIORITY_DEFAULT);
+	g_source_set_callback(source, wait_wake, wait, (GDestroyNotify)wait_unref);
+	g_source_set_static_name(source, "venture-fiber-wait");
+	g_source_attach(source, g_main_context_default());
+	g_source_unref(source);
+}
+
+/*
+ * venture_fiber_wait_begin:
+ * @database: (nullable): the database whose open transaction a fiber is
+ *   never resumed inside
+ *
+ * Starts waiting for one asynchronous call. Make the call after this and
+ * before venture_fiber_wait_end(), with venture_fiber_wait_ready() as its
+ * callback and the wait as its data; anything that binds to the thread's
+ * default context (a #SoupSession, a #GTask, a timeout source attached to
+ * g_main_context_get_thread_default()) is made after this too, so that on
+ * a plain stack it binds to the private context.
+ *
+ * A fiber with a transaction open on @database waits as a plain stack:
+ * whatever ran while it yielded would write inside the transaction.
+ *
+ * Returns: (transfer full): the wait, for venture_fiber_wait_end()
+ */
+VentureFiberWait *
+venture_fiber_wait_begin(VentureDatabase *database)
+{
+	VentureFiberWait *wait = g_new0(VentureFiberWait, 1);
+
+	/* One for the caller, given back by _end(); one for the callback,
+	 * given back by _ready(). */
+	wait->refs = 2;
+	wait->fiber = venture_fiber_current();
+	wait->database = (NULL != database) ? g_object_ref(database) : NULL;
+	if (NULL != wait->fiber && NULL != database && venture_database_has_transaction(database))
+		wait->fiber = NULL;
+	if (NULL == wait->fiber)
+	{
+		wait->context = g_main_context_new();
+		g_main_context_push_thread_default(wait->context);
+	}
+	return wait;
+}
+
+/*
+ * venture_fiber_wait_yields:
+ * @wait: a wait
+ *
+ * Returns: %TRUE when @wait yields its fiber, %FALSE when it blocks a
+ *   plain stack on a private context
+ */
+gboolean
+venture_fiber_wait_yields(const VentureFiberWait *wait)
+{
+	g_return_val_if_fail(NULL != wait, FALSE);
+
+	return NULL != wait->fiber;
+}
+
+/*
+ * venture_fiber_wait_ready:
+ * @source: (nullable): the call's source object
+ * @result: the call's result
+ * @data: the #VentureFiberWait
+ *
+ * A #GAsyncReadyCallback for the call a wait was begun for. Keeps
+ * @result for venture_fiber_wait_end() and wakes the fiber, if one waits.
+ * Runs on the thread the wait was begun on, as every callback of a call
+ * made there does.
+ */
+void
+venture_fiber_wait_ready(GObject *source, GAsyncResult *result, gpointer data)
+{
+	VentureFiberWait *wait = data;
+
+	(void)source;
+	g_return_if_fail(NULL != wait);
+
+	if (!wait->ready)
+	{
+		wait->result = g_object_ref(result);
+		wait->ready = TRUE;
+		if (wait->parked && !wait->wake_pending)
+		{
+			wait->wake_pending = TRUE;
+			wait_schedule(wait);
+		}
+	}
+	wait_unref(wait);
+}
+
+/* Hands back the thread-default context a plain wait pushed. */
+static void
+wait_pop(VentureFiberWait *wait)
+{
+	if (NULL != wait->context && !wait->popped)
+	{
+		g_main_context_pop_thread_default(wait->context);
+		wait->popped = TRUE;
+	}
+}
+
+/*
+ * venture_fiber_wait_end:
+ * @wait: (transfer full): what venture_fiber_wait_begin() returned
+ *
+ * Waits until the call has called back: yielding the fiber, or iterating
+ * the private context on a plain stack. Then the thread-default context
+ * is the caller's again.
+ *
+ * Returns: (transfer full): the call's result, for its finish function
+ */
+GAsyncResult *
+venture_fiber_wait_end(VentureFiberWait *wait)
+{
+	GAsyncResult *result;
+
+	g_return_val_if_fail(NULL != wait, NULL);
+
+	if (NULL != wait->fiber)
+	{
+		/* Only this wait's own wake resumes the fiber while it is parked
+		 * here; the loop is for a wake that finds it not yet ready. */
+		wait->parked = TRUE;
+		while (!wait->ready)
+			venture_fiber_yield();
+		wait->parked = FALSE;
+	}
+	else
+	{
+		/* A private context: it dispatches the call and its own timers,
+		 * nothing of the default context's (see above). */
+		while (!wait->ready)
+			g_main_context_iteration(wait->context, TRUE);
+		wait_pop(wait);
+	}
+
+	result = g_steal_pointer(&wait->result);
+	wait_unref(wait);
+	return result;
+}
+
+/*
+ * venture_fiber_wait_abandon:
+ * @wait: (transfer full): what venture_fiber_wait_begin() returned
+ *
+ * Gives up a wait whose call was never made (its arguments were refused
+ * before it started). The callback's reference is dropped too, since no
+ * callback is coming.
+ */
+void
+venture_fiber_wait_abandon(VentureFiberWait *wait)
+{
+	g_return_if_fail(NULL != wait);
+	g_return_if_fail(!wait->parked);
+
+	wait_pop(wait);
+	if (!wait->ready)
+		wait_unref(wait);
+	wait_unref(wait);
+}

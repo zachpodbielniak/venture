@@ -1,0 +1,43 @@
+# main-loop-waits.allow - Where src/ may run a main loop in place
+#
+# Copyright (C) 2026 Zach Podbielniak
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Read by tools/check-main-loop-waits.sh, which `make test` runs: every call
+# of g_main_context_iteration() or g_main_loop_run() under src/ must be in a
+# function named here, and every line here must still match a call.
+#
+# One function per line, tab-separated: path, function, reason. A request
+# handler that has to wait does not belong here: it answers from a fiber
+# (venture_web_answer_later()) and waits with venture_fiber_wait_begin().
+#
+# Lines marked PENDING are request-reachable waits ticket #98 part 1 did
+# not convert. They are listed so the check can stop new ones today; each
+# is to be converted and its line deleted.
+
+# --- The process's own loop ------------------------------------------------
+src/main.c	main	the server's outermost main loop: every other wait is measured against it
+
+# --- The one wait a request may make, on a plain stack ---------------------
+src/core/venture-fiber.c	venture_fiber_wait_end	plain-stack branch of the fiber wait: iterates a private context that dispatches only the awaited call and its own timers, never the default context (a fiber yields instead); for tests, command-line tools and support-scope requests
+
+# --- Loops of threads that are not the main thread ------------------------
+src/feeds/venture-series-worker.c	worker_thread	the feeds worker thread runs its own context's loop and drains it on the way out; never the main thread
+src/forge/venture-work-service.c	venture_work_service_thread	the forge agent thread runs its own context's loop; never the main thread
+src/feeds/venture-data-source-provider.c	venture_feed_request_http_send	synchronous fetch for providers, on a private context; providers run on the series worker or a GTask fetch thread (func_provider_thread, feed_exec_thread), never the main thread
+src/stripe/venture-stripe-http.inc	http_send	private context; a fiber's Stripe call runs it on a pooled thread (attempt_yielding); only a plain-stack caller (CLI, tests, support scope, open transaction) runs it on the main thread, which then blocks without nesting
+
+# --- Private contexts on the main thread: block it, nest nothing ----------
+src/forms/venture-forms-uploads.c	upload_scan_process	PENDING: private context, bounded by the scanner deadline; runs on the main thread inside a public form submission
+src/ocr/venture-ocr-local.c	run_process	PENDING: private context, bounded by the OCR timeout; reachable from OCR on the main thread
+src/oidc/venture-oidc-service.c	http_json	PENDING: private context, 10 s session timeout and a total deadline; runs inside the OIDC login/callback request on the main thread
+src/oidc/venture-oidc-verifier.c	verify_bounded	PENDING: private context, 5 s deadline; runs inside the OIDC callback request on the main thread
+src/marketing/venture-deliverability-dns.c	gio_lookup	PENDING: private context, bounded by the resolver timeout; reachable from the deliverability check on the main thread
+src/plugin/venture-exec.c	venture_exec_run	PENDING: private context, bounded by the plugin timeout; feeds run it on a GTask thread, but automation (venture_plugin_manager_run_exec) runs it on the main thread
+
+# --- Nested runs of the default context: the #98 defect, not yet converted --
+src/bankfeed/venture-bankfeed-web.inc	bankfeed_sync	PENDING: POST bank connection sync waits in a nested run of the default context (gate shut, LIFO); convert to a fiber route with venture_fiber_wait_begin()
+src/bankfeed/venture-bankfeed.c	venture_bankfeed_service_sync	PENDING: iterates the thread-default context, which on the main thread is the default one (bank page sync route, sync_due automation)
+src/bankfeed/venture-bankfeed.c	soup_transport_get	PENDING: synchronous transport GET iterating the thread-default context; commerce account reads call it on the main thread
+src/core/venture-federation-client.c	fed_http	PENDING: a nested GMainLoop on the default context, 15 s bound; reached from the federation page and federation sync
+src/printing/venture-printer.c	venture_printer_exchange	PENDING: a GMainLoop on the thread-default context, which on the main thread is the default one; reached from the printing routes

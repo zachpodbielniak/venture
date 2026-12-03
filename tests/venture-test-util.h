@@ -348,3 +348,49 @@ venture_test_need_decoder(void)
 
 	return FALSE;
 }
+
+#if defined(VENTURE_TYPE_FEEDS_SERVICE)
+/* What venture_test_wait_push() waits on. */
+typedef struct
+{
+	GAsyncResult	*result;
+} VentureTestPushWait;
+
+static inline void
+venture_test_wait_push_done(
+	GObject		*source,
+	GAsyncResult	*result,
+	gpointer	 data
+){
+	(void)source;
+	((VentureTestPushWait *)data)->result = g_object_ref(result);
+}
+
+/*
+ * Waits for a push's run, at most @timeout_seconds, by driving the default
+ * main context: the worker hands runs back there and the service writes
+ * them there. A test may run the loop so; src/ may not (ticket #98, which
+ * took the synchronous wait out of the service).
+ */
+static inline gboolean
+venture_test_wait_push(
+	VentureFeedsService	*service,
+	const gchar		*push_id,
+	guint			 timeout_seconds,
+	gint64			*out_run_id
+){
+	VentureTestPushWait wait = { NULL };
+	gboolean written;
+
+	venture_feeds_service_wait_push_async(service, push_id, timeout_seconds, NULL,
+	                                      venture_test_wait_push_done, &wait);
+
+	while (NULL == wait.result)
+		g_main_context_iteration(NULL, TRUE);
+
+	written = venture_feeds_service_wait_push_finish(service, wait.result, out_run_id, NULL);
+	g_object_unref(wait.result);
+
+	return written;
+}
+#endif

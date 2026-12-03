@@ -693,6 +693,15 @@ kernels-native-check: $(OUTDIR)/$(LIB_CORE_STATIC) $(OUTDIR)/$(LIB_STATIC)
 
 test: kernels-check
 test: gir-check
+test: main-loop-check
+
+# No request handler waits in place (ticket #98): every main loop run under
+# src/ is in tools/main-loop-waits.allow with its reason, and the check
+# proves on itself that a new one, or a stale entry, fails.
+.PHONY: main-loop-check
+main-loop-check:
+	$(Q)bash $(TOOLSDIR)/check-main-loop-waits.sh --self-test
+	$(Q)bash $(TOOLSDIR)/check-main-loop-waits.sh
 
 # The GIR is not part of `all` unless BUILD_GIR=1, which is why a warning
 # in a doc comment used to rot until somebody built introspection by hand.
@@ -873,6 +882,7 @@ help:
 	@echo "Test targets:"
 	@echo "  test              Build and run the whole GTest suite, and gir-check"
 	@echo "  gir-check         Build the GIR; SKIP without gobject-introspection-devel"
+	@echo "  main-loop-check   Fail on a main loop run in place outside tools/main-loop-waits.allow"
 	@echo "  test-one T=name   Run one test binary verbosely"
 	@echo "  test-valgrind     Run the suite under valgrind"
 	@echo ""

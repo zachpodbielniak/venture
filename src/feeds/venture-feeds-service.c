@@ -25,6 +25,7 @@
 
 #include "venture.h"
 #include "feeds/venture-feeds-private.h"
+#include "core/venture-fiber-private.h"
 
 #include <yaml-glib.h>
 #include <string.h>
@@ -1256,10 +1257,13 @@ struct _VentureFeedsService
 	 * has at most VENTURE_FEEDS_PUSHES_IN_FLIGHT. Main thread only. */
 	GHashTable		*pushes_in_flight;
 
-	/* Calls of venture_feeds_service_wait_push() waiting now, each in
-	 * a nested loop on the one beneath it. */
-	guint			 push_waiters;
+	/* Calls of venture_feeds_service_wait_push_async() not yet answered
+	 * (FeedsPushWaiter), at most VENTURE_FEEDS_PUSH_WAITERS. Main thread
+	 * only. */
+	GPtrArray		*push_waiters;
 };
+
+static void feeds_service_answer_push_waiters(VentureFeedsService *self, const gchar *push_id);
 
 G_DEFINE_FINAL_TYPE(VentureFeedsService, venture_feeds_service, G_TYPE_OBJECT)
 
@@ -1291,6 +1295,9 @@ feeds_service_halt(
 	guint i;
 
 	self->shut_down = TRUE;
+
+	/* Nobody's push will be written now: every waiter is told so. */
+	feeds_service_answer_push_waiters(self, NULL);
 
 	if (0 != self->refresh_source)
 	{
@@ -1384,6 +1391,7 @@ venture_feeds_service_finalize(GObject *object)
 	g_clear_pointer(&self->pushes_in_flight, g_hash_table_unref);
 	g_queue_clear(&self->push_order);
 	g_clear_pointer(&self->pushes, g_hash_table_unref);
+	g_clear_pointer(&self->push_waiters, g_ptr_array_unref);
 
 	G_OBJECT_CLASS(venture_feeds_service_parent_class)->finalize(object);
 }
@@ -1404,6 +1412,7 @@ venture_feeds_service_init(VentureFeedsService *self)
 	self->pushes = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	g_queue_init(&self->push_order);
 	self->pushes_in_flight = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+	self->push_waiters = g_ptr_array_new();
 }
 
 /*
@@ -1816,6 +1825,10 @@ feeds_service_remember_push(
 	key = g_strdup(push_id);
 	g_hash_table_insert(self->pushes, key, g_memdup2(&run_id, sizeof(run_id)));
 	g_queue_push_tail(&self->push_order, key);
+
+	/* Whoever waits on it is answered now, from here: no loop of theirs
+	 * looks for it. */
+	feeds_service_answer_push_waiters(self, push_id);
 }
 
 /*
@@ -2159,62 +2172,197 @@ venture_feeds_service_lookup_push(
 	return TRUE;
 }
 
+/*
+ * Waiting on a push. Each waiter is a task answered by whatever settles
+ * it first: the run being written (feeds_service_remember_push()), its
+ * own timeout, or the service stopping. Nothing loops looking for it --
+ * once a nested main loop on the default context did, which kept the
+ * read workers' gate shut and every waiter beneath it held for as long
+ * as its own run took (ticket #98).
+ */
+typedef struct
+{
+	VentureFeedsService	*service;	/* not a reference: the task holds one */
+	GTask			*task;		/* (owned) */
+	gchar			*push_id;
+	GSource			*timeout;	/* (owned) */
+	GSource			*cancelled;	/* (owned) (nullable) */
+} FeedsPushWaiter;
+
+/* Answers @waiter with whether its push is written, and frees it. It is
+ * out of the service's list already. */
+static void
+feeds_push_waiter_answer(FeedsPushWaiter *waiter)
+{
+	gint64 run_id = 0;
+
+	if (NULL != waiter->timeout)
+	{
+		g_source_destroy(waiter->timeout);
+		g_clear_pointer(&waiter->timeout, g_source_unref);
+	}
+
+	if (NULL != waiter->cancelled)
+	{
+		g_source_destroy(waiter->cancelled);
+		g_clear_pointer(&waiter->cancelled, g_source_unref);
+	}
+
+	/* -1 is "not written in time"; a written run's id is 0 or more. */
+	if (venture_feeds_service_lookup_push(waiter->service, waiter->push_id, &run_id))
+		g_task_return_int(waiter->task, run_id);
+	else
+		g_task_return_int(waiter->task, -1);
+
+	g_clear_object(&waiter->task);
+	g_free(waiter->push_id);
+	g_free(waiter);
+}
+
 static gboolean
 feeds_push_wait_expired(gpointer data)
 {
-	*(gboolean *)data = TRUE;
+	FeedsPushWaiter *waiter = data;
+
+	/* The source is being dispatched: answering destroys it, which is
+	 * allowed from its own callback. */
+	g_ptr_array_remove(waiter->service->push_waiters, waiter);
+	feeds_push_waiter_answer(waiter);
 
 	return G_SOURCE_REMOVE;
 }
 
-gboolean
-venture_feeds_service_wait_push(
+/* The caller's cancellable: answered as not written, from the loop (a
+ * source, so the answer never runs inside g_cancellable_cancel()). */
+static gboolean
+feeds_push_wait_cancelled(
+	GCancellable	*cancellable,
+	gpointer	 data
+){
+	(void)cancellable;
+
+	return feeds_push_wait_expired(data);
+}
+
+/* Answers every waiter on @push_id, or every waiter at all for %NULL. */
+static void
+feeds_service_answer_push_waiters(
+	VentureFeedsService	*self,
+	const gchar		*push_id
+){
+	g_autoptr(GPtrArray) due = NULL;
+	guint i;
+
+	if ((NULL == self->push_waiters) || (0 == self->push_waiters->len))
+		return;
+
+	/* Taken out first: an answer's callback may wait on another push. */
+	due = g_ptr_array_new();
+
+	for (i = 0; i < self->push_waiters->len; )
+	{
+		FeedsPushWaiter *waiter = g_ptr_array_index(self->push_waiters, i);
+
+		if ((NULL == push_id) || (0 == g_strcmp0(waiter->push_id, push_id)))
+		{
+			g_ptr_array_add(due, waiter);
+			g_ptr_array_remove_index(self->push_waiters, i);
+		}
+		else
+			i++;
+	}
+
+	for (i = 0; i < due->len; i++)
+		feeds_push_waiter_answer(g_ptr_array_index(due, i));
+}
+
+void
+venture_feeds_service_wait_push_async(
 	VentureFeedsService	*self,
 	const gchar		*push_id,
 	guint			 timeout_seconds,
-	gint64			*out_run_id
+	GCancellable		*cancellable,
+	GAsyncReadyCallback	 callback,
+	gpointer		 user_data
 ){
-	g_autoptr(VentureFeedsService) held = NULL;
-	gboolean expired;
-	guint deadline;
+	g_autoptr(GMainContext) context = NULL;
+	FeedsPushWaiter *waiter;
+	GTask *task;
+	gint64 run_id = 0;
+
+	g_return_if_fail(VENTURE_IS_FEEDS_SERVICE(self));
+
+	task = g_task_new(self, cancellable, callback, user_data);
+	g_task_set_source_tag(task, venture_feeds_service_wait_push_async);
+	g_task_set_static_name(task, "venture-feeds-wait-push");
+
+	/* Written already, or never to be: answered at once (from an idle,
+	 * as GTask does for a task returned where it was made). Past the
+	 * bound a caller is answered with what is written already. */
+	if (venture_feeds_service_lookup_push(self, push_id, &run_id))
+	{
+		g_task_return_int(task, run_id);
+		g_object_unref(task);
+		return;
+	}
+
+	if (self->shut_down || (NULL == push_id) ||
+	    (self->push_waiters->len >= VENTURE_FEEDS_PUSH_WAITERS))
+	{
+		g_task_return_int(task, -1);
+		g_object_unref(task);
+		return;
+	}
+
+	waiter = g_new0(FeedsPushWaiter, 1);
+	waiter->service = self;
+	waiter->task = task;
+	waiter->push_id = g_strdup(push_id);
+
+	/* On the context the task answers on, which is the caller's. */
+	context = g_main_context_ref_thread_default();
+	waiter->timeout = g_timeout_source_new_seconds(CLAMP(timeout_seconds, 1,
+	                                                     VENTURE_FEEDS_PUSH_WAIT_SECONDS));
+	g_source_set_callback(waiter->timeout, feeds_push_wait_expired, waiter, NULL);
+	g_source_set_static_name(waiter->timeout, "venture-feeds-push-wait");
+	g_source_attach(waiter->timeout, context);
+
+	if (NULL != cancellable)
+	{
+		waiter->cancelled = g_cancellable_source_new(cancellable);
+		g_source_set_callback(waiter->cancelled, G_SOURCE_FUNC(feeds_push_wait_cancelled),
+		                      waiter, NULL);
+		g_source_set_static_name(waiter->cancelled, "venture-feeds-push-wait-cancelled");
+		g_source_attach(waiter->cancelled, context);
+	}
+
+	g_ptr_array_add(self->push_waiters, waiter);
+}
+
+gboolean
+venture_feeds_service_wait_push_finish(
+	VentureFeedsService	 *self,
+	GAsyncResult		 *result,
+	gint64			 *out_run_id,
+	GError			**error
+){
+	gint64 run_id;
 
 	g_return_val_if_fail(VENTURE_IS_FEEDS_SERVICE(self), FALSE);
+	g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
 
-	if (venture_feeds_service_lookup_push(self, push_id, out_run_id))
-		return TRUE;
+	if (NULL != out_run_id)
+		*out_run_id = 0;
 
-	/* Nested loops end last in, first out: one more waiter would hold
-	 * every waiter beneath it for as long as its own run took. Past the
-	 * bound a caller is answered with what is written already. */
-	if (self->push_waiters >= VENTURE_FEEDS_PUSH_WAITERS)
+	run_id = (gint64)g_task_propagate_int(G_TASK(result), error);
+
+	if (run_id < 0)
 		return FALSE;
 
-	/* Held across the loop: switching feeds off from a request served
-	 * inside it shuts the service down and drops the context's
-	 * reference, and this frame still reads it. */
-	held = g_object_ref(self);
+	if (NULL != out_run_id)
+		*out_run_id = run_id;
 
-	/*
-	 * A nested loop on the default context, like the Test action's and
-	 * the webhook test's: the worker hands runs back there and the drain
-	 * writes them there. Nothing of ours runs on a worker beneath this,
-	 * so nothing waits on this thread while it waits on them. Bounded.
-	 */
-	expired = FALSE;
-	deadline = g_timeout_add_seconds(CLAMP(timeout_seconds, 1, VENTURE_FEEDS_PUSH_WAIT_SECONDS),
-	                                 feeds_push_wait_expired, &expired);
-	self->push_waiters++;
-
-	while (!expired && !self->shut_down &&
-	       !venture_feeds_service_lookup_push(self, push_id, out_run_id))
-		g_main_context_iteration(NULL, TRUE);
-
-	self->push_waiters--;
-
-	if (!expired)
-		g_source_remove(deadline);
-
-	return venture_feeds_service_lookup_push(self, push_id, out_run_id);
+	return TRUE;
 }
 
 guint
@@ -2222,7 +2370,7 @@ venture_feeds_service_count_push_waiters(VentureFeedsService *self)
 {
 	g_return_val_if_fail(VENTURE_IS_FEEDS_SERVICE(self), 0);
 
-	return self->push_waiters;
+	return self->push_waiters->len;
 }
 
 gboolean
@@ -2268,20 +2416,31 @@ venture_feeds_service_sync(
  * notice; long enough for one that checks between steps. */
 #define FEEDS_TEST_GRACE_SECONDS (2)
 
+/*
+ * The fetch a Test waits for, as one task that always ends: with the
+ * provider's answer, or with a timeout once the provider has had its
+ * deadline and a grace past it. Whichever comes first returns the task;
+ * the other finds it returned and lets go. The provider's callback and
+ * the bound each hold a reference, so an answer that comes after the
+ * timeout writes into nothing freed.
+ */
 typedef struct
 {
-	gboolean		 done;
-	gboolean		 given_up;
-	VentureFeedBatch	*batch;
-	GError			*error;
-} FeedsTestWait;
+	gboolean	 returned;
+	gboolean	 given_up;	/* returned by the bound */
+	gchar		*unit;
+	gchar		*provider;
+	guint		 bound_seconds;
+} FeedsTestCall;
 
-static gboolean
-feeds_test_give_up(gpointer data)
+static void
+feeds_test_call_free(gpointer data)
 {
-	((FeedsTestWait *)data)->given_up = TRUE;
+	FeedsTestCall *call = data;
 
-	return G_SOURCE_REMOVE;
+	g_free(call->unit);
+	g_free(call->provider);
+	g_free(call);
 }
 
 static void
@@ -2290,17 +2449,58 @@ feeds_test_done(
 	GAsyncResult	*result,
 	gpointer	 data
 ){
-	FeedsTestWait *wait = data;
+	g_autoptr(GTask) task = data;
+	FeedsTestCall *call = g_task_get_task_data(task);
+	g_autoptr(GError) error = NULL;
+	VentureFeedBatch *batch;
 
-	wait->batch = venture_data_source_provider_fetch_finish(VENTURE_DATA_SOURCE_PROVIDER(object),
-	                                                        result, &wait->error);
-	wait->done = TRUE;
+	batch = venture_data_source_provider_fetch_finish(VENTURE_DATA_SOURCE_PROVIDER(object),
+	                                                  result, &error);
+
+	if (call->returned)
+	{
+		/* Given up on already: nobody reads this answer. */
+		if (NULL != batch)
+			venture_feed_batch_unref(batch);
+		return;
+	}
+
+	call->returned = TRUE;
+
+	if (NULL == batch)
+		g_task_return_error(task, g_steal_pointer(&error));
+	else
+		g_task_return_pointer(task, batch, (GDestroyNotify)venture_feed_batch_unref);
 }
 
 static gboolean
 feeds_test_deadline(gpointer data)
 {
 	g_cancellable_cancel(G_CANCELLABLE(data));
+
+	return G_SOURCE_REMOVE;
+}
+
+/*
+ * Cancelling is a request: a provider that ignores its cancellable -- a
+ * crispy script blocked in a read -- would hold the waiter for as long as
+ * it liked. Past the grace the answer is a timeout.
+ */
+static gboolean
+feeds_test_give_up(gpointer data)
+{
+	GTask *task = data;
+	FeedsTestCall *call = g_task_get_task_data(task);
+
+	if (!call->returned)
+	{
+		call->returned = TRUE;
+		call->given_up = TRUE;
+		g_task_return_new_error(task, VENTURE_ERROR, VENTURE_ERROR_TIMEOUT,
+		                        "%s: the %s provider did not answer within %u seconds and did "
+		                        "not stop when asked to", call->unit, call->provider,
+		                        call->bound_seconds);
+	}
 
 	return G_SOURCE_REMOVE;
 }
@@ -2314,15 +2514,20 @@ venture_feeds_service_test(
 ){
 	g_autoptr(VentureEntity) record = NULL;
 	g_autoptr(VentureFeedSource) spec = NULL;
-	g_autoptr(GMainContext) context = NULL;
+	g_autoptr(GMainContext) waited_on = NULL;
 	g_autoptr(SoupSession) session = NULL;
 	g_autoptr(VentureFeedRequest) request = NULL;
 	g_autoptr(GCancellable) cancellable = NULL;
 	g_autoptr(JsonObject) settings = NULL;
 	g_autoptr(JsonObject) secrets = NULL;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) fetch_error = NULL;
 	g_autofree gchar *summary = NULL;
 	g_autofree gchar *report = NULL;
-	FeedsTestWait *wait;
+	VentureFeedBatch *batch;
+	VentureFiberWait *wait;
+	FeedsTestCall *call;
+	GTask *task;
 	GSource *deadline;
 	GSource *give_up;
 	const gchar *chosen;
@@ -2349,17 +2554,18 @@ venture_feeds_service_test(
 	}
 
 	/*
-	 * A private context, a session made on it, and the fetch iterated on
-	 * it alone: nothing else of the main loop's -- an HTTP request, an
-	 * automation -- runs nested inside a test fetch.
+	 * Waited for without a nested main loop (ticket #98). The record
+	 * action route answers this action from a fiber (it is declared
+	 * waits-on-provider), which yields until the fetch calls back. A
+	 * plain stack -- a test, a support-scope request -- blocks on a
+	 * private context that runs the fetch alone, as the Test action
+	 * always did. The session, the task and the bounds are made after
+	 * the wait begins, so they bind to whichever context it runs.
 	 */
-	wait = g_new0(FeedsTestWait, 1);
-	context = g_main_context_new();
-	g_main_context_push_thread_default(context);
+	wait = venture_fiber_wait_begin(venture_context_get_database(self->context));
+	waited_on = g_main_context_ref_thread_default();
 	session = venture_feeds_session_new();
 	cancellable = g_cancellable_new();
-	settings = venture_feeds_parse_settings(NULL, NULL);
-	g_clear_pointer(&settings, json_object_unref);
 	{
 		g_autoptr(JsonNode) node = json_from_string(spec->settings_json, NULL);
 		g_autoptr(JsonNode) secret_node = json_from_string(spec->secrets_json, NULL);
@@ -2372,72 +2578,68 @@ venture_feeds_service_test(
 	                                            NULL, VENTURE_SERIES_NONE,
 	                                            g_get_real_time() / G_USEC_PER_SEC, cancellable);
 
+	call = g_new0(FeedsTestCall, 1);
+	call->unit = g_strdup(chosen);
+	call->provider = g_strdup(spec->provider_name);
+	call->bound_seconds = spec->request_timeout + 5 + FEEDS_TEST_GRACE_SECONDS;
+	task = g_task_new(self, NULL, venture_fiber_wait_ready, wait);
+	g_task_set_task_data(task, call, feeds_test_call_free);
+	g_task_set_static_name(task, "venture-feeds-test");
+
 	/* A bound past the fetch's own deadline: an exec program has its own
 	 * timeout, a file has none. */
 	deadline = g_timeout_source_new_seconds(spec->request_timeout + 5);
 	g_source_set_callback(deadline, feeds_test_deadline, g_object_ref(cancellable), g_object_unref);
-	g_source_attach(deadline, context);
+	g_source_set_static_name(deadline, "venture-feeds-test-deadline");
+	g_source_attach(deadline, waited_on);
 
-	/*
-	 * And a bound on the wait itself. Cancelling is a request: a provider
-	 * that ignores its cancellable -- a crispy script blocked in a read --
-	 * held this request, and the main thread under it, for as long as it
-	 * liked. Past the grace the answer is a timeout.
-	 */
-	give_up = g_timeout_source_new_seconds(spec->request_timeout + 5 + FEEDS_TEST_GRACE_SECONDS);
-	g_source_set_callback(give_up, feeds_test_give_up, wait, NULL);
-	g_source_attach(give_up, context);
+	/* And a bound on the wait itself, past the grace. */
+	give_up = g_timeout_source_new_seconds(call->bound_seconds);
+	g_source_set_callback(give_up, feeds_test_give_up, g_object_ref(task), g_object_unref);
+	g_source_set_static_name(give_up, "venture-feeds-test-give-up");
+	g_source_attach(give_up, waited_on);
 
+	/* The provider's callback holds the task's own reference. */
 	venture_data_source_provider_fetch_async(spec->provider, request, cancellable,
-	                                         feeds_test_done, wait);
-
-	while (!wait->done && !wait->given_up)
-		g_main_context_iteration(context, TRUE);
+	                                         feeds_test_done, task);
+	result = venture_fiber_wait_end(wait);
 
 	g_source_destroy(deadline);
 	g_source_unref(deadline);
 	g_source_destroy(give_up);
 	g_source_unref(give_up);
-	g_clear_object(&request);
-	g_clear_object(&session);
 
-	if (!wait->done)
+	/*
+	 * Given up on, the provider's completion is still due: on the main
+	 * context it finds the task returned and lets go; on a plain stack's
+	 * private context, which is never iterated again, it is never
+	 * dispatched, and what it holds is left to it rather than freed under
+	 * it -- as the worker abandons a fetch that will not stop.
+	 */
+	batch = g_task_propagate_pointer(G_TASK(result), &fetch_error);
+
+	if (NULL == batch)
 	{
-		/*
-		 * Abandoned, as the worker abandons a fetch that will not stop:
-		 * its completion is due on this private context, which is never
-		 * iterated again, so it is never dispatched and @wait -- which it
-		 * would write -- is left to it rather than freed under it.
-		 */
-		g_main_context_pop_thread_default(context);
-		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_TIMEOUT,
-		            "%s: the %s provider did not answer within %u seconds and did not stop "
-		            "when asked to", chosen, spec->provider_name,
-		            spec->request_timeout + 5 + FEEDS_TEST_GRACE_SECONDS);
+		g_autofree gchar *message = NULL;
+
+		/* The bound's own timeout names the unit already and quotes
+		 * nothing of the provider's. */
+		if (((FeedsTestCall *)g_task_get_task_data(G_TASK(result)))->given_up)
+		{
+			g_propagate_error(error, g_steal_pointer(&fetch_error));
+			return NULL;
+		}
+
+		message = venture_feed_source_redact(spec, fetch_error->message);
+		g_set_error(error, fetch_error->domain, fetch_error->code, "%s: %s", chosen, message);
 		return NULL;
 	}
 
-	while (g_main_context_iteration(context, FALSE))
-		;
-
-	g_main_context_pop_thread_default(context);
-
-	if (NULL == wait->batch)
-	{
-		g_autofree gchar *message = venture_feed_source_redact(spec, wait->error->message);
-
-		g_set_error(error, wait->error->domain, wait->error->code, "%s: %s", chosen, message);
-		g_error_free(wait->error);
-		g_free(wait);
-		return NULL;
-	}
-
-	summary = venture_feed_batch_describe(wait->batch);
+	summary = venture_feed_batch_describe(batch);
 	report = g_strdup_printf("%s: %s%s%s", chosen, summary,
-	                         (NULL != wait->batch->error) ? "; then: " : "",
-	                         (NULL != wait->batch->error) ? wait->batch->error : "");
-	venture_feed_batch_unref(wait->batch);
-	g_free(wait);
+	                         (NULL != batch->error) ? "; then: " : "",
+	                         (NULL != batch->error) ? batch->error : "");
+	venture_feed_batch_unref(batch);
 
 	return venture_feed_source_redact(spec, report);
 }
@@ -3677,16 +3879,17 @@ feeds_register_actions(VentureDatabase *database)
 		VentureUserRole		 role;
 		VentureActionInvoke	 invoke;
 		gboolean		 with_unit;
+		gboolean		 waits;
 	} actions[] = {
 		{ "sync", "Sync now",
 		  "Fetch every unit of the source now; the run is recorded when it ends",
-		  VENTURE_USER_ROLE_EDITOR, feeds_action_sync, FALSE },
+		  VENTURE_USER_ROLE_EDITOR, feeds_action_sync, FALSE, FALSE },
 		{ "test", "Test",
 		  "Fetch one unit and say what came back, writing nothing",
-		  VENTURE_USER_ROLE_EDITOR, feeds_action_test, TRUE },
+		  VENTURE_USER_ROLE_EDITOR, feeds_action_test, TRUE, TRUE },
 		{ "purge_history", "Delete stored history",
 		  "Delete everything the source has stored; it cannot be fetched again",
-		  VENTURE_USER_ROLE_ADMIN, feeds_action_purge, FALSE },
+		  VENTURE_USER_ROLE_ADMIN, feeds_action_purge, FALSE, FALSE },
 	};
 	guint i;
 
@@ -3710,11 +3913,19 @@ feeds_register_actions(VentureDatabase *database)
 		 * Record actions on the source, judged in its organization. None
 		 * stageable: a sync reaches outside, a test writes nothing to
 		 * approve, and a purge cannot be taken back.
+		 *
+		 * The Test waits for a provider, up to its deadline: the record
+		 * action route answers it from a fiber (waits-on-provider), and
+		 * since it writes nothing it opens no transaction
+		 * (service-transaction) -- a fiber with one open could not yield,
+		 * and would block the main thread for the whole fetch (ticket #98).
 		 */
 		action = g_object_new(VENTURE_TYPE_ACTION, "data-class", VENTURE_DATA_CLASS_TENANT,
 		                      "type-name", "data_source", "name", actions[i].name,
 		                      "label", actions[i].label, "description", actions[i].description,
 		                      "parameters", parameters, "stageable", FALSE,
+		                      "waits-on-provider", actions[i].waits,
+		                      "service-transaction", actions[i].waits,
 		                      "roles", actions[i].role, NULL);
 
 		if (!venture_action_registry_register(venture_database_get_action_registry(database),

@@ -21,6 +21,7 @@
 #include "venture-test-util.h"
 #include "venture-test-member.h"
 #include "venture-test-forge.h"
+#include "core/venture-fiber-private.h"
 
 typedef struct
 {
@@ -43,6 +44,7 @@ typedef struct
 	gchar		*answer_body;	/* what the far end says; NULL for "ok" */
 	GString		*all_bodies;	/* every body received, in order */
 	guint		 answer_with;
+	gint		 answer_after_ms;	/* 0: at once; -1: never */
 } Fixture;
 
 static void
@@ -52,6 +54,15 @@ file_under_default(
 ){
 	venture_entity_set_organization_id(VENTURE_ENTITY(record),
 		venture_context_get_default_organization_id(fixture->context));
+}
+
+/* The far end answers, a moment late. */
+static gboolean
+endpoint_unpause(gpointer data)
+{
+	soup_server_message_unpause(SOUP_SERVER_MESSAGE(data));
+
+	return G_SOURCE_REMOVE;
 }
 
 static void
@@ -100,6 +111,15 @@ endpoint_handler(
 		soup_message_headers_get_one(headers, "Priority"));
 
 	soup_server_message_set_status(message, fixture->answer_with, NULL);
+
+	/* A slow far end, or one that never answers: held, not refused. */
+	if (0 != fixture->answer_after_ms)
+	{
+		soup_server_message_pause(message);
+		if (fixture->answer_after_ms > 0)
+			g_timeout_add_full(G_PRIORITY_DEFAULT, (guint)fixture->answer_after_ms,
+			                   endpoint_unpause, g_object_ref(message), g_object_unref);
+	}
 
 	if (NULL != fixture->answer_body)
 		soup_server_message_set_response(message, "text/plain", SOUP_MEMORY_COPY,
@@ -555,6 +575,210 @@ test_webhook_failures_switch_it_off(
 	}
 }
 
+/* A Test pressed through a route: on a fiber, as the route answers it,
+ * with what the main loop did meanwhile. */
+typedef struct
+{
+	Fixture		*fixture;
+	VentureEntity	*webhook;
+	VentureEntity	*delivery;
+	GError		*error;
+	gboolean	 finished;
+	guint		 ticks;		/* of the outermost loop, while it waited */
+	guint		 nested_ticks;	/* of any loop nested under it */
+	gint64		 took;
+} FiberPing;
+
+static void
+fiber_ping_run(gpointer data)
+{
+	FiberPing *ping = data;
+	gint64 started = g_get_monotonic_time();
+
+	ping->delivery = venture_webhook_test(ping->fixture->context, ping->webhook, &ping->error);
+	ping->took = g_get_monotonic_time() - started;
+}
+
+static void
+fiber_ping_done(gpointer data)
+{
+	((FiberPing *)data)->finished = TRUE;
+}
+
+static gboolean
+fiber_ping_tick(gpointer data)
+{
+	FiberPing *ping = data;
+
+	/* The test's own loop is depth 1; a wait nested in a dispatch would
+	 * make this tick deeper. */
+	if (1 == g_main_depth())
+		ping->ticks++;
+	else
+		ping->nested_ticks++;
+
+	return G_SOURCE_CONTINUE;
+}
+
+/* Runs venture_webhook_test() on a fiber, turning the default loop -- the
+ * far end's too -- until it finishes. The caller owns the delivery. */
+static VentureEntity *
+webhook_test_on_fiber(
+	Fixture		 *fixture,
+	VentureEntity	 *webhook,
+	FiberPing	 *ping,
+	GError		**error
+){
+	guint tick;
+
+	memset(ping, 0, sizeof(*ping));
+	ping->fixture = fixture;
+	ping->webhook = webhook;
+
+	venture_fiber_init();
+	tick = g_timeout_add(50, fiber_ping_tick, ping);
+	venture_fiber_wake(venture_fiber_new(fiber_ping_run, fiber_ping_done, NULL, ping));
+
+	while (!ping->finished)
+		g_main_context_iteration(NULL, TRUE);
+
+	g_source_remove(tick);
+
+	if (NULL != ping->error)
+		g_propagate_error(error, g_steal_pointer(&ping->error));
+
+	return g_steal_pointer(&ping->delivery);
+}
+
+/*
+ * A Test answered from a fiber yields while the far end takes its time:
+ * the main loop keeps turning at its own depth, nothing nested, and the
+ * delivery is the far end's answer.
+ *
+ * What breaks if this regresses: pressing Test holds every request the
+ * server is serving, or nests a main loop that keeps the read workers'
+ * gate shut until the far end answers (ticket #98).
+ */
+static void
+test_webhook_test_yields_on_a_fiber(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(VentureEntity) webhook = NULL;
+	g_autoptr(VentureEntity) delivery = NULL;
+	g_autoptr(GError) error = NULL;
+	VentureDeliveryState state;
+	FiberPing ping;
+
+	(void)user_data;
+
+	webhook = create_webhook(fixture, "*", NULL);
+	fixture->answer_after_ms = 1500;
+
+	delivery = webhook_test_on_fiber(fixture, webhook, &ping, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(delivery);
+	g_object_get(delivery, "state", &state, NULL);
+	g_assert_cmpint(state, ==, VENTURE_DELIVERY_STATE_SUCCEEDED);
+	g_assert_cmpstr(fixture->last_event, ==, "webhook.test");
+	g_assert_cmpint(ping.took, >=, G_USEC_PER_SEC);
+	g_assert_cmpuint(ping.ticks, >=, 10);
+	g_assert_cmpuint(ping.nested_ticks, ==, 0);
+}
+
+/*
+ * A far end that takes the request and never answers: the Test answers
+ * failed when the session's timeout is up, as it always did -- and on a
+ * fiber the main loop went on throughout.
+ *
+ * What breaks if this regresses: the fiber's wait has no end of its own,
+ * and a dead far end holds the request open for good.
+ */
+static void
+test_webhook_test_times_out(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(VentureEntity) webhook = NULL;
+	g_autoptr(VentureEntity) delivery = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *failure = NULL;
+	VentureDeliveryState state;
+	FiberPing ping;
+
+	(void)user_data;
+
+	webhook = create_webhook(fixture, "*", NULL);
+	fixture->answer_after_ms = -1;
+
+	delivery = webhook_test_on_fiber(fixture, webhook, &ping, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(delivery);
+	g_object_get(delivery, "state", &state, "failure-reason", &failure, NULL);
+	g_assert_cmpint(state, ==, VENTURE_DELIVERY_STATE_FAILED);
+	g_assert_nonnull(failure);
+	g_assert_cmpstr(failure, !=, "");
+	/* The session's 15 s, not the bound's 20 s, and not at once. */
+	g_assert_cmpint(ping.took, >=, 14 * G_USEC_PER_SEC);
+	g_assert_cmpint(ping.took, <, 21 * G_USEC_PER_SEC);
+	g_assert_cmpuint(ping.ticks, >=, 100);
+	g_assert_cmpuint(ping.nested_ticks, ==, 0);
+}
+
+/*
+ * On a plain stack -- no fiber to yield -- the Test waits on a private
+ * context of its own and still answers: here a far end nobody listens at.
+ *
+ * What breaks if this regresses: a command-line or support-scope Test
+ * hangs, or falls back to running the default main loop nested.
+ */
+static void
+test_webhook_test_on_a_plain_stack(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(VentureEntity) webhook = NULL;
+	g_autoptr(VentureEntity) delivery = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GSocket) socket = NULL;
+	g_autoptr(GSocketAddress) bound = NULL;
+	g_autoptr(GInetAddress) loopback = NULL;
+	g_autoptr(GSocketAddress) any = NULL;
+	g_autofree gchar *url = NULL;
+	g_autofree gchar *failure = NULL;
+	VentureDeliveryState state;
+	guint16 port;
+
+	(void)user_data;
+
+	/* A port bound and closed again: nothing listens there now. */
+	socket = g_socket_new(G_SOCKET_FAMILY_IPV4, G_SOCKET_TYPE_STREAM, G_SOCKET_PROTOCOL_TCP, &error);
+	g_assert_no_error(error);
+	loopback = g_inet_address_new_loopback(G_SOCKET_FAMILY_IPV4);
+	any = g_inet_socket_address_new(loopback, 0);
+	g_assert_true(g_socket_bind(socket, any, FALSE, &error));
+	g_assert_no_error(error);
+	bound = g_socket_get_local_address(socket, &error);
+	g_assert_no_error(error);
+	port = g_inet_socket_address_get_port(G_INET_SOCKET_ADDRESS(bound));
+	g_assert_true(g_socket_close(socket, &error));
+	url = g_strdup_printf("http://127.0.0.1:%u/", port);
+
+	webhook = create_webhook(fixture, "*", NULL);
+	g_object_set(webhook, "url", url, NULL);
+	g_assert_true(venture_database_save(fixture->database, webhook, NULL, &error));
+	g_assert_no_error(error);
+
+	g_assert_null(venture_fiber_current());
+	delivery = venture_webhook_test(fixture->context, webhook, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(delivery);
+	g_object_get(delivery, "state", &state, "failure-reason", &failure, NULL);
+	g_assert_cmpint(state, ==, VENTURE_DELIVERY_STATE_FAILED);
+	g_assert_nonnull(failure);
+	g_assert_cmpuint(fixture->received, ==, 0);
+}
+
 /*
  * Test sends a ping and waits, and a fresh secret replaces the old one.
  */
@@ -570,6 +794,7 @@ test_webhook_test_and_secret(
 	g_autoptr(GError) error = NULL;
 	g_autofree gchar *event = NULL;
 	VentureDeliveryState state;
+	FiberPing ping;
 
 	(void)user_data;
 
@@ -586,7 +811,9 @@ test_webhook_test_and_secret(
 	g_assert_no_error(error);
 	g_assert_cmpstr(again, !=, secret);
 
-	delivery = venture_webhook_test(fixture->context, webhook, &error);
+	/* On a fiber, as the route answers it: the far end is this test's
+	 * own server, on the loop the fiber yields to. */
+	delivery = webhook_test_on_fiber(fixture, webhook, &ping, &error);
 	g_assert_no_error(error);
 	g_assert_nonnull(delivery);
 	g_object_get(delivery, "state", &state, "event", &event, NULL);
@@ -841,8 +1068,11 @@ test_webhook_gotify_push(
 		g_autoptr(VentureEntity) fresh = venture_database_get(fixture->database, VENTURE_TYPE_WEBHOOK,
 		                                                      venture_entity_get_id(webhook), NULL);
 		g_autofree gchar *excerpt = NULL;
+		FiberPing ping;
 
-		delivery = venture_webhook_test(fixture->context, fresh, &error);
+		/* On a fiber, as the route answers it: the far end is this
+		 * test's own server, on the loop the fiber yields to. */
+		delivery = webhook_test_on_fiber(fixture, fresh, &ping, &error);
 		g_assert_no_error(error);
 		g_assert_nonnull(delivery);
 		g_object_get(delivery, "state", &state, "response-excerpt", &excerpt, NULL);
@@ -1496,6 +1726,9 @@ main(
 	ADD("/webhook/failures-switch-it-off",
 	    test_webhook_failures_switch_it_off);
 	ADD("/webhook/test-and-secret", test_webhook_test_and_secret);
+	ADD("/webhook/fiber-test-yields", test_webhook_test_yields_on_a_fiber);
+	ADD("/webhook/fiber-test-times-out", test_webhook_test_times_out);
+	ADD("/webhook/plain-stack-test", test_webhook_test_on_a_plain_stack);
 	ADD("/webhook/module-off-sends-nothing",
 	    test_webhook_module_off_sends_nothing);
 	ADD("/webhook/gotify-push", test_webhook_gotify_push);

@@ -1442,41 +1442,16 @@ test_second_organization(
 	}
 }
 
-/* A push --wait run with two requests already waiting on pushes, so the
- * server queues it without waiting: run from inside both waits. */
-typedef struct
-{
-	Fixture			*fixture;
-	const gchar *const	*args;
-	guint			 depth;
-	gboolean		 done;
-	Run			 run;
-} UnwaitedPush;
-
-static gboolean
-unwaited_push(gpointer data)
-{
-	UnwaitedPush *push = data;
-	VentureFeedsService *service;
-	g_autofree gchar *id = NULL;
-
-	service = venture_context_get_feeds_service(push->fixture->context);
-
-	if (push->depth < VENTURE_FEEDS_PUSH_WAITERS)
-	{
-		id = g_strdup_printf("never-%u", push->depth);
-		push->depth++;
-		g_idle_add(unwaited_push, push);
-		(void)venture_feeds_service_wait_push(service, id, 1, NULL);
-		return G_SOURCE_REMOVE;
-	}
-
-	g_assert_cmpuint(venture_feeds_service_count_push_waiters(service), ==,
-	                 VENTURE_FEEDS_PUSH_WAITERS);
-	cli_run(push->fixture, "json", push->args, &push->run);
-	push->done = TRUE;
-
-	return G_SOURCE_REMOVE;
+/* A wait on a push nobody makes: answered when cancelled, and ignored. */
+static void
+unwaited_push_answered(
+	GObject		*source,
+	GAsyncResult	*result,
+	gpointer	 data
+){
+	(void)source;
+	(void)result;
+	(*(guint *)data)++;
 }
 
 /*
@@ -1577,26 +1552,40 @@ test_feeds_push(
 	{
 		const gchar *const push_args[] = { "feeds", "push", id, path, "--wait", NULL };
 		g_autoptr(JsonNode) queued = NULL;
-		UnwaitedPush push;
+		g_autoptr(GCancellable) cancel = g_cancellable_new();
+		VentureFeedsService *service = venture_context_get_feeds_service(fixture->context);
+		guint answered = 0;
+		guint i;
+		Run unwaited;
 
-		memset(&push, 0, sizeof(push));
-		push.fixture = fixture;
-		push.args = push_args;
-		g_idle_add(unwaited_push, &push);
+		memset(&unwaited, 0, sizeof(unwaited));
 
-		while (!push.done ||
-		       (0 != venture_feeds_service_count_push_waiters(
-		                venture_context_get_feeds_service(fixture->context))))
+		/* Waits on pushes that never come, held until cancelled below. */
+		for (i = 0; i < VENTURE_FEEDS_PUSH_WAITERS; i++)
+		{
+			g_autofree gchar *never = g_strdup_printf("never-%u", i);
+
+			venture_feeds_service_wait_push_async(service, never, VENTURE_FEEDS_PUSH_WAIT_SECONDS,
+			                                      cancel, unwaited_push_answered, &answered);
+		}
+
+		g_assert_cmpuint(venture_feeds_service_count_push_waiters(service), ==,
+		                 VENTURE_FEEDS_PUSH_WAITERS);
+		cli_run(fixture, "json", push_args, &unwaited);
+		g_cancellable_cancel(cancel);
+
+		while ((answered < VENTURE_FEEDS_PUSH_WAITERS) ||
+		       (0 != venture_feeds_service_count_push_waiters(service)))
 			g_main_context_iteration(NULL, TRUE);
 
-		g_assert_cmpint(push.run.status, ==, 7);
-		g_assert_nonnull(strstr(push.run.err, "did not wait"));
-		g_assert_nonnull(strstr(push.run.err, "already waiting"));
-		queued = json_of(push.run.out);
+		g_assert_cmpint(unwaited.status, ==, 7);
+		g_assert_nonnull(strstr(unwaited.err, "did not wait"));
+		g_assert_nonnull(strstr(unwaited.err, "already waiting"));
+		queued = json_of(unwaited.out);
 		g_assert_cmpstr(json_object_get_string_member(json_node_get_object(queued), "status"), ==,
 		                "queued");
 		g_assert_nonnull(json_object_get_string_member(json_node_get_object(queued), "push_id"));
-		run_clear(&push.run);
+		run_clear(&unwaited);
 	}
 }
 

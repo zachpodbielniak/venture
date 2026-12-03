@@ -20,8 +20,9 @@
  * - freeze runs on the main thread when a source is (re)loaded and may
  *   read anything there -- a plugin's settings, a program to run. What it
  *   returns is handed to another thread and must be immutable.
- * - fetch_async runs on the feeds worker thread (or, for a test fetch, on
- *   a private context on the main thread) and must touch nothing but its
+ * - fetch_async runs on the feeds worker thread (or, for a Test, on the
+ *   main thread: on its default context when the Test is answered from a
+ *   fiber, on a private context otherwise) and must touch nothing but its
  *   #VentureFeedRequest: never the database, the entity registry, the
  *   configuration or a plugin's settings. Network goes through the
  *   request's HTTP helper, which enforces the operator's origin allowlist,

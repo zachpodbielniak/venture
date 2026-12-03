@@ -36553,7 +36553,7 @@ venture_web_webhook_load(
  * POST /webhooks/:id/test - send a ping and wait for the answer.
  */
 static HtmxResponse *
-venture_web_ui_webhook_test(
+venture_web_ui_webhook_test_perform(
 	HtmxRequest	*request,
 	GHashTable	*params,
 	gpointer	 user_data
@@ -36577,6 +36577,20 @@ venture_web_ui_webhook_test(
 		return venture_web_error_response(error);
 
 	return venture_web_redirect_to("/webhooks");
+}
+
+/* The Test answers from a fiber: the far end may take its timeout. */
+static HtmxResponse *
+venture_web_ui_webhook_test(
+	HtmxRequest	*request,
+	GHashTable	*params,
+	gpointer	 user_data
+){
+	if (venture_web_waits_later(user_data))
+		return venture_web_answer_later(user_data, request, params,
+		                                venture_web_ui_webhook_test_perform);
+
+	return venture_web_ui_webhook_test_perform(request, params, user_data);
 }
 
 /*
@@ -36696,7 +36710,7 @@ venture_web_api_webhooks(
 }
 
 static HtmxResponse *
-venture_web_api_webhook_test(
+venture_web_api_webhook_test_perform(
 	HtmxRequest	*request,
 	GHashTable	*params,
 	gpointer	 user_data
@@ -36723,6 +36737,20 @@ venture_web_api_webhook_test(
 	node = venture_serializable_to_json(VENTURE_SERIALIZABLE(delivery), FALSE);
 
 	return venture_web_json_response(node, 200);
+}
+
+/* POST /api/v1/webhooks/:id/test, answered from a fiber as the page's is. */
+static HtmxResponse *
+venture_web_api_webhook_test(
+	HtmxRequest	*request,
+	GHashTable	*params,
+	gpointer	 user_data
+){
+	if (venture_web_waits_later(user_data))
+		return venture_web_answer_later(user_data, request, params,
+		                                venture_web_api_webhook_test_perform);
+
+	return venture_web_api_webhook_test_perform(request, params, user_data);
 }
 
 static HtmxResponse *

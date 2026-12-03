@@ -25,6 +25,7 @@
 #endif
 
 #include <glib-object.h>
+#include <gio/gio.h>
 #include <json-glib/json-glib.h>
 
 G_BEGIN_DECLS
@@ -140,7 +141,7 @@ venture_feeds_queue_refresh(VentureContext *context);
 /**
  * VENTURE_FEEDS_PUSH_WAIT_SECONDS:
  *
- * The longest venture_feeds_service_wait_push() may be asked to wait. A
+ * The longest venture_feeds_service_wait_push_async() may be asked to wait. A
  * push of a first sync -- fifty thousand ledger rows -- is a few seconds;
  * past two minutes the one who pushed should ask for the source's runs.
  */
@@ -161,11 +162,13 @@ venture_feeds_queue_refresh(VentureContext *context);
 /**
  * VENTURE_FEEDS_PUSH_WAITERS:
  *
- * The most requests that may wait on a push at once. Each waits in a
- * nested main loop, and nested loops end last in, first out: a third
- * waiter would hold the two beneath it until it finished, however long
- * their own runs took. Past it venture_feeds_service_wait_push() does not
- * wait at all.
+ * The most requests that may wait on a push at once. Each holds its
+ * connection and, on the server, a fiber's stack until its run is written
+ * or its wait times out; a producer is one client, and more waiting than
+ * this is a producer to slow down. Past it
+ * venture_feeds_service_wait_push_async() does not wait at all. (Once each
+ * waiter was a nested main loop, which ended last in, first out; they no
+ * longer nest -- see ticket #98 -- and each ends when its own run does.)
  */
 #define VENTURE_FEEDS_PUSH_WAITERS (2)
 
@@ -181,7 +184,7 @@ G_DECLARE_FINAL_TYPE(VentureFeedsService, venture_feeds_service, VENTURE, FEEDS_
  * @data_source_id: a data_source whose provider is `push`
  * @body: (transfer none): JSON lines of protocol 1
  * @out_push_id: (out) (transfer full) (optional): the id the run will
- *   carry; venture_feeds_service_wait_push() takes it
+ *   carry; venture_feeds_service_wait_push_async() takes it
  * @error: (out) (optional): return location for a #GError
  *
  * Queues @body as a run of its own on the worker, with trigger `push`.
@@ -226,35 +229,57 @@ venture_feeds_service_lookup_push(
 );
 
 /**
- * venture_feeds_service_wait_push:
+ * venture_feeds_service_wait_push_async:
  * @self: the service
  * @push_id: what venture_feeds_service_push() handed back
  * @timeout_seconds: at most this long, 1 to %VENTURE_FEEDS_PUSH_WAIT_SECONDS
- * @out_run_id: (out) (optional): as for venture_feeds_service_lookup_push()
+ * @cancellable: (nullable): ends the wait early, answered as not written
+ * @callback: (scope async) (closure user_data): called once it is settled
+ * @user_data: for @callback
  *
- * Waits for a push's run by running the default main context -- the
- * worker hands runs back there -- for at most @timeout_seconds. Main
- * thread only, and never inside a transaction: the run is written only
- * when none is open. With %VENTURE_FEEDS_PUSH_WAITERS calls already
- * waiting it does not wait, and answers only whether the run is written
- * already; venture_feeds_service_count_push_waiters() tells a caller that
- * wants to say so.
+ * Waits for a push's run to be written, for at most @timeout_seconds,
+ * without running any main loop: @callback is called on the
+ * thread-default context of the caller once the run is written, the time
+ * is up, @cancellable is cancelled, or the service stops. Main thread only; the run is written only
+ * from the default main context, outside a transaction, so that context
+ * must be running for the wait to end any way but by its timeout. With
+ * %VENTURE_FEEDS_PUSH_WAITERS calls already waiting it does not wait, and
+ * answers only whether the run is written already;
+ * venture_feeds_service_count_push_waiters() tells a caller that wants to
+ * say so.
+ */
+void
+venture_feeds_service_wait_push_async(
+	VentureFeedsService	*self,
+	const gchar		*push_id,
+	guint			 timeout_seconds,
+	GCancellable		*cancellable,
+	GAsyncReadyCallback	 callback,
+	gpointer		 user_data
+);
+
+/**
+ * venture_feeds_service_wait_push_finish:
+ * @self: the service
+ * @result: what @callback was given
+ * @out_run_id: (out) (optional): as for venture_feeds_service_lookup_push()
+ * @error: (out) (optional): return location for a #GError; never set today
  *
  * Returns: %TRUE when the run was written in time
  */
 gboolean
-venture_feeds_service_wait_push(
-	VentureFeedsService	*self,
-	const gchar		*push_id,
-	guint			 timeout_seconds,
-	gint64			*out_run_id
+venture_feeds_service_wait_push_finish(
+	VentureFeedsService	 *self,
+	GAsyncResult		 *result,
+	gint64			 *out_run_id,
+	GError			**error
 );
 
 /**
  * venture_feeds_service_count_push_waiters:
  * @self: the service
  *
- * How many venture_feeds_service_wait_push() calls are waiting now.
+ * How many venture_feeds_service_wait_push_async() calls are waiting now.
  *
  * Returns: the number waiting, at most %VENTURE_FEEDS_PUSH_WAITERS
  */
@@ -317,9 +342,12 @@ venture_feeds_service_open_request(
  * @error: (out) (optional): return location for a #GError
  *
  * Fetches one unit and says what came back, writing nothing anywhere --
- * not the store, not a run, not a record. Blocks the main thread up to
- * the fetch deadline, iterating a private main context so nothing else
- * runs nested inside it. Does not count against the source's budget.
+ * not the store, not a run, not a record. Bounded by the fetch deadline
+ * and a short grace past it. Called from a fiber (the record action route
+ * answers the Test action from one), the fiber yields while the provider
+ * fetches and the main loop goes on serving; anywhere else it blocks the
+ * caller on a private main context, so nothing else runs nested inside
+ * it. Main thread only. Does not count against the source's budget.
  *
  * Returns: (transfer full) (nullable): a one-line report, credentials
  *   redacted
