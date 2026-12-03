@@ -28,6 +28,39 @@ venture_database_set_statement_delay(
 	guint		 delay_ms
 );
 
+/*
+ * VentureDatabaseStatementHook:
+ * @database: the database sending the statement
+ * @sql: the statement's text ("BEGIN", "COMMIT", "ROLLBACK" for those)
+ * @user_data: what venture_database_set_statement_hook() was given
+ *
+ * Called on the thread that sends the statement, just before it is sent.
+ * It must not call into @database.
+ */
+typedef void (*VentureDatabaseStatementHook)(
+	VentureDatabase	*database,
+	const gchar	*sql,
+	gpointer	 user_data
+);
+
+/*
+ * venture_database_set_statement_hook:
+ * @self: a #VentureDatabase
+ * @hook: (nullable): called with each statement on the thread that sends it
+ * @user_data: data for @hook
+ *
+ * Lets a test record which thread sends each statement the database layer
+ * sends, on the primary connection and on a read worker's leased one (see
+ * docs/architecture.org, "Concurrency", Tests). Set it while no statement
+ * is running.
+ */
+void
+venture_database_set_statement_hook(
+	VentureDatabase			*self,
+	VentureDatabaseStatementHook	 hook,
+	gpointer			 user_data
+);
+
 G_END_DECLS
 
 #endif /* VENTURE_DATABASE_TEST_PRIVATE_H */

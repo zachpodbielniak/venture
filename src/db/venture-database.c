@@ -19,6 +19,7 @@
 #include "sales/venture-sales-private.h"
 
 #include <string.h>
+#include <unistd.h>
 
 static gboolean
 stripe_owned(VentureEntity *entity)
@@ -71,6 +72,28 @@ struct _VentureDatabase
 	 * because a read worker's leased path never takes it. 0 in production.
 	 */
 	guint			 statement_delay_ms;
+
+	/*
+	 * Test hook: called on the thread that sends each statement
+	 * (venture_database_set_statement_hook()). Set while nothing is
+	 * running and read on the connection's worker, which only ever sees
+	 * it through orm-glib's queue hand-off, so a plain pair of fields is
+	 * enough. NULL in production.
+	 */
+	VentureDatabaseStatementHook	 statement_hook;
+	gpointer			 statement_hook_data;
+
+	/*
+	 * What the last venture_database_execute() on the primary connection
+	 * changed, read on the worker in the same job as the statement so no
+	 * other statement can come between them. Written and read under the
+	 * lock.
+	 */
+	gint64			 last_changes;
+	gint64			 last_insert_rowid;
+
+	/* Opened on "sqlite://:memory:" (as a shared memdb, see _new()). */
+	gboolean		 in_memory;
 
 	/*
 	 * Serialises every operation on the primary connection: every write,
@@ -316,6 +339,224 @@ venture_database_get_quote_service(VentureDatabase *self)
 	return self->quote_service;
 }
 
+/* --- The executor -------------------------------------------------------- */
+
+static void venture_database_statement_delay(VentureDatabase *self);
+
+/*
+ * VENTURE #98, conversion step 2. Every statement the database layer sends
+ * on its primary connection is handed to that connection's orm-glib worker
+ * thread, and the calling thread waits for it there exactly as it used to
+ * wait inside SQLite or libpq. Nothing a caller can see changes: the same
+ * statements, in the same order, under the same lock. What changes is the
+ * thread the backend handle is used on, which is the groundwork for the
+ * later steps, where the caller stops waiting.
+ *
+ * Rows are read into memory on the worker (orm_result_buffer()) before
+ * the result crosses back, so reading it never reaches for the connection
+ * again and a result held across a later statement is not a cursor still
+ * open on it.
+ */
+
+/* The worker's start-up job: there is nothing to do but exist. */
+static gboolean
+venture_database_worker_noop(
+	OrmConnection	 *connection,
+	gpointer	  user_data,
+	GCancellable	 *cancellable,
+	GError		**error
+){
+	return TRUE;
+}
+
+typedef struct
+{
+	GAsyncResult	*result;
+} WorkerStart;
+
+static void
+venture_database_worker_started(
+	GObject		*source,
+	GAsyncResult	*result,
+	gpointer	 user_data
+){
+	WorkerStart *start = user_data;
+
+	start->result = g_object_ref(result);
+}
+
+/*
+ * Starts @connection's worker thread. orm-glib makes it on the first
+ * asynchronous call and from then on runs the synchronous API on it too,
+ * in order; it has no public call that only starts it, so this queues a
+ * job that does nothing and waits for its answer on a private context,
+ * which keeps the caller's own main context (and every source on it)
+ * out of the wait.
+ */
+static gboolean
+venture_database_start_worker(
+	OrmConnection	 *connection,
+	GError		**error
+){
+	g_autoptr(GMainContext) context = g_main_context_new();
+	WorkerStart start = { NULL };
+	gboolean ok;
+
+	g_main_context_push_thread_default(context);
+	orm_connection_run_async(connection, venture_database_worker_noop,
+	                         NULL, NULL, NULL,
+	                         venture_database_worker_started, &start);
+	while (NULL == start.result)
+		g_main_context_iteration(context, TRUE);
+	g_main_context_pop_thread_default(context);
+
+	ok = orm_connection_run_finish(connection, start.result, error);
+	g_object_unref(start.result);
+	return ok;
+}
+
+typedef enum
+{
+	VENTURE_STATEMENT_EXECUTE,
+	VENTURE_STATEMENT_QUERY,
+	VENTURE_STATEMENT_BEGIN,
+	VENTURE_STATEMENT_BEGIN_SERIALIZABLE,
+	VENTURE_STATEMENT_COMMIT,
+	VENTURE_STATEMENT_ROLLBACK
+} VentureStatementKind;
+
+/*
+ * One statement for the worker, on the waiting caller's stack: the caller
+ * is blocked in orm_connection_run() for as long as the worker can see it.
+ */
+typedef struct
+{
+	VentureDatabase		*database;
+	VentureStatementKind	 kind;
+	const gchar		*sql;		/* For the hook; NULL for begin/end */
+	GList			*params;
+
+	/* In for commit and rollback, out for the begins. */
+	OrmTransaction		*transaction;
+
+	/* Out: a buffered result, and what an execute changed. */
+	OrmResult		*result;
+	gint64			 changes;
+	gint64			 last_insert_rowid;
+} VentureStatement;
+
+/* The text the hook is given for a statement that has none of its own. */
+static const gchar *
+venture_statement_label(VentureStatement *statement)
+{
+	switch (statement->kind)
+	{
+	case VENTURE_STATEMENT_BEGIN:
+		return "BEGIN";
+	case VENTURE_STATEMENT_BEGIN_SERIALIZABLE:
+		return "BEGIN SERIALIZABLE";
+	case VENTURE_STATEMENT_COMMIT:
+		return "COMMIT";
+	case VENTURE_STATEMENT_ROLLBACK:
+		return "ROLLBACK";
+	case VENTURE_STATEMENT_EXECUTE:
+	case VENTURE_STATEMENT_QUERY:
+	default:
+		return statement->sql;
+	}
+}
+
+/*
+ * Runs on the connection's worker (an OrmConnectionRunFunc). The
+ * synchronous orm-glib calls below see they are already on the worker and
+ * run inline. It touches nothing but @connection and the statement: no
+ * registry, no signal, no access policy, all of which belong to the main
+ * thread.
+ */
+static gboolean
+venture_database_statement_send(
+	OrmConnection	 *connection,
+	gpointer	  user_data,
+	GCancellable	 *cancellable,
+	GError		**error
+){
+	VentureStatement *statement = user_data;
+	VentureDatabase *self = statement->database;
+
+	if (NULL != self->statement_hook)
+		self->statement_hook(self, venture_statement_label(statement),
+		                     self->statement_hook_data);
+	venture_database_statement_delay(self);
+
+	switch (statement->kind)
+	{
+	case VENTURE_STATEMENT_EXECUTE:
+		if (!((NULL != statement->params)
+			? orm_connection_execute_with_params(connection, statement->sql,
+			                                     statement->params, error)
+			: orm_connection_execute(connection, statement->sql, error)))
+			return FALSE;
+		statement->changes = orm_connection_get_changes(connection);
+		statement->last_insert_rowid =
+			orm_connection_get_last_insert_rowid(connection);
+		return TRUE;
+
+	case VENTURE_STATEMENT_QUERY:
+		statement->result = (NULL != statement->params)
+			? orm_connection_query_with_params(connection, statement->sql,
+			                                   statement->params, error)
+			: orm_connection_query(connection, statement->sql, error);
+		if (NULL == statement->result)
+			return FALSE;
+		/* Every row is read here, so the result leaves the worker as
+		 * plain memory. A result that cannot be read whole is closed
+		 * and reported. */
+		if (!orm_result_buffer(statement->result, error))
+		{
+			g_clear_object(&statement->result);
+			return FALSE;
+		}
+		return TRUE;
+
+	case VENTURE_STATEMENT_BEGIN:
+		statement->transaction =
+			orm_connection_begin_transaction(connection, error);
+		return NULL != statement->transaction;
+
+	case VENTURE_STATEMENT_BEGIN_SERIALIZABLE:
+		statement->transaction =
+			orm_connection_begin_transaction_with_isolation(connection,
+				ORM_ISOLATION_SERIALIZABLE, error);
+		return NULL != statement->transaction;
+
+	case VENTURE_STATEMENT_COMMIT:
+		return orm_transaction_commit(statement->transaction, error);
+
+	case VENTURE_STATEMENT_ROLLBACK:
+		return orm_transaction_rollback(statement->transaction, error);
+
+	default:
+		g_assert_not_reached();
+	}
+	return FALSE;
+}
+
+/*
+ * Sends @statement on the primary connection's worker and waits for it.
+ * The caller holds the lock, as it did when it called the backend itself.
+ */
+static gboolean
+venture_database_send(
+	VentureDatabase		 *self,
+	VentureStatement	 *statement,
+	GError			**error
+){
+	statement->database = self;
+	return orm_connection_run(self->connection,
+	                          venture_database_statement_send, statement,
+	                          NULL, error);
+}
+
 /* --- Opening ------------------------------------------------------------- */
 
 VentureDatabase *
@@ -356,7 +597,31 @@ venture_database_new(
 			g_mkdir_with_parents(directory, 0700);
 		}
 
-		self->engine = orm_engine_new_sqlite(path, &local_error);
+		/*
+		 * A private ":memory:" database belongs to its one connection;
+		 * a second connection opened on the same engine would see a
+		 * different, empty database. Name it instead, in SQLite's memdb
+		 * VFS, so every connection this process opens on the engine
+		 * shares it (VENTURE #98). The name is unique per database
+		 * object, so two databases opened on ":memory:" stay as apart
+		 * as they always were, and the memory is freed when the last
+		 * connection to it closes. orm-glib opens every SQLite handle
+		 * with SQLITE_OPEN_URI and a 5 s busy timeout, so a connection
+		 * that meets another's write lock waits rather than fails.
+		 */
+		if (0 == g_strcmp0(path, ":memory:"))
+		{
+			static gint memory_serial = 0;
+			g_autofree gchar *memdb = NULL;
+
+			memdb = g_strdup_printf("file:/venture-%d-%d?vfs=memdb",
+			                        (gint)getpid(),
+			                        g_atomic_int_add(&memory_serial, 1));
+			self->engine = orm_engine_new_sqlite(memdb, &local_error);
+			self->in_memory = TRUE;
+		}
+		else
+			self->engine = orm_engine_new_sqlite(path, &local_error);
 	}
 	else
 	{
@@ -384,12 +649,28 @@ venture_database_new(
 		return NULL;
 	}
 
+	/*
+	 * Give the connection its worker thread before the first statement,
+	 * so every statement it ever sends -- these pragmas, migrations,
+	 * every read and write -- runs there and none on the thread that
+	 * opened it (VENTURE #98, "Thread model").
+	 */
+	if (!venture_database_start_worker(self->connection, &local_error))
+	{
+		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_DATABASE,
+		            "Cannot start the database thread for %s: %s", safe_uri,
+		            (NULL != local_error) ? local_error->message
+		                                  : "unknown failure");
+		return NULL;
+	}
+
 	if (VENTURE_DATABASE_BACKEND_SQLITE == self->backend)
 	{
 		/* Write-ahead logging lets a reader run while a write is in
 		 * flight, which matters because the web UI polls while an
 		 * import or an automation is writing. Foreign keys are off by
-		 * default in SQLite and have to be asked for. */
+		 * default in SQLite and have to be asked for. A memdb database
+		 * keeps its own journal mode and ignores the first. */
 		orm_connection_execute(self->connection, "PRAGMA journal_mode=WAL",
 		                       NULL);
 		orm_connection_execute(self->connection, "PRAGMA foreign_keys=ON",
@@ -633,6 +914,30 @@ venture_database_set_statement_delay(
 	__atomic_store_n(&self->statement_delay_ms, delay_ms, __ATOMIC_RELAXED);
 }
 
+/*
+ * venture_database_set_statement_hook:
+ * @self: a #VentureDatabase
+ * @hook: (nullable) (scope notified): called with each statement, on the
+ *   thread that sends it; %NULL to stop
+ * @user_data: (closure hook): data for @hook
+ *
+ * Test hook for VENTURE #98: lets a test see which thread every statement
+ * the database layer sends runs on. Set it while no statement is running.
+ * Declared in venture-database-test-private.h, which is neither installed
+ * nor introspected.
+ */
+void
+venture_database_set_statement_hook(
+	VentureDatabase			*self,
+	VentureDatabaseStatementHook	 hook,
+	gpointer			 user_data
+){
+	g_return_if_fail(VENTURE_IS_DATABASE(self));
+
+	self->statement_hook = hook;
+	self->statement_hook_data = user_data;
+}
+
 /* The connections this thread has leased, one per database. */
 typedef struct ReaderLease ReaderLease;
 struct ReaderLease
@@ -674,6 +979,21 @@ venture_database_enable_parallel_reads(
 
 	if (NULL != self->read_pool)
 		return TRUE;
+
+	/*
+	 * An in-memory database is a shared memdb now, so a pool on it would
+	 * open, but nothing above this layer is ready for its readers yet:
+	 * they arrive with conversion step 5. Until then it answers every
+	 * read on the main thread, as it did when each :memory: connection
+	 * was a different, empty database.
+	 */
+	if (self->in_memory)
+	{
+		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_DATABASE,
+		                    "Parallel reads are not available: "
+		                    "the database is in memory");
+		return FALSE;
+	}
 
 	pool = orm_connection_pool_new(self->engine, connections, &local_error);
 	if (NULL == pool)
@@ -778,6 +1098,7 @@ venture_database_execute(
 	GError		**error
 ){
 	g_autoptr(GError) local_error = NULL;
+	VentureStatement statement = { NULL };
 	gboolean ok;
 
 	g_return_val_if_fail(VENTURE_IS_DATABASE(self), FALSE);
@@ -798,11 +1119,15 @@ venture_database_execute(
 	}
 
 	__atomic_add_fetch(&self->statements, 1, __ATOMIC_RELAXED);
-	venture_database_statement_delay(self);
-	ok = (NULL != params)
-		? orm_connection_execute_with_params(self->connection, sql,
-		                                     params, &local_error)
-		: orm_connection_execute(self->connection, sql, &local_error);
+	statement.kind = VENTURE_STATEMENT_EXECUTE;
+	statement.sql = sql;
+	statement.params = params;
+	ok = venture_database_send(self, &statement, &local_error);
+	if (ok)
+	{
+		self->last_changes = statement.changes;
+		self->last_insert_rowid = statement.last_insert_rowid;
+	}
 
 	g_rec_mutex_unlock(&self->lock);
 
@@ -825,19 +1150,24 @@ venture_database_query_raw(
 	GError		**error
 ){
 	g_autoptr(GError) local_error = NULL;
+	VentureStatement statement = { NULL };
 	OrmResult *result;
 
 	g_return_val_if_fail(VENTURE_IS_DATABASE(self), NULL);
 	g_return_val_if_fail(NULL != sql, NULL);
 
 	/* A parallel read worker reads through its own leased connection,
-	 * never the primary one and never under its lock. */
+	 * never the primary one and never under its lock. It is already off
+	 * the main thread, and sends on its own thread as it always has;
+	 * conversion step 5 replaces this path with reader connections. */
 	{
 		OrmConnection *leased = reader_lease_for(self);
 
 		if (NULL != leased)
 		{
 			__atomic_add_fetch(&self->statements, 1, __ATOMIC_RELAXED);
+			if (NULL != self->statement_hook)
+				self->statement_hook(self, sql, self->statement_hook_data);
 			venture_database_statement_delay(self);
 			result = (NULL != params)
 				? orm_connection_query_with_params(leased, sql, params, &local_error)
@@ -865,11 +1195,12 @@ venture_database_query_raw(
 	}
 
 	__atomic_add_fetch(&self->statements, 1, __ATOMIC_RELAXED);
-	venture_database_statement_delay(self);
-	result = (NULL != params)
-		? orm_connection_query_with_params(self->connection, sql, params,
-		                                   &local_error)
-		: orm_connection_query(self->connection, sql, &local_error);
+	statement.kind = VENTURE_STATEMENT_QUERY;
+	statement.sql = sql;
+	statement.params = params;
+	result = venture_database_send(self, &statement, &local_error)
+		? g_steal_pointer(&statement.result) : NULL;
+	g_clear_object(&statement.result);
 
 	g_rec_mutex_unlock(&self->lock);
 
@@ -892,6 +1223,7 @@ venture_database_begin(
 	GError		**error
 ){
 	g_autoptr(GError) local_error = NULL;
+	VentureStatement statement = { NULL };
 
 	g_return_val_if_fail(VENTURE_IS_DATABASE(self), FALSE);
 
@@ -921,8 +1253,10 @@ venture_database_begin(
 
 	self->transaction_owner = g_thread_self();
 
-	self->transaction = orm_connection_begin_transaction(self->connection,
-	                                                     &local_error);
+	statement.kind = VENTURE_STATEMENT_BEGIN;
+	if (venture_database_send(self, &statement, &local_error))
+		self->transaction = g_steal_pointer(&statement.transaction);
+	g_clear_object(&statement.transaction);
 
 	if (NULL == self->transaction)
 	{
@@ -941,6 +1275,8 @@ venture_database_begin(
 gboolean
 venture_database_begin_serializable(VentureDatabase *self, GError **error)
 {
+	VentureStatement statement = { NULL };
+
 	venture_database_check_thread(self, "venture_database_begin_serializable()");
 
 	g_rec_mutex_lock(&self->lock);
@@ -951,8 +1287,10 @@ venture_database_begin_serializable(VentureDatabase *self, GError **error)
 			"A serializable operation must begin outside an enclosing business transaction");
 		return FALSE;
 	}
-	self->transaction = orm_connection_begin_transaction_with_isolation(self->connection,
-		ORM_ISOLATION_SERIALIZABLE, error);
+	statement.kind = VENTURE_STATEMENT_BEGIN_SERIALIZABLE;
+	if (venture_database_send(self, &statement, error))
+		self->transaction = g_steal_pointer(&statement.transaction);
+	g_clear_object(&statement.transaction);
 	if (self->transaction == NULL)
 	{
 		g_rec_mutex_unlock(&self->lock);
@@ -984,6 +1322,7 @@ venture_database_commit(
 	GError		**error
 ){
 	g_autoptr(GError) local_error = NULL;
+	VentureStatement statement = { NULL };
 	gboolean ok;
 
 	g_return_val_if_fail(VENTURE_IS_DATABASE(self), FALSE);
@@ -1021,7 +1360,9 @@ venture_database_commit(
 		return FALSE;
 	}
 
-	ok = orm_transaction_commit(self->transaction, &local_error);
+	statement.kind = VENTURE_STATEMENT_COMMIT;
+	statement.transaction = self->transaction;
+	ok = venture_database_send(self, &statement, &local_error);
 	g_clear_object(&self->transaction);
 	self->transaction_owner = NULL;
 	g_rec_mutex_unlock(&self->lock);
@@ -1066,7 +1407,11 @@ venture_database_rollback(VentureDatabase *self)
 	if (NULL != self->transaction)
 	{
 		g_autoptr(VentureAccessScope) internal = venture_access_policy_enter(venture_database_get_access_policy(self), NULL);
-		orm_transaction_rollback(self->transaction, NULL);
+		VentureStatement statement = { NULL };
+
+		statement.kind = VENTURE_STATEMENT_ROLLBACK;
+		statement.transaction = self->transaction;
+		(void)venture_database_send(self, &statement, NULL);
 		g_clear_object(&self->transaction);
 		g_signal_emit(self, venture_database_signals[SIGNAL_TRANSACTION_FINISHED], 0, FALSE);
 	}
@@ -1230,8 +1575,7 @@ venture_database_insert(
 
 		if (ok)
 		{
-			venture_entity_set_id(entity,
-				orm_connection_get_last_insert_rowid(self->connection));
+			venture_entity_set_id(entity, self->last_insert_rowid);
 		}
 	}
 
@@ -1253,7 +1597,7 @@ venture_database_update(
 	GList *values = NULL;
 	OrmDialectType dialect;
 	gboolean ok;
-	gint changes;
+	gint64 changes;
 	guint i;
 	guint placeholder;
 
@@ -1307,7 +1651,7 @@ venture_database_update(
 	values = g_list_append(values, orm_value_new_integer(expected_version));
 
 	ok = venture_database_execute(self, sql->str, values, error);
-	changes = orm_connection_get_changes(self->connection);
+	changes = self->last_changes;
 
 	g_list_free_full(values, (GDestroyNotify)orm_value_free);
 
