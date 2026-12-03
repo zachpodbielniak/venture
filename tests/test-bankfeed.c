@@ -6,6 +6,8 @@
 #include <gio/gio.h>
 #include "venture-test-util.h"
 #include "venture-test-accounting.h"
+#include "venture-test-fiber.h"
+#include "venture-test-held.h"
 
 typedef struct
 {
@@ -14,7 +16,13 @@ typedef struct
 	VentureContext *context;
 	gint64 org;
 	gint64 bank_id;
+	gchar *file_dir;	/* a file database's directory, when setup_file() made one */
 } Fixture;
+
+/* Set around setup() by setup_file(): a file database read on workers, as
+ * a served install's is, so a main loop run in place (whose gate holds the
+ * workers shut) shows in a record GET's time. */
+static gboolean setup_file_database;
 
 typedef struct { GObject parent; GPtrArray *items; gchar *name; } FakeFeed;
 typedef struct { GObjectClass parent; } FakeFeedClass;
@@ -133,7 +141,17 @@ setup(Fixture *f, gconstpointer data)
 	(void)data;
 	f->config = venture_config_new();
 	g_object_set(f->config, "bankfeed-enabled", TRUE, NULL);
-	f->db = venture_test_accounting_database(&error);
+	if (setup_file_database)
+	{
+		g_autofree gchar *uri = NULL;
+		f->file_dir = g_dir_make_tmp("venture-bankfeed-file-XXXXXX", &error);
+		g_assert_no_error(error);
+		uri = g_strdup_printf("sqlite://%s/bank.db", f->file_dir);
+		f->db = venture_database_new(uri, &error);
+		g_object_set(f->config, "server-read-workers", (gint64)2, NULL);
+	}
+	else
+		f->db = venture_test_accounting_database(&error);
 	g_assert_no_error(error);
 	g_assert_true(venture_database_migrate(f->db, venture_entity_registry_get_default(), &error));
 	g_assert_no_error(error);
@@ -164,6 +182,19 @@ teardown(Fixture *f, gconstpointer data)
 	venture_test_accounting_database_cleanup(f->db);
 	g_clear_object(&f->db);
 	g_clear_object(&f->config);
+	if (f->file_dir != NULL)
+	{
+		venture_test_remove_tree(f->file_dir);
+		g_clear_pointer(&f->file_dir, g_free);
+	}
+}
+
+static void
+setup_file(Fixture *f, gconstpointer data)
+{
+	setup_file_database = TRUE;
+	setup(f, data);
+	setup_file_database = FALSE;
 }
 
 static guint
@@ -350,6 +381,91 @@ test_scheduled_sync(Fixture *f, gconstpointer data)
 	imported = venture_bankfeed_service_sync_due(service, f->org, NULL, &error);
 	g_assert_no_error(error);
 	g_assert_cmpint(imported, ==, 1);
+}
+
+/* What a rule bound to bankfeed_synced was handed. */
+typedef struct { guint calls; gchar *imported; gchar *status; } SyncedWitness;
+static gboolean
+synced_witness(VentureContext *context, const gchar *name, GVariant *params, GVariant **result,
+	gpointer user_data, GError **error)
+{
+	SyncedWitness *witness = user_data;
+	(void)context; (void)name; (void)error;
+	witness->calls++;
+	g_free(witness->imported);
+	g_free(witness->status);
+	witness->imported = g_strdup(venture_automation_argument(params, 0));
+	witness->status = g_strdup(venture_automation_argument(params, 1));
+	if (result) *result = venture_automation_result_new(1, NULL, NULL);
+	return TRUE;
+}
+
+/*
+ * venture->bankfeed_sync answers {'queued'} at once now (ticket #98), so
+ * what it once answered must reach a rule another way: the bankfeed_synced
+ * event, raised when the import ends, carrying the count. Breaks if the
+ * event is not registered, not raised, or raised without the count.
+ */
+static void
+test_scheduled_sync_event(Fixture *f, gconstpointer data)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureBankFeedService) service = NULL;
+	g_autoptr(VentureBankConnection) connection = NULL;
+	g_autoptr(VentureAutomation) automation = NULL;
+	g_autoptr(GVariant) answer = NULL;
+	g_autofree gchar *dir = g_dir_make_tmp("venture-bankfeed-event-XXXXXX", NULL);
+	g_autofree gchar *pods = g_build_filename(dir, "automations.pod", NULL);
+	g_autofree gchar *org = g_strdup_printf("%" G_GINT64_FORMAT, f->org);
+	const gchar *arguments[] = { org, NULL };
+	SyncedWitness witness = { 0, NULL, NULL };
+	FakeFeed *feed;
+	gboolean queued = FALSE;
+	gint64 deadline;
+	(void)data;
+	g_object_set(f->config, "state-dir", dir, "automation-enabled", TRUE, NULL);
+	service = venture_bankfeed_service_new(f->db, f->org, NULL, &error);
+	g_assert_no_error(error);
+	feed = g_object_new(fake_feed_get_type(), NULL);
+	{
+		g_autoptr(GDateTime) now = venture_time_now();
+		g_autofree gchar *day = g_date_time_format(now, "%Y-%m-%d");
+		g_ptr_array_add(feed->items, txn("txn_e", day, "2.00", "Event"));
+	}
+	venture_bank_feed_registry_add(venture_bankfeed_service_get_registry(service), VENTURE_BANK_FEED(feed));
+	venture_context_set_bankfeed_service(f->context, service);
+	connection = link_account(f, "fake", "acc_e");
+	g_assert_true(venture_automation_handler_registry_has_event(
+		venture_context_get_automation_handlers(f->context), "bankfeed_synced"));
+	g_assert_true(venture_automation_handler_registry_add(venture_context_get_automation_handlers(f->context),
+		"seen", NULL, synced_witness, &witness, NULL, &error));
+	g_assert_no_error(error);
+	g_assert_true(g_file_set_contents(pods,
+		"pod bank = venture->new();\n"
+		"bank->bankfeed_synced => venture->seen(\"{event->imported}\", \"{event->status}\");\n", -1, &error));
+	g_assert_no_error(error);
+	automation = venture_automation_new(f->context, &error);
+	g_assert_no_error(error);
+	venture_context_set_automation(f->context, automation);
+	g_assert_true(venture_automation_start(automation, &error));
+	g_assert_no_error(error);
+
+	g_assert_true(venture_automation_invoke(automation, "bankfeed_sync", arguments, &answer, &error));
+	g_assert_no_error(error);
+	g_assert_true(g_variant_lookup(answer, "queued", "b", &queued));
+	g_assert_true(queued);
+	deadline = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+	while (witness.calls == 0 && g_get_monotonic_time() < deadline)
+		g_main_context_iteration(NULL, TRUE);
+	g_assert_cmpuint(witness.calls, ==, 1);
+	g_assert_cmpstr(witness.imported, ==, "1");
+	g_assert_cmpstr(witness.status, ==, "ok");
+
+	venture_automation_stop(automation);
+	venture_context_set_automation(f->context, NULL);
+	g_free(witness.imported);
+	g_free(witness.status);
+	venture_test_remove_tree(dir);
 }
 
 typedef struct { GObject parent; guint delay_ms; gboolean cancelled; } SlowTransport;
@@ -781,7 +897,26 @@ redirect_handler(SoupServer *server, SoupServerMessage *message, const gchar *pa
 	}
 }
 
-/* Custom authorization headers must never reach a redirect-selected host. */
+typedef struct
+{
+	VentureBankFeedTransport	*transport;
+	const gchar			*url;
+	gchar				*body;
+	GError				*error;
+} RedirectGet;
+
+static void
+redirect_get(gpointer data)
+{
+	RedirectGet *get = data;
+
+	get->body = venture_bank_feed_transport_get(get->transport, get->url,
+		"X-Shopify-Access-Token: synthetic-test-token", &get->error);
+}
+
+/* Custom authorization headers must never reach a redirect-selected host.
+ * The server is this process's own, on the default context, so the GET is
+ * made on a fiber: a plain stack's wait would never serve it. */
 static void
 test_transport_redirect(void)
 {
@@ -799,11 +934,200 @@ test_transport_redirect(void)
 	fixture.redirect = g_strdup_printf("http://localhost:%d/leak", g_uri_get_port(uris->data));
 	g_slist_free_full(uris, (GDestroyNotify)g_uri_unref);
 	soup_server_add_handler(server, NULL, redirect_handler, &fixture, NULL);
-	body = venture_bank_feed_transport_get(transport, url, "X-Shopify-Access-Token: synthetic-test-token", &error);
+	{
+		RedirectGet get = { transport, url, NULL, NULL };
+
+		venture_test_on_fiber(redirect_get, &get);
+		body = get.body;
+		error = get.error;
+	}
 	g_assert_null(body);
 	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_NETWORK);
 	g_assert_cmpuint(fixture.leaked, ==, 0);
 	g_free(fixture.redirect);
+}
+
+/* --- A sync waiting on the bank holds nobody else (ticket #98) ---------- */
+
+/* A transport that answers only when the test lets it: the bank, held. */
+typedef struct { GObject parent; GTask *task; VentureTestHeld *held; } HeldTransport;
+typedef struct { GObjectClass parent; } HeldTransportClass;
+GType held_transport_get_type(void);
+static void held_transport_iface(VentureBankFeedTransportInterface *iface);
+G_DEFINE_TYPE_WITH_CODE(HeldTransport, held_transport, G_TYPE_OBJECT,
+	G_IMPLEMENT_INTERFACE(VENTURE_TYPE_BANK_FEED_TRANSPORT, held_transport_iface))
+static void
+held_transport_get_async(VentureBankFeedTransport *transport, const gchar *url,
+	const gchar *authorization, GCancellable *cancellable,
+	GAsyncReadyCallback callback, gpointer user_data)
+{
+	HeldTransport *self = (HeldTransport *)transport;
+	(void)url; (void)authorization;
+	g_assert_null(self->task);
+	self->task = g_task_new(transport, cancellable, callback, user_data);
+	if (self->held != NULL)
+		venture_test_held_reached(self->held);
+}
+static void
+held_transport_release(gpointer data)
+{
+	HeldTransport *self = data;
+	GTask *task = g_steal_pointer(&self->task);
+	g_autoptr(GDateTime) now = venture_time_now();
+	g_autofree gchar *day = g_date_time_format(now, "%Y-%m-%d");
+	if (task == NULL) return;
+	/* Dated today: inside the default window (the last 30 days) both the
+	 * route and the settings test sync. */
+	g_task_return_pointer(task, g_strdup_printf("[{\"id\":\"txn_held\",\"date\":\"%s\",\"amount\":\"-4.00\",\"description\":\"Held\"}]", day), g_free);
+	g_object_unref(task);
+}
+static void held_transport_iface(VentureBankFeedTransportInterface *iface) { iface->get_async = held_transport_get_async; }
+static void held_transport_class_init(HeldTransportClass *klass) { (void)klass; }
+static void held_transport_init(HeldTransport *self) { (void)self; }
+
+typedef struct
+{
+	gchar *dir;
+	VentureWebServer *server;
+	HeldTransport *transport;
+	VentureBankConnection *connection;
+	gchar *read_path;
+} HeldBank;
+
+/* A server whose bank feed service reads Teller through a held transport. */
+static void
+held_bank_start(Fixture *f, HeldBank *bank, VentureTestHeld *held)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureBankFeedService) service = NULL;
+	memset(bank, 0, sizeof *bank);
+	bank->dir = g_dir_make_tmp("venture-bankfeed-held-XXXXXX", &error);
+	g_assert_no_error(error);
+	g_object_set(f->config, "state-dir", bank->dir, "server-bind-address", "127.0.0.1",
+		"server-port", (gint64)0, "security-require-auth", FALSE, NULL);
+	bank->transport = g_object_new(held_transport_get_type(), NULL);
+	bank->transport->held = held;
+	service = venture_bankfeed_service_new(f->db, f->org, VENTURE_BANK_FEED_TRANSPORT(bank->transport), &error);
+	g_assert_no_error(error);
+	venture_context_set_bankfeed_service(f->context, service);
+	bank->connection = link_account(f, "teller", "acc_held");
+	configure_teller(f, service, bank->connection);
+	bank->server = venture_web_server_new(f->context, &error);
+	g_assert_no_error(error);
+	g_assert_true(venture_web_server_start(bank->server, &error));
+	g_assert_no_error(error);
+	bank->read_path = g_strdup_printf("/api/v1/bank_account/%" G_GINT64_FORMAT, f->bank_id);
+	memset(held, 0, sizeof *held);
+	held->base_url = venture_web_server_get_base_url(bank->server);
+	held->read_path = bank->read_path;
+	held->release = held_transport_release;
+	held->release_data = bank->transport;
+}
+
+static void
+held_bank_stop(HeldBank *bank)
+{
+	venture_web_server_stop(bank->server);
+	g_clear_object(&bank->server);
+	g_clear_object(&bank->connection);
+	g_clear_object(&bank->transport);
+	venture_test_remove_tree(bank->dir);
+	g_free(bank->dir);
+	g_free(bank->read_path);
+}
+
+/*
+ * Breaks if POST /api/v1/bankfeed/:id/sync waits for the bank in place:
+ * while the provider's answer is held, a record GET by another client must
+ * be answered within a second, and the sync must still import what the
+ * bank sends. It once waited in a nested run of the default main context.
+ */
+static void
+test_sync_route_leaves_reads_free(Fixture *f, gconstpointer data)
+{
+	HeldBank bank;
+	VentureTestHeld held;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *answer = NULL;
+	SoupMessage *sync;
+	(void)data;
+	held_bank_start(f, &bank, &held);
+	path = g_strdup_printf("/api/v1/bankfeed/%" G_GINT64_FORMAT "/sync",
+		venture_entity_get_id(VENTURE_ENTITY(bank.connection)));
+	sync = venture_test_held_run(&held, "POST", path, "application/json",
+		"{}", "bank sync");
+	answer = venture_test_held_text(&held);
+	g_assert_cmpuint(soup_message_get_status(sync), ==, 200);
+	g_assert_nonnull(strstr(answer, "\"imported\" : 1"));
+	g_assert_cmpuint(count_txns(f), ==, 1);
+	venture_test_held_clear(&held);
+	held_bank_stop(&bank);
+}
+
+/*
+ * Breaks if the settings page's "Sync and test" waits for the bank in
+ * place: the same proof, through the page's form post.
+ */
+static void
+test_settings_test_leaves_reads_free(Fixture *f, gconstpointer data)
+{
+	HeldBank bank;
+	VentureTestHeld held;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureIntegrationConnection) binding = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *form = NULL;
+	g_autofree gchar *key = NULL;
+	g_autofree gchar *answer = NULL;
+	SoupMessage *test;
+	(void)data;
+	held_bank_start(f, &bank, &held);
+	key = g_strconcat("bankfeed-", venture_entity_get_uuid(VENTURE_ENTITY(bank.connection)), NULL);
+	binding = venture_integration_service_find(venture_integration_service_get(f->db), f->org, key, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(binding);
+	path = g_strdup_printf("/bankfeed/%" G_GINT64_FORMAT "/settings",
+		venture_entity_get_id(VENTURE_ENTITY(bank.connection)));
+	form = g_strdup_printf("operation=test&binding_id=%" G_GINT64_FORMAT "&version=%" G_GINT64_FORMAT,
+		venture_entity_get_id(VENTURE_ENTITY(binding)), venture_entity_get_version(VENTURE_ENTITY(binding)));
+	test = venture_test_held_run(&held, "POST", path, "application/x-www-form-urlencoded", form,
+		"bank settings test");
+	answer = venture_test_held_text(&held);
+	g_test_message("answer: %s", answer);
+	g_assert_cmpuint(soup_message_get_status(test), ==, 200);
+	g_assert_nonnull(strstr(answer, "Provider access verified. Imported 1 new statement rows"));
+	venture_test_held_clear(&held);
+	held_bank_stop(&bank);
+}
+
+/*
+ * The scheduled import waits for nobody: started, it returns at once, and
+ * its sync goes on asynchronously while the main loop runs.
+ */
+static void
+test_scheduled_sync_async(Fixture *f, gconstpointer data)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureBankFeedService) service = NULL;
+	g_autoptr(VentureBankConnection) connection = NULL;
+	g_autoptr(GAsyncResult) result = NULL;
+	HeldTransport *transport;
+	(void)data;
+	transport = g_object_new(held_transport_get_type(), NULL);
+	service = venture_bankfeed_service_new(f->db, f->org, VENTURE_BANK_FEED_TRANSPORT(transport), &error);
+	g_assert_no_error(error);
+	connection = link_account(f, "teller", "acc_due");
+	configure_teller(f, service, connection);
+	venture_bankfeed_service_sync_due_async(service, f->org, NULL, NULL, venture_test_held_store_result, &result);
+	/* Returned with the bank's answer outstanding: nothing waited. */
+	g_assert_nonnull(transport->task);
+	g_assert_null(result);
+	held_transport_release(transport);
+	while (result == NULL)
+		g_main_context_iteration(NULL, TRUE);
+	g_assert_cmpint(venture_bankfeed_service_sync_due_finish(service, result, &error), ==, 1);
+	g_assert_no_error(error);
+	g_object_unref(transport);
 }
 
 int
@@ -817,7 +1141,11 @@ main(int argc, char **argv)
 	g_test_add("/bankfeed/failure-rollback", Fixture, NULL, setup, test_failure_rolls_back, teardown);
 	g_test_add("/bankfeed/teller-transport", Fixture, NULL, setup, test_teller_uses_transport, teardown);
 	g_test_add("/bankfeed/scheduled-sync", Fixture, NULL, setup, test_scheduled_sync, teardown);
+	g_test_add("/bankfeed/scheduled-sync-event", Fixture, NULL, setup, test_scheduled_sync_event, teardown);
 	g_test_add("/bankfeed/async-health", Fixture, NULL, setup, test_async_health_stays_responsive, teardown);
+	g_test_add("/bankfeed/held/sync-route", Fixture, NULL, setup_file, test_sync_route_leaves_reads_free, teardown);
+	g_test_add("/bankfeed/held/settings-test", Fixture, NULL, setup_file, test_settings_test_leaves_reads_free, teardown);
+	g_test_add("/bankfeed/held/scheduled-sync", Fixture, NULL, setup, test_scheduled_sync_async, teardown);
 	g_test_add("/bankfeed/async-cancel", Fixture, NULL, setup, test_async_cancel, teardown);
 	g_test_add("/bankfeed/actor-lifetime", Fixture, NULL, setup, test_actor_lifetime, teardown);
 	g_test_add_func("/bankfeed/redirect", test_transport_redirect);

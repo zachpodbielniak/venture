@@ -26,7 +26,10 @@ struct _VentureBankFeedTransportInterface
  * @authorization: (nullable): Authorization value, or "Header: value"
  * @error: (out) (optional): network failure
  *
- * Synchronous GET. Production HTTP uses the async form from the server path.
+ * Synchronous GET. A transport with get_async is waited for without a
+ * nested main loop: on a fiber (a route answered later) the fiber yields,
+ * on a plain stack the call runs on a private context. Never call it on a
+ * fiber with a transaction open.
  *
  * Returns: (transfer full) (nullable): response body
  */
@@ -272,8 +275,10 @@ VentureBankFeedRegistry *venture_bankfeed_service_get_registry(VentureBankFeedSe
  * @actor: (nullable): audit actor
  * @error: (out) (optional)
  *
- * Fetches then writes bank_transaction on this thread. Prefer the async form
- * from a server request so health stays responsive.
+ * Fetches then writes bank_transaction on this thread: the async form,
+ * waited for without a nested main loop. On a fiber (a route answered
+ * later) the fiber yields while the provider answers; on a plain stack it
+ * blocks on a private context that runs only this sync.
  *
  * Returns: imported row count, or -1
  */
@@ -312,12 +317,38 @@ gint venture_bankfeed_service_sync_finish(VentureBankFeedService *self, GAsyncRe
  * @actor: (nullable): audit actor; NULL for internal service work
  * @error: (out) (optional): return location for an error
  *
- * Syncs connections belonging to the requested organization through the shared asynchronous import path.
+ * Syncs connections belonging to the requested organization through the
+ * shared asynchronous import path, waited for as venture_bankfeed_service_sync()
+ * is.
  *
  * Returns: number processed, or -1 on failure
  */
 gint venture_bankfeed_service_sync_due(VentureBankFeedService *self, gint64 organization_id,
 	const VentureActor *actor, GError **error);
+/**
+ * venture_bankfeed_service_sync_due_async:
+ * @self: the service
+ * @organization_id: target legal entity ID
+ * @actor: (nullable): audit actor, copied before this returns
+ * @cancellable: (nullable): cancels the sync under way
+ * @callback: (scope async) (closure user_data): called once every connection
+ *   is synced, or at the first failure
+ * @user_data: (nullable): callback data
+ *
+ * Syncs the last 30 days of every connection of @organization_id, one after
+ * another, without waiting in place. The scheduled import runs this.
+ */
+void venture_bankfeed_service_sync_due_async(VentureBankFeedService *self, gint64 organization_id,
+	const VentureActor *actor, GCancellable *cancellable, GAsyncReadyCallback callback, gpointer user_data);
+/**
+ * venture_bankfeed_service_sync_due_finish:
+ * @self: the service
+ * @result: the async result
+ * @error: (out) (optional)
+ *
+ * Returns: rows imported across every connection, or -1
+ */
+gint venture_bankfeed_service_sync_due_finish(VentureBankFeedService *self, GAsyncResult *result, GError **error);
 
 G_END_DECLS
 #endif

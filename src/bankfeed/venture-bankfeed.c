@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "core/venture-fiber-private.h"
 #include <string.h>
 #include <libsoup/soup.h>
 #include <gio/gio.h>
@@ -10,17 +11,45 @@ venture_bank_feed_transport_default_init(VentureBankFeedTransportInterface *ifac
 {
 	(void)iface;
 }
+/*
+ * A transport's own synchronous get is called as it is: a wrapper (the
+ * commerce guard) checks its authority on this thread and passes the GET
+ * on to the transport it wraps, and a test's canned transport answers at
+ * once. A transport with only get_async -- the HTTP one -- is waited for
+ * the fiber's way (venture_fiber_wait_begin()): on a fiber -- a route
+ * answered later, a detached job -- the fiber yields while the far end
+ * answers; on a plain stack the call runs on a private context that
+ * nothing else of the main loop's is dispatched from. It never iterates
+ * the thread's default context, which on the main thread nested the whole
+ * server under one provider read (ticket #98).
+ *
+ * Not inside an open transaction on a fiber: the wait has no database to
+ * see it by, and whatever ran while the fiber is parked would write
+ * inside it. No caller does.
+ */
 gchar *
 venture_bank_feed_transport_get(VentureBankFeedTransport *self, const gchar *url,
 	const gchar *authorization, GError **error)
 {
+	VentureBankFeedTransportInterface *iface;
+
 	g_return_val_if_fail(VENTURE_IS_BANK_FEED_TRANSPORT(self), NULL);
-	if (NULL == VENTURE_BANK_FEED_TRANSPORT_GET_IFACE(self)->get)
+	iface = VENTURE_BANK_FEED_TRANSPORT_GET_IFACE(self);
+	if (NULL == iface->get && NULL != iface->get_async)
+	{
+		g_autoptr(GAsyncResult) result = NULL;
+		VentureFiberWait *wait = venture_fiber_wait_begin(NULL);
+
+		iface->get_async(self, url, authorization, NULL, venture_fiber_wait_ready, wait);
+		result = venture_fiber_wait_end(wait);
+		return venture_bank_feed_transport_get_finish(self, result, error);
+	}
+	if (NULL == iface->get)
 	{
 		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_UNSUPPORTED, "The bank feed transport cannot GET");
 		return NULL;
 	}
-	return VENTURE_BANK_FEED_TRANSPORT_GET_IFACE(self)->get(self, url, authorization, error);
+	return iface->get(self, url, authorization, error);
 }
 
 typedef struct
@@ -220,37 +249,6 @@ G_DEFINE_TYPE_WITH_CODE(SoupBankFeedTransport, soup_bank_feed_transport, G_TYPE_
 static void soup_transport_get_async(VentureBankFeedTransport *transport, const gchar *url,
 	const gchar *authorization, GCancellable *cancellable, GAsyncReadyCallback callback, gpointer user_data);
 
-typedef struct
-{
-	gboolean done;
-	gchar *body;
-	GError *error;
-} HttpWait;
-
-static void
-http_wait_done(GObject *source, GAsyncResult *result, gpointer data)
-{
-	HttpWait *wait = data;
-	wait->body = venture_bank_feed_transport_get_finish(VENTURE_BANK_FEED_TRANSPORT(source), result, &wait->error);
-	wait->done = TRUE;
-}
-
-static gchar *
-soup_transport_get(VentureBankFeedTransport *transport, const gchar *url, const gchar *authorization, GError **error)
-{
-	HttpWait wait;
-	GMainContext *context = g_main_context_get_thread_default();
-
-	memset(&wait, 0, sizeof(wait));
-	/* Synchronous service callers still dispatch sockets and cancellation.
-	 * The async implementation owns authentication and redirect policy. */
-	soup_transport_get_async(transport, url, authorization, NULL, http_wait_done, &wait);
-	while (!wait.done)
-		g_main_context_iteration(context, TRUE);
-	if (wait.error != NULL)
-		g_propagate_error(error, wait.error);
-	return wait.body;
-}
 static void
 soup_got(GObject *source, GAsyncResult *result, gpointer user_data)
 {
@@ -317,7 +315,10 @@ soup_transport_get_async(VentureBankFeedTransport *transport, const gchar *url, 
 }
 static void soup_transport_iface(VentureBankFeedTransportInterface *iface)
 {
-	iface->get = soup_transport_get;
+	/* Asynchronous only: a synchronous caller goes through
+	 * venture_bank_feed_transport_get(), which waits for this the fiber's
+	 * way. The async implementation owns authentication and redirect
+	 * policy. */
 	iface->get_async = soup_transport_get_async;
 }
 static void
@@ -741,34 +742,27 @@ count_filter(VentureDatabase *db, GType type, gint64 org, const gchar *field, gi
 	return n < 0 ? -1 : (gint)n;
 }
 
-typedef struct
-{
-	gboolean done;
-	gint count;
-	GError *error;
-} SyncWait;
-
-static void
-sync_wait_done(GObject *source, GAsyncResult *result, gpointer data)
-{
-	SyncWait *wait = data;
-	wait->count = venture_bankfeed_service_sync_finish(VENTURE_BANKFEED_SERVICE(source), result, &wait->error);
-	wait->done = TRUE;
-}
-
+/*
+ * venture_bankfeed_service_sync is the asynchronous sync, waited for the
+ * fiber's way (venture_fiber_wait_begin()): a route answered from a fiber
+ * yields while the provider answers, and a plain stack -- the command
+ * line, a test -- blocks on a private context that dispatches only this
+ * sync. It once iterated the thread-default context, which on the main
+ * thread is the default one: every request and timer of the server ran
+ * nested inside one bank read (ticket #98).
+ */
 gint
 venture_bankfeed_service_sync(VentureBankFeedService *self, gint64 connection_id,
 	GDateTime *from, GDateTime *to, const VentureActor *actor, GError **error)
 {
-	SyncWait wait;
-	GMainContext *context = g_main_context_get_thread_default();
-	memset(&wait, 0, sizeof(wait));
-	venture_bankfeed_service_sync_async(self, connection_id, from, to, actor, NULL, sync_wait_done, &wait);
-	while (!wait.done)
-		g_main_context_iteration(context, TRUE);
-	if (wait.error != NULL)
-		g_propagate_error(error, wait.error);
-	return wait.count;
+	g_autoptr(GAsyncResult) result = NULL;
+	VentureFiberWait *wait;
+
+	g_return_val_if_fail(VENTURE_IS_BANKFEED_SERVICE(self), -1);
+	wait = venture_fiber_wait_begin(self->database);
+	venture_bankfeed_service_sync_async(self, connection_id, from, to, actor, NULL, venture_fiber_wait_ready, wait);
+	result = venture_fiber_wait_end(wait);
+	return venture_bankfeed_service_sync_finish(self, result, error);
 }
 
 typedef struct
@@ -1029,29 +1023,159 @@ venture_bankfeed_service_sync_finish(VentureBankFeedService *self, GAsyncResult 
 	return g_task_propagate_int(G_TASK(result), error);
 }
 
+/* One scheduled sync: every connection of an organization, one after the
+ * other, each the ordinary asynchronous sync. */
+typedef struct
+{
+	GPtrArray *rows;
+	GDateTime *from;
+	GDateTime *to;
+	guint next;
+	gint total;
+	gboolean has_actor;
+	VentureActor actor;
+	gchar *actor_name;
+	gchar *actor_prompt;
+	gchar *actor_request_id;
+	gchar *actor_approved_by;
+} BankfeedDueJob;
+
+static void
+bankfeed_due_job_free(gpointer data)
+{
+	BankfeedDueJob *job = data;
+	g_clear_pointer(&job->rows, g_ptr_array_unref);
+	g_clear_pointer(&job->from, g_date_time_unref);
+	g_clear_pointer(&job->to, g_date_time_unref);
+	g_free(job->actor_name);
+	g_free(job->actor_prompt);
+	g_free(job->actor_request_id);
+	g_free(job->actor_approved_by);
+	g_free(job);
+}
+
+static void bankfeed_due_step(GTask *task);
+
+static void
+bankfeed_due_synced(GObject *source, GAsyncResult *result, gpointer data)
+{
+	GTask *task = data;
+	BankfeedDueJob *job = g_task_get_task_data(task);
+	g_autoptr(GError) error = NULL;
+	gint imported = venture_bankfeed_service_sync_finish(VENTURE_BANKFEED_SERVICE(source), result, &error);
+
+	if (imported < 0)
+	{
+		g_task_return_error(task, g_steal_pointer(&error));
+		g_object_unref(task);
+		return;
+	}
+	job->total += imported;
+	bankfeed_due_step(task);
+}
+
+/* Starts the next connection's sync, or answers the task. Owns @task. */
+static void
+bankfeed_due_step(GTask *task)
+{
+	VentureBankFeedService *self = g_task_get_source_object(task);
+	BankfeedDueJob *job = g_task_get_task_data(task);
+
+	if (job->next >= job->rows->len)
+	{
+		g_task_return_int(task, job->total);
+		g_object_unref(task);
+		return;
+	}
+	venture_bankfeed_service_sync_async(self,
+		venture_entity_get_id(g_ptr_array_index(job->rows, job->next++)), job->from, job->to,
+		job->has_actor ? &job->actor : NULL, g_task_get_cancellable(task), bankfeed_due_synced, task);
+}
+
+/*
+ * venture_bankfeed_service_sync_due_async:
+ * @self: service
+ * @organization_id: whose connections
+ * @actor: (nullable): copied before this returns
+ * @cancellable: (nullable): cancels the sync under way
+ * @callback: called once every connection is synced, or at the first failure
+ * @user_data: for @callback
+ *
+ * Syncs the last 30 days of every bank connection of @organization_id,
+ * one connection after another; never waits in place. The scheduled
+ * import (the bankfeed_sync automation call) runs this.
+ */
+void
+venture_bankfeed_service_sync_due_async(VentureBankFeedService *self, gint64 organization_id,
+	const VentureActor *actor, GCancellable *cancellable, GAsyncReadyCallback callback, gpointer user_data)
+{
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_BANK_CONNECTION);
+	g_autoptr(GError) error = NULL;
+	BankfeedDueJob *job;
+	GTask *task;
+
+	g_return_if_fail(VENTURE_IS_BANKFEED_SERVICE(self));
+	task = g_task_new(self, cancellable, callback, user_data);
+	g_task_set_source_tag(task, venture_bankfeed_service_sync_due_async);
+	job = g_new0(BankfeedDueJob, 1);
+	g_task_set_task_data(task, job, bankfeed_due_job_free);
+	job->to = venture_time_now();
+	job->from = g_date_time_add_days(job->to, -30);
+	if (actor != NULL)
+	{
+		job->has_actor = TRUE;
+		job->actor = *actor;
+		job->actor.name = job->actor_name = g_strdup(actor->name);
+		job->actor.prompt = job->actor_prompt = g_strdup(actor->prompt);
+		job->actor.request_id = job->actor_request_id = g_strdup(actor->request_id);
+		job->actor.approved_by = job->actor_approved_by = g_strdup(actor->approved_by);
+	}
+	venture_query_set_organization(query, organization_id);
+	job->rows = venture_database_find(self->database, query, &error);
+	if (job->rows == NULL)
+	{
+		g_task_return_error(task, g_steal_pointer(&error));
+		g_object_unref(task);
+		return;
+	}
+	bankfeed_due_step(task);
+}
+
+/*
+ * venture_bankfeed_service_sync_due_finish:
+ * @self: service
+ * @result: the result
+ * @error: return location for an error
+ *
+ * Returns: rows imported across every connection, or -1 on error
+ */
+gint
+venture_bankfeed_service_sync_due_finish(VentureBankFeedService *self, GAsyncResult *result, GError **error)
+{
+	g_return_val_if_fail(VENTURE_IS_BANKFEED_SERVICE(self), -1);
+	g_return_val_if_fail(g_task_is_valid(result, self), -1);
+	if (g_task_had_error(G_TASK(result)))
+	{
+		g_task_propagate_int(G_TASK(result), error);
+		return -1;
+	}
+	return (gint)g_task_propagate_int(G_TASK(result), error);
+}
+
+/* The scheduled sync, waited for the fiber's way (see
+ * venture_bankfeed_service_sync()). */
 gint
 venture_bankfeed_service_sync_due(VentureBankFeedService *self, gint64 organization_id,
 	const VentureActor *actor, GError **error)
 {
-	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_BANK_CONNECTION);
-	g_autoptr(GPtrArray) rows = NULL;
-	g_autoptr(GDateTime) from = NULL, to = NULL;
-	gint total = 0;
-	guint i;
+	g_autoptr(GAsyncResult) result = NULL;
+	VentureFiberWait *wait;
+
 	g_return_val_if_fail(VENTURE_IS_BANKFEED_SERVICE(self), -1);
-	to = venture_time_now();
-	from = g_date_time_add_days(to, -30);
-	venture_query_set_organization(query, organization_id);
-	rows = venture_database_find(self->database, query, error);
-	if (rows == NULL) return -1;
-	for (i = 0; i < rows->len; i++)
-	{
-		gint imported = venture_bankfeed_service_sync(self,
-			venture_entity_get_id(g_ptr_array_index(rows, i)), from, to, actor, error);
-		if (imported < 0) return -1;
-		total += imported;
-	}
-	return total;
+	wait = venture_fiber_wait_begin(self->database);
+	venture_bankfeed_service_sync_due_async(self, organization_id, actor, NULL, venture_fiber_wait_ready, wait);
+	result = venture_fiber_wait_end(wait);
+	return venture_bankfeed_service_sync_due_finish(self, result, error);
 }
 
 static gboolean bank_connection_validate(VentureDatabase *database, VentureEntity *entity,
