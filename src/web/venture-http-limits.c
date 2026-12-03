@@ -315,6 +315,19 @@ gboolean venture_http_limits_validate(VentureConfig *config, GError **error)
 			return FALSE;
 		}
 	}
+	{
+		gint64 stall_warn_ms;
+
+		g_object_get(config, "server-stall-warn-ms", &stall_warn_ms, NULL);
+		if (stall_warn_ms < VENTURE_STALL_WARN_MIN_MS ||
+		    stall_warn_ms > VENTURE_STALL_WARN_MAX_MS)
+		{
+			g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_CONFIG,
+				"server.stall_warn_ms must be %d..%d, not %" G_GINT64_FORMAT,
+				VENTURE_STALL_WARN_MIN_MS, VENTURE_STALL_WARN_MAX_MS, stall_warn_ms);
+			return FALSE;
+		}
+	}
 	return TRUE;
 }
 void venture_http_limits_install(SoupServer *server, VentureConfig *config, VentureHttpBodyLimit body_limit, gpointer data)

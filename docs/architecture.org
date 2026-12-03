@@ -123,6 +123,14 @@ What it buys depends on how long a read takes against the main thread's fixed sh
 
 Lost updates are prevented at the record level instead: every entity carries a version, an update's =WHERE= clause names the version the caller last saw, and a mismatch affects no rows and raises =VENTURE_ERROR_CONFLICT=.
 
+** Main-loop stalls
+
+A handler that blocks the main thread stops every other request for as long as it blocks. A nested loop that keeps dispatching the default context does not: the heartbeat still runs, so a fiber waiting on Stripe is not a stall.
+
+The watchdog (=src/web/venture-stall.c=) is a 250 ms timeout on the default main context, started with the server, and a thread that reads the stamp. Lateness is how far that stamp sits behind the 250 ms period. Past =server.stall_warn_ms= (1000 by default; 250..600000) the thread remembers the request then in dispatch ("GET /api/v1/health", or "(none)" when nothing is). When the loop runs again it logs one warning: the final lateness, in milliseconds, and that request. The polls in between stay quiet, and a second warning is a second stall. The watcher is joined when the last server stops.
+
+=/metrics= exports =venture_main_loop_stalls_total= and =venture_main_loop_stall_max_milliseconds=. =GET /api/v1/health= exports the same two figures as =main_loop_stalls= and =main_loop_stall_max_ms=. Both count stalls finished since this server's watcher started, not business activity. See [[file:configuration.org::*Metrics][Metrics]] and [[file:api.org::*Endpoints][Endpoints]].
+
 ** Waiting on Stripe
 
 stripe-glib's client is synchronous: it calls its transport on the caller's stack, and between retries it sleeps there too. VENTURE's database, registries and signal handlers belong to the main thread. A Stripe call made from a request handler used to be the whole server's wait: thirty seconds for a provider that did not answer, or as long as a 429's =Retry-After= asked, with every other request held behind it.

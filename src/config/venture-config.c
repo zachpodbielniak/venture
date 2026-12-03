@@ -118,6 +118,8 @@ static const VentureConfigSetting venture_config_settings[] = {
 	        "Aggregate body bytes awaiting request dispatch, in MiB"),
 	VC_INT ("server-read-workers", "server", "read_workers", 4,
 	        "Threads answering record reads in parallel; 0 answers every request on the main thread"),
+	VC_INT ("server-stall-warn-ms", "server", "stall_warn_ms", 1000,
+	        "Milliseconds the main-loop heartbeat may be late before one stall is logged, 250..600000"),
 
 	VC_BOOL("mcp-enabled", "mcp", "enabled", TRUE,
 	        "Answer the Model Context Protocol at POST /mcp for callers holding an API token"),

@@ -173,7 +173,7 @@ falls back rather than guesses.
 
 | Method   | Path                                | Purpose                              |
 |----------+-------------------------------------+--------------------------------------|
-| =GET=    | =/api/v1/health=                    | liveness, version, backend, AI state, =features= |
+| =GET=    | =/api/v1/health=                    | liveness, version, backend, AI state, =features=, =main_loop_stalls=, =main_loop_stall_max_ms= |
 | =GET=    | =/api/v1/whoami=                    | the caller: actor, role, user, token, organizations |
 | =GET=    | =/api/v1/forge_repo/resolve?url== | the repository a git remote names ([[file:forge.org][Git forges]]) |
 | =POST=   | =/api/v1/runs/external=             | start a run done outside VENTURE ([[file:forge.org][Git forges]]) |
@@ -475,7 +475,10 @@ lines and an account's =login=, which an older build refuses whole; see
 [[file:plugins.org][Plugins]]). It says what the build can do and deliberately not what the install is
 doing — health is the one route with no authentication, and how many changes
 are waiting is business activity, behind the viewer role at
-=/api/v1/confirmations=.
+=/api/v1/confirmations=. The exception is the process's own main loop:
+=main_loop_stalls= and =main_loop_stall_max_ms= are how many times it was late
+past =server.stall_warn_ms=, and the longest of those, since the server
+started. They are not the books. See [[file:architecture.org::*Main-loop stalls][Main-loop stalls]].
 
 Ask before assuming. =?stage=1= is an unknown query parameter to an older
 build, an unknown parameter on a write route is *ignored*, and the write a

@@ -54,6 +54,12 @@ server:
   # database cannot share connections and always uses the main thread.
   read_workers: 4
 
+  # How late the main-loop heartbeat (every 250 ms) may be, in milliseconds,
+  # before that lateness is one stall. The warning is a single line when the
+  # loop runs again: how long it was stopped, and the request in dispatch.
+  # 250 is one extra heartbeat; 600000 is ten minutes.
+  stall_warn_ms: 1000
+
 mcp:
   # Answer the Model Context Protocol (Streamable HTTP) at POST /mcp, so a
   # remote MCP client -- grok, a claude.ai connector, opencode -- reaches

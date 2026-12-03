@@ -260,6 +260,7 @@
 
 #include "core/venture-context.h"
 #include "core/venture-metrics.h"
+#include "web/venture-stall.h"
 #include "core/venture-integration.h"
 #include "core/venture-process-lease.h"
 #include "core/venture-connector.h"
