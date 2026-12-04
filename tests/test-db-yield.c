@@ -1125,6 +1125,74 @@ test_posted_save_gives_the_turn_back(void)
 	test_db_close(&t);
 }
 
+/* --- Nothing left behind ------------------------------------------------- */
+
+/* One request's worth of statements: a write on the writer, a count and a
+ * page of records, which go to a read connection when there are some. */
+static void
+idle_fiber(gpointer data)
+{
+	VentureDatabase *db = data;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_COMPANY);
+	g_autoptr(GPtrArray) records = NULL;
+
+	make_company(db, "Idle again", NULL);
+	g_assert_cmpint(count_named(db, "Idle again"), >, 0);
+	records = venture_database_find(db, query, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(records);
+	g_assert_cmpuint(records->len, >, 0);
+}
+
+/*
+ * Breaks if a statement a fiber yielded for leaves anything allocated once
+ * it is over (VENTURE #98 step 5, round 2): its DbYield and the orm-glib
+ * task it was queued with kept each other alive, so every request leaked
+ * both and the server slowed run over run. Three batches of concurrent
+ * fibers, each writing and reading -- with read connections (file and
+ * memory) and on the writer alone (server.read_workers = 0): after each
+ * one the count of live yielded statements is back where it started, and
+ * the batch did yield (or the check would prove nothing).
+ */
+static void
+test_statements_leave_nothing(gconstpointer data)
+{
+	static const struct
+	{
+		gboolean	memory;
+		guint		readers;
+	} shapes[] = { { FALSE, 2 }, { TRUE, 2 }, { FALSE, 0 } };
+	guint shape = GPOINTER_TO_UINT(data);
+	TestDb t = { NULL };
+	gint idle;
+	guint batch;
+
+	test_db_open(&t, shapes[shape].memory, shapes[shape].readers);
+	idle = venture_database_get_live_statement_yields();
+	for (batch = 0; batch < 3; batch++)
+	{
+		Started fibers[10];
+		guint yields = venture_database_get_statement_yields();
+		gint64 deadline;
+		guint i;
+
+		for (i = 0; i < G_N_ELEMENTS(fibers); i++)
+			start_fiber(&fibers[i], idle_fiber, t.database);
+		for (i = 0; i < G_N_ELEMENTS(fibers); i++)
+			iterate_until(&fibers[i].done, 20);
+		g_assert_cmpuint(venture_database_get_statement_yields(), >=, yields + 30);
+		/* The last tasks are let go as the loop finishes their callbacks. */
+		deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+		while (venture_database_get_live_statement_yields() != idle &&
+		       g_get_monotonic_time() < deadline)
+			g_main_context_iteration(NULL, FALSE);
+		g_assert_cmpint(venture_database_get_live_statement_yields(), ==, idle);
+	}
+	g_assert_cmpint(venture_database_get_turn_depth(t.database), ==, 0);
+	test_db_close(&t);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1143,5 +1211,8 @@ main(int argc, char **argv)
 	g_test_add_func("/db-yield/find-each-write-mid-walk", test_find_each_write_mid_walk);
 	g_test_add_func("/db-yield/hosted", test_hosted);
 	g_test_add_func("/db-yield/posted-save-gives-the-turn-back", test_posted_save_gives_the_turn_back);
+	g_test_add_data_func("/db-yield/statements-leave-nothing/file", GUINT_TO_POINTER(0), test_statements_leave_nothing);
+	g_test_add_data_func("/db-yield/statements-leave-nothing/memory", GUINT_TO_POINTER(1), test_statements_leave_nothing);
+	g_test_add_data_func("/db-yield/statements-leave-nothing/writer-only", GUINT_TO_POINTER(2), test_statements_leave_nothing);
 	return g_test_run();
 }

@@ -701,9 +701,10 @@ venture_database_statement_send(
  * request's statements in order and its transaction its own.
  *
  * Two references: the waiting stack's, and the one orm-glib gives back
- * through func_data_free after the callback has run. The heap copy is
- * what the worker writes into, so nothing it touches lives on a fiber's
- * stack.
+ * through func_data_free when the task is finalized -- which is why the
+ * stack lets go of the task as soon as it has finished it. The heap copy
+ * is what the worker writes into, so nothing it touches lives on a
+ * fiber's stack.
  */
 typedef struct
 {
@@ -722,6 +723,10 @@ static gboolean db_yield_for_statement;
 /* How many statements fibers have yielded for, for tests. */
 static guint db_statement_yields;	/* atomic */
 
+/* How many DbYield records are allocated and not yet freed, for tests: it
+ * returns to its idle value once every yielded statement is over. */
+static gint db_yields_live;	/* atomic */
+
 static void
 db_yield_unref(gpointer data)
 {
@@ -729,6 +734,7 @@ db_yield_unref(gpointer data)
 
 	if (!g_atomic_int_dec_and_test(&yield->refs))
 		return;
+	g_atomic_int_add(&db_yields_live, -1);
 	g_clear_object(&yield->result);
 	/* A result the waiting stack never took (it cannot happen while the
 	 * stack waits, but keeps the struct honest) is closed here. */
@@ -736,6 +742,24 @@ db_yield_unref(gpointer data)
 	g_clear_object(&yield->statement.transaction);
 	g_clear_pointer(&yield->statement.records, g_ptr_array_unref);
 	g_free(yield);
+}
+
+/*
+ * On the connection's worker: the statement a DbYield carries. The
+ * DbYield itself is the task data, so the func_data_free orm-glib calls
+ * (db_yield_unref()) is given the record it frees.
+ */
+static gboolean
+db_yield_send(
+	OrmConnection	 *connection,
+	gpointer	  user_data,
+	GCancellable	 *cancellable,
+	GError		**error
+){
+	DbYield *yield = user_data;
+
+	return venture_database_statement_send(connection, &yield->statement,
+	                                       cancellable, error);
 }
 
 /* On the main context: the worker has finished; wake the fiber. */
@@ -800,10 +824,15 @@ venture_database_send_on(
 	yield->refs = 2;
 	yield->fiber = venture_fiber_current();
 	yield->statement = *statement;
+	g_atomic_int_inc(&db_yields_live);
 	g_atomic_int_inc(&db_statement_yields);
 	g_atomic_int_inc(&self->statements_parked);
-	orm_connection_run_async(connection, venture_database_statement_send,
-	                         &yield->statement, db_yield_unref, NULL,
+	/* The DbYield, not its statement, is the task data: db_yield_unref()
+	 * must be given the record whose references it counts. Handing it
+	 * &yield->statement counted down a pointer inside the statement and
+	 * never freed the DbYield (VENTURE #98 step 5, round 2). */
+	orm_connection_run_async(connection, db_yield_send,
+	                         yield, db_yield_unref, NULL,
 	                         db_yield_ready, yield);
 	while (!yield->done)
 	{
@@ -818,6 +847,14 @@ venture_database_send_on(
 	}
 	(void)g_atomic_int_dec_and_test(&self->statements_parked);
 	ok = orm_connection_run_finish(connection, yield->result, error);
+	/*
+	 * Let the task go now. orm-glib frees the task data -- this DbYield,
+	 * through db_yield_unref() -- only when the task is finalized, and the
+	 * task is only finalized once nobody holds it: a DbYield that kept its
+	 * reference until its own last unref would keep the task, and the
+	 * task the DbYield, for ever (VENTURE #98 step 5, round 2).
+	 */
+	g_clear_object(&yield->result);
 	/* Hand the outputs back to the caller's statement. */
 	statement->result = g_steal_pointer(&yield->statement.result);
 	statement->transaction = (VENTURE_STATEMENT_BEGIN == statement->kind ||
@@ -856,6 +893,21 @@ guint
 venture_database_get_statement_yields(void)
 {
 	return g_atomic_int_get(&db_statement_yields);
+}
+
+/**
+ * venture_database_get_live_statement_yields:
+ *
+ * Test hook (venture-database-test-private.h): how many yielded
+ * statements still have their record allocated. Zero once every
+ * statement a fiber yielded for is over and its task is gone.
+ *
+ * Returns: the count
+ */
+gint
+venture_database_get_live_statement_yields(void)
+{
+	return g_atomic_int_get(&db_yields_live);
 }
 
 /* --- Opening ------------------------------------------------------------- */

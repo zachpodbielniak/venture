@@ -96,6 +96,18 @@ venture_database_get_strict_reports(void);
 guint
 venture_database_get_statement_yields(void);
 
+/**
+ * venture_database_get_live_statement_yields:
+ *
+ * How many statements a fiber yielded for still hold their record and
+ * their task. Returns to zero once they are all over: a value that stays
+ * up is a leak that grows with every request.
+ *
+ * Returns: the count
+ */
+gint
+venture_database_get_live_statement_yields(void);
+
 void
 venture_database_set_statement_delay_writer_only(
 	VentureDatabase	*self,
