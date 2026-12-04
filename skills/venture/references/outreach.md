@@ -20,7 +20,9 @@ venturectl sequence status 17
 - Approval rechecks suppression and duplicate enrollment at application
   time. Generic enrollment edits are refused: pause, resume, exit and
   recording a goal are `POST /api/v1/sequence_enrollment/:id/pause|resume|
-  exit|goal`.
+  exit|goal`. `?stage=1` proposes one; a transition the enrollment cannot
+  make is refused and no card is queued. Approval names the enrollment in
+  `record`. Only `?stage=1` stages; the access check is the same either way.
 - `sequence run` processes due steps for one organization (an ISO
   timestamp with zone). Email steps atomically create pending
   `sequence_delivery` and `mail_message` rows. Run `mail deliver` for that

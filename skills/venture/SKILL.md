@@ -191,10 +191,21 @@ Setup that replaces the card only once Stripe confirms it) were added after
 `ec60e31b` (2026-11-07, server version 0.9.0); see billing.md,
 api-routes.md and data-model-revenue.md.
 
-<!-- skill-baseline:start -- incrementally updated 2026-11-24 against 0b3d0781 -->
+A hosted list of an ordinary business type reads only the reader's
+memberships (`system.md`, `docs/orgaccess.org`): an empty membership set
+is an empty list, and a membership of organization zero keeps the full
+walk. `dunning sweep` takes `scan` and `cursor` so a large book is read a
+page at a time; omitting both is still one whole pass, which is what the
+schedule runs (`billing.md`). Stripe Connect GET answers
+`not_connected` when the module is off, and POST accepts an optional
+`prefill` (`billing.md`). A new invoice body may say `"send": true`;
+compose and sequence pause/resume/exit/goal take `?stage=1`; an approve
+reply names the record it wrote (`api.md`, `receivables.md`, `outreach.md`).
+
+<!-- skill-baseline:start -- incrementally updated 2026-12-04 against 45ffad76 -->
 ```bash
 # From a checkout: what changed since this skill was written?
-base=0b3d0781
+base=45ffad76
 git log --oneline "$base"..HEAD -- src docs migrations data plugins AGENTS.md
 git diff --stat "$base" HEAD -- src/cli docs src/web/venture-web-server.c
 # Without a checkout: compare the live ground truths with what this skill says
@@ -465,11 +476,11 @@ ids, notes) in words.
 | "Give the customer their quote link" | a sent quote's `POST /api/v1/quotes/compose` reply has `acceptance_url` when `server-base-url` is set; the token stays out | [receivables.md](references/receivables.md) |
 | "Start / change / cancel a subscription" | `billing start\|change\|change-seats\|cancel ...` | [billing.md](references/billing.md) |
 | "What is MRR / churn?" | `report mrr`, `report churn` (billing) or `customer_churn` | [billing.md](references/billing.md) |
-| "Chase overdue invoices" | `dunning sweep ... dry_run=true`, then for real, then `mail deliver`; one customer today is `act invoice ID remind` | [billing.md](references/billing.md) |
+| "Chase overdue invoices" | `dunning sweep ... dry_run=true`, then for real, then `mail deliver`; a large book passes `scan=N` and the answer's `cursor`; one customer today is `act invoice ID remind` | [billing.md](references/billing.md) |
 | "Pause late fees for this customer" / "waive this fee" | `act company N pause_late_fees`, `act late_fee N waive reason=...` (stageable) | [billing.md](references/billing.md) |
 | "Set up a recurring invoice / bill" | a `recurring_schedule`, then `recurring run` | [billing.md](references/billing.md) |
 | "Take a card payment" | `invoice checkout ID`; `act invoice ID payment_link` (Stripe on) | [billing.md](references/billing.md) |
-| "Connect a business to Stripe" | `POST /api/v1/organizations/ID/stripe/connect` with four HTTPS URLs; owner or admin; test or live keys (`sk_` or `rk_` with `pk_`); a missing business is 404; the other mode is 409 | [billing.md](references/billing.md) |
+| "Connect a business to Stripe" | `POST /api/v1/organizations/ID/stripe/connect` with four HTTPS URLs and optional `prefill`; owner or admin; test or live keys (`sk_` or `rk_` with `pk_`); GET is `not_connected` when the module is off; a missing business is 404; the other mode is 409 | [billing.md](references/billing.md) |
 | "Enter and pay a supplier bill" | `create vendor_bill` + lines, `bill approve`, `bill pay` | [payables.md](references/payables.md) |
 | "Order and receive stock" | `purchase_order` + lines, `purchase approve\|send\|receive` | [payables.md](references/payables.md) |
 | "Import a bank statement and match it" | `bank import`, `bank match AUTO`, `reconcile suggest` | [payables.md](references/payables.md) |

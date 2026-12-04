@@ -86,7 +86,7 @@ in the repository lists today's.
 | `POST /commerce/import` | `commerce import` |
 | `GET /sales-tax/export` | `sales-tax export` |
 | `/webhooks/stripe/:connection_id` (no session; signature) | -- |
-| `GET`/`POST /organizations/:id/stripe/connect` (owner/admin; body is exactly four HTTPS URLs: `return_url`, `refresh_url`, `success_url`, `cancel_url`) | Connect with Stripe in test or live (`sk_` or `rk_` with `pk_`): state `not_connected`/`needs_more`/`ready`, mode `connect` or `keys`; a missing business is 404; the other mode is 409 |
+| `GET`/`POST /organizations/:id/stripe/connect` (owner/admin; POST body is the four HTTPS URLs `return_url`, `refresh_url`, `success_url`, `cancel_url`, plus optional `prefill`) | Connect with Stripe in test or live (`sk_` or `rk_` with `pk_`): state `not_connected`/`needs_more`/`ready`, mode `connect`, `keys` or null; module off: GET is `not_connected`, POST is 404; a missing business is 404; the other mode is 409 |
 | `POST /webhooks/stripe/connect` (no session; platform Connect signature; before `/:connection_id`) | -- |
 
 ## The books

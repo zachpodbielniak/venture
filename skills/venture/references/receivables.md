@@ -26,6 +26,11 @@ venturectl create payment customer_id=8 invoice_id=5 'amount=40 USD' date=2026-0
   '{"company_id":8,"issued_at":"2026-09-21","lines":[{"description":"Setup","quantity":1,"unit_price":"120.00 USD","tax_code_id":3}],"send":false}'`
   (also `compose quote`). An API body or query `organization_id` files the
   document in that organization after the caller's access to it is checked.
+  `POST /api/v1/invoice` with `"send": true` saves and sends in one
+  transaction (422, nothing saved, when there is nothing to send). A quote
+  create with `"send": true` is 422: compose it or send the draft.
+  `POST /invoices/compose` and `/quotes/compose` take `?stage=1`; approval
+  runs that composer and the reply's `record` is the new document.
   Without one, a token uses the default organization and a browser session
   uses the sidebar pick. `issued_at` defaults to today at midnight UTC;
   `due_at` may name an explicit due date, otherwise `due_days` (default 30)
