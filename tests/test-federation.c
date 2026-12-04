@@ -8,6 +8,7 @@
 #include "venture-test-fiber.h"
 #include <libsoup/soup.h>
 #include "venture-test-held.h"
+#include "db/venture-database-test-private.h"
 
 /* A new plugin type participates through one class metadata declaration. */
 #define VENTURE_TYPE_FEDERATION_TEST_RECORD (venture_federation_test_record_get_type())
@@ -800,9 +801,8 @@ test_stale_edit(Fixture *fixture, gconstpointer data)
 	assert_home(fixture, "Shared business", venture_entity_get_version(fixture->record));
 }
 
-/* The idle runs while the sync's fiber waits on the peer, after pull has
- * read its local version. A later local edit must never be overwritten by
- * pull. */
+/* Shared by the local and remote races: the edit's own side and whether it
+ * happened. */
 typedef struct
 {
 	Fixture *fixture;
@@ -810,17 +810,50 @@ typedef struct
 	gboolean fired;
 } MergeRace;
 
-/* The local edit itself, made on a fiber of its own as a request handler
- * would make it (ticket #98). Database calls do not yield, so the fiber
- * runs to its end before venture_test_on_fiber() first iterates: the edit
- * is committed before the idle returns, exactly as it was on the plain
- * stack, and the sync's fiber cannot slip in between. */
+/*
+ * The local race, pinned (ticket #98 step 5). Statements yield now, so a
+ * local edit's fiber and the sync's fiber interleave statement by
+ * statement, and an idle that "runs while the sync waits on the peer" can
+ * land anywhere: before the sync reads the replica (the sync then carries
+ * the edit), between pull's read and its write (pull's write must lose),
+ * or after pull's write (the sync answers with the copy it wrote and the
+ * edit stays pending). All three keep the edit; only the middle one is the
+ * race this case is about, so it is made to happen rather than hoped for.
+ *
+ * The home server reads the shared record while pull waits on it: after
+ * pull has read the replica (sync_find) and before it writes it. That read
+ * is sent on the home database's connection worker, never on the main
+ * thread, so the hook can hold it there while the main loop runs the
+ * local edit to its commit on server 1. Pull then gets its answer and
+ * writes against the version it read, which the edit has moved on.
+ */
+typedef struct
+{
+	MergeRace	*race;
+	GMutex		 lock;
+	GCond		 cond;
+	gboolean	 armed;
+	gboolean	 held;		/* the hook held the home's read */
+	gboolean	 on_main;	/* the read came on the main thread: cannot hold */
+	gboolean	 committed;	/* the local edit has committed */
+} HomeReadHold;
+
+/* Bound on the hold, so a broken run fails instead of hanging. */
+#define LOCAL_RACE_HOLD_US (5 * G_USEC_PER_SEC)
+
+/* The local edit, on a fiber of its own as a request handler makes it. It
+ * runs while the home's read is held, so its commit falls between pull's
+ * read of the replica and pull's write. */
 static void
 local_edit_on_fiber(gpointer data)
 {
-	MergeRace *race = data;
-	g_autoptr(VentureEntity) edited = edit(race->fixture, race->replica, "{\"name\":\"Concurrent local\"}");
-	race->fired = TRUE;
+	HomeReadHold *hold = data;
+	g_autoptr(VentureEntity) edited = edit(hold->race->fixture, hold->race->replica, "{\"name\":\"Concurrent local\"}");
+	hold->race->fired = TRUE;
+	g_mutex_lock(&hold->lock);
+	hold->committed = TRUE;
+	g_cond_broadcast(&hold->cond);
+	g_mutex_unlock(&hold->lock);
 }
 
 static gboolean
@@ -830,30 +863,83 @@ local_edit_during_request(gpointer data)
 	return G_SOURCE_REMOVE;
 }
 
+/* Statement hook on the home database, on the thread that sends the
+ * statement. It must not call into the database; it only queues the edit
+ * on the main loop and waits for its commit. */
+static void
+hold_home_read(VentureDatabase *database, const gchar *sql, gpointer data)
+{
+	HomeReadHold *hold = data;
+	gint64 deadline;
+	(void)database;
+	if (!g_str_has_prefix(sql, "SELECT * FROM \"ventures\" WHERE \"uuid\""))
+		return;
+	g_mutex_lock(&hold->lock);
+	if (!hold->armed)
+	{
+		g_mutex_unlock(&hold->lock);
+		return;
+	}
+	hold->armed = FALSE;
+	if (g_main_context_is_owner(g_main_context_default()))
+	{
+		/* Waiting here would stop the loop the edit needs. */
+		hold->on_main = TRUE;
+		g_mutex_unlock(&hold->lock);
+		return;
+	}
+	hold->held = TRUE;
+	g_idle_add(local_edit_during_request, hold);
+	deadline = g_get_monotonic_time() + LOCAL_RACE_HOLD_US;
+	while (!hold->committed)
+		if (!g_cond_wait_until(&hold->cond, &hold->lock, deadline))
+			break;
+	g_mutex_unlock(&hold->lock);
+}
+
 static void
 test_local_race(Fixture *fixture, gconstpointer data)
 {
 	g_autoptr(VentureEntity) replica = pull(fixture);
 	g_autoptr(VentureEntity) result = NULL;
 	g_autoptr(GError) error = NULL;
+	gint64 home_version = venture_entity_get_version(fixture->record);
 	MergeRace race;
+	HomeReadHold hold;
 	(void)data;
 	race.fixture = fixture;
 	race.replica = replica;
 	race.fired = FALSE;
-	g_idle_add(local_edit_during_request, &race);
+	memset(&hold, 0, sizeof hold);
+	g_mutex_init(&hold.lock);
+	g_cond_init(&hold.cond);
+	hold.race = &race;
+	hold.armed = TRUE;
+	venture_database_set_statement_hook(fixture->database[0], hold_home_read, &hold);
 	result = fiber_replica_sync(fixture->context[1], venture_entity_get_id(replica), NULL, &error);
+	venture_database_set_statement_hook(fixture->database[0], NULL, NULL);
+	/* The interleaving happened as designed, not by luck. */
+	g_assert_false(hold.on_main);
+	g_assert_true(hold.held);
+	g_assert_true(hold.committed);
 	g_assert_true(race.fired);
+	g_mutex_clear(&hold.lock);
+	g_cond_clear(&hold.cond);
+	/* Pull's write lost to the edit: a conflict, nothing pushed home. */
 	g_assert_null(result);
 	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT);
 	g_clear_error(&error);
+	assert_home(fixture, "Shared business", home_version);
+	/* The edit survives, still waiting to be pushed. */
 	result = venture_database_get(fixture->database[1], VENTURE_TYPE_FEDERATION_REPLICA, venture_entity_get_id(replica), NULL);
 	assert_field(result, "name", "Concurrent local");
+	assert_status(result, "pending");
 	g_clear_object(&result);
+	/* The next sync carries it home. */
 	result = fiber_replica_sync(fixture->context[1], venture_entity_get_id(replica), NULL, &error);
 	g_assert_no_error(error);
 	assert_status(result, "clean");
-	assert_home(fixture, "Concurrent local", venture_entity_get_version(fixture->record) + 1);
+	assert_home(fixture, "Concurrent local", home_version + 1);
 }
 
 /* Write at the exact boundary between persisted pull and outbound update.
