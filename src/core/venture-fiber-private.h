@@ -192,6 +192,95 @@ venture_fiber_spawn(
 	GDestroyNotify		 destroy
 );
 
+/*
+ * Background work that reaches the database (VENTURE #98 step 4b/4c): see
+ * the "Background work" part of venture-fiber.c. Needs VentureDatabase and
+ * GAsyncResult: include <venture.h> first.
+ */
+gboolean
+venture_fiber_defer(
+	VentureDatabase		*database,
+	VentureFiberFunc	 func,
+	gpointer		 data,
+	GDestroyNotify		 destroy
+);
+
+/* A timer's work: one fiber at a time, a tick skipped while it is alive. */
+typedef struct _VentureFiberTick VentureFiberTick;
+
+VentureFiberTick *
+venture_fiber_tick_new(
+	const gchar		*name,
+	VentureFiberFunc	 func
+);
+
+VentureFiberTick *
+venture_fiber_tick_ref(VentureFiberTick *tick);
+
+void
+venture_fiber_tick_unref(VentureFiberTick *tick);
+
+gboolean
+venture_fiber_tick_fire(
+	VentureFiberTick	*tick,
+	VentureDatabase		*database,
+	gpointer		 data,
+	GDestroyNotify		 destroy
+);
+
+gboolean
+venture_fiber_tick_is_running(VentureFiberTick *tick);
+
+guint
+venture_fiber_tick_get_started(VentureFiberTick *tick);
+
+guint
+venture_fiber_tick_get_skipped(VentureFiberTick *tick);
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(VentureFiberTick, venture_fiber_tick_unref)
+
+/* Completions applied in the order they arrive, by one fiber at a time. */
+typedef struct _VentureFiberSerial VentureFiberSerial;
+
+VentureFiberSerial *
+venture_fiber_serial_new(const gchar *name);
+
+VentureFiberSerial *
+venture_fiber_serial_ref(VentureFiberSerial *serial);
+
+void
+venture_fiber_serial_unref(VentureFiberSerial *serial);
+
+void
+venture_fiber_serial_push(
+	VentureFiberSerial	*serial,
+	VentureDatabase		*database,
+	VentureFiberFunc	 func,
+	gpointer		 data,
+	GDestroyNotify		 destroy
+);
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(VentureFiberSerial, venture_fiber_serial_unref)
+
+/*
+ * An asynchronous call whose callback writes: pass venture_fiber_ready as
+ * the callback and venture_fiber_ready_new(database, callback, data) as
+ * its data, and @callback runs on a fiber of its own.
+ */
+gpointer
+venture_fiber_ready_new(
+	VentureDatabase		*database,
+	GAsyncReadyCallback	 callback,
+	gpointer		 data
+);
+
+void
+venture_fiber_ready(
+	GObject		*source,
+	GAsyncResult	*result,
+	gpointer	 ready
+);
+
 G_END_DECLS
 
 #endif /* VENTURE_FIBER_PRIVATE_H */

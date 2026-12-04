@@ -104,6 +104,18 @@ venture_database_get_turn_depth(VentureDatabase *self);
 guint
 venture_database_get_turn_waiters(VentureDatabase *self);
 
+/*
+ * venture_database_turn_is_held:
+ * @self: a database
+ *
+ * Returns: %TRUE when any stack holds the writer turn. Asked from the main
+ *   loop before a background fiber starts (venture_fiber_spawn()): a turn
+ *   held across a return to the loop belongs to a stack that is not the
+ *   one about to start, which could not have it.
+ */
+gboolean
+venture_database_turn_is_held(VentureDatabase *self);
+
 G_END_DECLS
 
 #endif /* VENTURE_DATABASE_CONTEXT_PRIVATE_H */

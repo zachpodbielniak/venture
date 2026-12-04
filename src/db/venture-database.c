@@ -5,6 +5,11 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 
+/* dladdr() and Dl_info, for strict mode's call sites. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
 #include "venture.h"
 #include "core/venture-fiber-private.h"
 #include "db/venture-database-context-private.h"
@@ -22,6 +27,9 @@
 
 #include <string.h>
 #include <unistd.h>
+#include <dlfcn.h>
+#include <stdio.h>
+#include <execinfo.h>
 
 static gboolean
 stripe_owned(VentureEntity *entity)
@@ -1157,6 +1165,183 @@ venture_database_drop_contexts(VentureDatabase *self)
 	g_mutex_clear(&self->contexts_mu);
 }
 
+/* --- Strict mode (VENTURE #98 step 4) ------------------------------------ */
+
+/*
+ * Every main-loop entry point that can reach the database runs on a fiber
+ * (conversion step 4); step 8 makes a call that does not an error. Until
+ * then strict mode finds them: a test-only switch under which a stack
+ * that takes the writer turn from a main-loop dispatch, on a plain stack,
+ * is reported with where it was called from.
+ *
+ * "From a main-loop dispatch" is g_main_depth() > 0 while this thread owns
+ * the default main context. Start-up, migrations and the command-line
+ * tools run before or without a main loop (depth 0) and are never
+ * reported; neither is a test body, which is not dispatched. A fiber's
+ * stack, including a nested loop it runs, is never reported.
+ *
+ * The switch is the environment variable VENTURE_DB_STRICT, read once:
+ * "1" or "critical" logs a g_critical() for each one (fatal in a test),
+ * "log" appends a line to the file named by VENTURE_DB_STRICT_LOG (or
+ * standard error) and goes on, which is how `make strict-check` counts the
+ * whole suite. venture_database_set_strict() overrides it, for tests.
+ */
+
+#define VENTURE_DB_STRICT_FRAMES (64)
+
+static gint	db_strict_mode = -1;	/* atomic; -1: not read yet */
+static guint	db_strict_reports;	/* atomic */
+
+static VentureDatabaseStrict
+db_strict_get(void)
+{
+	gint mode = g_atomic_int_get(&db_strict_mode);
+
+	if (mode < 0)
+	{
+		const gchar *env = g_getenv("VENTURE_DB_STRICT");
+
+		mode = VENTURE_DATABASE_STRICT_OFF;
+		if (0 == g_strcmp0(env, "1") || 0 == g_strcmp0(env, "critical"))
+			mode = VENTURE_DATABASE_STRICT_CRITICAL;
+		else if (0 == g_strcmp0(env, "log"))
+			mode = VENTURE_DATABASE_STRICT_LOG;
+		(void)g_atomic_int_compare_and_exchange(&db_strict_mode, -1, mode);
+		mode = g_atomic_int_get(&db_strict_mode);
+	}
+	return (VentureDatabaseStrict)mode;
+}
+
+/**
+ * venture_database_set_strict:
+ * @mode: how a plain-stack database call from a main-loop dispatch is
+ *   reported
+ *
+ * Test-only: overrides VENTURE_DB_STRICT for the whole process.
+ */
+void
+venture_database_set_strict(VentureDatabaseStrict mode)
+{
+	g_atomic_int_set(&db_strict_mode, (gint)mode);
+}
+
+/**
+ * venture_database_get_strict_reports:
+ *
+ * Returns: how many calls strict mode has reported in this process
+ */
+guint
+venture_database_get_strict_reports(void)
+{
+	return g_atomic_int_get(&db_strict_reports);
+}
+
+/*
+ * The call chain above the database layer, one frame per entry: a symbol
+ * and its library where the dynamic linker knows one (exported names of
+ * shared libraries), else the object and its offset, which
+ * tools/db-strict-report.sh turns into a function name with addr2line.
+ */
+static gchar *
+db_strict_call_site(void)
+{
+	gpointer frames[VENTURE_DB_STRICT_FRAMES];
+	GString *text = g_string_new(NULL);
+	gint count;
+	gint i;
+
+	count = backtrace(frames, VENTURE_DB_STRICT_FRAMES);
+	/* 0 is this function, 1 the check, 2 the turn lock. */
+	for (i = 3; i < count; i++)
+	{
+		Dl_info info;
+
+		if (text->len > 0)
+			g_string_append_c(text, ' ');
+		if (0 != dladdr(frames[i], &info) && NULL != info.dli_fname)
+		{
+			if (NULL != info.dli_sname)
+			{
+				const gchar *base = strrchr(info.dli_fname, '/');
+
+				g_string_append_printf(text, "%s+0x%lx(%s)", info.dli_sname,
+					(gulong)((guintptr)frames[i] - (guintptr)info.dli_saddr),
+					(NULL != base) ? base + 1 : info.dli_fname);
+			}
+			else
+				g_string_append_printf(text, "%s+0x%lx", info.dli_fname,
+					(gulong)((guintptr)frames[i] - (guintptr)info.dli_fbase));
+		}
+		else
+			g_string_append_printf(text, "%p", frames[i]);
+	}
+	return g_string_free(text, FALSE);
+}
+
+/* Called by a stack about to take the turn it does not hold yet. */
+static void
+db_strict_check(VentureDatabase *self)
+{
+	VentureDatabaseStrict mode = db_strict_get();
+	g_autofree gchar *site = NULL;
+	GSource *source;
+	const gchar *source_name;
+
+	(void)self;
+	if (VENTURE_DATABASE_STRICT_OFF == mode)
+		return;
+	if (g_main_depth() <= 0 || NULL != venture_fiber_stack())
+		return;
+	if (!g_main_context_is_owner(g_main_context_default()))
+		return;
+
+	g_atomic_int_inc(&db_strict_reports);
+	source = g_main_current_source();
+	source_name = (NULL != source) ? g_source_get_name(source) : NULL;
+	site = db_strict_call_site();
+
+	if (VENTURE_DATABASE_STRICT_CRITICAL == mode)
+	{
+		g_critical("A database call from a main-loop dispatch outside a fiber "
+		           "(source \"%s\"): %s",
+		           (NULL != source_name) ? source_name : "unnamed", site);
+		return;
+	}
+
+	{
+		const gchar *path = g_getenv("VENTURE_DB_STRICT_LOG");
+		g_autofree gchar *line = g_strdup_printf("STRICT\t%s\t%s\n",
+			(NULL != source_name) ? source_name : "unnamed", site);
+
+		if (NULL != path && '\0' != *path)
+		{
+			FILE *out = fopen(path, "a");
+
+			if (NULL != out)
+			{
+				fputs(line, out);
+				fclose(out);
+				return;
+			}
+		}
+		g_printerr("%s", line);
+	}
+}
+
+/**
+ * venture_database_turn_is_held:
+ * @self: a database
+ *
+ * Returns: %TRUE when any stack holds the writer turn
+ */
+gboolean
+venture_database_turn_is_held(VentureDatabase *self)
+{
+	g_return_val_if_fail(VENTURE_IS_DATABASE(self), FALSE);
+
+	return g_atomic_int_get(&self->turn_depth) > 0;
+}
+
 static gboolean
 writer_turn_held(VentureDatabase *self)
 {
@@ -1182,6 +1367,9 @@ writer_turn_lock(VentureDatabase *self)
 		g_rec_mutex_lock(&self->lock);
 		return TRUE;
 	}
+
+	/* A fresh take: the one place a call enters the database. */
+	db_strict_check(self);
 
 	for (;;)
 	{

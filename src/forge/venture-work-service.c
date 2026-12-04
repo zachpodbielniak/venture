@@ -6,6 +6,7 @@
  */
 
 #include "venture.h"
+#include "core/venture-fiber-private.h"
 
 #include <ai-glib.h>
 #include <glib/gstdio.h>
@@ -118,6 +119,13 @@ struct _VentureWorkService
 	 * runs, and shares the same lock because both cross threads.
 	 */
 	GHashTable	*session_live;
+
+	/*
+	 * Run and session updates, written in the order the agent thread
+	 * posted them, from one fiber at a time (VENTURE #98 step 4c). Main
+	 * thread only.
+	 */
+	VentureFiberSerial	*apply_serial;
 };
 
 G_DEFINE_FINAL_TYPE(VentureWorkService, venture_work_service, G_TYPE_OBJECT)
@@ -283,6 +291,32 @@ venture_work_service_apply_free(gpointer user_data)
 	g_free(data);
 }
 
+static void
+venture_work_service_apply_run(gpointer user_data)
+{
+	(void)venture_work_service_apply(user_data);
+}
+
+/*
+ * On the main thread: queues the update behind every earlier one, to be
+ * written from a fiber (VENTURE #98 step 4c). The source's own copy is
+ * emptied, so its destroy function frees nothing the queue now owns.
+ */
+static gboolean
+venture_work_service_apply_queue(gpointer user_data)
+{
+	ApplyData *data = user_data;
+	ApplyData *moved = g_new0(ApplyData, 1);
+
+	moved->self = g_steal_pointer(&data->self);
+	moved->update = g_steal_pointer(&data->update);
+	venture_fiber_serial_push(moved->self->apply_serial,
+	                          venture_context_get_database(moved->self->context),
+	                          venture_work_service_apply_run, moved,
+	                          venture_work_service_apply_free);
+	return G_SOURCE_REMOVE;
+}
+
 /*
  * Posts an update to the main thread.
  *
@@ -300,7 +334,7 @@ venture_work_service_post(
 	data->update = update;
 
 	g_main_context_invoke_full(NULL, G_PRIORITY_DEFAULT,
-	                           venture_work_service_apply, data,
+	                           venture_work_service_apply_queue, data,
 	                           venture_work_service_apply_free);
 }
 
@@ -800,19 +834,41 @@ typedef struct
 	gint64 run_id;
 } RunCompletion;
 
-static gboolean venture_work_run_completed(gpointer user_data)
+static void venture_work_run_completion_free(gpointer user_data)
+{
+	RunCompletion *completion = user_data;
+	g_clear_object(&completion->self);
+	g_free(completion);
+}
+
+/* From the run queue's fiber: the run stops counting as live. */
+static void venture_work_run_completed_run(gpointer user_data)
 {
 	RunCompletion *completion = user_data;
 	g_mutex_lock(&completion->self->lock);
 	g_hash_table_remove(completion->self->live, GINT_TO_POINTER(completion->run_id));
 	g_mutex_unlock(&completion->self->lock);
-	return G_SOURCE_REMOVE;
 }
-static void venture_work_run_completion_free(gpointer user_data)
+
+/*
+ * On the main thread, after worker cleanup. The run's updates are written
+ * from a fiber (VENTURE #98 step 4c), so the run stays live until the queue
+ * has written every update posted before this point, its terminal state
+ * included: whoever waits for count_live() to reach zero then reads the
+ * final row. The source's copy is emptied, as for an update.
+ */
+static gboolean venture_work_run_completed(gpointer user_data)
 {
 	RunCompletion *completion = user_data;
-	g_object_unref(completion->self);
-	g_free(completion);
+	RunCompletion *moved = g_new0(RunCompletion, 1);
+
+	moved->self = g_steal_pointer(&completion->self);
+	moved->run_id = completion->run_id;
+	venture_fiber_serial_push(moved->self->apply_serial,
+	                          venture_context_get_database(moved->self->context),
+	                          venture_work_run_completed_run, moved,
+	                          venture_work_run_completion_free);
+	return G_SOURCE_REMOVE;
 }
 static void
 venture_work_run_free(gpointer user_data)
@@ -920,6 +976,7 @@ venture_work_service_finalize(GObject *object)
 	g_clear_pointer(&self->started, g_async_queue_unref);
 	g_clear_pointer(&self->live, g_hash_table_unref);
 	g_clear_pointer(&self->session_live, g_hash_table_unref);
+	g_clear_pointer(&self->apply_serial, venture_fiber_serial_unref);
 	g_mutex_clear(&self->lock);
 	g_clear_object(&self->context);
 
@@ -974,6 +1031,7 @@ venture_work_service_init(VentureWorkService *self)
 	self->session_live = g_hash_table_new_full(g_direct_hash, g_direct_equal,
 	                                           NULL, g_object_unref);
 	self->max_concurrent = 1;
+	self->apply_serial = venture_fiber_serial_new("forge run updates");
 }
 
 static void venture_work_modules_changed(VentureModuleRegistry *modules, gpointer data)
@@ -1481,13 +1539,35 @@ venture_work_session_apply(gpointer user_data)
 }
 
 static void
+venture_work_session_apply_run(gpointer user_data)
+{
+	(void)venture_work_session_apply(user_data);
+}
+
+/* On the main thread: queued behind every earlier update, as a run's. */
+static gboolean
+venture_work_session_apply_queue(gpointer user_data)
+{
+	SessionUpdate *update = user_data;
+	SessionUpdate *moved = g_new0(SessionUpdate, 1);
+
+	*moved = *update;
+	memset(update, 0, sizeof(*update));
+	venture_fiber_serial_push(moved->self->apply_serial,
+	                          venture_context_get_database(moved->self->context),
+	                          venture_work_session_apply_run, moved,
+	                          session_update_free);
+	return G_SOURCE_REMOVE;
+}
+
+static void
 venture_work_session_post(
 	VentureWorkService	*self,
 	SessionUpdate		*update
 ){
 	update->self = g_object_ref(self);
 	g_main_context_invoke_full(NULL, G_PRIORITY_DEFAULT,
-	                           venture_work_session_apply, update,
+	                           venture_work_session_apply_queue, update,
 	                           session_update_free);
 }
 

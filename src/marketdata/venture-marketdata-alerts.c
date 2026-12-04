@@ -22,6 +22,7 @@
 
 #include "venture.h"
 #include "marketdata/venture-marketdata-private.h"
+#include "core/venture-fiber-private.h"
 #include "formula/venture-formula-private.h"
 
 #include <math.h>
@@ -4189,12 +4190,43 @@ alerts_deferred_free(gpointer data)
 	g_free(deferred);
 }
 
+/* A deferred delivery handed to a fiber (VENTURE #98 step 4b), which
+ * keeps the context and the run for as long as it runs. */
+typedef struct
+{
+	VentureContext	*context;
+	VentureFeedRun	*run;
+	gint64		 run_record_id;
+} AlertsDeferredRun;
+
+static void
+alerts_deferred_run(gpointer data)
+{
+	AlertsDeferredRun *job = data;
+	g_autoptr(VentureEntity) record = NULL;
+
+	if (job->run_record_id > 0)
+		record = venture_database_get(venture_context_get_database(job->context),
+		                              VENTURE_TYPE_DATA_SOURCE_RUN, job->run_record_id, NULL);
+
+	alerts_deliver(job->context, job->run, record);
+}
+
+static void
+alerts_deferred_run_free(gpointer data)
+{
+	AlertsDeferredRun *job = data;
+
+	g_object_unref(job->context);
+	venture_feed_run_unref(job->run);
+	g_free(job);
+}
+
 static gboolean
 alerts_deferred_fire(gpointer data)
 {
 	AlertsDeferred *deferred = data;
 	g_autoptr(VentureContext) context = NULL;
-	g_autoptr(VentureEntity) record = NULL;
 
 	context = g_weak_ref_get(&deferred->context);
 
@@ -4204,11 +4236,15 @@ alerts_deferred_fire(gpointer data)
 	if (alerts_must_wait(context))
 		return G_SOURCE_CONTINUE;
 
-	if (deferred->run_record_id > 0)
-		record = venture_database_get(venture_context_get_database(context),
-		                              VENTURE_TYPE_DATA_SOURCE_RUN, deferred->run_record_id, NULL);
+	{
+		AlertsDeferredRun *job = g_new0(AlertsDeferredRun, 1);
 
-	alerts_deliver(context, deferred->run, record);
+		job->context = g_object_ref(context);
+		job->run = venture_feed_run_ref(deferred->run);
+		job->run_record_id = deferred->run_record_id;
+		venture_fiber_defer(venture_context_get_database(context), alerts_deferred_run, job,
+		                    alerts_deferred_run_free);
+	}
 
 	return G_SOURCE_REMOVE;
 }
@@ -4238,8 +4274,9 @@ alerts_hook_run(
 		g_weak_ref_init(&deferred->context, context);
 		deferred->run = venture_feed_run_ref(run);
 		deferred->run_record_id = (NULL != run_record) ? venture_entity_get_id(run_record) : 0;
-		g_timeout_add_full(G_PRIORITY_DEFAULT, ALERTS_RETRY_MS, alerts_deferred_fire, deferred,
-		                   alerts_deferred_free);
+		g_source_set_name_by_id(g_timeout_add_full(G_PRIORITY_DEFAULT, ALERTS_RETRY_MS, alerts_deferred_fire, deferred,
+		                   alerts_deferred_free),
+		                        "venture-marketdata-alerts-retry");
 		return;
 	}
 

@@ -13,6 +13,8 @@
 #include <venture.h>
 #include <string.h>
 #include "db/venture-database-test-private.h"
+#include "core/venture-fiber-private.h"
+#include <glib/gstdio.h>
 
 typedef struct
 {
@@ -2556,6 +2558,137 @@ test_database_moving_a_record_between_entities_is_audited(void)
 	g_assert_true(found);
 }
 
+/* --- Strict mode (VENTURE #98 step 4) --------------------------------------- */
+
+typedef struct
+{
+	VentureDatabase	*database;
+	gboolean	 done;
+	gint64		 count;
+} StrictProbe;
+
+/* One read through the writer turn: what strict mode looks at. */
+static void
+strict_probe_count(StrictProbe *probe)
+{
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_ORGANIZATION);
+	g_autoptr(GError) error = NULL;
+
+	probe->count = venture_database_count(probe->database, query, &error);
+	g_assert_no_error(error);
+	probe->done = TRUE;
+}
+
+static gboolean
+strict_probe_idle(gpointer data)
+{
+	strict_probe_count(data);
+	return G_SOURCE_REMOVE;
+}
+
+static void
+strict_probe_fiber(gpointer data)
+{
+	strict_probe_count(data);
+}
+
+static void
+strict_spin(StrictProbe *probe)
+{
+	gint64 deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+
+	while (!probe->done && g_get_monotonic_time() < deadline)
+		g_main_context_iteration(NULL, TRUE);
+	g_assert_true(probe->done);
+}
+
+/*
+ * Strict mode reports a database call a main-loop dispatch makes on a
+ * plain stack -- a g_critical() naming where it came from -- and not the
+ * same call from a test body, which is not dispatched.
+ */
+static void
+test_database_strict_reports_a_plain_dispatch(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	StrictProbe probe = { fixture->database, FALSE, 0 };
+	guint reports = venture_database_get_strict_reports();
+
+	venture_database_set_strict(VENTURE_DATABASE_STRICT_CRITICAL);
+
+	strict_probe_count(&probe);
+	g_assert_cmpuint(venture_database_get_strict_reports(), ==, reports);
+
+	probe.done = FALSE;
+	g_test_expect_message("Venture", G_LOG_LEVEL_CRITICAL,
+	                      "A database call from a main-loop dispatch outside a fiber*");
+	g_idle_add(strict_probe_idle, &probe);
+	strict_spin(&probe);
+	g_test_assert_expected_messages();
+
+	venture_database_set_strict(VENTURE_DATABASE_STRICT_OFF);
+	g_assert_cmpuint(venture_database_get_strict_reports(), ==, reports + 1);
+	g_assert_cmpint(probe.count, >=, 1);
+}
+
+/* The same call from a fiber is what step 4 makes of every entry point,
+ * and strict mode says nothing about it. */
+static void
+test_database_strict_ignores_a_fiber(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	StrictProbe probe = { fixture->database, FALSE, 0 };
+	guint reports = venture_database_get_strict_reports();
+
+	/* As the server does when it starts; the first call wins. */
+	venture_fiber_init();
+	venture_database_set_strict(VENTURE_DATABASE_STRICT_CRITICAL);
+	g_assert_true(venture_fiber_spawn(fixture->database, strict_probe_fiber, &probe, NULL));
+	strict_spin(&probe);
+	venture_database_set_strict(VENTURE_DATABASE_STRICT_OFF);
+
+	g_assert_cmpuint(venture_database_get_strict_reports(), ==, reports);
+	g_assert_cmpint(probe.count, >=, 1);
+}
+
+/* In log mode each report is a line in VENTURE_DB_STRICT_LOG: the source
+ * that dispatched it and the frames above the database layer, which
+ * tools/db-strict-report.sh resolves to function names. */
+static void
+test_database_strict_log_names_the_call_site(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	g_autofree gchar *directory = g_dir_make_tmp("venture-strict-XXXXXX", NULL);
+	g_autofree gchar *path = g_build_filename(directory, "strict.log", NULL);
+	g_autofree gchar *text = NULL;
+	g_auto(GStrv) fields = NULL;
+	StrictProbe probe = { fixture->database, FALSE, 0 };
+	GSource *source;
+
+	g_assert_nonnull(directory);
+	g_setenv("VENTURE_DB_STRICT_LOG", path, TRUE);
+	venture_database_set_strict(VENTURE_DATABASE_STRICT_LOG);
+	source = g_idle_source_new();
+	g_source_set_callback(source, strict_probe_idle, &probe, NULL);
+	g_source_set_static_name(source, "strict-probe");
+	g_source_attach(source, NULL);
+	g_source_unref(source);
+	strict_spin(&probe);
+	venture_database_set_strict(VENTURE_DATABASE_STRICT_OFF);
+	g_unsetenv("VENTURE_DB_STRICT_LOG");
+
+	g_assert_true(g_file_get_contents(path, &text, NULL, NULL));
+	g_assert_true(g_str_has_prefix(text, "STRICT\t"));
+	fields = g_strsplit(text, "\t", 3);
+	g_assert_cmpuint(g_strv_length(fields), ==, 3);
+	g_assert_cmpstr(fields[1], ==, "strict-probe");
+	g_assert_cmpuint(strlen(fields[2]), >, 1);
+	g_assert_cmpint(g_unlink(path), ==, 0);
+	g_assert_cmpint(g_rmdir(directory), ==, 0);
+}
 
 int
 main(
@@ -2656,6 +2789,11 @@ main(
 	    test_database_inner_rollback_fails_the_outer_commit);
 
 	ADD("/database/adds-missing-columns", test_database_adds_missing_columns);
+
+	/* Last: the fiber case sets fibers up for the rest of the process. */
+	ADD("/database/strict/reports-a-plain-dispatch", test_database_strict_reports_a_plain_dispatch);
+	ADD("/database/strict/log-names-the-call-site", test_database_strict_log_names_the_call_site);
+	ADD("/database/strict/ignores-a-fiber", test_database_strict_ignores_a_fiber);
 
 	g_test_add_func("/database/moving-a-record-between-entities-persists",
 	                test_database_moving_a_record_between_entities_persists);

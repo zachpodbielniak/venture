@@ -23570,7 +23570,10 @@ venture_web_ui_chat_stream(
 		turn->model_text, turn->images,
 		(const gchar *const *)turn->image_types->pdata,
 		stream->principal, venture_web_chat_stream_event, stream, NULL,
-		venture_web_chat_stream_done, stream);
+		venture_fiber_ready,
+		/* The answer is stored from a fiber of its own (VENTURE #98 step 4c). */
+		venture_fiber_ready_new(venture_context_get_database(stream->self->context),
+		                        venture_web_chat_stream_done, stream));
 
 	return htmx_response_new_streaming();
 }

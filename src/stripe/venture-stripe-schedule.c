@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include <venture.h>
+#include "core/venture-fiber-private.h"
 
 static gboolean
 stripe_prepayment_tick(VentureContext *context, GDateTime *now)
@@ -84,11 +85,13 @@ stripe_deferred_event_tick(VentureContext *context, GDateTime *now)
 }
 
 /* Timers run only outside an authenticated request/transaction. They never
- * inherit another caller's authority while synchronous HTTP pumps the loop. */
-static gboolean
-stripe_collection_tick(gpointer data)
+ * inherit another caller's authority while synchronous HTTP pumps the loop.
+ * The work runs on a fiber of its own (VENTURE #98 step 4b), which starts
+ * with no actor and no tenant scope, and holds a reference to @data. */
+static void
+stripe_collection_run(gpointer data)
 {
-	g_autoptr(VentureContext) context = g_object_ref(data);
+	VentureContext *context = data;
 	VentureDatabase *database = venture_context_get_database(context);
 	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_STRIPE_AUTHORIZATION);
 	g_autoptr(GPtrArray) rows = NULL;
@@ -102,11 +105,11 @@ stripe_collection_tick(gpointer data)
 	gint64 binding;
 	if (!venture_context_module_enabled(context, "stripe") || !venture_context_module_enabled(context, "billing") ||
 		venture_database_has_transaction(database) || venture_access_policy_get_actor(venture_database_get_access_policy(database)))
-		return G_SOURCE_CONTINUE;
+		return;
 	if (!venture_tenant_service_check_operation(venture_tenant_service_get(database), TRUE, &error))
-		return G_SOURCE_CONTINUE;
-	if (stripe_deferred_event_tick(context, now)) return G_SOURCE_CONTINUE;
-	if (stripe_prepayment_tick(context, now)) return G_SOURCE_CONTINUE;
+		return;
+	if (stripe_deferred_event_tick(context, now)) return;
+	if (stripe_prepayment_tick(context, now)) return;
 	venture_query_set_limit(query, 1);
 	venture_query_add_filter_int(query, "enabled", VENTURE_FILTER_OP_EQ, TRUE, NULL);
 	venture_query_add_filter_string(query, "status", VENTURE_FILTER_OP_EQ, "active", NULL);
@@ -114,7 +117,7 @@ stripe_collection_tick(gpointer data)
 	venture_query_add_order(query, "next-check-at", VENTURE_SORT_ASCENDING, NULL);
 	venture_query_add_order(query, "id", VENTURE_SORT_ASCENDING, NULL);
 	rows = venture_database_find(database, query, &error);
-	if (!rows || !rows->len) return G_SOURCE_CONTINUE;
+	if (!rows || !rows->len) return;
 	authorization = g_ptr_array_index(rows, 0);
 	g_object_get(authorization, "connection-id", &binding, NULL);
 	actor.kind = VENTURE_ACTOR_KIND_SYSTEM;
@@ -132,7 +135,7 @@ stripe_collection_tick(gpointer data)
 		service = configured;
 	}
 	if (service && venture_stripe_service_collect_due(service, now, 1, &actor, &error) >= 0)
-		return G_SOURCE_CONTINUE;
+		return;
 	{
 		g_autoptr(GDateTime) next = g_date_time_add_minutes(now, 5);
 		g_clear_error(&error);
@@ -140,6 +143,17 @@ stripe_collection_tick(gpointer data)
 			"Collection paused: verify this organization's Stripe connection and authorization settings", NULL);
 		venture_stripe_save_owned(database, authorization, &actor, &error);
 	}
+	return;
+}
+
+/* The timer: hands the work to a fiber, unless the last run is alive. */
+static gboolean
+stripe_collection_tick(gpointer data)
+{
+	VentureContext *context = data;
+
+	venture_fiber_tick_fire(g_object_get_data(G_OBJECT(context), "stripe-collection-tick"),
+		venture_context_get_database(context), g_object_ref(context), g_object_unref);
 	return G_SOURCE_CONTINUE;
 }
 
@@ -156,7 +170,11 @@ venture_stripe_collection_start(VentureContext *context)
 	guint source;
 	g_return_if_fail(VENTURE_IS_CONTEXT(context));
 	if (g_object_get_data(G_OBJECT(context), "stripe-collection-source")) return;
+	g_object_set_data_full(G_OBJECT(context), "stripe-collection-tick",
+		venture_fiber_tick_new("stripe collection", stripe_collection_run),
+		(GDestroyNotify)venture_fiber_tick_unref);
 	source = g_timeout_add_seconds(5, stripe_collection_tick, context);
+	g_source_set_name_by_id(source, "venture-stripe-collection");
 	g_object_set_data_full(G_OBJECT(context), "stripe-collection-source", GUINT_TO_POINTER(source), stripe_collection_source_free);
 }
 

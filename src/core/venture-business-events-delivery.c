@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture-business-events-private.h"
+#include "core/venture-fiber-private.h"
 #include <libsoup/soup.h>
 #include <string.h>
 
@@ -9,6 +10,7 @@ typedef struct {
 	VentureContext *context; /* Weak: the context owns the timer. */
 	GHashTable *inflight;
 	guint timer;
+	VentureFiberTick *tick; /* The timer's work, on a fiber (VENTURE #98 step 4b). */
 } EventDriver;
 
 typedef struct {
@@ -23,6 +25,7 @@ driver_free(gpointer data)
 {
 	EventDriver *driver = data;
 	if (driver->timer != 0) g_source_remove(driver->timer);
+	g_clear_pointer(&driver->tick, venture_fiber_tick_unref);
 	g_hash_table_unref(driver->inflight);
 	g_free(driver);
 }
@@ -204,7 +207,9 @@ start_delivery(VentureContext *context, VentureEntity *delivery, GDateTime *now,
 	soup_session_set_timeout(request->session, 15);
 	request->message = g_steal_pointer(&message);
 	request->delivery_id = id;
-	soup_session_send_async(request->session, request->message, G_PRIORITY_DEFAULT, NULL, sent, request);
+	/* The answer is written from a fiber of its own (VENTURE #98 step 4c). */
+	soup_session_send_async(request->session, request->message, G_PRIORITY_DEFAULT, NULL,
+		venture_fiber_ready, venture_fiber_ready_new(database, sent, request));
 	return TRUE;
 }
 
@@ -240,12 +245,22 @@ venture_business_events_dispatch(VentureContext *context, GDateTime *now, GError
 	return TRUE;
 }
 
+/* The work of one tick, on a fiber that holds a reference to the context. */
+static void
+tick_run(gpointer data)
+{
+	VentureContext *context = data;
+	if (!venture_database_has_transaction(venture_context_get_database(context)))
+		venture_business_events_dispatch(context, NULL, NULL);
+}
+
+/* The timer: one run at a time; a tick that finds the last alive skips. */
 static gboolean
 tick(gpointer data)
 {
 	EventDriver *driver = data;
-	if (!venture_database_has_transaction(venture_context_get_database(driver->context)))
-		venture_business_events_dispatch(driver->context, NULL, NULL);
+	venture_fiber_tick_fire(driver->tick, venture_context_get_database(driver->context),
+		g_object_ref(driver->context), g_object_unref);
 	return G_SOURCE_CONTINUE;
 }
 
@@ -255,5 +270,8 @@ venture_business_events_install(VentureContext *context)
 	EventDriver *driver;
 	g_return_if_fail(VENTURE_IS_CONTEXT(context));
 	driver = driver_get(context);
-	if (driver->timer == 0) driver->timer = g_timeout_add_seconds(5, tick, driver);
+	if (driver->timer != 0) return;
+	if (driver->tick == NULL) driver->tick = venture_fiber_tick_new("business-event delivery", tick_run);
+	driver->timer = g_timeout_add_seconds(5, tick, driver);
+	g_source_set_name_by_id(driver->timer, "venture-business-events");
 }

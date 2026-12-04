@@ -67,6 +67,7 @@
 
 #include "venture.h"
 #include "arbitrage/venture-arbitrage-private.h"
+#include "core/venture-fiber-private.h"
 
 #include <string.h>
 
@@ -4298,6 +4299,33 @@ books_deferred_free(gpointer data)
 	g_free(deferred);
 }
 
+/* A deferred delivery handed to a fiber (VENTURE #98 step 4b), which
+ * keeps the context for as long as it runs. */
+typedef struct
+{
+	VentureContext	*context;
+	gint64		 organization_id;
+	gint64		 source_id;
+	gint64		 run_record_id;
+} BooksDeferredRun;
+
+static void
+books_deferred_run(gpointer data)
+{
+	BooksDeferredRun *run = data;
+
+	books_deliver(run->context, run->organization_id, run->source_id, run->run_record_id);
+}
+
+static void
+books_deferred_run_free(gpointer data)
+{
+	BooksDeferredRun *run = data;
+
+	g_object_unref(run->context);
+	g_free(run);
+}
+
 static gboolean
 books_deferred_fire(gpointer data)
 {
@@ -4312,7 +4340,16 @@ books_deferred_fire(gpointer data)
 	if (books_must_wait(context))
 		return G_SOURCE_CONTINUE;
 
-	books_deliver(context, deferred->organization_id, deferred->source_id, deferred->run_record_id);
+	{
+		BooksDeferredRun *run = g_new0(BooksDeferredRun, 1);
+
+		run->context = g_object_ref(context);
+		run->organization_id = deferred->organization_id;
+		run->source_id = deferred->source_id;
+		run->run_record_id = deferred->run_record_id;
+		venture_fiber_defer(venture_context_get_database(context), books_deferred_run, run,
+		                    books_deferred_run_free);
+	}
 
 	return G_SOURCE_REMOVE;
 }
@@ -4348,8 +4385,9 @@ books_hook_run(
 		deferred->organization_id = venture_feed_run_get_organization_id(run);
 		deferred->source_id = venture_feed_run_get_source_id(run);
 		deferred->run_record_id = run_record_id;
-		g_timeout_add_full(G_PRIORITY_DEFAULT, BOOKS_RETRY_MS, books_deferred_fire, deferred,
-		                   books_deferred_free);
+		g_source_set_name_by_id(g_timeout_add_full(G_PRIORITY_DEFAULT, BOOKS_RETRY_MS, books_deferred_fire, deferred,
+		                   books_deferred_free),
+		                        "venture-arbitrage-books-retry");
 		return;
 	}
 

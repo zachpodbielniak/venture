@@ -39,6 +39,7 @@
  */
 
 #include "venture.h"
+#include "core/venture-fiber-private.h"
 #include "marketdata/venture-marketdata-private.h"
 
 #include <string.h>
@@ -3888,6 +3889,33 @@ mirror_deferred_free(gpointer data)
 	g_free(deferred);
 }
 
+/* A deferred delivery handed to a fiber (VENTURE #98 step 4b), which
+ * keeps the context for as long as it runs. */
+typedef struct
+{
+	VentureContext	*context;
+	gint64		 organization_id;
+	gint64		 source_id;
+	gint64		 run_record_id;
+} MirrorDeferredRun;
+
+static void
+mirror_deferred_run(gpointer data)
+{
+	MirrorDeferredRun *run = data;
+
+	mirror_deliver(run->context, run->organization_id, run->source_id, run->run_record_id);
+}
+
+static void
+mirror_deferred_run_free(gpointer data)
+{
+	MirrorDeferredRun *run = data;
+
+	g_object_unref(run->context);
+	g_free(run);
+}
+
 static gboolean
 mirror_deferred_fire(gpointer data)
 {
@@ -3902,8 +3930,16 @@ mirror_deferred_fire(gpointer data)
 	if (mirror_must_wait(context))
 		return G_SOURCE_CONTINUE;
 
-	mirror_deliver(context, deferred->organization_id, deferred->source_id,
-	               deferred->run_record_id);
+	{
+		MirrorDeferredRun *run = g_new0(MirrorDeferredRun, 1);
+
+		run->context = g_object_ref(context);
+		run->organization_id = deferred->organization_id;
+		run->source_id = deferred->source_id;
+		run->run_record_id = deferred->run_record_id;
+		venture_fiber_defer(venture_context_get_database(context), mirror_deferred_run, run,
+		                    mirror_deferred_run_free);
+	}
 
 	return G_SOURCE_REMOVE;
 }
@@ -3939,8 +3975,9 @@ mirror_hook_run(
 		deferred->organization_id = venture_feed_run_get_organization_id(run);
 		deferred->source_id = venture_feed_run_get_source_id(run);
 		deferred->run_record_id = run_record_id;
-		g_timeout_add_full(G_PRIORITY_DEFAULT, MIRROR_RETRY_MS, mirror_deferred_fire, deferred,
-		                   mirror_deferred_free);
+		g_source_set_name_by_id(g_timeout_add_full(G_PRIORITY_DEFAULT, MIRROR_RETRY_MS, mirror_deferred_fire, deferred,
+		                   mirror_deferred_free),
+		                        "venture-marketdata-mirror-retry");
 		return;
 	}
 

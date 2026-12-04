@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "core/venture-fiber-private.h"
 #include <string.h>
 
 #define AI_RESERVATION_SECONDS 90
@@ -659,15 +660,29 @@ static gboolean scoped_dispatch(gpointer data)
 		g_task_return_error(task, g_steal_pointer(&error)); return G_SOURCE_REMOVE;
 	}
 	/* Bind the delegate's completion to the database-owning context even
-	 * when a nested request arrived through a different thread default. */
+	 * when a nested request arrived through a different thread default.
+	 * The completion finalizes the usage record, from a fiber of its own
+	 * when the default context dispatches it (VENTURE #98 step 4c). */
 	g_main_context_push_thread_default(request->context);
 	if (request->texts)
 		ai_embedder_embed_async(AI_EMBEDDER(self->delegate), (const gchar *const *)request->texts,
-			bound_model(self), request->cancel, embedding_done, g_object_ref(task));
+			bound_model(self), request->cancel, venture_fiber_ready,
+			venture_fiber_ready_new(self->service->database, embedding_done, g_object_ref(task)));
 	else
 		ai_provider_chat_async(self->delegate, request->messages, request->system_prompt, request->max_tokens,
-			request->tools, request->cancel, provider_done, g_object_ref(task));
+			request->tools, request->cancel, venture_fiber_ready,
+			venture_fiber_ready_new(self->service->database, provider_done, g_object_ref(task)));
 	g_main_context_pop_thread_default(request->context);
+	return G_SOURCE_REMOVE;
+}
+/* From another thread's request: the reservation and the provider call
+ * start on a fiber of their own (VENTURE #98 step 4b/4c). */
+static void scoped_dispatch_run(gpointer data) { (void)scoped_dispatch(data); }
+static gboolean scoped_dispatch_source(gpointer data)
+{
+	GTask *task = data;
+	VentureScopedAiProvider *self = g_task_get_source_object(task);
+	venture_fiber_defer(self->service->database, scoped_dispatch_run, g_object_ref(task), g_object_unref);
 	return G_SOURCE_REMOVE;
 }
 static void scoped_schedule(VentureScopedAiProvider *self, GTask *task)
@@ -679,7 +694,8 @@ static void scoped_schedule(VentureScopedAiProvider *self, GTask *task)
 		scoped_dispatch(task);
 	} else {
 		request->context = g_main_context_ref(self->context);
-		g_source_set_callback(source, scoped_dispatch, g_object_ref(task), g_object_unref);
+		g_source_set_callback(source, scoped_dispatch_source, g_object_ref(task), g_object_unref);
+		g_source_set_static_name(source, "venture-ai-provider-dispatch");
 		g_source_attach(source, self->context);
 	}
 }

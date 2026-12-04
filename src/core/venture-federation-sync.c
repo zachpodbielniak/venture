@@ -565,15 +565,16 @@ sync_job_run(gpointer data)
 	if (!synced && error) g_debug("Federation replica %" G_GINT64_FORMAT " awaits reconnect: %s", job->replica_id, error->message);
 }
 
-/* One replica per tick keeps reconnect work bounded. The sync runs on a
- * fiber of its own (venture_fiber_spawn()) and never gives a database
- * operation to a worker thread; a tick that finds the last one still
- * waiting on its peer leaves it be. It once ran the sync right here,
- * waiting on the peer in a nested main loop (ticket #98). */
-static gboolean
-sync_tick(gpointer data)
+/* One replica per tick keeps reconnect work bounded. The whole tick --
+ * choosing the replica and syncing it -- runs on a fiber of its own
+ * (VENTURE #98 step 4b, sync_tick()) and never gives a database operation
+ * to a worker thread; a tick that finds the last one still waiting on its
+ * peer leaves it be. It once ran the sync right here, waiting on the peer
+ * in a nested main loop (ticket #98). */
+static void
+sync_run(gpointer data)
 {
-	g_autoptr(VentureContext) context = g_object_ref(data);
+	VentureContext *context = data;
 	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_FEDERATION_REPLICA);
 	g_autoptr(GPtrArray) rows = NULL;
 	g_autoptr(GError) error = NULL;
@@ -587,7 +588,7 @@ sync_tick(gpointer data)
 	    venture_database_has_transaction(venture_context_get_database(context)) ||
 	    venture_access_policy_get_actor(venture_database_get_access_policy(venture_context_get_database(context))) ||
 	    g_object_get_data(G_OBJECT(context), "federation-sync-busy"))
-		return G_SOURCE_CONTINUE;
+		return;
 	venture_query_add_filter_int(query, "id", VENTURE_FILTER_OP_GT, last, NULL);
 	venture_query_add_order(query, "id", VENTURE_SORT_ASCENDING, NULL);
 	venture_query_set_limit(query, 1);
@@ -595,7 +596,7 @@ sync_tick(gpointer data)
 	if (!rows || rows->len == 0)
 	{
 		g_object_set_data(G_OBJECT(context), "federation-sync-last", NULL);
-		return G_SOURCE_CONTINUE;
+		return;
 	}
 	last = venture_entity_get_id(g_ptr_array_index(rows, 0));
 	g_object_set_data(G_OBJECT(context), "federation-sync-last", GSIZE_TO_POINTER((gsize)last));
@@ -603,7 +604,20 @@ sync_tick(gpointer data)
 	job->context = g_object_ref(context);
 	job->replica_id = last;
 	g_object_set_data(G_OBJECT(context), "federation-sync-busy", GINT_TO_POINTER(1));
-	venture_fiber_spawn(venture_context_get_database(context), sync_job_run, job, sync_job_free);
+	/* Already on this tick's fiber: runs here, and the tick stays alive
+	 * until the peer has answered. */
+	venture_fiber_defer(venture_context_get_database(context), sync_job_run, job, sync_job_free);
+}
+
+/* The timer: hands the tick to a fiber that holds a reference to the
+ * context, unless the last one is alive. */
+static gboolean
+sync_tick(gpointer data)
+{
+	VentureContext *context = data;
+
+	venture_fiber_tick_fire(g_object_get_data(G_OBJECT(context), "federation-sync-tick"),
+		venture_context_get_database(context), g_object_ref(context), g_object_unref);
 	return G_SOURCE_CONTINUE;
 }
 
@@ -636,9 +650,13 @@ venture_federation_sync_start_every(VentureContext *context, guint interval_ms)
 	if (g_object_get_data(G_OBJECT(context), "federation-sync-source")) return;
 	g_object_get(venture_context_get_config(context), "federation-enabled", &enabled, NULL);
 	if (!enabled) return;
+	g_object_set_data_full(G_OBJECT(context), "federation-sync-tick",
+		venture_fiber_tick_new("federation sync", sync_run),
+		(GDestroyNotify)venture_fiber_tick_unref);
 	source = interval_ms % 1000 == 0
 		? g_timeout_add_seconds(interval_ms / 1000, sync_tick, context)
 		: g_timeout_add(interval_ms, sync_tick, context);
+	g_source_set_name_by_id(source, "venture-federation-sync");
 	g_object_set_data_full(G_OBJECT(context), "federation-sync-source", GUINT_TO_POINTER(source), sync_source_free);
 }
 

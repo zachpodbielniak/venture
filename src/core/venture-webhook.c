@@ -1014,11 +1014,13 @@ venture_webhook_send(
 	/*
 	 * Asynchronous, on the default main context. This runs from inside a
 	 * database write, and a blocking POST there would make every save in
-	 * the program wait on somebody else's server.
+	 * the program wait on somebody else's server. The answer is recorded
+	 * from a fiber of its own (VENTURE #98 step 4c).
 	 */
 	soup_session_send_and_read_async(job->session, job->message,
-	                                 G_PRIORITY_DEFAULT, NULL,
-	                                 venture_webhook_sent, job);
+	                                 G_PRIORITY_DEFAULT, NULL, venture_fiber_ready,
+	                                 venture_fiber_ready_new(venture_context_get_database(context),
+	                                                         venture_webhook_sent, job));
 }
 
 /* --- The hook -------------------------------------------------------------- */

@@ -61,6 +61,29 @@ venture_database_set_statement_hook(
 	gpointer			 user_data
 );
 
+/*
+ * VentureDatabaseStrict:
+ * @VENTURE_DATABASE_STRICT_OFF: nothing is reported (production)
+ * @VENTURE_DATABASE_STRICT_CRITICAL: each one is a g_critical()
+ * @VENTURE_DATABASE_STRICT_LOG: each one is a line in VENTURE_DB_STRICT_LOG
+ *
+ * How a database call made on a plain stack from a main-loop dispatch is
+ * reported (VENTURE #98 step 4). The environment variable
+ * VENTURE_DB_STRICT ("1"/"critical", "log") sets it; this overrides it.
+ */
+typedef enum
+{
+	VENTURE_DATABASE_STRICT_OFF = 0,
+	VENTURE_DATABASE_STRICT_CRITICAL = 1,
+	VENTURE_DATABASE_STRICT_LOG = 2
+} VentureDatabaseStrict;
+
+void
+venture_database_set_strict(VentureDatabaseStrict mode);
+
+guint
+venture_database_get_strict_reports(void);
+
 G_END_DECLS
 
 #endif /* VENTURE_DATABASE_TEST_PRIVATE_H */

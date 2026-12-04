@@ -448,8 +448,11 @@ venture_web_avatar_change(
 	job->user_id = user_id;
 
 	/* A refusal that needs no decoder (a bad file, the slot taken) comes
-	 * back through the same callback, on a later iteration. */
-	venture_avatar_render_async(upload, NULL, venture_web_avatar_rendered, job);
+	 * back through the same callback, on a later iteration. The callback
+	 * stores the renditions from a fiber of its own (VENTURE #98 step 4c). */
+	venture_avatar_render_async(upload, NULL, venture_fiber_ready,
+	                            venture_fiber_ready_new(venture_context_get_database(self->context),
+	                                                    venture_web_avatar_rendered, job));
 
 	return g_object_ref(job->deferred);
 }

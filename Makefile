@@ -705,6 +705,31 @@ main-loop-check:
 	$(Q)bash $(TOOLSDIR)/check-main-loop-waits.sh --self-test
 	$(Q)bash $(TOOLSDIR)/check-main-loop-waits.sh
 
+# Strict database mode (ticket #98, conversion step 4): every main-loop entry
+# point that can reach the database runs on a fiber. `make strict-check` runs
+# every test binary with VENTURE_DB_STRICT=log, which records each database
+# call a main-loop dispatch made on a plain stack (src/db/venture-database.c),
+# and tools/db-strict-report.sh resolves and groups them: request routes
+# (step 4a) and everything else -- timers and background completions (step
+# 4b/4c), which must be none. It is not part of `make test` until step 8 makes
+# strict mode the default. A binary's own pass or fail is not judged here;
+# `make test` does that.
+STRICT_RESULTS_DIR := $(OUTDIR)/strict-results
+STRICT_RESULTS := $(patsubst tests/%.c,$(STRICT_RESULTS_DIR)/%.strict,$(TEST_SRCS))
+
+.PHONY: strict-check
+$(STRICT_RESULTS_DIR)/%.strict: $(OUTDIR)/tests/% plugins FORCE
+	@mkdir -p $(STRICT_RESULTS_DIR)
+	@rm -f $@
+	@TMPDIR=$$(mktemp -d /tmp/venture-strict-XXXXXX); export TMPDIR; \
+	VENTURE_DB_STRICT=log VENTURE_DB_STRICT_LOG="$(abspath $@)" \
+	$(TEST_ENV) $< --tap > $(STRICT_RESULTS_DIR)/$*.log 2>&1 || true; \
+	touch $@; rm -rf "$$TMPDIR"; \
+	echo "  STRICT  $* $$(grep -c '^STRICT' $@ || true)"
+
+strict-check: $(STRICT_RESULTS)
+	$(Q)bash $(TOOLSDIR)/db-strict-report.sh $(STRICT_RESULTS_DIR)
+
 # The GIR is not part of `all` unless BUILD_GIR=1, which is why a warning
 # in a doc comment used to rot until somebody built introspection by hand.
 # `make test` builds it when g-ir-scanner is installed. Without that
@@ -885,6 +910,7 @@ help:
 	@echo "  test              Build and run the whole GTest suite, and gir-check"
 	@echo "  gir-check         Build the GIR; SKIP without gobject-introspection-devel"
 	@echo "  main-loop-check   Fail on a main loop run in place outside tools/main-loop-waits.allow"
+	@echo "  strict-check      Count database calls made outside a fiber from a main-loop dispatch (VENTURE #98)"
 	@echo "  test-one T=name   Run one test binary verbosely"
 	@echo "  test-valgrind     Run the suite under valgrind"
 	@echo ""
