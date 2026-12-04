@@ -84,6 +84,26 @@ venture_database_writer_create_table(
 gboolean
 venture_database_writer_in_transaction(VentureDatabase *self);
 
+/* How many times the calling stack took the writer turn for a write or a
+ * begin (execute, save, delete, restore, purge, begin). A request fiber's
+ * stack is its own, so the difference across a route is that route's
+ * (VENTURE #98 step 4a: a GET that writes without being declared writing). */
+guint
+venture_database_stack_writes(VentureDatabase *self);
+
+/* Whether the calling stack holds the writer turn. */
+gboolean
+venture_database_turn_is_mine(VentureDatabase *self);
+
+/* How many levels of the turn its holder has taken; 0 when it is free.
+ * Read without the turn: for tests and diagnostics only. */
+gint
+venture_database_get_turn_depth(VentureDatabase *self);
+
+/* How many fibers wait for the turn now. For tests. */
+guint
+venture_database_get_turn_waiters(VentureDatabase *self);
+
 G_END_DECLS
 
 #endif /* VENTURE_DATABASE_CONTEXT_PRIVATE_H */

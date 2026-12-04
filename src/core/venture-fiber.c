@@ -56,6 +56,17 @@
  * a frame with a large local array steps clean over it. */
 #define VENTURE_FIBER_GUARD_SIZE (64u * 1024u)
 
+/*
+ * Stacks kept for the next fiber instead of unmapped. Every request runs
+ * on a fiber of its own (VENTURE #98 step 4a), and a fresh mapping costs
+ * three system calls and a page fault for every stack page the request
+ * touches again: about 7% of a small page's throughput, measured. A kept
+ * stack keeps its guard and the pages it has touched, so at most this
+ * many stacks' worth of touched pages stay resident. Not under
+ * AddressSanitizer, whose stack poisoning a reused stack would carry over.
+ */
+#define VENTURE_FIBER_POOL_MAX (32u)
+
 struct _VentureFiber
 {
 	ucontext_t		 context;
@@ -83,6 +94,8 @@ static VentureFiber		*fiber_starting;
 static guint			 fiber_live;		/* main thread only */
 static VentureFiberStackHook	 stack_hook;
 static gpointer			 stack_hook_data;
+static guchar			*fiber_pool[VENTURE_FIBER_POOL_MAX];	/* main thread only */
+static guint			 fiber_pool_len;
 
 /* --- Sanitizer bookkeeping ----------------------------------------------- */
 
@@ -164,7 +177,12 @@ fiber_free(VentureFiber *self)
 	/* The switch back already restored the outer stack. Drop this
 	 * fiber's database context before the stack is unmapped. */
 	venture_database_fiber_disposed(self);
-	munmap(self->mapping, self->mapping_size);
+#ifndef VENTURE_FIBER_ASAN
+	if (fiber_pool_len < VENTURE_FIBER_POOL_MAX)
+		fiber_pool[fiber_pool_len++] = self->mapping;
+	else
+#endif
+		munmap(self->mapping, self->mapping_size);
 	g_free(self);
 	fiber_live--;
 }
@@ -184,6 +202,17 @@ venture_fiber_new(
 
 	self = g_new0(VentureFiber, 1);
 	self->mapping_size = VENTURE_FIBER_GUARD_SIZE + VENTURE_FIBER_STACK_SIZE;
+	/* A kept stack is already mapped and guarded. */
+	if (fiber_pool_len > 0)
+	{
+		self->mapping = fiber_pool[--fiber_pool_len];
+		self->func = func;
+		self->done_func = done;
+		self->swap = swap;
+		self->data = data;
+		fiber_live++;
+		return self;
+	}
 	self->mapping = mmap(NULL, self->mapping_size, PROT_READ | PROT_WRITE,
 	                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1, 0);
 	if (MAP_FAILED == self->mapping)

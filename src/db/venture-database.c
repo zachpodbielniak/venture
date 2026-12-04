@@ -59,6 +59,12 @@ struct _VentureDatabase
 	GRecMutex		 lock;
 	gpointer		 turn_owner;
 	gint			 turn_depth;
+	/* Fibers waiting for the turn, oldest first (VentureFiber *), and
+	 * whether a wake is already scheduled. Under waiters_mu: a turn can
+	 * be let go on another thread. */
+	GMutex			 waiters_mu;
+	GQueue			 turn_waiters;
+	gboolean		 wake_scheduled;
 
 	/* Stack key to VentureDbContext. Not the turn: a reader on another
 	 * stack looks its own context up while this one holds the turn. */
@@ -229,6 +235,8 @@ venture_database_finalize(GObject *object)
 	g_clear_object(&self->engine);
 	g_clear_pointer(&self->uri, g_free);
 	g_rec_mutex_clear(&self->lock);
+	g_queue_clear(&self->turn_waiters);
+	g_mutex_clear(&self->waiters_mu);
 	g_clear_pointer(&self->validators, g_ptr_array_unref);
 	g_clear_object(&self->asset_service);
 	g_clear_object(&self->activities);
@@ -324,6 +332,8 @@ venture_database_init(VentureDatabase *self)
 	/* Recursive, because a write inside a transaction re-enters through
 	 * the same lock and a plain mutex would deadlock on itself. */
 	g_rec_mutex_init(&self->lock);
+	g_mutex_init(&self->waiters_mu);
+	g_queue_init(&self->turn_waiters);
 	venture_database_context_open(self);
 	self->home_thread = g_thread_self();
 	self->validators = g_ptr_array_new_with_free_func(
@@ -867,9 +877,16 @@ struct _VentureDbContext
 	VentureEntity		*stripe_write_permit;
 	gpointer		 permits[VENTURE_DB_CONTEXT_PERMITS];
 	GDestroyNotify		 permit_destroy[VENTURE_DB_CONTEXT_PERMITS];
+	/* Levels of the turn given back while this fiber is suspended
+	 * (db_park_turns()), taken again when it resumes. */
+	gint			 parked_turn;
+	/* How many times this stack took the turn for a write or a begin
+	 * (venture_database_stack_writes()). */
+	guint			 writes;
 };
 
 static void plain_stack_key_free(gpointer key);
+static void writer_turn_wake_next(VentureDatabase *self);
 
 static GMutex			 live_mu;
 static GSList			*live_databases;
@@ -899,12 +916,141 @@ venture_database_context_free(gpointer data)
 	g_free(ctx);
 }
 
+/*
+ * A fiber that leaves its stack while it holds the writer turn, and has no
+ * transaction open, gives every level of it back here and takes them again
+ * in db_resume_turns() when it is resumed (VENTURE #98 step 4a). A request
+ * that writes takes the turn for its whole run; when it yields for a
+ * provider, a hold or a wait, the turn must not stay with a stack that is
+ * not running, or the next fiber to write on this thread would find it
+ * held by a fiber it cannot wait for. Those yields are the points where
+ * another writer could already run between two statements of one request,
+ * so nothing interleaves that did not before. A fiber with a transaction
+ * open keeps the turn: its yields block instead (venture_fiber_wait_begin(),
+ * the Stripe transport), and a hold is never taken inside one.
+ *
+ * Called on the fibers' thread, with db_tls_fiber still naming @stack.
+ */
+static void
+db_park_turns(gpointer stack)
+{
+	GSList *l;
+
+	g_mutex_lock(&live_mu);
+	for (l = live_databases; NULL != l; l = l->next)
+	{
+		VentureDatabase *db = l->data;
+		VentureDbContext *ctx;
+		gint depth;
+
+		if (g_atomic_pointer_get(&db->turn_owner) != stack)
+			continue;
+		depth = g_atomic_int_get(&db->turn_depth);
+		if (depth <= 0)
+			continue;
+		g_mutex_lock(&db->contexts_mu);
+		ctx = (NULL != db->contexts) ? g_hash_table_lookup(db->contexts, stack) : NULL;
+		if (NULL != ctx && ctx->depth > 0)
+		{
+			/* A transaction is open: it keeps the turn. */
+			g_mutex_unlock(&db->contexts_mu);
+			continue;
+		}
+		if (NULL == ctx && NULL != db->contexts)
+		{
+			ctx = g_new0(VentureDbContext, 1);
+			g_hash_table_insert(db->contexts, stack, ctx);
+		}
+		if (NULL != ctx)
+			ctx->parked_turn = depth;
+		g_mutex_unlock(&db->contexts_mu);
+		g_atomic_int_set(&db->turn_depth, 0);
+		g_atomic_pointer_set(&db->turn_owner, NULL);
+		while (depth-- > 0)
+			g_rec_mutex_unlock(&db->lock);
+		writer_turn_wake_next(db);
+	}
+	g_mutex_unlock(&live_mu);
+}
+
+/*
+ * Takes back the levels db_park_turns() gave up for @stack. The databases
+ * are collected first and the turn taken outside live_mu: another thread
+ * holding a turn makes this wait, and must not find live_mu held while it
+ * does. A database this stack parked a turn on is alive for as long as
+ * the stack's request is, which outlasts this call.
+ */
+static void
+db_resume_turns(gpointer stack)
+{
+	g_autoptr(GPtrArray) parked = NULL;
+	g_autoptr(GArray) levels = NULL;
+	GSList *l;
+	guint i;
+
+	g_mutex_lock(&live_mu);
+	for (l = live_databases; NULL != l; l = l->next)
+	{
+		VentureDatabase *db = l->data;
+		VentureDbContext *ctx;
+		gint depth = 0;
+
+		g_mutex_lock(&db->contexts_mu);
+		ctx = (NULL != db->contexts) ? g_hash_table_lookup(db->contexts, stack) : NULL;
+		if (NULL != ctx)
+		{
+			depth = ctx->parked_turn;
+			ctx->parked_turn = 0;
+		}
+		g_mutex_unlock(&db->contexts_mu);
+		if (depth <= 0)
+			continue;
+		if (NULL == parked)
+		{
+			parked = g_ptr_array_new();
+			levels = g_array_new(FALSE, FALSE, sizeof(gint));
+		}
+		g_ptr_array_add(parked, db);
+		g_array_append_val(levels, depth);
+	}
+	g_mutex_unlock(&live_mu);
+	if (NULL == parked)
+		return;
+
+	for (i = 0; i < parked->len; i++)
+	{
+		VentureDatabase *db = g_ptr_array_index(parked, i);
+		gint depth = g_array_index(levels, gint, i);
+		gint taken;
+
+		g_rec_mutex_lock(&db->lock);
+		if (g_atomic_int_get(&db->turn_depth) > 0 &&
+		    g_atomic_pointer_get(&db->turn_owner) != stack)
+		{
+			/* Another stack on this thread holds it: it woke this
+			 * fiber from inside its own turn. */
+			g_rec_mutex_unlock(&db->lock);
+			g_critical("A fiber resumed while another stack on its thread holds the writer turn");
+			continue;
+		}
+		for (taken = 1; taken < depth; taken++)
+			g_rec_mutex_lock(&db->lock);
+		g_atomic_pointer_set(&db->turn_owner, stack);
+		g_atomic_int_set(&db->turn_depth, depth);
+	}
+}
+
 static void
 db_on_stack(VentureFiber *leaving, VentureFiber *entering, gpointer data)
 {
-	(void)leaving;
 	(void)data;
+	/* A plain stack never parks: it cannot be suspended, and a fiber it
+	 * wakes from inside its turn is refused as before. */
+	if (NULL != leaving)
+		db_park_turns(leaving);
 	db_tls_fiber = entering;
+	if (NULL != entering)
+		db_resume_turns(entering);
 }
 
 static void
@@ -1037,20 +1183,89 @@ writer_turn_lock(VentureDatabase *self)
 		return TRUE;
 	}
 
-	g_rec_mutex_lock(&self->lock);
-	depth = g_atomic_int_get(&self->turn_depth);
-	owner = g_atomic_pointer_get(&self->turn_owner);
-	if (depth > 0 && owner != stack)
+	for (;;)
 	{
-		/* Same thread, other fiber: the recursive mutex let this
-		 * stack in. Give back only the level just taken. */
+		VentureFiber *fiber;
+
+		g_rec_mutex_lock(&self->lock);
+		depth = g_atomic_int_get(&self->turn_depth);
+		owner = g_atomic_pointer_get(&self->turn_owner);
+		if (depth <= 0 || owner == stack)
+			break;
+		/* Same thread, another stack holds it: the recursive mutex let
+		 * this stack in. Give back only the level just taken. That
+		 * holder is a fiber suspended with a transaction open (any
+		 * other yield parks the turn, db_park_turns()). A fiber waits
+		 * for it, in the order it asked, and is woken from the main
+		 * loop when the holder lets go. A plain stack cannot wait: the
+		 * holder needs the loop it is holding. */
 		g_rec_mutex_unlock(&self->lock);
-		g_critical("The writer turn is held by another fiber on this thread");
-		return FALSE;
+		fiber = venture_fiber_current();
+		if (NULL == fiber || (gpointer)fiber != stack)
+		{
+			g_critical("The writer turn is held by another fiber on this thread");
+			return FALSE;
+		}
+		g_mutex_lock(&self->waiters_mu);
+		g_queue_push_tail(&self->turn_waiters, fiber);
+		g_mutex_unlock(&self->waiters_mu);
+		venture_fiber_yield();
 	}
 	g_atomic_pointer_set(&self->turn_owner, stack);
 	g_atomic_int_set(&self->turn_depth, 1);
 	return TRUE;
+}
+
+/* From the main loop: the oldest waiter, if the turn is free. */
+static gboolean
+writer_turn_wake_cb(gpointer data)
+{
+	VentureDatabase *self = data;
+	VentureFiber *fiber = NULL;
+
+	g_mutex_lock(&self->waiters_mu);
+	self->wake_scheduled = FALSE;
+	if (0 == g_atomic_int_get(&self->turn_depth))
+		fiber = g_queue_pop_head(&self->turn_waiters);
+	g_mutex_unlock(&self->waiters_mu);
+	/* Still held (somebody took it first): its release schedules the
+	 * next wake. The woken fiber asks again; held once more, it queues
+	 * again behind whoever arrived since. */
+	if (NULL != fiber)
+		venture_fiber_wake(fiber);
+	return G_SOURCE_REMOVE;
+}
+
+/* After the turn is let go: wakes the oldest waiting fiber from the main
+ * loop, at the default priority as requests are. Any thread. */
+static void
+writer_turn_wake_next(VentureDatabase *self)
+{
+	GSource *source;
+
+	g_mutex_lock(&self->waiters_mu);
+	if (self->wake_scheduled || g_queue_is_empty(&self->turn_waiters))
+	{
+		g_mutex_unlock(&self->waiters_mu);
+		return;
+	}
+	self->wake_scheduled = TRUE;
+	g_mutex_unlock(&self->waiters_mu);
+	source = g_idle_source_new();
+	g_source_set_priority(source, G_PRIORITY_DEFAULT);
+	g_source_set_callback(source, writer_turn_wake_cb, g_object_ref(self), g_object_unref);
+	g_source_set_static_name(source, "venture-writer-turn");
+	g_source_attach(source, NULL);
+	g_source_unref(source);
+}
+
+/* writer_turn_lock() for a write or a begin: counted for the stack
+ * (venture_database_stack_writes()). */
+static gboolean
+writer_turn_lock_write(VentureDatabase *self)
+{
+	venture_database_context(self)->writes++;
+	return writer_turn_lock(self);
 }
 
 static void
@@ -1071,6 +1286,8 @@ writer_turn_unlock(VentureDatabase *self)
 	if (0 == depth)
 		g_atomic_pointer_set(&self->turn_owner, NULL);
 	g_rec_mutex_unlock(&self->lock);
+	if (0 == depth)
+		writer_turn_wake_next(self);
 }
 
 struct _VentureDatabaseTurn
@@ -1100,6 +1317,39 @@ venture_database_turn_free(VentureDatabaseTurn *turn)
 	if (turn->held)
 		writer_turn_unlock(turn->database);
 	g_free(turn);
+}
+
+guint
+venture_database_stack_writes(VentureDatabase *self)
+{
+	g_return_val_if_fail(VENTURE_IS_DATABASE(self), 0);
+	return venture_database_context(self)->writes;
+}
+
+gboolean
+venture_database_turn_is_mine(VentureDatabase *self)
+{
+	g_return_val_if_fail(VENTURE_IS_DATABASE(self), FALSE);
+	return writer_turn_held(self);
+}
+
+guint
+venture_database_get_turn_waiters(VentureDatabase *self)
+{
+	guint n;
+
+	g_return_val_if_fail(VENTURE_IS_DATABASE(self), 0);
+	g_mutex_lock(&self->waiters_mu);
+	n = g_queue_get_length(&self->turn_waiters);
+	g_mutex_unlock(&self->waiters_mu);
+	return n;
+}
+
+gint
+venture_database_get_turn_depth(VentureDatabase *self)
+{
+	g_return_val_if_fail(VENTURE_IS_DATABASE(self), 0);
+	return g_atomic_int_get(&self->turn_depth);
 }
 
 /* Set once at install, read from whatever stack handles the request. */
@@ -1609,7 +1859,7 @@ venture_database_execute(
 
 	venture_database_check_thread(self, "venture_database_execute()");
 
-	if (!writer_turn_lock(self))
+	if (!writer_turn_lock_write(self))
 		return FALSE;
 
 	/* A failed nested post rolled back the outer transaction too. Never let
@@ -1734,7 +1984,7 @@ venture_database_begin(
 
 	venture_database_check_thread(self, "venture_database_begin()");
 
-	if (!writer_turn_lock(self))
+	if (!writer_turn_lock_write(self))
 		return FALSE;
 
 	if (DB_TX(self)->depth > 0 && NULL == DB_TX(self)->transaction)
@@ -1785,7 +2035,7 @@ venture_database_begin_serializable(VentureDatabase *self, GError **error)
 
 	venture_database_check_thread(self, "venture_database_begin_serializable()");
 
-	if (!writer_turn_lock(self))
+	if (!writer_turn_lock_write(self))
 		return FALSE;
 	if (DB_TX(self)->depth != 0)
 	{
@@ -2782,7 +3032,7 @@ venture_database_save(VentureDatabase *self, VentureEntity *entity,
 	venture_database_check_thread(self, "venture_database_save()");
 	/* A failed child poisons the enclosing transaction. SQL after its
 	 * rollback would otherwise run in autocommit and escape the operation. */
-	if (!writer_turn_lock(self))
+	if (!writer_turn_lock_write(self))
 		return FALSE;
 	if (DB_TX(self)->depth != 0 && DB_TX(self)->transaction == NULL)
 	{
@@ -3346,6 +3596,7 @@ venture_database_delete(
 		if (handled || !result) return result;
 	}
 
+	venture_database_context(self)->writes++;
 	ledger_lock = venture_database_turn_acquire(self);
 	if (NULL == ledger_lock)
 		return FALSE;
@@ -3450,6 +3701,7 @@ venture_database_restore(
 		if (handled || !result) return result;
 	}
 
+	venture_database_context(self)->writes++;
 	ledger_lock = venture_database_turn_acquire(self);
 	if (NULL == ledger_lock)
 		return FALSE;
@@ -3531,6 +3783,7 @@ venture_database_purge(
 		if (handled || !result) return result;
 	}
 
+	venture_database_context(self)->writes++;
 	ledger_lock = venture_database_turn_acquire(self);
 	if (NULL == ledger_lock)
 		return FALSE;

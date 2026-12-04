@@ -417,10 +417,11 @@ test_action_race(Fixture *f, gconstpointer data)
 }
 
 /*
- * Every other action answers on the dispatch's own stack, exactly as it
- * did: the same status and body, the form post's redirect, an unknown
- * action's 404 -- and a Stripe action's refusal from its fiber is the
- * refusal the registry gives.
+ * Every other action answers exactly as it did: the same status and body,
+ * the form post's redirect, an unknown action's 404 -- and a Stripe
+ * action's refusal from its fiber is the refusal the registry gives.
+ * Since VENTURE #98 step 4a every request runs on a fiber of its own, so
+ * these run on one too, not on the dispatch's stack.
  */
 static void
 test_action_route_plain(Fixture *f, gconstpointer data)
@@ -461,8 +462,8 @@ test_action_route_plain(Fixture *f, gconstpointer data)
 	g_assert_no_error(error); g_assert_nonnull(answered);
 	expected = venture_serializable_to_json(VENTURE_SERIALIZABLE(company), FALSE);
 	g_assert_true(json_node_equal(answered, expected));
-	g_assert_cmpuint(stacks.on_plain, ==, 1);
-	g_assert_cmpuint(stacks.on_fiber, ==, 0);
+	g_assert_cmpuint(stacks.on_plain, ==, 0);
+	g_assert_cmpuint(stacks.on_fiber, ==, 1);
 
 	/* A form post: 303 to the record. */
 	form.method = "POST"; form.content_type = "application/x-www-form-urlencoded"; form.body = "tag=Renewal";
@@ -479,8 +480,8 @@ test_action_route_plain(Fixture *f, gconstpointer data)
 		g_object_get(again, "tags", &tags, NULL);
 		g_assert_nonnull(strstr(tags, "Priority")); g_assert_nonnull(strstr(tags, "Renewal"));
 	}
-	g_assert_cmpuint(stacks.on_plain, ==, 2);
-	g_assert_cmpuint(stacks.on_fiber, ==, 0);
+	g_assert_cmpuint(stacks.on_plain, ==, 0);
+	g_assert_cmpuint(stacks.on_fiber, ==, 2);
 
 	/* An unknown action is refused before any fiber is made. */
 	g_clear_pointer(&body, g_free);

@@ -61,6 +61,11 @@ server:
   # 250 is one extra heartbeat; 600000 is ten minutes.
   stall_warn_ms: 1000
 
+  # Requests answered at once. Every request runs on a fiber of its own,
+  # an 8 MiB stack committed only as it is used; past this many the server
+  # answers 503 with Retry-After: 1 rather than map another. 1..65536.
+  max_request_fibers: 256
+
 mcp:
   # Answer the Model Context Protocol (Streamable HTTP) at POST /mcp, so a
   # remote MCP client -- grok, a claude.ai connector, opencode -- reaches
