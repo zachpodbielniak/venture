@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "db/venture-database-context-private.h"
 #include "../oidc/venture-oidc-verifier-private.h"
 
 struct _VentureTenantService {
@@ -210,7 +211,7 @@ venture_tenant_service_verify_existing(VentureTenantService *self, GError **erro
 	g_autoptr(VentureEntity) existing = NULL;
 	g_autoptr(GError) local_error = NULL;
 	if (!self->configured) return tenant_fail(error, "startup configuration has not been verified");
-	columns = venture_schema_get_existing_columns(venture_database_get_connection(self->database),
+	columns = venture_database_writer_columns(self->database,
 		venture_entity_get_table_name(prototype), error);
 	if (!columns) return FALSE;
 	if (g_hash_table_size(columns) == 0) return TRUE;

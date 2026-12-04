@@ -150,6 +150,32 @@ find_section(Engine *engine, GError **error)
 	return TRUE;
 }
 
+typedef struct
+{
+	Engine *engine;
+} StockOpen;
+
+static gboolean
+stock_open_on_writer(VentureDatabase *database, OrmConnection *connection,
+	gpointer data, GError **error)
+{
+	StockOpen *call = data;
+
+	(void)database;
+	call->engine->store = lv_store_open_with_connection(call->engine->config, connection,
+		STOCK_PREFIX, error);
+	return call->engine->store != NULL;
+}
+
+static gboolean
+stock_engine_open(Engine *engine, VentureDatabase *database, GError **error)
+{
+	StockOpen open;
+
+	open.engine = engine;
+	return venture_database_run_on_writer(database, stock_open_on_writer, &open, error);
+}
+
 static Engine *
 engine_get(VentureDatabase *database, GError **error)
 {
@@ -165,8 +191,7 @@ engine_get(VentureDatabase *database, GError **error)
 	engine->registry = lv_registry_new();
 	if (!add_kinds(engine->registry, &cause) ||
 		(engine->config = lv_config_new(engine->registry, NULL, &cause)) == NULL ||
-		(engine->store = lv_store_open_with_connection(engine->config, venture_database_get_connection(database),
-			STOCK_PREFIX, &cause)) == NULL ||
+		!stock_engine_open(engine, database, &cause) ||
 		!find_section(engine, &cause))
 	{
 		engine_free(engine);

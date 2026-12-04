@@ -1,6 +1,7 @@
 /* Copyright (C) 2026 Zach Podbielniak
  * SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "db/venture-database-context-private.h"
 #include <string.h>
 #include <stdlib.h>
 
@@ -104,9 +105,9 @@ save_owned(VenturePurchasingService *self, VentureEntity *record, const VentureA
 	VentureEntity *previous = self->writing;
 	gboolean ok;
 	self->writing = record;
-	g_object_set_data(G_OBJECT(self->database), "venture-purchasing-writing", record);
+	venture_database_permit_set(self->database, VENTURE_DB_PERMIT_PURCHASING_WRITING, record);
 	ok = venture_database_save(self->database, record, actor, error);
-	g_object_set_data(G_OBJECT(self->database), "venture-purchasing-writing", previous);
+	venture_database_permit_set(self->database, VENTURE_DB_PERMIT_PURCHASING_WRITING, previous);
 	self->writing = previous;
 	return ok;
 }

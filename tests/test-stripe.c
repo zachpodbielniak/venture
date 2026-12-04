@@ -1135,10 +1135,14 @@ test_eligibility(Fixture *f, gconstpointer data)
 	}
 	if (!g_strcmp0(rule, "open balance"))
 	{
-		/* Damaged imported issue evidence must not let a catalog amount
-		 * replace the authoritative balance. Normal writers freeze it. */
-		g_assert_true(orm_connection_execute(venture_database_get_connection(f->database),
-			"UPDATE invoice_events SET amount_amount = 0", &error));
+		{
+			g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(f->database);
+			g_assert_nonnull(writer_turn);
+			/* Damaged imported issue evidence must not let a catalog amount
+			 * replace the authoritative balance. Normal writers freeze it. */
+			g_assert_true(orm_connection_execute(venture_database_get_connection(f->database),
+				"UPDATE invoice_events SET amount_amount = 0", &error));
+		}
 		g_assert_no_error(error);
 	}
 	if (!g_strcmp0(rule, "deleted"))
@@ -1177,10 +1181,18 @@ test_price_migration_rollback(Fixture *f, gconstpointer unused)
 	g_autoptr(OrmResult) rows = NULL;
 	g_assert_true(venture_database_execute(f->database, sql, NULL, &error));
 	g_assert_no_error(error);
-	g_assert_false(venture_period_constraints_migrate(venture_database_get_connection(f->database), venture_stripe_price_link_get_type(), &error));
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(f->database);
+		g_assert_nonnull(writer_turn);
+		g_assert_false(venture_period_constraints_migrate(venture_database_get_connection(f->database), venture_stripe_price_link_get_type(), &error));
+	}
 	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_MIGRATION);
 	g_clear_error(&error);
-	g_assert_false(orm_connection_in_transaction(venture_database_get_connection(f->database)));
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(f->database);
+		g_assert_nonnull(writer_turn);
+		g_assert_false(orm_connection_in_transaction(venture_database_get_connection(f->database)));
+	}
 	rows = venture_database_query_raw(f->database, "SELECT CAST(COUNT(*) AS BIGINT) FROM stripe_price_links", NULL, &error);
 	g_assert_no_error(error);
 	g_assert_true(orm_result_next(rows));

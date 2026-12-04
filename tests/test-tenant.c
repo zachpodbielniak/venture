@@ -446,7 +446,15 @@ tenant_restore_mfa_fixture(TenantFixture *f)
 		"INSERT INTO mfa_recovery_codes (uuid, version, user_id, prefix, code_hash) VALUES ('restored-code', 1, %" G_GINT64_FORMAT ", 'restored', 'unavailable-restored-code'); "
 		"INSERT INTO mfa_policies (uuid, version, organization_id, require_mfa_for_admins) VALUES ('restored-policy', 1, %" G_GINT64_FORMAT ", TRUE)",
 		f->administrator.user_id, f->administrator.user_id, f->organization_id);
-	{ gboolean result = orm_connection_execute(venture_database_get_connection(f->database), sql, &error); g_assert_no_error(error); g_assert_true(result); }
+	{
+		gboolean result;
+		{
+			g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(f->database);
+			g_assert_nonnull(writer_turn);
+			result = orm_connection_execute(venture_database_get_connection(f->database), sql, &error);
+		}
+		g_assert_no_error(error); g_assert_true(result);
+	}
 }
 
 static SoupMessage *
@@ -790,10 +798,15 @@ test_tenant_http(TenantFixture *f, gconstpointer data)
 	g_assert_cmpuint(tenant_http(session, port, "POST", "/login", "tenant.example.test", NULL,
 		"username=administrator&password=fresh-http-recovery-password", &cookie), ==, 302);
 	g_assert_nonnull(cookie);
-	/* Workspace authority also covers newly created organizations without a
-	 * historical organization-membership row; their MFA policy still applies. */
-	g_assert_true(orm_connection_execute(venture_database_get_connection(f->database), "UPDATE organization_memberships SET active = FALSE", &error)); g_assert_no_error(error);
-	g_assert_cmpuint(tenant_http(session, port, "GET", "/e/tenant_membership", "tenant.example.test", cookie, NULL, NULL), ==, 302);
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(f->database);
+		g_assert_nonnull(writer_turn);
+		/* Workspace authority also covers newly created organizations without a
+		 * historical organization-membership row; their MFA policy still applies. */
+		g_assert_true(orm_connection_execute(venture_database_get_connection(f->database), "UPDATE organization_memberships SET active = FALSE", &error));
+	}
+
+	g_assert_no_error(error);	g_assert_cmpuint(tenant_http(session, port, "GET", "/e/tenant_membership", "tenant.example.test", cookie, NULL, NULL), ==, 302);
 	g_assert_cmpuint(tenant_http(session, port, "GET", "/account/mfa", "tenant.example.test", cookie, NULL, NULL), ==, 200);
 	g_assert_cmpuint(tenant_http(session, port, "POST", "/account/mfa/enrol", "tenant.example.test", cookie, "", NULL), ==, 302);
 	{
@@ -977,7 +990,15 @@ test_tenant_restore_quarantine(TenantFixture *f, gconstpointer data)
 	 * Quarantine must still disable it, without contacting that provider. */
 	sql = g_strdup_printf("INSERT INTO oidc_identities (uuid, version, title, user_id, organization_id, active) VALUES ('restored-identity', 1, 'Restored provider', %" G_GINT64_FORMAT ", %" G_GINT64_FORMAT ", TRUE)",
 		f->administrator.user_id, f->organization_id);
-	{ gboolean result = orm_connection_execute(venture_database_get_connection(f->database), sql, &error); g_assert_no_error(error); g_assert_true(result); }
+	{
+		gboolean result;
+		{
+			g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(f->database);
+			g_assert_nonnull(writer_turn);
+			result = orm_connection_execute(venture_database_get_connection(f->database), sql, &error);
+		}
+		g_assert_no_error(error); g_assert_true(result);
+	}
 	{
 		g_autoptr(VentureAccessScope) scope = venture_access_policy_enter(venture_database_get_access_policy(f->database), &f->administrator);
 		g_assert_false(venture_tenant_service_revoke_credentials(f->service, "Not a platform operator", &error));
@@ -1079,8 +1100,13 @@ test_tenant_restore_without_oidc(TenantFixture *f, gconstpointer data)
 	g_autoptr(VentureEntity) user = NULL;
 	gboolean active = TRUE, result;
 	(void)data;
-	g_assert_true(orm_connection_execute(venture_database_get_connection(f->database), "DROP TABLE oidc_identities", &error)); g_assert_no_error(error);
-	result = venture_tenant_service_revoke_credentials(f->service, "Default-install quarantine", &error);
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(f->database);
+		g_assert_nonnull(writer_turn);
+		g_assert_true(orm_connection_execute(venture_database_get_connection(f->database), "DROP TABLE oidc_identities", &error));
+	}
+
+	g_assert_no_error(error);	result = venture_tenant_service_revoke_credentials(f->service, "Default-install quarantine", &error);
 	g_assert_no_error(error); g_assert_true(result);
 	user = venture_database_get(f->database, VENTURE_TYPE_USER, f->administrator.user_id, &error); g_assert_no_error(error);
 	g_object_get(user, "active", &active, NULL); g_assert_false(active);

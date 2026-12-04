@@ -90,7 +90,11 @@ table_exists(VentureDatabase *database, const gchar *table)
 	g_autoptr(GError) error = NULL;
 	gboolean exists;
 
-	inspector = orm_inspector_new(venture_database_get_connection(database), &error);
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(database);
+		g_assert_nonnull(writer_turn);
+		inspector = orm_inspector_new(venture_database_get_connection(database), &error);
+	}
 	g_assert_no_error(error);
 	exists = orm_inspector_has_table(inspector, table, NULL, &error);
 	g_assert_no_error(error);
@@ -395,7 +399,11 @@ test_batch_rollback(void)
 	database = venture_database_new("sqlite://:memory:", &error);
 	g_assert_no_error(error);
 	migration = orm_migration_new_callback(1, "failing batch", "fixture batch v1", apply_batch, NULL);
-	runner = orm_migrator_new(venture_database_get_connection(database), &migration, 1, &error);
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(database);
+		g_assert_nonnull(writer_turn);
+		runner = orm_migrator_new(venture_database_get_connection(database), &migration, 1, &error);
+	}
 	g_assert_no_error(error);
 	g_assert_false(orm_migrator_up(runner, 0, &error));
 	g_assert_nonnull(error);
@@ -442,10 +450,16 @@ test_nested_refused(void)
 static void
 check_optional_table(VentureDatabase *database)
 {
-	OrmConnection *connection = venture_database_get_connection(database);
+	OrmConnection *connection = NULL;
 	g_autoptr(GError) error = NULL;
 	g_autoptr(OrmResult) result = NULL;
 	const gchar *sql = "-- requires-table: optional_migration_fixture\nUPDATE optional_migration_fixture SET value = 2";
+
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(database);
+		g_assert_nonnull(writer_turn);
+		connection = venture_database_get_connection(database);
+	}
 	g_assert_true(venture_migrations_execute_sql(connection, sql, &error));
 	g_assert_no_error(error);
 	g_assert_false(venture_migrations_execute_sql(connection,
@@ -493,7 +507,11 @@ test_optional_module(void)
 	venture_entity_registry_set_type_module(registry, "stripe_checkout", "stripe", FALSE);
 	g_assert_true(venture_database_migrate(database, registry, &error));
 	g_assert_no_error(error);
-	inspector = orm_inspector_new(venture_database_get_connection(database), &error);
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(database);
+		g_assert_nonnull(writer_turn);
+		inspector = orm_inspector_new(venture_database_get_connection(database), &error);
+	}
 	g_assert_no_error(error);
 	g_assert_false(orm_inspector_has_table(inspector, "stripe_checkouts", NULL, &error));
 	g_assert_no_error(error);
@@ -537,10 +555,14 @@ test_postgresql(void)
 	g_assert_true(venture_database_execute(database, setup, NULL, &error));
 	g_assert_no_error(error);
 	check_optional_table(database);
-	/* Startup reconciles generated tables before applying data migrations.
-	 * Access backfills need the users/organizations/token schema present. */
-	g_assert_true(venture_schema_create_all(venture_database_get_connection(database),
-		venture_entity_registry_get_default(), &error));
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(database);
+		g_assert_nonnull(writer_turn);
+		/* Startup reconciles generated tables before applying data migrations.
+		 * Access backfills need the users/organizations/token schema present. */
+		g_assert_true(venture_schema_create_all(venture_database_get_connection(database),
+			venture_entity_registry_get_default(), &error));
+	}
 	g_assert_no_error(error);
 	g_assert_true(venture_database_execute(database,
 		"INSERT INTO users (id, uuid, username, role, active) VALUES (17, 'pg-owner', 'pg-owner', 'owner', TRUE);"
@@ -568,7 +590,11 @@ test_postgresql(void)
 	g_assert_no_error(error);
 	g_assert_true(venture_database_execute(database, taxonomy_rows, NULL, &error));
 	g_assert_no_error(error);
-	runner = venture_migrations_new(venture_database_get_connection(database), VENTURE_DATABASE_BACKEND_POSTGRES, &error);
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(database);
+		g_assert_nonnull(writer_turn);
+		runner = venture_migrations_new(venture_database_get_connection(database), VENTURE_DATABASE_BACKEND_POSTGRES, &error);
+	}
 	g_assert_no_error(error);
 	g_assert_true(orm_migrator_up(runner, 0, &error));
 	g_assert_no_error(error);
@@ -1218,8 +1244,12 @@ test_monthly_envelope_without_lines(void)
 	g_assert_no_error(error);
 	g_assert_true(venture_database_execute(database,
 		"DROP TABLE budget_lines; DELETE FROM schema_migrations WHERE version >= 982", NULL, &error));
-	runner = venture_migrations_new(venture_database_get_connection(database),
-		venture_database_get_backend(database), &error);
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(database);
+		g_assert_nonnull(writer_turn);
+		runner = venture_migrations_new(venture_database_get_connection(database),
+			venture_database_get_backend(database), &error);
+	}
 	g_assert_no_error(error);
 	g_assert_true(orm_migrator_up(runner, 0, &error));
 	g_assert_no_error(error);
@@ -1269,8 +1299,12 @@ test_household_savings_without_goals(void)
 	g_assert_no_error(error);
 	g_assert_true(venture_database_execute(database,
 		"DROP TABLE goals; DELETE FROM schema_migrations WHERE version >= 985", NULL, &error));
-	runner = venture_migrations_new(venture_database_get_connection(database),
-		venture_database_get_backend(database), &error);
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(database);
+		g_assert_nonnull(writer_turn);
+		runner = venture_migrations_new(venture_database_get_connection(database),
+			venture_database_get_backend(database), &error);
+	}
 	g_assert_no_error(error);
 	g_assert_true(orm_migrator_up(runner, 0, &error));
 	g_assert_no_error(error);
@@ -1320,8 +1354,12 @@ test_household_wealth_without_accounts(void)
 	g_assert_no_error(error);
 	g_assert_true(venture_database_execute(database,
 		"DROP TABLE bank_accounts; DELETE FROM schema_migrations WHERE version >= 984", NULL, &error));
-	runner = venture_migrations_new(venture_database_get_connection(database),
-		venture_database_get_backend(database), &error);
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(database);
+		g_assert_nonnull(writer_turn);
+		runner = venture_migrations_new(venture_database_get_connection(database),
+			venture_database_get_backend(database), &error);
+	}
 	g_assert_no_error(error);
 	g_assert_true(orm_migrator_up(runner, 0, &error));
 	g_assert_no_error(error);
@@ -1371,8 +1409,12 @@ test_household_subscriptions_without_lines(void)
 	g_assert_no_error(error);
 	g_assert_true(venture_database_execute(database,
 		"DROP TABLE recurring_schedules; DELETE FROM schema_migrations WHERE version >= 983", NULL, &error));
-	runner = venture_migrations_new(venture_database_get_connection(database),
-		venture_database_get_backend(database), &error);
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(database);
+		g_assert_nonnull(writer_turn);
+		runner = venture_migrations_new(venture_database_get_connection(database),
+			venture_database_get_backend(database), &error);
+	}
 	g_assert_no_error(error);
 	g_assert_true(orm_migrator_up(runner, 0, &error));
 	g_assert_no_error(error);
@@ -1423,8 +1465,12 @@ test_household_warranties_without_documents(void)
 	g_assert_no_error(error);
 	g_assert_true(venture_database_execute(database,
 		"DROP TABLE documents; DELETE FROM schema_migrations WHERE version >= 987", NULL, &error));
-	runner = venture_migrations_new(venture_database_get_connection(database),
-		venture_database_get_backend(database), &error);
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(database);
+		g_assert_nonnull(writer_turn);
+		runner = venture_migrations_new(venture_database_get_connection(database),
+			venture_database_get_backend(database), &error);
+	}
 	g_assert_no_error(error);
 	g_assert_true(orm_migrator_up(runner, 0, &error));
 	g_assert_no_error(error);
@@ -1460,8 +1506,12 @@ test_account_holdings_without_accounts(void)
 		"DELETE FROM schema_migrations WHERE version >= 710", NULL, &error));
 	g_assert_no_error(error);
 
-	runner = venture_migrations_new(venture_database_get_connection(database),
-		venture_database_get_backend(database), &error);
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(database);
+		g_assert_nonnull(writer_turn);
+		runner = venture_migrations_new(venture_database_get_connection(database),
+			venture_database_get_backend(database), &error);
+	}
 	g_assert_no_error(error);
 	migrated = orm_migrator_up(runner, 0, &error);
 	g_assert_no_error(error);
@@ -1532,8 +1582,12 @@ test_backup_store_copies(void)
 		"DROP TABLE backup_runs;"
 		"DELETE FROM schema_migrations WHERE version >= 715", NULL, &error));
 	g_assert_no_error(error);
-	runner = venture_migrations_new(venture_database_get_connection(database),
-		venture_database_get_backend(database), &error);
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(database);
+		g_assert_nonnull(writer_turn);
+		runner = venture_migrations_new(venture_database_get_connection(database),
+			venture_database_get_backend(database), &error);
+	}
 	g_assert_no_error(error);
 	g_assert_true(orm_migrator_up(runner, 0, &error));
 	g_assert_no_error(error);
@@ -1804,8 +1858,13 @@ test_forms_private_upgrade(gconstpointer data)
 	{
 		g_autofree gchar *path = g_build_filename("migrations", backend, scripts[i], NULL), *script = NULL;
 		g_assert_true(g_file_get_contents(path, &script, NULL, &error)); g_assert_no_error(error);
-		g_assert_true(venture_migrations_execute_sql(venture_database_get_connection(database), script, &error)); g_assert_no_error(error);
-	}
+		{
+			g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(database);
+			g_assert_nonnull(writer_turn);
+			g_assert_true(venture_migrations_execute_sql(venture_database_get_connection(database), script, &error));
+		}
+
+		g_assert_no_error(error);	}
 	text = query_text(database, "SELECT CAST(COUNT(*) AS TEXT) FROM audit_entries WHERE REPLACE(target_label, 'PRIVATE', '') != target_label OR REPLACE(COALESCE(diff, ''), 'PRIVATE', '') != COALESCE(diff, '')");
 	g_assert_cmpstr(text, ==, "0"); g_clear_pointer(&text, g_free);
 	text = query_text(database, "SELECT definition FROM form_versions");
@@ -1871,8 +1930,13 @@ test_hosted_identity_upgrade(gconstpointer data)
 		" (7,50,'legacy:50:enroll','enroll','{\"subscription_id\":9,\"charge_due_at\":\"2026-10-15T09:00:00Z\"}');",
 		NULL, &error)); g_assert_no_error(error);
 	g_assert_true(g_file_get_contents(path, &script, NULL, &error)); g_assert_no_error(error);
-	g_assert_true(venture_migrations_execute_sql(venture_database_get_connection(database), script, &error)); g_assert_no_error(error);
-	for (i = 0; i < G_N_ELEMENTS(rows); i++)
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(database);
+		g_assert_nonnull(writer_turn);
+		g_assert_true(venture_migrations_execute_sql(venture_database_get_connection(database), script, &error));
+	}
+
+	g_assert_no_error(error);	for (i = 0; i < G_N_ELEMENTS(rows); i++)
 	{
 		g_autofree gchar *sql = g_strdup_printf("SELECT COALESCE(external_id, '<null>') FROM customer_subscriptions WHERE id = %s", rows[i].id);
 		g_autofree gchar *value = query_text(database, sql);

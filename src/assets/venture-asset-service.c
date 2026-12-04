@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "db/venture-database-context-private.h"
 #include <vk-kernels.h>
 
 static gboolean capitalize(VentureDatabase *db, VentureEntity *asset, GDateTime *date, const VentureActor *actor, GError **error);
@@ -1282,7 +1283,7 @@ venture_deferral_service_cancel_invoice_impl(VentureDeferralService *service,
 	/* Optional modules may never have created tables; disabled existing history still counts. */
 	if (!venture_entity_registry_is_type_enabled(venture_entity_registry_get_default(), "deferral"))
 	{
-		g_autoptr(OrmInspector) inspector = orm_inspector_new(venture_database_get_connection(db), error);
+		g_autoptr(OrmInspector) inspector = venture_database_writer_inspector(db, error);
 		g_autoptr(VentureEntity) prototype = VENTURE_ENTITY(venture_deferral_new());
 		if (inspector == NULL)
 			return FALSE;

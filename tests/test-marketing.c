@@ -840,12 +840,22 @@ static void test_migration_guard(Fixture *f, gconstpointer data)
 	g_assert_true(g_file_get_contents(path, &sql, NULL, &error)); g_assert_no_error(error);
 	g_assert_true(venture_database_begin(f->db, &error)); g_assert_no_error(error);
 	g_assert_true(venture_database_execute(f->db, "DROP INDEX uq_marketing_consents_organization_evidence_key", NULL, &error)); g_assert_no_error(error);
-	g_assert_false(venture_migrations_execute_sql(venture_database_get_connection(f->db), sql, &error)); g_assert_nonnull(error); g_clear_error(&error);
-	venture_database_rollback(f->db);
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(f->db);
+		g_assert_nonnull(writer_turn);
+		g_assert_false(venture_migrations_execute_sql(venture_database_get_connection(f->db), sql, &error));
+	}
+
+	g_assert_nonnull(error); g_clear_error(&error);	venture_database_rollback(f->db);
 	retained = all_rows(f, VENTURE_TYPE_MARKETING_CONSENT); g_assert_cmpuint(retained->len, ==, 1);
 	g_assert_cmpint(venture_entity_get_id(g_ptr_array_index(retained, 0)), ==, venture_entity_get_id(VENTURE_ENTITY(consent)));
-	g_assert_true(venture_migrations_execute_sql(venture_database_get_connection(f->db), sql, &error)); g_assert_no_error(error);
-}
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(f->db);
+		g_assert_nonnull(writer_turn);
+		g_assert_true(venture_migrations_execute_sql(venture_database_get_connection(f->db), sql, &error));
+	}
+
+	g_assert_no_error(error);}
 
 /* External evidence identities cannot occupy the service's withdrawal namespace. */
 static void test_reserved_identity(Fixture *f, gconstpointer data)

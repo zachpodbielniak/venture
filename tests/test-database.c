@@ -51,10 +51,14 @@ fixture_set_up(
 	 */
 	if (NULL != uri)
 	{
-		g_assert_true(orm_connection_execute(
-			venture_database_get_connection(fixture->database),
-			"DROP SCHEMA public CASCADE; CREATE SCHEMA public;",
-			&error));
+		{
+			g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(fixture->database);
+			g_assert_nonnull(writer_turn);
+			g_assert_true(orm_connection_execute(
+				venture_database_get_connection(fixture->database),
+				"DROP SCHEMA public CASCADE; CREATE SCHEMA public;",
+				&error));
+		}
 		g_assert_no_error(error);
 	}
 
@@ -88,8 +92,12 @@ test_database_migrate_creates_tables(
 	g_autoptr(GHashTable) columns = NULL;
 	g_autoptr(GError) error = NULL;
 
-	columns = venture_schema_get_existing_columns(
-		venture_database_get_connection(fixture->database), "sales", &error);
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(fixture->database);
+		g_assert_nonnull(writer_turn);
+		columns = venture_schema_get_existing_columns(
+			venture_database_get_connection(fixture->database), "sales", &error);
+	}
 
 	g_assert_no_error(error);
 	g_assert_nonnull(columns);
@@ -1756,6 +1764,38 @@ test_database_transaction_commit(
 	                ==, 1);
 }
 
+/* The callback runs with the turn already held, so the raw connection
+ * is the one the turn handed it. */
+static gboolean
+test_database_writer_sees_the_connection(
+	VentureDatabase	 *database,
+	OrmConnection	 *connection,
+	gpointer	  data,
+	GError		**error
+){
+	OrmConnection **seen = data;
+
+	(void)error;
+	*seen = venture_database_get_connection(database);
+	return *seen == connection;
+}
+
+static void
+test_database_run_on_writer_holds_the_turn(void)
+{
+	g_autoptr(VentureDatabase) database = NULL;
+	g_autoptr(GError) error = NULL;
+	OrmConnection *seen = NULL;
+
+	database = venture_database_new("sqlite://:memory:", &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(database);
+	g_assert_true(venture_database_run_on_writer(database,
+		test_database_writer_sees_the_connection, &seen, &error));
+	g_assert_no_error(error);
+	g_assert_nonnull(seen);
+}
+
 /*
  * A nested begin/commit pair must leave the lock exactly as it found it.
  *
@@ -2111,8 +2151,12 @@ test_database_memory_connections_share_rows(void)
 		"INSERT INTO shared_rows (value) VALUES (41), (42)", NULL, &error));
 	g_assert_no_error(error);
 
-	second = orm_engine_connect(orm_connection_get_engine(
-		venture_database_get_connection(database)), &error);
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(database);
+		g_assert_nonnull(writer_turn);
+		second = orm_engine_connect(orm_connection_get_engine(
+			venture_database_get_connection(database)), &error);
+	}
 	g_assert_no_error(error);
 	g_assert_nonnull(second);
 	rows = orm_connection_query(second,
@@ -2158,16 +2202,24 @@ test_database_adds_missing_columns(
 		"ALTER TABLE ventures DROP COLUMN \"color\"", NULL, &error));
 	g_assert_no_error(error);
 
-	g_assert_true(venture_schema_create_table(
-		venture_database_get_connection(fixture->database),
-		VENTURE_TYPE_VENTURE, &error));
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(fixture->database);
+		g_assert_nonnull(writer_turn);
+		g_assert_true(venture_schema_create_table(
+			venture_database_get_connection(fixture->database),
+			VENTURE_TYPE_VENTURE, &error));
+	}
 	g_assert_no_error(error);
 
-	/* Adding a field must be a non-event: the column appears on next
-	 * startup and nothing has to be migrated by hand. */
-	columns = venture_schema_get_existing_columns(
-		venture_database_get_connection(fixture->database), "ventures",
-		&error);
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(fixture->database);
+		g_assert_nonnull(writer_turn);
+		/* Adding a field must be a non-event: the column appears on next
+		 * startup and nothing has to be migrated by hand. */
+		columns = venture_schema_get_existing_columns(
+			venture_database_get_connection(fixture->database), "ventures",
+			&error);
+	}
 	g_assert_true(g_hash_table_contains(columns, "color"));
 }
 
@@ -2594,6 +2646,8 @@ main(
 
 	ADD("/database/transaction-rollback", test_database_transaction_rollback);
 	ADD("/database/transaction-commit", test_database_transaction_commit);
+	g_test_add_func("/database/run-on-writer-holds-the-turn",
+	                test_database_run_on_writer_holds_the_turn);
 	ADD("/database/nested-transaction-releases-the-lock",
 	    test_database_nested_transaction_releases_the_lock);
 	ADD("/database/unmatched-commit-is-a-no-op",

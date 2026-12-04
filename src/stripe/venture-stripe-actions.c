@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include <venture.h>
+#include "db/venture-database-context-private.h"
 #include "stripe/venture-stripe-service-private.h"
 
 static void
@@ -15,7 +16,7 @@ venture_stripe_actions_set_context(VentureDatabase *database, VentureContext *co
 {
 	GWeakRef *reference = g_new0(GWeakRef, 1);
 	g_weak_ref_init(reference, context);
-	g_object_set_data_full(G_OBJECT(database), "venture-stripe-action-context", reference, stripe_context_free);
+	venture_database_permit_set_full(database, VENTURE_DB_PERMIT_STRIPE_ACTION, reference, stripe_context_free);
 }
 
 static gboolean
@@ -48,7 +49,7 @@ stripe_action_invoke(VentureAction *action, VentureEntity *entity, GHashTable *p
 	const VentureActor *actor, GError **error)
 {
 	VentureDatabase *database = venture_action_get_data(action);
-	GWeakRef *reference = g_object_get_data(G_OBJECT(database), "venture-stripe-action-context");
+	GWeakRef *reference = venture_database_permit_get(database, VENTURE_DB_PERMIT_STRIPE_ACTION);
 	g_autoptr(VentureContext) context = reference ? g_weak_ref_get(reference) : NULL;
 	g_autoptr(VentureStripeService) configured = NULL;
 	g_autoptr(VentureFiberHold) hold = NULL;

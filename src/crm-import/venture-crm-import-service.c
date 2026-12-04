@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "db/venture-database-context-private.h"
 #include <string.h>
 
 /* A CRM migration is a cutover for the customer side of the house: a
@@ -28,7 +29,7 @@ typedef struct
 static void
 crm_import_quiet_free(CrmImportQuiet *quiet)
 {
-	g_object_set_data(G_OBJECT(quiet->database), "venture-crm-import-quiet", quiet->previous);
+	venture_database_permit_set(quiet->database, VENTURE_DB_PERMIT_CRM_IMPORT_QUIET, quiet->previous);
 	g_free(quiet);
 }
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(CrmImportQuiet, crm_import_quiet_free)
@@ -40,8 +41,8 @@ crm_import_quiet_begin(VentureDatabase *database)
 	if (database == NULL) return NULL;
 	quiet = g_new0(CrmImportQuiet, 1);
 	quiet->database = database;
-	quiet->previous = g_object_get_data(G_OBJECT(database), "venture-crm-import-quiet");
-	g_object_set_data(G_OBJECT(database), "venture-crm-import-quiet", GINT_TO_POINTER(1));
+	quiet->previous = venture_database_permit_get(database, VENTURE_DB_PERMIT_CRM_IMPORT_QUIET);
+	venture_database_permit_set(database, VENTURE_DB_PERMIT_CRM_IMPORT_QUIET, GINT_TO_POINTER(1));
 	return quiet;
 }
 

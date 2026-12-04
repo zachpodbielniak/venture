@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "db/venture-database-context-private.h"
 #include "core/venture-fiber-private.h"
 #include "venture-oidc-verifier-private.h"
 #include <libsoup/soup.h>
@@ -558,7 +559,7 @@ venture_oidc_service_quarantine(VentureOidcService *self, GError **error)
 		return fail(error, VENTURE_ERROR_PERMISSION_DENIED, "OIDC quarantine requires explicit hosted operator maintenance");
 	/* Default installs never created this optional table. A disabled module
 	 * can still retain identities, so inspect schema rather than enablement. */
-	columns = venture_schema_get_existing_columns(venture_database_get_connection(self->database), "oidc_identities", error);
+	columns = venture_database_writer_columns(self->database, "oidc_identities", error);
 	if (!columns) return FALSE;
 	if (g_hash_table_size(columns) == 0) {
 		g_hash_table_remove_all(self->attempts);

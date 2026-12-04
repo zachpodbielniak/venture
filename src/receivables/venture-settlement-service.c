@@ -1,6 +1,7 @@
 /* Copyright (C) 2026 Zach Podbielniak
  * SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "db/venture-database-context-private.h"
 #include "receivables/venture-settlement-private.h"
 
 #include <vk-kernels.h>
@@ -222,7 +223,7 @@ find_rows_among(VentureSettlementService *self, GType type, const gchar *field,
 	if (G_TYPE_INVALID == venture_entity_registry_lookup(venture_entity_registry_get_default(),
 		venture_entity_get_entity_name(prototype)))
 	{
-		g_autoptr(OrmInspector) inspector = orm_inspector_new(venture_database_get_connection(self->database), error);
+		g_autoptr(OrmInspector) inspector = venture_database_writer_inspector(self->database, error);
 		if (NULL == inspector)
 			return NULL;
 		if (!orm_inspector_has_table(inspector, venture_entity_get_table_name(prototype), NULL, error))

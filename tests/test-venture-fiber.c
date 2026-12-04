@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include <venture.h>
 #include "core/venture-fiber-private.h"
+#include "db/venture-database-context-private.h"
 
 typedef struct
 {
@@ -356,6 +357,68 @@ test_hold_waits_for_outermost_end(void)
 	g_assert_false(default_context_has_timer());
 }
 
+typedef struct
+{
+	VentureDatabase	*database;
+	gboolean	 saw_depth;
+	gboolean	 saw_permit;
+	gboolean	 resumed;
+} StackSplit;
+
+/* Begins, sets the permit, and yields while that state is still its own. */
+static void
+stack_split_a(gpointer data)
+{
+	StackSplit *split = data;
+	g_autoptr(GError) error = NULL;
+
+	g_assert_true(venture_database_begin(split->database, &error));
+	g_assert_no_error(error);
+	venture_database_permit_set(split->database,
+		VENTURE_DB_PERMIT_HOUSEHOLD_REMINDER, GINT_TO_POINTER(1));
+	venture_fiber_yield();
+	g_assert_true(venture_database_has_transaction(split->database));
+	g_assert_cmpint(GPOINTER_TO_INT(venture_database_permit_get(
+		split->database, VENTURE_DB_PERMIT_HOUSEHOLD_REMINDER)), ==, 1);
+	venture_database_rollback(split->database);
+	split->resumed = TRUE;
+}
+
+/* Reads only. Must not take the turn: A still holds it across the yield. */
+static void
+stack_split_b(gpointer data)
+{
+	StackSplit *split = data;
+
+	split->saw_depth = venture_database_has_transaction(split->database);
+	split->saw_permit = NULL != venture_database_permit_get(split->database,
+		VENTURE_DB_PERMIT_HOUSEHOLD_REMINDER);
+}
+
+/*
+ * A permit and a transaction belong to the stack that set them. Fiber B,
+ * running while A is yielded, sees neither. A finds both still there.
+ */
+static void
+test_stack_context_is_not_shared(void)
+{
+	g_autoptr(VentureDatabase) database = venture_database_new("sqlite://:memory:", NULL);
+	StackSplit split = { NULL, TRUE, TRUE, FALSE };
+	VentureFiber *fiber;
+
+	g_assert_nonnull(database);
+	split.database = database;
+	fiber = venture_fiber_new(stack_split_a, NULL, NULL, &split);
+	venture_fiber_wake(fiber);
+	/* The main stack does not touch the database. A holds the turn. */
+	venture_fiber_wake(venture_fiber_new(stack_split_b, NULL, NULL, &split));
+	g_assert_false(split.saw_depth);
+	g_assert_false(split.saw_permit);
+	venture_fiber_wake(fiber);
+	g_assert_true(split.resumed);
+	g_assert_false(venture_database_has_transaction(database));
+}
+
 /* A plain stack never waits for a key a yielded fiber holds: it gets no
  * hold and goes on, as it would have without holds. */
 static void
@@ -388,6 +451,7 @@ main(int argc, char **argv)
 	g_test_add_func("/fiber/count", test_count);
 	g_test_add_func("/fiber/current-on-another-thread", test_current_on_another_thread);
 	g_test_add_func("/fiber/deep-stack", test_deep_stack);
+	g_test_add_func("/fiber/stack-context-is-not-shared", test_stack_context_is_not_shared);
 	g_test_add_func("/fiber/hold/one-at-a-time", test_hold_one_at_a_time);
 	g_test_add_func("/fiber/hold/waits-for-transaction-end", test_hold_waits_for_transaction_end);
 	g_test_add_func("/fiber/hold/waits-for-outermost-end", test_hold_waits_for_outermost_end);

@@ -36,6 +36,7 @@
 
 #include "venture.h"
 #include "core/venture-fiber-private.h"
+#include "db/venture-database-context-private.h"
 
 #include <errno.h>
 #include <ucontext.h>
@@ -76,10 +77,12 @@ struct _VentureFiber
 #endif
 };
 
-static GThread		*fiber_thread;		/* atomic: read from any thread */
-static VentureFiber	*fiber_current;
-static VentureFiber	*fiber_starting;
-static guint		 fiber_live;		/* main thread only */
+static GThread			*fiber_thread;		/* atomic: read from any thread */
+static VentureFiber		*fiber_current;
+static VentureFiber		*fiber_starting;
+static guint			 fiber_live;		/* main thread only */
+static VentureFiberStackHook	 stack_hook;
+static gpointer			 stack_hook_data;
 
 /* --- Sanitizer bookkeeping ----------------------------------------------- */
 
@@ -158,6 +161,9 @@ fiber_entry(void)
 static void
 fiber_free(VentureFiber *self)
 {
+	/* The switch back already restored the outer stack. Drop this
+	 * fiber's database context before the stack is unmapped. */
+	venture_database_fiber_disposed(self);
 	munmap(self->mapping, self->mapping_size);
 	g_free(self);
 	fiber_live--;
@@ -221,7 +227,15 @@ venture_fiber_wake(VentureFiber *self)
 
 	self->outer = fiber_current;
 	self->depth = g_main_depth();
-	fiber_current = self;
+	{
+		VentureFiber *leaving = fiber_current;
+
+		fiber_current = self;
+		/* Even when this fiber brought no swap of its own. The
+		 * database context follows the stack, not the caller's swap. */
+		if (NULL != stack_hook)
+			stack_hook(leaving, self, stack_hook_data);
+	}
 	if (NULL != self->swap)
 		self->swap(self->data);
 	if (!self->started)
@@ -239,7 +253,13 @@ venture_fiber_wake(VentureFiber *self)
 	fiber_asan_left(save);
 	if (NULL != self->swap)
 		self->swap(self->data);
-	fiber_current = self->outer;
+	{
+		VentureFiber *leaving = self;
+
+		fiber_current = self->outer;
+		if (NULL != stack_hook)
+			stack_hook(leaving, self->outer, stack_hook_data);
+	}
 
 	if (self->done)
 	{
@@ -264,6 +284,23 @@ venture_fiber_current(void)
 	if (g_thread_self() != fiber_owner() || NULL == fiber_current)
 		return NULL;
 	return (g_main_depth() == fiber_current->depth) ? fiber_current : NULL;
+}
+
+VentureFiber *
+venture_fiber_stack(void)
+{
+	if (g_thread_self() != fiber_owner())
+		return NULL;
+	return fiber_current;
+}
+
+void
+venture_fiber_set_stack_hook(
+	VentureFiberStackHook	 hook,
+	gpointer		 data
+){
+	stack_hook = hook;
+	stack_hook_data = data;
 }
 
 /* Gives the thread back to whoever woke the running fiber. */

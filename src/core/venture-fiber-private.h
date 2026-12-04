@@ -54,6 +54,38 @@ venture_fiber_wake(VentureFiber *self);
 VentureFiber *
 venture_fiber_current(void);
 
+/*
+ * venture_fiber_stack:
+ *
+ * The fiber whose stack is in use on this thread, including while that
+ * fiber runs a nested main loop. %NULL on a plain stack and on every
+ * other thread. venture_fiber_current() is %NULL for the nested loop;
+ * this is not, because the loop is still that fiber's stack.
+ */
+VentureFiber *
+venture_fiber_stack(void);
+
+/*
+ * venture_fiber_set_stack_hook:
+ * @hook: (nullable): called with the fiber being left and the one being
+ *   entered, on every switch, including a fiber whose own swap is %NULL
+ * @data: for @hook
+ *
+ * One hook for the process. The database uses it to point the calling
+ * thread at the stack that is now running. Passing %NULL removes it.
+ */
+typedef void (*VentureFiberStackHook)(
+	VentureFiber	*leaving,
+	VentureFiber	*entering,
+	gpointer	 data
+);
+
+void
+venture_fiber_set_stack_hook(
+	VentureFiberStackHook	 hook,
+	gpointer		 data
+);
+
 void
 venture_fiber_yield(void);
 

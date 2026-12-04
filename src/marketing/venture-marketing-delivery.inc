@@ -1,3 +1,4 @@
+#include "db/venture-database-context-private.h"
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 static gboolean recipient_allowed(VentureMarketingService *self, VentureEntity *recipient, const gchar **reason, GError **error)
 {
@@ -114,7 +115,7 @@ static gboolean validate_suppression(VentureDatabase *database, VentureEntity *r
 	gpointer data, GError **error)
 {
 	VentureMarketingService *self = data;
-	g_autoptr(OrmInspector) inspector = orm_inspector_new(venture_database_get_connection(database), error);
+	g_autoptr(OrmInspector) inspector = venture_database_writer_inspector(database, error);
 	g_autoptr(GDateTime) now = venture_time_now();
 	g_autofree gchar *raw = string(row, "email"), *email = normalize(raw);
 	gboolean exists;

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "db/venture-database-context-private.h"
 #include <string.h>
 
 struct _VentureForgeCredentials
@@ -355,9 +356,9 @@ gboolean venture_forge_settings_import_legacy(VentureDatabase *database, gint64 
 		if (binding)
 		{
 			g_object_set(forge, "token", NULL, "webhook-secret", NULL, NULL);
-			g_object_set_data(G_OBJECT(database), "venture-forge-import-permit", forge);
+			venture_database_permit_set(database, VENTURE_DB_PERMIT_FORGE_IMPORT, forge);
 			ok = venture_database_save(database, forge, actor, error);
-			g_object_set_data(G_OBJECT(database), "venture-forge-import-permit", NULL);
+			venture_database_permit_set(database, VENTURE_DB_PERMIT_FORGE_IMPORT, NULL);
 		}
 	}
 	if (!ok) { venture_database_rollback(database); return FALSE; }
@@ -509,8 +510,8 @@ gboolean venture_forge_check_write(VentureDatabase *database, VentureEntity *ent
 		return TRUE;
 	}
 	if (!VENTURE_IS_FORGE(entity)) return TRUE;
-	importing = g_object_get_data(G_OBJECT(database), "venture-forge-import-permit") == entity;
-	if (importing) g_object_set_data(G_OBJECT(database), "venture-forge-import-permit", NULL);
+	importing = venture_database_permit_get(database, VENTURE_DB_PERMIT_FORGE_IMPORT) == entity;
+	if (importing) venture_database_permit_set(database, VENTURE_DB_PERMIT_FORGE_IMPORT, NULL);
 	if (venture_entity_get_id(entity) > 0)
 	{
 		old = venture_database_get(database, VENTURE_TYPE_FORGE, venture_entity_get_id(entity), error);

@@ -1,3 +1,4 @@
+#include "db/venture-database-context-private.h"
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "db/venture-database-snapshot-private.h"
 
@@ -46,8 +47,7 @@ static gint
 snapshot_table_exists(VentureDatabase *database, GType type, GError **error)
 {
 	g_autoptr(VentureEntity) prototype = g_object_new(type, NULL);
-	g_autoptr(GHashTable) columns = venture_schema_get_existing_columns(
-		venture_database_get_connection(database), venture_entity_get_table_name(prototype), error);
+	g_autoptr(GHashTable) columns = venture_database_writer_columns(database, venture_entity_get_table_name(prototype), error);
 	return columns == NULL ? -1 : g_hash_table_size(columns) != 0;
 }
 
@@ -706,7 +706,7 @@ snapshot_restore(VentureBackupService *self, gint64 org, JsonObject *archive,
 		VentureEntity *copy = g_ptr_array_index(restored, i);
 		if (!g_hash_table_contains(schemas, GSIZE_TO_POINTER(G_OBJECT_TYPE(copy))))
 		{
-			if (!venture_schema_create_table(venture_database_get_connection(self->database), G_OBJECT_TYPE(copy), error))
+			if (!venture_database_writer_create_table(self->database, G_OBJECT_TYPE(copy), error))
 				goto fail;
 			g_hash_table_add(schemas, GSIZE_TO_POINTER(G_OBJECT_TYPE(copy)));
 		}

@@ -1184,7 +1184,11 @@ test_future_type(Fixture *fixture, gconstpointer data)
 	(void)data;
 	g_assert_true(venture_entity_registry_register(venture_entity_registry_get_default(), VENTURE_TYPE_FEDERATION_TEST_RECORD, &error));
 	g_assert_no_error(error);
-	g_assert_true(venture_schema_create_table(venture_database_get_connection(fixture->database[0]), VENTURE_TYPE_FEDERATION_TEST_RECORD, &error));
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(fixture->database[0]);
+		g_assert_nonnull(writer_turn);
+		g_assert_true(venture_schema_create_table(venture_database_get_connection(fixture->database[0]), VENTURE_TYPE_FEDERATION_TEST_RECORD, &error));
+	}
 	g_assert_no_error(error);
 	g_object_set(record, "name", "New plugin type", "detail", "Extension data", NULL);
 	save(fixture, 0, record);

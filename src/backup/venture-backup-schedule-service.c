@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "db/venture-database-context-private.h"
 #include <glib/gstdio.h>
 #include <string.h>
 #include <errno.h>
@@ -597,8 +598,7 @@ static gint
 table_exists(VentureDatabase *database, GType type, GError **error)
 {
 	g_autoptr(VentureEntity) prototype = g_object_new(type, NULL);
-	g_autoptr(GHashTable) columns = venture_schema_get_existing_columns(
-		venture_database_get_connection(database), venture_entity_get_table_name(prototype), error);
+	g_autoptr(GHashTable) columns = venture_database_writer_columns(database, venture_entity_get_table_name(prototype), error);
 	return columns == NULL ? -1 : g_hash_table_size(columns) != 0;
 }
 

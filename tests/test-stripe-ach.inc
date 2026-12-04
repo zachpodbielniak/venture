@@ -430,7 +430,11 @@ test_ach_database_backstop(Fixture *f, gconstpointer data)
 	g_assert_true(g_file_get_contents("migrations/sqlite/000450_stripe_delayed_settlement.sql", &migration, NULL, &error));
 	g_assert_no_error(error);
 	g_assert_true(venture_database_begin(f->database, &error));
-	g_assert_false(venture_migrations_execute_sql(venture_database_get_connection(f->database), migration, &error));
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(f->database);
+		g_assert_nonnull(writer_turn);
+		g_assert_false(venture_migrations_execute_sql(venture_database_get_connection(f->database), migration, &error));
+	}
 	g_assert_nonnull(error);
 	g_clear_error(&error);
 	venture_database_rollback(f->database);

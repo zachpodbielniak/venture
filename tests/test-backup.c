@@ -398,13 +398,21 @@ test_postgresql_schema_visibility(void)
 	g_assert_no_error(error);
 	g_assert_true(venture_database_execute(first, "CREATE TABLE accounting_schema_probe (first_only INTEGER)", NULL, &error));
 	g_assert_no_error(error);
-	columns = venture_schema_get_existing_columns(venture_database_get_connection(second), "accounting_schema_probe", &error);
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(second);
+		g_assert_nonnull(writer_turn);
+		columns = venture_schema_get_existing_columns(venture_database_get_connection(second), "accounting_schema_probe", &error);
+	}
 	g_assert_no_error(error);
 	g_assert_cmpuint(g_hash_table_size(columns), ==, 0);
 	g_clear_pointer(&columns, g_hash_table_unref);
 	g_assert_true(venture_database_execute(second, "CREATE TABLE accounting_schema_probe (second_only INTEGER)", NULL, &error));
 	g_assert_no_error(error);
-	columns = venture_schema_get_existing_columns(venture_database_get_connection(second), "accounting_schema_probe", &error);
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(second);
+		g_assert_nonnull(writer_turn);
+		columns = venture_schema_get_existing_columns(venture_database_get_connection(second), "accounting_schema_probe", &error);
+	}
 	g_assert_no_error(error);
 	g_assert_cmpuint(g_hash_table_size(columns), ==, 1);
 	g_assert_true(g_hash_table_contains(columns, "second_only"));

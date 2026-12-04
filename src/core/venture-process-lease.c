@@ -21,25 +21,35 @@ struct _VentureProcessLease
 };
 G_DEFINE_FINAL_TYPE(VentureProcessLease, venture_process_lease, G_TYPE_OBJECT)
 
+static gboolean
+lease_release_on_writer(VentureDatabase *database, OrmConnection *connection,
+	gpointer data, GError **error)
+{
+	VentureProcessLease *self = data;
+	gboolean reusable = TRUE;
+
+	(void)database;
+	(void)connection;
+	(void)error;
+	if (self->postgres_locked)
+	{
+		g_autoptr(OrmResult) released = venture_database_query_raw(self->database, LEASE_RELEASE_SQL, NULL, NULL);
+		/* An aborted transaction refuses the unlock statement. Forgetting
+		 * that failure would let this connection recursively acquire a
+		 * second session lock and silently leak its first one. */
+		reusable = released != NULL;
+	}
+	if (g_object_get_data(G_OBJECT(self->database), LEASE_DATA) == self)
+		g_object_set_data(G_OBJECT(self->database), LEASE_DATA, reusable ? NULL : GINT_TO_POINTER(1));
+	return TRUE;
+}
+
 static void
 venture_process_lease_finalize(GObject *object)
 {
 	VentureProcessLease *self = VENTURE_PROCESS_LEASE(object);
 	if (self->database)
-	{
-		g_autoptr(GRecMutexLocker) lock = venture_database_lock_scope(self->database);
-		gboolean reusable = TRUE;
-		if (self->postgres_locked)
-		{
-			g_autoptr(OrmResult) released = venture_database_query_raw(self->database, LEASE_RELEASE_SQL, NULL, NULL);
-			/* An aborted transaction refuses the unlock statement. Forgetting
-			 * that failure would let this connection recursively acquire a
-			 * second session lock and silently leak its first one. */
-			reusable = released != NULL;
-		}
-		if (g_object_get_data(G_OBJECT(self->database), LEASE_DATA) == self)
-			g_object_set_data(G_OBJECT(self->database), LEASE_DATA, reusable ? NULL : GINT_TO_POINTER(1));
-	}
+		venture_database_run_on_writer(self->database, lease_release_on_writer, self, NULL);
 	if (self->database_fd >= 0) close(self->database_fd);
 	if (self->state_fd >= 0) close(self->state_fd);
 	g_clear_object(&self->database);
@@ -78,53 +88,79 @@ lease_file(const gchar *path, gboolean create, GError **error)
 	}
 	return fd;
 }
-VentureProcessLease *
-venture_process_lease_acquire(VentureDatabase *database, const gchar *state_directory, GError **error)
+typedef struct
 {
+	const gchar *state_directory;
+	VentureProcessLease *lease;
+} LeaseAcquire;
+
+static gboolean
+lease_acquire_on_writer(VentureDatabase *database, OrmConnection *connection,
+	gpointer data, GError **error)
+{
+	LeaseAcquire *call = data;
 	g_autoptr(VentureProcessLease) self = NULL;
-	g_autoptr(GRecMutexLocker) lock = NULL;
 	g_autoptr(OrmResult) result = NULL;
 	g_autofree gchar *path = NULL;
-	g_return_val_if_fail(VENTURE_IS_DATABASE(database), NULL);
-	g_return_val_if_fail(state_directory != NULL, NULL);
-	lock = venture_database_lock_scope(database);
+
+	(void)connection;
 	if (g_object_get_data(G_OBJECT(database), LEASE_DATA) || venture_database_has_transaction(database))
 	{
 		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT,
 			"Acquire the process lease once, before starting transactions or services");
-		return NULL;
+		return FALSE;
 	}
 	self = g_object_new(VENTURE_TYPE_PROCESS_LEASE, NULL);
 	self->database = g_object_ref(database);
-	path = g_build_filename(state_directory, ".venture-process.lock", NULL);
+	path = g_build_filename(call->state_directory, ".venture-process.lock", NULL);
 	self->state_fd = lease_file(path, TRUE, error);
-	if (self->state_fd < 0) return NULL;
+	if (self->state_fd < 0)
+		return FALSE;
 	if (venture_database_get_backend(database) == VENTURE_DATABASE_BACKEND_POSTGRES)
 	{
 		result = venture_database_query_raw(database, LEASE_TRY_SQL, NULL, error);
-		if (!result) return NULL;
+		if (!result)
+			return FALSE;
 		self->postgres_locked = orm_result_next(result) && orm_row_get_integer(orm_result_get_row(result), 0) == 1;
 		if (!self->postgres_locked)
 		{
 			g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT,
 				"Another server or maintenance process holds this database");
-			return NULL;
+			return FALSE;
 		}
 	}
 	else
 	{
 		result = venture_database_query_raw(database, "PRAGMA database_list", NULL, error);
-		if (!result) return NULL;
+		if (!result)
+			return FALSE;
 		while (orm_result_next(result))
 		{
 			OrmRow *row = orm_result_get_row(result);
 			const gchar *filename = orm_row_get_string(row, 2);
-			if (g_strcmp0(orm_row_get_string(row, 1), "main") || !filename || !*filename) continue;
+			if (g_strcmp0(orm_row_get_string(row, 1), "main") || !filename || !*filename)
+				continue;
 			self->database_fd = lease_file(filename, FALSE, error);
-			if (self->database_fd < 0) return NULL;
+			if (self->database_fd < 0)
+				return FALSE;
 			break;
 		}
 	}
 	g_object_set_data(G_OBJECT(database), LEASE_DATA, self);
-	return g_steal_pointer(&self);
+	call->lease = g_steal_pointer(&self);
+	return TRUE;
+}
+
+VentureProcessLease *
+venture_process_lease_acquire(VentureDatabase *database, const gchar *state_directory, GError **error)
+{
+	LeaseAcquire call;
+
+	g_return_val_if_fail(VENTURE_IS_DATABASE(database), NULL);
+	g_return_val_if_fail(state_directory != NULL, NULL);
+	call.state_directory = state_directory;
+	call.lease = NULL;
+	if (!venture_database_run_on_writer(database, lease_acquire_on_writer, &call, error))
+		return NULL;
+	return call.lease;
 }

@@ -493,7 +493,11 @@ corrupt_imported_batch(Fixture *fixture, VentureEntity *entry)
 	 * ordinary writers now refuse an unbalanced batch at posting. */
 	sql = g_strdup_printf("DELETE FROM %s WHERE id = (SELECT MIN(id) FROM %s)",
 		venture_entity_get_table_name(entry), venture_entity_get_table_name(entry));
-	g_assert_true(orm_connection_execute(venture_database_get_connection(fixture->database), sql, &error));
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(fixture->database);
+		g_assert_nonnull(writer_turn);
+		g_assert_true(orm_connection_execute(venture_database_get_connection(fixture->database), sql, &error));
+	}
 	g_assert_no_error(error);
 }
 

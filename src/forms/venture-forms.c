@@ -17,6 +17,7 @@
  */
 
 #include "venture-forms-private.h"
+#include "db/venture-database-context-private.h"
 
 #include <math.h>
 #include <stripe-glib.h>
@@ -997,7 +998,7 @@ forms_summary_invoke(VentureAction *action, VentureEntity *form, GHashTable *par
 	const VentureActor *actor, GError **error)
 {
 	VentureDatabase *database = venture_action_get_data(action);
-	GWeakRef *reference = g_object_get_data(G_OBJECT(database), "venture-forms-payment-context");
+	GWeakRef *reference = venture_database_permit_get(database, VENTURE_DB_PERMIT_FORMS_PAYMENT);
 	g_autoptr(VentureContext) context = reference != NULL ? g_weak_ref_get(reference) : NULL;
 	g_autoptr(VentureEntity) version = NULL, result = NULL;
 	g_autoptr(VentureDateRange) period = NULL;
@@ -1033,7 +1034,7 @@ forms_definition_invoke(VentureAction *action, VentureEntity *form, GHashTable *
 	const VentureActor *actor, GError **error)
 {
 	VentureDatabase *database = venture_action_get_data(action);
-	GWeakRef *reference = g_object_get_data(G_OBJECT(database), "venture-forms-payment-context");
+	GWeakRef *reference = venture_database_permit_get(database, VENTURE_DB_PERMIT_FORMS_PAYMENT);
 	g_autoptr(VentureContext) context = reference != NULL ? g_weak_ref_get(reference) : NULL;
 	g_autoptr(JsonNode) definition = NULL;
 	g_autofree gchar *text = NULL, *name = NULL;
@@ -1214,7 +1215,7 @@ venture_forms_install(VentureContext *context)
 	{
 		GWeakRef *reference = g_new0(GWeakRef, 1);
 		g_weak_ref_init(reference, context);
-		g_object_set_data_full(G_OBJECT(database), "venture-forms-payment-context", reference, forms_payment_context_free);
+		venture_database_permit_set_full(database, VENTURE_DB_PERMIT_FORMS_PAYMENT, reference, forms_payment_context_free);
 	}
 
 
@@ -3087,7 +3088,7 @@ forms_forget_mail_rows(VentureDatabase *database, VentureQuery *query, const Ven
 	gint64 *cancelled, GError **error)
 {
 	g_autoptr(GPtrArray) rows = NULL;
-	g_autoptr(OrmInspector) inspector = orm_inspector_new(venture_database_get_connection(database), error);
+	g_autoptr(OrmInspector) inspector = venture_database_writer_inspector(database, error);
 	g_autoptr(GError) inspection_error = NULL;
 	gboolean exists;
 	guint i;

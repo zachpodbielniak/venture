@@ -1,3 +1,4 @@
+#include "db/venture-database-context-private.h"
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 
 static gboolean
@@ -147,8 +148,7 @@ venture_project_service_record_progress(VentureProjectService *self, VentureEnti
 	if (venture_entity_registry_lookup(venture_entity_registry_get_default(), "project_scope") == G_TYPE_INVALID)
 	{
 		g_autoptr(VentureEntity) prototype = g_object_new(VENTURE_TYPE_PROJECT_SCOPE, NULL);
-		g_autoptr(GHashTable) columns = venture_schema_get_existing_columns(
-			venture_database_get_connection(self->database), venture_entity_get_table_name(prototype), error);
+		g_autoptr(GHashTable) columns = venture_database_writer_columns(self->database, venture_entity_get_table_name(prototype), error);
 		if (columns == NULL) return FALSE;
 		if (g_hash_table_size(columns) == 0) return TRUE;
 	}

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "db/venture-database-context-private.h"
 #include "venture-sales-private.h"
 
 struct _VentureSalesService {
@@ -41,7 +42,7 @@ static gboolean tracking_ready(VentureDatabase *db, gboolean *ready, GError **er
 	*ready = TRUE;
 	if (module_enabled()) return TRUE;
 	prototype = g_object_new(VENTURE_TYPE_SALES_CREDIT, NULL);
-	columns = venture_schema_get_existing_columns(venture_database_get_connection(db), venture_entity_get_table_name(prototype), error);
+	columns = venture_database_writer_columns(db, venture_entity_get_table_name(prototype), error);
 	if (!columns) return FALSE;
 	*ready = g_hash_table_size(columns) != 0;
 	return TRUE;
@@ -361,7 +362,7 @@ gboolean venture_sales_check_purge(VentureDatabase *db, VentureEntity *entity, G
 	types[0] = VENTURE_TYPE_SALES_ASSIGNMENT; types[1] = VENTURE_TYPE_SALES_CREDIT;
 	for (i = 0; i < G_N_ELEMENTS(types); i++) {
 		g_autoptr(VentureEntity) prototype = g_object_new(types[i], NULL);
-		g_autoptr(GHashTable) columns = venture_schema_get_existing_columns(venture_database_get_connection(db), venture_entity_get_table_name(prototype), error);
+		g_autoptr(GHashTable) columns = venture_database_writer_columns(db, venture_entity_get_table_name(prototype), error);
 		g_autoptr(VentureQuery) query = NULL;
 		gint64 count;
 		if (!columns) return FALSE;

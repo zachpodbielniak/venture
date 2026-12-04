@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture-forms-private.h"
+#include "db/venture-database-context-private.h"
 #include "core/venture-fiber-private.h"
 #include <glib/gstdio.h>
 #include <string.h>
@@ -164,7 +165,7 @@ static gboolean upload_storage_fail(GError **error, const gchar *operation, gint
 
 static gchar *upload_root(VentureDatabase *database, GError **error)
 {
-	GWeakRef *reference = g_object_get_data(G_OBJECT(database), "venture-forms-payment-context");
+	GWeakRef *reference = venture_database_permit_get(database, VENTURE_DB_PERMIT_FORMS_PAYMENT);
 	g_autoptr(VentureContext) context = reference != NULL ? g_weak_ref_get(reference) : NULL;
 	if (context == NULL) { g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_INITIALIZED, "Attachment storage is unavailable"); return NULL; }
 	return g_build_filename(venture_config_get_state_dir(venture_context_get_config(context)), "attachments", NULL);
@@ -415,7 +416,7 @@ void venture_forms_upload_part_free(gpointer data)
 static gboolean upload_scan_parts(VentureDatabase *database, GPtrArray *fields,
 	GPtrArray *parts, GError **error)
 {
-	GWeakRef *reference = g_object_get_data(G_OBJECT(database), "venture-forms-payment-context");
+	GWeakRef *reference = venture_database_permit_get(database, VENTURE_DB_PERMIT_FORMS_PAYMENT);
 	g_autoptr(VentureContext) context = reference != NULL ? g_weak_ref_get(reference) : NULL;
 	g_autofree gchar *executable = NULL;
 	UploadScanner *scanner = g_object_get_data(G_OBJECT(database), "venture-forms-upload-scanner");

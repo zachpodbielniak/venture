@@ -999,7 +999,11 @@ test_disabled_migration(void)
 	g_assert_no_error(error);
 	g_assert_true(venture_database_migrate(db, registry, &error));
 	g_assert_no_error(error);
-	inspector = orm_inspector_new(venture_database_get_connection(db), &error);
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(db);
+		g_assert_nonnull(writer_turn);
+		inspector = orm_inspector_new(venture_database_get_connection(db), &error);
+	}
 	g_assert_no_error(error);
 	g_assert_false(orm_inspector_has_table(inspector, "vendor_bills", NULL, &error));
 	g_assert_no_error(error);
@@ -1026,7 +1030,11 @@ test_disabled_migration(void)
 	g_assert_nonnull(stored);
 	g_object_get(stored, "name", &name, NULL);
 	g_assert_cmpstr(name, ==, "Legacy supplier");
-	inspector = orm_inspector_new(venture_database_get_connection(db), &error);
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(db);
+		g_assert_nonnull(writer_turn);
+		inspector = orm_inspector_new(venture_database_get_connection(db), &error);
+	}
 	g_assert_no_error(error);
 	g_assert_true(orm_inspector_has_table(inspector, "vendor_bills", NULL, &error));
 	g_assert_no_error(error);

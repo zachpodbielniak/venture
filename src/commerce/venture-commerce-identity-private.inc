@@ -1,11 +1,12 @@
+#include "db/venture-database-context-private.h"
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 gboolean
 venture_commerce_check_write(VentureDatabase *database, VentureEntity *entity, gboolean removal, GError **error)
 {
 	gpointer permit;
 	if (!VENTURE_IS_COMMERCE_IMPORT_LINK(entity)) return TRUE;
-	permit = g_object_get_data(G_OBJECT(database), "commerce-identity-permit");
-	g_object_set_data(G_OBJECT(database), "commerce-identity-permit", NULL);
+	permit = venture_database_permit_get(database, VENTURE_DB_PERMIT_COMMERCE_IDENTITY);
+	venture_database_permit_set(database, VENTURE_DB_PERMIT_COMMERCE_IDENTITY, NULL);
 	if (removal || permit != entity || venture_entity_get_id(entity) != 0)
 	{
 		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_PERMISSION_DENIED,
@@ -90,9 +91,9 @@ commerce_identity_save(VentureCommerceService *self, VentureIntegrationConnectio
 		"provider", provider, "account-id", account, "environment", environment, "remote-id", remote,
 		"connection-id", venture_entity_get_id(VENTURE_ENTITY(binding)), "reason", reason,
 		g_str_equal(kind, "order") ? "invoice-id" : "company-id", target, NULL);
-	g_object_set_data(G_OBJECT(self->database), "commerce-identity-permit", link);
+	venture_database_permit_set(self->database, VENTURE_DB_PERMIT_COMMERCE_IDENTITY, link);
 	ok = venture_database_save(self->database, link, actor, error);
-	g_object_set_data(G_OBJECT(self->database), "commerce-identity-permit", NULL);
+	venture_database_permit_set(self->database, VENTURE_DB_PERMIT_COMMERCE_IDENTITY, NULL);
 	return ok;
 }
 static gboolean

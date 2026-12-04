@@ -80,8 +80,16 @@ test_upgrade(void)
 	g_autoptr(GPtrArray) rows = NULL;
 	GType type;
 	guint i;
-	g_assert_true(venture_schema_create_table(venture_database_get_connection(db), VENTURE_TYPE_USER, &error));
-	g_assert_true(venture_schema_create_table(venture_database_get_connection(db), VENTURE_TYPE_ORGANIZATION, &error));
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(db);
+		g_assert_nonnull(writer_turn);
+		g_assert_true(venture_schema_create_table(venture_database_get_connection(db), VENTURE_TYPE_USER, &error));
+	}
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(db);
+		g_assert_nonnull(writer_turn);
+		g_assert_true(venture_schema_create_table(venture_database_get_connection(db), VENTURE_TYPE_ORGANIZATION, &error));
+	}
 	g_assert_true(venture_database_execute(db,
 		"INSERT INTO users (id, uuid, username, role, active) VALUES (17, 'old-owner', 'old-owner', 'owner', 1), (18, 'old-editor', 'old-editor', 'editor', 1);"
 		"INSERT INTO organizations (id, uuid, name, slug, active) VALUES (31, 'old-a', 'Entity A', 'a', 1), (32, 'old-b', 'Entity B', 'b', 1)", NULL, &error));
