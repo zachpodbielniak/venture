@@ -20,6 +20,7 @@
  */
 
 #include <venture.h>
+#include "db/venture-database-context-private.h"
 #include <libsoup/soup.h>
 #include <math.h>
 #include <string.h>
@@ -106,6 +107,9 @@ settle(Fixture *fixture)
 
 	while (g_main_context_iteration(NULL, FALSE))
 		;
+	/* A run's write-back (the mirror's promotion too) may still be
+	 * parked on its statements (VENTURE #98 step 5). */
+	g_assert_true(venture_database_wait_idle(fixture->database, 30));
 }
 
 /* A push source in @org, GOLD, switched on. */

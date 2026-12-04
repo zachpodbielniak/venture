@@ -574,9 +574,11 @@ save_authorized(VenturePostingService *self, VentureDatabase *db,
 	g_autoptr(VentureEntity) expected = copy_record(entity);
 	g_autoptr(JsonNode) diff = NULL;
 
+	venture_database_turn_take(db);
 	self->write_permit = entity;
 	ok = venture_database_save(db, entity, actor, error);
 	self->write_permit = NULL;
+	venture_database_turn_give(db);
 	if (ok)
 	{
 		/* Generic validators may supply defaults for ordinary records. They
@@ -2156,6 +2158,7 @@ venture_ledger_save_source(VentureDatabase *db, VentureEntity *entity,
 	g_autofree gchar *source_uuid = g_strdup(venture_entity_get_uuid(entity));
 	gboolean postable;
 	gboolean changed;
+	gboolean saved;
 	guint i;
 
 	if (NULL == source)
@@ -2202,12 +2205,17 @@ venture_ledger_save_source(VentureDatabase *db, VentureEntity *entity,
 		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION, "A posted source cannot lose its amount");
 		goto fail;
 	}
+	/* The permit is set and consumed under the writer turn, so no other
+	 * writer can see or change it while this save yields on a statement
+	 * (VENTURE #98 step 5). Given back on both paths. */
+	venture_database_turn_take(db);
 	self->source_permit = copy;
-	if (!venture_database_save(db, copy, actor, error))
-	{
+	saved = venture_database_save(db, copy, actor, error);
+	if (!saved)
 		self->source_permit = NULL;
+	venture_database_turn_give(db);
+	if (!saved)
 		goto fail;
-	}
 	/* Incomplete operational records are not postable yet. Once one is,
 	 * every save is held to the posting rules, regardless of surface; one
 	 * that stops being postable takes back what it posted. */

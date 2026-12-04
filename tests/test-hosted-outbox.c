@@ -3,6 +3,7 @@
  * Its outbox must still go out on its own, and mail queued before the
  * business has set up sending must wait for it rather than fail. */
 #include <venture.h>
+#include "db/venture-database-context-private.h"
 #include "venture-test-accounting.h"
 #include "venture-test-util.h"
 
@@ -94,6 +95,9 @@ test_delivers_without_caller(Fixture *f, gconstpointer unused)
 		g_usleep(G_TIME_SPAN_SECOND / 10);
 	}
 	g_assert_cmpuint(venture_log_mailer_get_messages(f->mailer)->len, ==, 1);
+	/* The delivery's own update may still be parked on its statements
+	 * (VENTURE #98 step 5): let it land before reading the row. */
+	g_assert_true(venture_database_wait_idle(f->db, 10));
 	{
 		g_autofree gchar *state = state_of(f, id);
 		g_assert_cmpstr(state, ==, "sent");

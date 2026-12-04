@@ -37,9 +37,11 @@ static gboolean
 delivery_save(VentureProjectService *self, VentureEntity *record, const VentureActor *actor, GError **error)
 {
 	gboolean ok;
+	venture_database_turn_take(self->database);
 	self->delivery_writing = record;
 	ok = venture_database_save(self->database, record, actor, error);
 	self->delivery_writing = NULL;
+	venture_database_turn_give(self->database);
 	return ok;
 }
 

@@ -84,6 +84,34 @@ venture_database_set_strict(VentureDatabaseStrict mode);
 guint
 venture_database_get_strict_reports(void);
 
+/*
+ * venture_database_get_statement_yields:
+ *
+ * VENTURE #98 step 5: how many statements a fiber has yielded for in this
+ * process, on any database. A test reads it before and after to prove a
+ * request's statements yielded rather than blocked the loop.
+ *
+ * Returns: the count
+ */
+guint
+venture_database_get_statement_yields(void);
+
+void
+venture_database_set_statement_delay_writer_only(
+	VentureDatabase	*self,
+	gboolean	 writer_only
+);
+
+guint64
+venture_database_get_records_built_off_main(void);
+
+GPtrArray *
+venture_database_test_build_records(
+	VentureDatabase	*self,
+	GType		 entity_type,
+	OrmResult	*rows
+);
+
 G_END_DECLS
 
 #endif /* VENTURE_DATABASE_TEST_PRIVATE_H */

@@ -33,6 +33,13 @@ venture_data_class_declare_type(GType type, VentureDataClass classification)
 	g_return_if_fail(g_type_is_a(type, VENTURE_TYPE_ENTITY));
 	g_return_if_fail(classification > VENTURE_DATA_CLASS_UNKNOWN &&
 	                classification <= VENTURE_DATA_CLASS_TENANT_ADMIN);
+	/* The same classification again is not a change (the registry and
+	 * a lazy module may both declare it); a different one on a frozen
+	 * type is refused (VENTURE #98 step 5 addendum). */
+	if (GPOINTER_TO_INT(g_type_get_qdata(type, classification_key())) == (gint)classification)
+		return;
+	if (venture_entity_type_refuses_write(type, "venture_data_class_declare_type"))
+		return;
 	g_type_set_qdata(type, classification_key(), GINT_TO_POINTER(classification));
 }
 

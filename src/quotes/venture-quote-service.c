@@ -1,6 +1,7 @@
 /* Copyright (C) 2026 Zach Podbielniak
  * SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "db/venture-database-context-private.h"
 #include "venture-quote-mail.h"
 #include <sys/random.h>
 #include <errno.h>
@@ -160,9 +161,11 @@ write_record(VentureQuoteService *self, VentureEntity *r, const VentureActor *ac
 	g_autoptr(JsonNode) diff = NULL;
 	gboolean ok;
 	venture_entity_copy_properties_from(snapshot, r, FALSE);
+	venture_database_turn_take(self->database);
 	self->writing = r;
 	ok = venture_database_save(self->database, r, actor, error);
 	self->writing = NULL;
+	venture_database_turn_give(self->database);
 	if (ok)
 	{
 		diff = venture_entity_diff(snapshot, r);
@@ -995,11 +998,13 @@ venture_quotes_remove_hook(VentureDatabase *db, VentureEntity *r, guint operatio
 	if (q == NULL) goto done;
 	snapshot = g_object_new(G_OBJECT_TYPE(r), NULL);
 	venture_entity_copy_properties_from(snapshot, r, FALSE);
+	venture_database_turn_take(db);
 	self->removing = r;
 	if (operation == 0) ok = venture_database_delete(db, r, actor, error);
 	else if (operation == 1) ok = venture_database_restore(db, r, actor, error);
 	else ok = venture_database_purge(db, r, actor, error);
 	self->removing = NULL;
+	venture_database_turn_give(db);
 	if (ok) ok = compute(self, q, error) && write_record(self, q, actor, error);
 done:
 	if (ok) return venture_database_commit(db, error);

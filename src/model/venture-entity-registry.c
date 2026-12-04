@@ -246,6 +246,12 @@ venture_entity_registry_register(
 		return FALSE;
 	}
 
+	/* VENTURE #98 step 5 addendum: the registry itself is read on the
+	 * main thread only, so it stays open after the freeze (a test's
+	 * fixture type, a fresh registry built for a restore). What the
+	 * connections' threads read is the type's own metadata, which the
+	 * database layer freezes before the first record of a type is built
+	 * off this thread (venture_entity_type_ensure_frozen()). */
 	g_hash_table_insert(self->types, g_strdup(entity_name),
 	                    GSIZE_TO_POINTER(entity_type));
 	g_hash_table_insert(self->prototypes, g_strdup(entity_name),

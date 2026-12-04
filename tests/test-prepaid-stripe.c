@@ -75,6 +75,15 @@ prepaid_cancelled_while_waiting(Fixture *f, VentureStripeService *provider, Prep
 	holder = venture_fiber_hold(key, f->database);
 	g_assert_nonnull(holder);
 	venture_fiber_wake(venture_fiber_new(prepay_call_run, prepay_call_done, NULL, &call));
+	/* Its reads yield on their statements first (VENTURE #98 step 5):
+	 * run the loop until it is queued for the customer. */
+	{
+		gint64 deadline = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+
+		while (0 == venture_fiber_hold_waiting(key) && !call.done &&
+		       g_get_monotonic_time() < deadline)
+			g_main_context_iteration(NULL, TRUE);
+	}
 	g_assert_false(call.done);
 	g_assert_cmpuint(venture_fiber_hold_waiting(key), ==, 1);
 	g_object_set(cancel, "action", "cancel", "subscription-id", subscription, "at", now, NULL); save(f, cancel);

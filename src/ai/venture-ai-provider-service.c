@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "db/venture-database-context-private.h"
 #include "core/venture-fiber-private.h"
 #include <string.h>
 
@@ -118,9 +119,15 @@ invalid:
 }
 static gboolean save(VentureAiProviderService *self, VentureEntity *entity, const VentureActor *actor, GError **error)
 {
-	VentureEntity *previous = self->writing;
+	VentureEntity *previous;
 	gboolean result;
-	self->writing = entity; result = venture_database_save(self->database, entity, actor, error); self->writing = previous;
+	/* Under the writer turn: see venture_database_turn_take(). */
+	venture_database_turn_take(self->database);
+	previous = self->writing;
+	self->writing = entity;
+	result = venture_database_save(self->database, entity, actor, error);
+	self->writing = previous;
+	venture_database_turn_give(self->database);
 	return result;
 }
 static VentureEntity *by_key(VentureAiProviderService *self, GType type, const gchar *field, const gchar *key, GError **error)

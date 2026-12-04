@@ -6,6 +6,7 @@
  */
 
 #include "venture.h"
+#include "db/venture-database-context-private.h"
 #include <string.h>
 #include <errno.h>
 #include "formula/venture-formula-private.h"
@@ -98,6 +99,13 @@ venture_context_finalize(GObject *object)
 static void
 venture_context_dispose(GObject *object)
 {
+	VentureContext *self = VENTURE_CONTEXT(object);
+
+	/* A fiber parked half-way through a save still runs this context's
+	 * handlers (notify, feeds) when it resumes: let it finish first
+	 * (VENTURE #98 step 5). Bounded; a no-op inside a dispatch. */
+	if (NULL != self->database)
+		(void)venture_database_wait_idle(self->database, 10);
 #ifdef VENTURE_HAVE_SQLITE
 	venture_feeds_shutdown(VENTURE_CONTEXT(object));
 #endif

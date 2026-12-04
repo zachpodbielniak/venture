@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "db/venture-database-context-private.h"
 #include "venture-activity-private.h"
 #include <string.h>
 
@@ -266,9 +267,11 @@ static gboolean
 write_record(VentureActivityService *self, VentureEntity *row, const VentureActor *actor, GError **error)
 {
 	gboolean ok;
+	venture_database_turn_take(self->database);
 	self->writing = row;
 	ok = venture_database_save(self->database, row, actor, error);
 	self->writing = NULL;
+	venture_database_turn_give(self->database);
 	return ok;
 }
 

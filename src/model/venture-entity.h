@@ -1032,6 +1032,69 @@ venture_entity_equal(
 	VentureEntity	*b
 );
 
+/**
+ * venture_entity_types_freeze:
+ *
+ * Freezes every record type that exists now (VENTURE #98 step 5
+ * addendum): refs its class and the enum classes its properties name, so
+ * no class_init runs after this; fills the property-layout, entity-name,
+ * table-name and sensitive-field caches, so nothing fills one lazily on
+ * another thread; and marks the type frozen, after which every per-type
+ * metadata setter (venture_entity_class_set_*(),
+ * venture_data_class_declare_type()) is a g_critical() and changes
+ * nothing. Registering a record type in the entity registry afterwards is
+ * refused the same way. Called once by the web server at start, on the
+ * main thread, after plugins and modules have loaded.
+ */
+void
+venture_entity_types_freeze(void);
+
+/**
+ * venture_entity_types_are_frozen:
+ *
+ * Returns: %TRUE once venture_entity_types_freeze() has run
+ */
+gboolean
+venture_entity_types_are_frozen(void);
+
+/**
+ * venture_entity_type_ensure_frozen:
+ * @type: a #VentureEntity type
+ *
+ * Freezes @type (and its ancestors) as venture_entity_types_freeze() does,
+ * unless it already is. The database layer calls it on the calling thread
+ * before it hands a job that builds records of @type to a connection's
+ * thread, so a type first used after start-up -- or in a test or tool
+ * that never starts a server -- is frozen before any other thread reads
+ * its metadata.
+ */
+void
+venture_entity_type_ensure_frozen(GType type);
+
+/**
+ * venture_entity_type_is_frozen:
+ * @type: a #VentureEntity type
+ *
+ * Returns: %TRUE when @type's metadata is frozen
+ */
+gboolean
+venture_entity_type_is_frozen(GType type);
+
+/**
+ * venture_entity_type_refuses_write: (skip)
+ * @type: a #VentureEntity type
+ * @what: the setter, for the message
+ *
+ * For the metadata setters: a write to a frozen type is a g_critical().
+ *
+ * Returns: %TRUE when the write must not happen
+ */
+gboolean
+venture_entity_type_refuses_write(
+	GType		 type,
+	const gchar	*what
+);
+
 G_END_DECLS
 
 #endif /* VENTURE_ENTITY_H */

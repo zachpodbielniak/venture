@@ -165,6 +165,8 @@ typedef struct {
 	gboolean done;
 	gboolean probed;		/* a main-loop probe ran before it finished */
 	gboolean probed_before_done;
+	gboolean in_provider;		/* inside venture_stripe_execute() */
+	gboolean loop_ran_in_provider;	/* the loop dispatched meanwhile */
 } FiberCall;
 
 static void
@@ -173,7 +175,9 @@ fiber_call_run(gpointer data)
 	FiberCall *call = data;
 	g_autoptr(StripeRequest) request = stripe_request_new(STRIPE_ACCOUNT_RETRIEVE);
 	if (call->transaction) g_assert_true(venture_database_begin(call->transaction, NULL));
+	call->in_provider = TRUE;
 	call->result = venture_stripe_execute(call->client, request, NULL, &call->error);
+	call->in_provider = FALSE;
 	if (call->transaction) venture_database_rollback(call->transaction);
 }
 
@@ -204,6 +208,17 @@ fiber_call_clear(FiberCall *call)
 	g_clear_pointer(&call->result, stripe_resource_free);
 	g_clear_error(&call->error);
 	g_clear_object(&call->client);
+}
+
+/* A source on the main loop: notes whether it ran during the provider call. */
+static gboolean
+fiber_call_watch(gpointer data)
+{
+	FiberCall *call = data;
+
+	if (call->in_provider)
+		call->loop_ran_in_provider = TRUE;
+	return G_SOURCE_CONTINUE;
 }
 
 /* Starts @call as a fiber; returns whether it finished without yielding. */
@@ -369,7 +384,17 @@ test_fiber_transaction_blocks(Fixture *f, gconstpointer data)
 	thread = g_thread_new("release", release_when_held, &releaser);
 	call.client = stub_client(f, NULL, 30, fake);
 	call.transaction = f->database;
-	g_assert_true(fiber_call_start(&call));
+	/* Its BEGIN is a statement it yields on (VENTURE #98 step 5); the
+	 * Stripe call after it, inside the transaction, must not yield: a
+	 * source that runs every millisecond never sees it in flight. */
+	{
+		guint watch = g_timeout_add(1, fiber_call_watch, &call);
+
+		if (!fiber_call_start(&call))
+			run_until(fiber_call_finished, &call);
+		g_source_remove(watch);
+	}
+	g_assert_false(call.loop_ran_in_provider);
 	g_thread_join(thread);
 	g_assert_cmpint(releaser.seen, ==, 1);
 	g_assert_no_error(call.error);

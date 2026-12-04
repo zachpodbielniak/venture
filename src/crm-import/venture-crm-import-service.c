@@ -260,9 +260,11 @@ static gboolean
 save_owned(VentureCrmImportService *self, VentureEntity *record, const VentureActor *actor, GError **error)
 {
 	gboolean ok;
+	venture_database_turn_take(self->database);
 	self->writing = record;
 	ok = venture_database_save(self->database, record, actor, error);
 	self->writing = NULL;
+	venture_database_turn_give(self->database);
 	return ok;
 }
 

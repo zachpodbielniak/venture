@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "db/venture-database-context-private.h"
 #include <string.h>
 
 struct _VentureProjectService
@@ -67,9 +68,11 @@ static gboolean
 write_owned(VentureProjectService *self, VentureEntity *record, const VentureActor *actor, GError **error)
 {
 	gboolean ok;
+	venture_database_turn_take(self->database);
 	self->writing = record;
 	ok = venture_database_save(self->database, record, actor, error);
 	self->writing = NULL;
+	venture_database_turn_give(self->database);
 	return ok;
 }
 
@@ -117,6 +120,7 @@ venture_project_service_approve_time(VentureProjectService *self, VentureEntity 
 	g_autoptr(VentureEntity) candidate = NULL;
 	g_autoptr(VentureEntity) previous = NULL;
 	gboolean ok = FALSE;
+	gboolean turn_taken = FALSE;
 	g_return_val_if_fail(VENTURE_IS_PROJECT_SERVICE(self), FALSE);
 	if (self->database == NULL) return refuse(error, "database is unavailable");
 	if (!G_TYPE_CHECK_INSTANCE_TYPE(time, VENTURE_TYPE_PROJECT_TIME))
@@ -135,6 +139,8 @@ venture_project_service_approve_time(VentureProjectService *self, VentureEntity 
 			venture_entity_get_id(candidate), error);
 		if (previous == NULL) goto out;
 	}
+	venture_database_turn_take(self->database);
+	turn_taken = TRUE;
 	self->approving = candidate;
 	/* Freeze before the save computes its audit diff. The validator repeats
 	 * the invariant inside the same transaction for every other writer. */
@@ -145,6 +151,9 @@ venture_project_service_approve_time(VentureProjectService *self, VentureEntity 
 	ok = TRUE;
 out:
 	self->approving = NULL;
+	/* Only a level this call took: a goto before the take has none. */
+	if (turn_taken)
+		venture_database_turn_give(self->database);
 	if (!ok) venture_database_rollback(self->database);
 	return ok;
 }

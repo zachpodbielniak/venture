@@ -786,9 +786,11 @@ write_record(VentureSettlementService *self, VentureEntity *record,
 	}
 	/* A one-use permit for this exact object. A signal handler saving a
 	 * different record during the transaction cannot borrow this authority. */
+	venture_database_turn_take(self->database);
 	self->writing = record;
 	ok = venture_database_save(self->database, record, actor, error);
 	self->writing = NULL;
+	venture_database_turn_give(self->database);
 	return ok;
 }
 

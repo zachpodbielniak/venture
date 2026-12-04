@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "db/venture-database-context-private.h"
 #include <string.h>
 #include <json-glib/json-glib.h>
 
@@ -85,9 +86,12 @@ save_internal(VentureTaxFilingService *self, VentureDatabase *db, VentureEntity 
 {
 	VentureEntity *previous = self->writing;
 	gboolean ok;
+	venture_database_turn_take(db);
+	previous = self->writing;
 	self->writing = entity;
 	ok = venture_database_save(db, entity, actor, error);
 	self->writing = previous;
+	venture_database_turn_give(db);
 	return ok;
 }
 

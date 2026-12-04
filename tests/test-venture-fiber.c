@@ -363,6 +363,7 @@ typedef struct
 	VentureDatabase	*database;
 	gboolean	 saw_depth;
 	gboolean	 saw_permit;
+	gboolean	 yielded;
 	gboolean	 resumed;
 } StackSplit;
 
@@ -377,6 +378,7 @@ stack_split_a(gpointer data)
 	g_assert_no_error(error);
 	venture_database_permit_set(split->database,
 		VENTURE_DB_PERMIT_HOUSEHOLD_REMINDER, GINT_TO_POINTER(1));
+	split->yielded = TRUE;
 	venture_fiber_yield();
 	g_assert_true(venture_database_has_transaction(split->database));
 	g_assert_cmpint(GPOINTER_TO_INT(venture_database_permit_get(
@@ -404,19 +406,25 @@ static void
 test_stack_context_is_not_shared(void)
 {
 	g_autoptr(VentureDatabase) database = venture_database_new("sqlite://:memory:", NULL);
-	StackSplit split = { NULL, TRUE, TRUE, FALSE };
+	StackSplit split = { NULL, TRUE, TRUE, FALSE, FALSE };
 	VentureFiber *fiber;
 
 	g_assert_nonnull(database);
 	split.database = database;
 	fiber = venture_fiber_new(stack_split_a, NULL, NULL, &split);
 	venture_fiber_wake(fiber);
+	/* Its BEGIN is a statement it yields on (VENTURE #98 step 5): run
+	 * the loop until A has reached its own yield. */
+	while (!split.yielded)
+		g_main_context_iteration(NULL, TRUE);
 	/* The main stack does not touch the database. A holds the turn. */
 	venture_fiber_wake(venture_fiber_new(stack_split_b, NULL, NULL, &split));
 	g_assert_false(split.saw_depth);
 	g_assert_false(split.saw_permit);
 	venture_fiber_wake(fiber);
-	g_assert_true(split.resumed);
+	/* Its ROLLBACK yields too. */
+	while (!split.resumed)
+		g_main_context_iteration(NULL, TRUE);
 	g_assert_false(venture_database_has_transaction(database));
 }
 

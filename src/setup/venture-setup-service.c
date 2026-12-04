@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "db/venture-database-context-private.h"
 #include <string.h>
 
 struct _VentureSetupService
@@ -123,9 +124,11 @@ static gboolean
 save_owned(VentureSetupService *self, VentureEntity *record, const VentureActor *actor, GError **error)
 {
 	gboolean ok;
+	venture_database_turn_take(self->database);
 	self->writing = record;
 	ok = venture_database_save(self->database, record, actor, error);
 	self->writing = NULL;
+	venture_database_turn_give(self->database);
 	return ok;
 }
 

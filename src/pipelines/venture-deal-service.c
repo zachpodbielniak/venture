@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "db/venture-database-context-private.h"
 #include "pipelines/venture-pipelines-private.h"
 
 struct _VentureDealService
@@ -77,9 +78,11 @@ save_permitted(VentureDealService *self, VentureDatabase *db, VentureEntity *ent
 	const VentureActor *actor, GError **error)
 {
 	gboolean ok;
+	venture_database_turn_take(db);
 	self->permit = entity;
 	ok = venture_database_save(db, entity, actor, error);
 	self->permit = NULL;
+	venture_database_turn_give(db);
 	return ok;
 }
 
@@ -722,6 +725,7 @@ venture_pipelines_remove_hook(VentureDatabase *db, VentureEntity *entity, guint 
 	stored = venture_database_get(db, VENTURE_TYPE_DEAL_LINE, venture_entity_get_id(entity), error);
 	if (NULL == stored)
 		goto fail;
+	venture_database_turn_take(db);
 	self->removing = entity;
 	if (0 == operation)
 		ok = venture_database_delete(db, entity, actor, error);
@@ -730,6 +734,7 @@ venture_pipelines_remove_hook(VentureDatabase *db, VentureEntity *entity, guint 
 	else
 		ok = venture_database_purge(db, entity, actor, error);
 	self->removing = NULL;
+	venture_database_turn_give(db);
 	if (!ok || !recompute_value(self, db, venture_entity_get_organization_id(stored),
 		integer(G_OBJECT(stored), "deal-id"), actor, error))
 		goto fail;

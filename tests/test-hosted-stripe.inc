@@ -829,6 +829,15 @@ test_hosted_action_race(Fixture *f, gconstpointer data)
 		fiber_sweep.now = sweep_now;
 		venture_fiber_init();
 		venture_fiber_wake(venture_fiber_new(automatic_sweep_run, automatic_sweep_done, NULL, &fiber_sweep));
+		/* Its reads yield on their statements first (VENTURE #98 step 5):
+		 * run the loop until it is queued for the customer. */
+		{
+			gint64 queued_by = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+
+			while (0 == venture_fiber_hold_waiting(key) && !fiber_sweep.done &&
+			       g_get_monotonic_time() < queued_by)
+				g_main_context_iteration(NULL, TRUE);
+		}
 		g_assert_false(fiber_sweep.done);
 		g_assert_cmpuint(venture_fiber_hold_waiting(key), ==, 1);
 	} else if (sweep) {

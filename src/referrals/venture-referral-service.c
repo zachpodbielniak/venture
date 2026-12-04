@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "db/venture-database-context-private.h"
 #include <string.h>
 
 /*
@@ -537,9 +538,11 @@ write_reward(VentureDatabase *database, VentureEntity *reward, const VentureActo
 {
 	VentureReferralService *self = service_get(database);
 	gboolean ok;
+	venture_database_turn_take(database);
 	self->writing = reward;
 	ok = venture_database_save(database, reward, actor, error);
 	self->writing = NULL;
+	venture_database_turn_give(database);
 	return ok;
 }
 

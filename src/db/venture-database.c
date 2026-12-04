@@ -94,6 +94,10 @@ struct _VentureDatabase
 	/* Statements sent, for venture_database_get_statement_count(). */
 	guint64			 statements;
 
+	/* Fibers parked on a statement of this database now (atomic): what
+	 * venture_database_wait_idle() waits out. */
+	gint			 statements_parked;
+
 	/* Rows find_each() built, for venture_database_get_streamed_row_count(). */
 	guint64			 streamed_rows;
 
@@ -103,6 +107,9 @@ struct _VentureDatabase
 	 * because a read worker's leased path never takes it. 0 in production.
 	 */
 	guint			 statement_delay_ms;
+	/* Test hook: the delay applies to the primary connection only
+	 * (venture_database_set_statement_delay_writer_only()). */
+	gint			 statement_delay_writer_only;	/* atomic */
 
 	/*
 	 * Test hook: called on the thread that sends each statement
@@ -126,16 +133,26 @@ struct _VentureDatabase
 	/* Opened on "sqlite://:memory:" (as a shared memdb, see _new()). */
 	gboolean		 in_memory;
 
+	/* A transaction is open on the primary connection (atomic). memdb
+	 * has no WAL: while one is, a read connection waits for its lock,
+	 * which venture_database_read() keeps a plain stack from doing on the
+	 * fibers' thread. */
+	gint			 tx_open;
+
 	/*
-	 * Read-only connections for the parallel read workers
-	 * (venture_database_enable_parallel_reads()). A worker leases one for
-	 * a whole request (venture_database_reader_begin()), reads committed
-	 * data from it without this lock, and never sees the primary
-	 * connection. NULL when parallel reads are off, which an in-memory
-	 * SQLite database always is: each of its connections is a different,
-	 * empty database.
+	 * Read-only connections (venture_database_enable_parallel_reads(),
+	 * VENTURE #98 step 5). A read from a stack that does not hold the
+	 * writer turn is sent on one of these instead of the primary
+	 * connection, on that connection's own worker thread, and sees
+	 * committed rows only. The pool opened them; every one stays
+	 * acquired from it until the database is finalized, and each read
+	 * picks the one with the fewest statements in flight
+	 * (reader_load, atomic). NULL when parallel reads are off: reads then
+	 * go through the writer under the turn.
 	 */
 	OrmConnectionPool	*read_pool;
+	GPtrArray		*readers;
+	gint			*reader_load;
 
 	/*
 	 * The thread that made the database, which is the only one that may
@@ -233,6 +250,15 @@ venture_database_finalize(GObject *object)
 
 	if (NULL != self->read_pool)
 	{
+		guint r;
+
+		/* Release takes each reference back and closes anything left
+		 * open on the connection. */
+		for (r = 0; NULL != self->readers && r < self->readers->len; r++)
+			orm_connection_pool_release(self->read_pool,
+				g_ptr_array_index(self->readers, r));
+		g_clear_pointer(&self->readers, g_ptr_array_unref);
+		g_clear_pointer(&self->reader_load, g_free);
 		orm_connection_pool_close(self->read_pool);
 		g_clear_object(&self->read_pool);
 	}
@@ -377,7 +403,7 @@ venture_database_get_quote_service(VentureDatabase *self)
 
 /* --- The executor -------------------------------------------------------- */
 
-static void venture_database_statement_delay(VentureDatabase *self);
+static void venture_database_statement_delay(VentureDatabase *self, OrmConnection *connection);
 
 /*
  * VENTURE #98, conversion step 2. Every statement the database layer sends
@@ -458,8 +484,25 @@ typedef enum
 	VENTURE_STATEMENT_BEGIN,
 	VENTURE_STATEMENT_BEGIN_SERIALIZABLE,
 	VENTURE_STATEMENT_COMMIT,
-	VENTURE_STATEMENT_ROLLBACK
+	VENTURE_STATEMENT_ROLLBACK,
+	VENTURE_STATEMENT_QUERY_RECORDS,
+	VENTURE_STATEMENT_BUILD_CHUNK
 } VentureStatementKind;
+
+/*
+ * How many records venture_database_find_each() builds per job on the
+ * connection's thread (VENTURE #98 step 5 addendum). A walk that stops
+ * early has built at most this many past where it stopped; a whole walk
+ * costs one hop to the connection per chunk.
+ */
+#define VENTURE_DATABASE_BUILD_CHUNK (256)
+
+/*
+ * How long a plain stack outside any dispatch runs the loop waiting for a
+ * parked fiber to give the writer turn back before it is answered BUSY
+ * (writer_turn_lock()).
+ */
+#define VENTURE_DB_PLAIN_WAIT_SECONDS (60)
 
 /*
  * One statement for the worker, on the waiting caller's stack: the caller
@@ -479,6 +522,11 @@ typedef struct
 	OrmResult		*result;
 	gint64			 changes;
 	gint64			 last_insert_rowid;
+
+	/* Records built from the rows on the connection's thread
+	 * (VENTURE_STATEMENT_QUERY_RECORDS): in, their type; out, the array. */
+	GType			 entity_type;
+	GPtrArray		*records;
 } VentureStatement;
 
 /* The text the hook is given for a statement that has none of its own. */
@@ -502,12 +550,49 @@ venture_statement_label(VentureStatement *statement)
 	}
 }
 
+/* Records built on the connections' threads, for tests. */
+static guint64 db_records_built_off_main;	/* atomic */
+
+/*
+ * Builds up to @max records of @entity_type from the next rows of the
+ * buffered @result (VENTURE #98 step 5 addendum). Runs on a connection's
+ * worker thread: it reads only the frozen metadata of @entity_type
+ * (venture_entity_type_ensure_frozen() ran on the main thread before the
+ * job was queued), the row, and -- for a legacy money column with no
+ * exponent -- the currency registry under its own lock. A fresh record
+ * has one reference, held by the returned array, no signal handler, no
+ * toggle or weak reference and no source: the array is handed to the
+ * main thread whole.
+ */
+static GPtrArray *
+db_build_records(
+	VentureDatabase	*self,
+	GType		 entity_type,
+	OrmResult	*result,
+	guint		 max
+){
+	GPtrArray *records;
+
+	records = g_ptr_array_new_with_free_func(g_object_unref);
+	while (records->len < max && orm_result_next(result))
+	{
+		VentureEntity *entity;
+
+		entity = g_object_new(entity_type, NULL);
+		venture_schema_populate_entity(entity, orm_result_get_row(result));
+		g_ptr_array_add(records, entity);
+	}
+	if (g_thread_self() != self->home_thread)
+		__atomic_add_fetch(&db_records_built_off_main, records->len, __ATOMIC_RELAXED);
+	return records;
+}
+
 /*
  * Runs on the connection's worker (an OrmConnectionRunFunc). The
  * synchronous orm-glib calls below see they are already on the worker and
- * run inline. It touches nothing but @connection and the statement: no
- * registry, no signal, no access policy, all of which belong to the main
- * thread.
+ * run inline. It touches nothing but @connection, the statement and, to
+ * build records, frozen type metadata: no registry that changes, no
+ * signal, no access policy, all of which belong to the main thread.
  */
 static gboolean
 venture_database_statement_send(
@@ -519,10 +604,14 @@ venture_database_statement_send(
 	VentureStatement *statement = user_data;
 	VentureDatabase *self = statement->database;
 
-	if (NULL != self->statement_hook)
-		self->statement_hook(self, venture_statement_label(statement),
-		                     self->statement_hook_data);
-	venture_database_statement_delay(self);
+	/* Building a chunk sends nothing: no hook, no delay. */
+	if (VENTURE_STATEMENT_BUILD_CHUNK != statement->kind)
+	{
+		if (NULL != self->statement_hook)
+			self->statement_hook(self, venture_statement_label(statement),
+			                     self->statement_hook_data);
+		venture_database_statement_delay(self, connection);
+	}
 
 	switch (statement->kind)
 	{
@@ -554,6 +643,29 @@ venture_database_statement_send(
 		}
 		return TRUE;
 
+	case VENTURE_STATEMENT_QUERY_RECORDS:
+		/* The rows, then the records, where the rows were read. */
+		{
+			g_autoptr(OrmResult) rows = NULL;
+
+			rows = (NULL != statement->params)
+				? orm_connection_query_with_params(connection, statement->sql,
+				                                   statement->params, error)
+				: orm_connection_query(connection, statement->sql, error);
+			if (NULL == rows || !orm_result_buffer(rows, error))
+				return FALSE;
+			statement->records = db_build_records(self, statement->entity_type,
+			                                      rows, G_MAXUINT);
+		}
+		return TRUE;
+
+	case VENTURE_STATEMENT_BUILD_CHUNK:
+		/* No statement: the next chunk of a buffered result the stack
+		 * already holds (venture_database_find_each()). */
+		statement->records = db_build_records(self, statement->entity_type,
+			statement->result, VENTURE_DATABASE_BUILD_CHUNK);
+		return TRUE;
+
 	case VENTURE_STATEMENT_BEGIN:
 		statement->transaction =
 			orm_connection_begin_transaction(connection, error);
@@ -578,8 +690,150 @@ venture_database_statement_send(
 }
 
 /*
+ * VENTURE #98 step 5: a statement sent from a fiber yields.
+ *
+ * The statement is copied into a DbYield on the heap and queued on the
+ * connection's worker with orm_connection_run_async(); the fiber yields
+ * until the completion, dispatched on the main context, wakes it. The
+ * main loop answers other requests meanwhile. A fiber that holds the
+ * writer turn keeps it across this yield (db_on_stack() reads
+ * db_yield_for_statement and does not park it), which is what keeps one
+ * request's statements in order and its transaction its own.
+ *
+ * Two references: the waiting stack's, and the one orm-glib gives back
+ * through func_data_free after the callback has run. The heap copy is
+ * what the worker writes into, so nothing it touches lives on a fiber's
+ * stack.
+ */
+typedef struct
+{
+	gint			 refs;		/* atomic */
+	VentureFiber		*fiber;		/* parked here until done */
+	gboolean		 done;
+	GAsyncResult		*result;
+	VentureStatement	 statement;
+} DbYield;
+
+/* Main thread only: fibers live there. Set by a fiber just before it
+ * yields for its own statement, read and cleared by db_on_stack() as the
+ * fiber is left. */
+static gboolean db_yield_for_statement;
+
+/* How many statements fibers have yielded for, for tests. */
+static guint db_statement_yields;	/* atomic */
+
+static void
+db_yield_unref(gpointer data)
+{
+	DbYield *yield = data;
+
+	if (!g_atomic_int_dec_and_test(&yield->refs))
+		return;
+	g_clear_object(&yield->result);
+	/* A result the waiting stack never took (it cannot happen while the
+	 * stack waits, but keeps the struct honest) is closed here. */
+	g_clear_object(&yield->statement.result);
+	g_clear_object(&yield->statement.transaction);
+	g_clear_pointer(&yield->statement.records, g_ptr_array_unref);
+	g_free(yield);
+}
+
+/* On the main context: the worker has finished; wake the fiber. */
+static void
+db_yield_ready(
+	GObject		*source,
+	GAsyncResult	*result,
+	gpointer	 data
+){
+	DbYield *yield = data;
+	VentureFiber *fiber;
+
+	(void)source;
+	yield->result = g_object_ref(result);
+	yield->done = TRUE;
+	fiber = g_steal_pointer(&yield->fiber);
+	if (NULL != fiber)
+		venture_fiber_wake(fiber);
+}
+
+/*
+ * Whether a statement sent now may yield: on a fiber, on the fibers'
+ * thread, whose thread-default context is the default one (a fiber is
+ * only ever woken from the default context, so a completion queued
+ * anywhere else would never come back to it).
+ */
+static gboolean
+db_may_yield(VentureDatabase *self)
+{
+	GMainContext *context;
+
+	if (NULL == venture_fiber_current())
+		return FALSE;
+	if (g_thread_self() != self->home_thread)
+		return FALSE;
+	context = g_main_context_get_thread_default();
+	return NULL == context || context == g_main_context_default();
+}
+
+/*
+ * Sends @statement on @connection's worker: yielding a fiber, blocking a
+ * plain stack exactly as before. The caller holds the turn when
+ * @connection is the primary one, and nothing when it is a reader.
+ */
+static gboolean
+venture_database_send_on(
+	VentureDatabase		 *self,
+	OrmConnection		 *connection,
+	VentureStatement	 *statement,
+	GError			**error
+){
+	DbYield *yield;
+	gboolean ok;
+
+	statement->database = self;
+	if (!db_may_yield(self))
+		return orm_connection_run(connection,
+		                          venture_database_statement_send, statement,
+		                          NULL, error);
+
+	yield = g_new0(DbYield, 1);
+	yield->refs = 2;
+	yield->fiber = venture_fiber_current();
+	yield->statement = *statement;
+	g_atomic_int_inc(&db_statement_yields);
+	g_atomic_int_inc(&self->statements_parked);
+	orm_connection_run_async(connection, venture_database_statement_send,
+	                         &yield->statement, db_yield_unref, NULL,
+	                         db_yield_ready, yield);
+	while (!yield->done)
+	{
+		db_yield_for_statement = TRUE;
+		venture_fiber_yield();
+		db_yield_for_statement = FALSE;
+		/* Woken by anything but db_yield_ready(): wait on. A stray
+		 * wake would be a bug elsewhere, but must not return a
+		 * statement that has not run. */
+		if (!yield->done)
+			yield->fiber = venture_fiber_current();
+	}
+	(void)g_atomic_int_dec_and_test(&self->statements_parked);
+	ok = orm_connection_run_finish(connection, yield->result, error);
+	/* Hand the outputs back to the caller's statement. */
+	statement->result = g_steal_pointer(&yield->statement.result);
+	statement->transaction = (VENTURE_STATEMENT_BEGIN == statement->kind ||
+	                          VENTURE_STATEMENT_BEGIN_SERIALIZABLE == statement->kind)
+		? g_steal_pointer(&yield->statement.transaction) : statement->transaction;
+	yield->statement.transaction = NULL;
+	statement->records = g_steal_pointer(&yield->statement.records);
+	statement->changes = yield->statement.changes;
+	statement->last_insert_rowid = yield->statement.last_insert_rowid;
+	db_yield_unref(yield);
+	return ok;
+}
+
+/*
  * Sends @statement on the primary connection's worker and waits for it.
- * The caller holds the lock, as it did when it called the backend itself.
+ * The caller holds the turn, as it did when it called the backend itself.
  */
 static gboolean
 venture_database_send(
@@ -587,10 +841,21 @@ venture_database_send(
 	VentureStatement	 *statement,
 	GError			**error
 ){
-	statement->database = self;
-	return orm_connection_run(self->connection,
-	                          venture_database_statement_send, statement,
-	                          NULL, error);
+	return venture_database_send_on(self, self->connection, statement, error);
+}
+
+/**
+ * venture_database_get_statement_yields:
+ *
+ * Test hook (venture-database-test-private.h): how many statements a
+ * fiber has yielded for in this process.
+ *
+ * Returns: the count
+ */
+guint
+venture_database_get_statement_yields(void)
+{
+	return g_atomic_int_get(&db_statement_yields);
 }
 
 /* --- Opening ------------------------------------------------------------- */
@@ -1038,10 +1303,20 @@ db_resume_turns(gpointer stack)
 		if (g_atomic_int_get(&db->turn_depth) > 0 &&
 		    g_atomic_pointer_get(&db->turn_owner) != stack)
 		{
-			/* Another stack on this thread holds it: it woke this
-			 * fiber from inside its own turn. */
+			VentureDbContext *ctx;
+
+			/* Another stack on this thread holds it: since VENTURE
+			 * #98 step 5 a fiber parked on its own statement keeps
+			 * the turn. This stack cannot wait here, inside the
+			 * switch: its levels stay parked, and its next call
+			 * that needs the turn takes them back, in line
+			 * (db_reclaim_parked()). */
 			g_rec_mutex_unlock(&db->lock);
-			g_critical("A fiber resumed while another stack on its thread holds the writer turn");
+			g_mutex_lock(&db->contexts_mu);
+			ctx = (NULL != db->contexts) ? g_hash_table_lookup(db->contexts, stack) : NULL;
+			if (NULL != ctx)
+				ctx->parked_turn = depth;
+			g_mutex_unlock(&db->contexts_mu);
 			continue;
 		}
 		for (taken = 1; taken < depth; taken++)
@@ -1054,10 +1329,17 @@ db_resume_turns(gpointer stack)
 static void
 db_on_stack(VentureFiber *leaving, VentureFiber *entering, gpointer data)
 {
+	/* Consumed by the first switch after it is set, which is the yield
+	 * of the fiber that set it: no other stack may inherit it. */
+	gboolean for_statement = db_yield_for_statement;
+
+	db_yield_for_statement = FALSE;
 	(void)data;
 	/* A plain stack never parks: it cannot be suspended, and a fiber it
-	 * wakes from inside its turn is refused as before. */
-	if (NULL != leaving)
+	 * wakes from inside its turn is refused as before. A fiber leaving
+	 * to wait for its own statement keeps its turn (VENTURE #98 step 5):
+	 * the statement is part of what it holds the turn for. */
+	if (NULL != leaving && !for_statement)
 		db_park_turns(leaving);
 	db_tls_fiber = entering;
 	if (NULL != entering)
@@ -1345,20 +1627,65 @@ venture_database_turn_is_held(VentureDatabase *self)
 	return g_atomic_int_get(&self->turn_depth) > 0;
 }
 
+static gboolean writer_turn_take(VentureDatabase *self, GError **error);
+
+/*
+ * Takes back, in line, the levels of the turn this fiber held when it
+ * last yielded and could not have back when it resumed: a fiber parked on
+ * its own statement had it then (db_resume_turns()). Every call that
+ * needs or asks about the turn comes through here first, so the levels
+ * are this stack's again before anything relies on them. Only a fiber
+ * parks levels.
+ */
+static gboolean
+db_reclaim_parked(VentureDatabase *self, GError **error)
+{
+	VentureDbContext *ctx;
+	gint depth;
+	gint taken;
+
+	if (NULL == db_tls_fiber)
+		return TRUE;
+	ctx = venture_database_context(self);
+	depth = ctx->parked_turn;
+	if (depth <= 0)
+		return TRUE;
+	ctx->parked_turn = 0;
+	if (!writer_turn_take(self, error))
+	{
+		ctx->parked_turn = depth;
+		return FALSE;
+	}
+	for (taken = 1; taken < depth; taken++)
+		g_rec_mutex_lock(&self->lock);
+	g_atomic_int_set(&self->turn_depth, depth);
+	return TRUE;
+}
+
 static gboolean
 writer_turn_held(VentureDatabase *self)
 {
+	(void)db_reclaim_parked(self, NULL);
 	/* Unlocked: only the owning stack can match its own key. */
 	return g_atomic_int_get(&self->turn_depth) > 0
 		&& g_atomic_pointer_get(&self->turn_owner) == db_stack_key();
 }
 
 static gboolean
-writer_turn_lock(VentureDatabase *self)
+writer_turn_lock(VentureDatabase *self, GError **error)
+{
+	if (!db_reclaim_parked(self, error))
+		return FALSE;
+	return writer_turn_take(self, error);
+}
+
+static gboolean
+writer_turn_take(VentureDatabase *self, GError **error)
 {
 	gpointer stack;
 	gint depth;
 	gpointer owner;
+	gint64 plain_wait_deadline = 0;
 
 	stack = db_stack_key();
 	/* Unlocked: only the owning stack can match its own key. */
@@ -1392,9 +1719,38 @@ writer_turn_lock(VentureDatabase *self)
 		 * holder needs the loop it is holding. */
 		g_rec_mutex_unlock(&self->lock);
 		fiber = venture_fiber_current();
+		/*
+		 * A plain stack that is not inside any dispatch -- start-up, a
+		 * command-line tool, a test body between two iterations of its
+		 * loop -- is the loop's outermost caller, holding nothing the
+		 * fiber needs: it runs the default context itself until the
+		 * holder, parked on its own statements, lets go (VENTURE #98
+		 * step 5). Bounded, so a holder that never ends is still
+		 * reported below rather than hanging.
+		 */
+		if (NULL == fiber && g_main_depth() == 0 &&
+		    g_thread_self() == self->home_thread)
+		{
+			if (0 == plain_wait_deadline)
+				plain_wait_deadline = g_get_monotonic_time() +
+					VENTURE_DB_PLAIN_WAIT_SECONDS * G_TIME_SPAN_SECOND;
+			if (g_get_monotonic_time() < plain_wait_deadline &&
+			    g_main_context_acquire(NULL))
+			{
+				g_main_context_iteration(NULL, TRUE);
+				g_main_context_release(NULL);
+				continue;
+			}
+		}
 		if (NULL == fiber || (gpointer)fiber != stack)
 		{
+			/* VENTURE #98 step 5: by now every main-loop entry point
+			 * is a fiber, so a plain stack meeting a held turn is a
+			 * bug for the tests to find, answered BUSY rather than
+			 * left to deadlock on a fiber that needs this loop. */
 			g_critical("The writer turn is held by another fiber on this thread");
+			g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_BUSY,
+			                    "The database is busy with another request's write");
 			return FALSE;
 		}
 		g_mutex_lock(&self->waiters_mu);
@@ -1453,10 +1809,10 @@ writer_turn_wake_next(VentureDatabase *self)
 /* writer_turn_lock() for a write or a begin: counted for the stack
  * (venture_database_stack_writes()). */
 static gboolean
-writer_turn_lock_write(VentureDatabase *self)
+writer_turn_lock_write(VentureDatabase *self, GError **error)
 {
 	venture_database_context(self)->writes++;
-	return writer_turn_lock(self);
+	return writer_turn_lock(self, error);
 }
 
 static void
@@ -1465,6 +1821,8 @@ writer_turn_unlock(VentureDatabase *self)
 	gpointer stack;
 	gint depth;
 
+	/* A level still parked is taken back before it is let go. */
+	(void)db_reclaim_parked(self, NULL);
 	stack = db_stack_key();
 	depth = g_atomic_int_get(&self->turn_depth);
 	if (g_atomic_pointer_get(&self->turn_owner) != stack || 0 == depth)
@@ -1488,11 +1846,11 @@ struct _VentureDatabaseTurn
 };
 
 static VentureDatabaseTurn *
-venture_database_turn_acquire(VentureDatabase *self)
+venture_database_turn_acquire(VentureDatabase *self, GError **error)
 {
 	VentureDatabaseTurn *turn;
 
-	if (!writer_turn_lock(self))
+	if (!writer_turn_lock(self, error))
 		return NULL;
 	turn = g_new0(VentureDatabaseTurn, 1);
 	turn->database = self;
@@ -1508,6 +1866,53 @@ venture_database_turn_free(VentureDatabaseTurn *turn)
 	if (turn->held)
 		writer_turn_unlock(turn->database);
 	g_free(turn);
+}
+
+gboolean
+venture_database_wait_idle(
+	VentureDatabase	*self,
+	guint		 seconds
+){
+	gint64 deadline;
+
+	g_return_val_if_fail(VENTURE_IS_DATABASE(self), FALSE);
+
+	/* Only the loop's outermost caller on the fibers' thread may run the
+	 * loop; anywhere else there is nothing it can wait out. */
+	if (g_thread_self() != self->home_thread || g_main_depth() > 0 ||
+	    NULL != venture_fiber_current())
+		return 0 == g_atomic_int_get(&self->statements_parked) &&
+		       0 == g_atomic_int_get(&self->turn_depth);
+	deadline = g_get_monotonic_time() + (gint64)seconds * G_TIME_SPAN_SECOND;
+	while ((0 != g_atomic_int_get(&self->statements_parked) ||
+	        0 != g_atomic_int_get(&self->turn_depth)) &&
+	       g_get_monotonic_time() < deadline)
+	{
+		if (!g_main_context_acquire(NULL))
+			break;
+		g_main_context_iteration(NULL, FALSE);
+		g_main_context_release(NULL);
+		g_usleep(1000);
+	}
+	return 0 == g_atomic_int_get(&self->statements_parked) &&
+	       0 == g_atomic_int_get(&self->turn_depth);
+}
+
+void
+venture_database_turn_take(VentureDatabase *self)
+{
+	g_return_if_fail(VENTURE_IS_DATABASE(self));
+	(void)writer_turn_lock(self, NULL);
+}
+
+void
+venture_database_turn_give(VentureDatabase *self)
+{
+	g_return_if_fail(VENTURE_IS_DATABASE(self));
+	/* Nothing to give when the take was refused: this stack holds no
+	 * level then (a take nested in a held turn is never refused). */
+	if (writer_turn_held(self))
+		writer_turn_unlock(self);
 }
 
 guint
@@ -1659,7 +2064,7 @@ venture_database_run_on_writer(
 
 	g_return_val_if_fail(VENTURE_IS_DATABASE(self), FALSE);
 	g_return_val_if_fail(NULL != func, FALSE);
-	turn = venture_database_turn_acquire(self);
+	turn = venture_database_turn_acquire(self, error);
 	if (NULL == turn)
 		return FALSE;
 	return func(self, self->connection, user_data, error);
@@ -1828,10 +2233,13 @@ venture_database_check_thread(
  * exactly where a real one would be (VENTURE #98).
  */
 static void
-venture_database_statement_delay(VentureDatabase *self)
+venture_database_statement_delay(VentureDatabase *self, OrmConnection *connection)
 {
 	guint delay_ms;
 
+	if (connection != self->connection &&
+	    0 != g_atomic_int_get(&self->statement_delay_writer_only))
+		return;
 	delay_ms = __atomic_load_n(&self->statement_delay_ms, __ATOMIC_RELAXED);
 	if (delay_ms > 0)
 		g_usleep((gulong)delay_ms * G_TIME_SPAN_MILLISECOND);
@@ -1859,6 +2267,64 @@ venture_database_set_statement_delay(
 }
 
 /*
+ * venture_database_set_statement_delay_writer_only:
+ * @self: a #VentureDatabase
+ * @writer_only: %TRUE to delay only statements on the primary connection
+ *
+ * Test hook for VENTURE #98 step 5: a test that holds the writer slow and
+ * asks how fast everything else is answered sets this, so the read
+ * connections are not slowed by the same delay.
+ */
+void
+venture_database_set_statement_delay_writer_only(
+	VentureDatabase	*self,
+	gboolean	 writer_only
+){
+	g_return_if_fail(VENTURE_IS_DATABASE(self));
+
+	g_atomic_int_set(&self->statement_delay_writer_only, writer_only ? 1 : 0);
+}
+
+/*
+ * venture_database_get_records_built_off_main:
+ *
+ * Test hook for the step 5 addendum: how many records have been built on
+ * a thread other than their database's own, in this process.
+ *
+ * Returns: the count
+ */
+guint64
+venture_database_get_records_built_off_main(void)
+{
+	return __atomic_load_n(&db_records_built_off_main, __ATOMIC_RELAXED);
+}
+
+/*
+ * venture_database_test_build_records:
+ * @self: a #VentureDatabase
+ * @entity_type: a frozen record type
+ * @rows: a buffered result
+ *
+ * Test hook for the step 5 addendum: builds records of @entity_type from
+ * every remaining row of @rows on the calling thread, exactly as a
+ * connection's thread does, so a test can build on several threads at
+ * once under a race detector.
+ *
+ * Returns: (transfer full): the records
+ */
+GPtrArray *
+venture_database_test_build_records(
+	VentureDatabase	*self,
+	GType		 entity_type,
+	OrmResult	*rows
+){
+	g_return_val_if_fail(VENTURE_IS_DATABASE(self), NULL);
+	g_return_val_if_fail(venture_entity_type_is_frozen(entity_type), NULL);
+
+	return db_build_records(self, entity_type, rows, G_MAXUINT);
+}
+
+/*
  * venture_database_set_statement_hook:
  * @self: a #VentureDatabase
  * @hook: (nullable) (scope notified): called with each statement, on the
@@ -1882,31 +2348,17 @@ venture_database_set_statement_hook(
 	self->statement_hook_data = user_data;
 }
 
-/* The connections this thread has leased, one per database. */
-typedef struct ReaderLease ReaderLease;
-struct ReaderLease
-{
-	VentureDatabase	*database;
-	OrmConnection	*connection;
-	ReaderLease	*next;
-};
-static GPrivate reader_leases;
-
-static OrmConnection *
-reader_lease_for(VentureDatabase *self)
-{
-	ReaderLease *lease;
-
-	for (lease = g_private_get(&reader_leases); NULL != lease; lease = lease->next)
-		if (lease->database == self)
-			return lease->connection;
-	return NULL;
-}
-
 /*
- * Every leased connection is read-only at the database, not just by
- * convention: a write slipping into a worker's path is an error from
- * SQLite or PostgreSQL, before the g_critical a write would raise here.
+ * Every read connection is read-only at the database, not just by
+ * convention: a write slipping onto one is an error from SQLite or
+ * PostgreSQL, before anything here could notice it.
+ *
+ * VENTURE #98 step 5: the connections are opened here, once, and kept.
+ * Each gets its orm-glib worker thread before its first statement, as the
+ * primary connection does, so every read sent on it -- from a fiber,
+ * which yields, or a plain stack, which waits -- runs on that thread.
+ * An in-memory database is a named memdb shared by every connection of
+ * this process (venture_database_new()), so it takes readers too.
  */
 gboolean
 venture_database_enable_parallel_reads(
@@ -1915,7 +2367,9 @@ venture_database_enable_parallel_reads(
 	GError		**error
 ){
 	g_autoptr(GError) local_error = NULL;
+	g_autoptr(GPtrArray) readers = NULL;
 	OrmConnectionPool *pool;
+	guint i;
 
 	g_return_val_if_fail(VENTURE_IS_DATABASE(self), FALSE);
 	g_return_val_if_fail(connections > 0, FALSE);
@@ -1923,21 +2377,6 @@ venture_database_enable_parallel_reads(
 
 	if (NULL != self->read_pool)
 		return TRUE;
-
-	/*
-	 * An in-memory database is a shared memdb now, so a pool on it would
-	 * open, but nothing above this layer is ready for its readers yet:
-	 * they arrive with conversion step 5. Until then it answers every
-	 * read on the main thread, as it did when each :memory: connection
-	 * was a different, empty database.
-	 */
-	if (self->in_memory)
-	{
-		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_DATABASE,
-		                    "Parallel reads are not available: "
-		                    "the database is in memory");
-		return FALSE;
-	}
 
 	pool = orm_connection_pool_new(self->engine, connections, &local_error);
 	if (NULL == pool)
@@ -1951,6 +2390,37 @@ venture_database_enable_parallel_reads(
 		(VENTURE_DATABASE_BACKEND_POSTGRES == self->backend)
 			? "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY"
 			: "PRAGMA query_only = 1");
+
+	/* Take every connection now and never give one back until the end:
+	 * a read picks the least busy of them, so none is ever waited for. */
+	readers = g_ptr_array_new();
+	for (i = 0; i < connections; i++)
+	{
+		OrmConnection *connection;
+
+		connection = orm_connection_pool_acquire(pool, NULL, &local_error);
+		if (NULL == connection ||
+		    !venture_database_start_worker(connection, &local_error))
+		{
+			guint r;
+
+			if (NULL != connection)
+				g_ptr_array_add(readers, connection);
+			for (r = 0; r < readers->len; r++)
+				orm_connection_pool_release(pool, g_ptr_array_index(readers, r));
+			orm_connection_pool_close(pool);
+			g_object_unref(pool);
+			g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_DATABASE,
+			            "Parallel reads are not available: %s",
+			            (NULL != local_error) ? local_error->message
+			                                  : "no read connection");
+			return FALSE;
+		}
+		g_ptr_array_add(readers, connection);
+	}
+
+	self->reader_load = g_new0(gint, connections);
+	self->readers = g_steal_pointer(&readers);
 	self->read_pool = pool;
 	return TRUE;
 }
@@ -1963,75 +2433,70 @@ venture_database_has_parallel_reads(VentureDatabase *self)
 	return NULL != self->read_pool;
 }
 
-gboolean
-venture_database_reader_begin(
-	VentureDatabase	 *self,
-	GError		**error
-){
-	g_autoptr(GError) local_error = NULL;
-	OrmConnection *connection;
-	ReaderLease *lease;
+/*
+ * The read connection with the fewest statements in flight, its load
+ * counted up; give it back with reader_done(). NULL when there are no
+ * read connections. A connection is shared by whoever picks it: its
+ * worker runs their statements one after another, each in autocommit, so
+ * none of them holds a snapshot another could see.
+ */
+static guint
+reader_pick(VentureDatabase *self)
+{
+	guint best = 0;
+	gint best_load = G_MAXINT;
+	guint i;
 
-	g_return_val_if_fail(VENTURE_IS_DATABASE(self), FALSE);
-
-	/* The home thread reads its own writes on the primary connection; a
-	 * lease there would hide an open transaction's rows from it. */
-	if (g_thread_self() == self->home_thread)
+	for (i = 0; i < self->readers->len; i++)
 	{
-		g_critical("venture_database_reader_begin() on the database's own thread");
-		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_FAILED,
-		                    "Only a read worker leases a connection");
-		return FALSE;
-	}
-	if (NULL == self->read_pool)
-	{
-		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_FAILED,
-		                    "Parallel reads are not enabled");
-		return FALSE;
-	}
-	g_return_val_if_fail(NULL == reader_lease_for(self), FALSE);
+		gint load = g_atomic_int_get(&self->reader_load[i]);
 
-	connection = orm_connection_pool_acquire(self->read_pool, NULL, &local_error);
-	if (NULL == connection)
-	{
-		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_DATABASE,
-		            "No read connection: %s",
-		            (NULL != local_error) ? local_error->message : "unknown failure");
-		return FALSE;
+		if (load < best_load)
+		{
+			best = i;
+			best_load = load;
+			if (0 == load)
+				break;
+		}
 	}
-
-	lease = g_new0(ReaderLease, 1);
-	lease->database = g_object_ref(self);
-	lease->connection = connection;
-	lease->next = g_private_get(&reader_leases);
-	g_private_set(&reader_leases, lease);
-	return TRUE;
+	g_atomic_int_inc(&self->reader_load[best]);
+	return best;
 }
 
-void
-venture_database_reader_end(VentureDatabase *self)
+static void
+reader_done(
+	VentureDatabase	*self,
+	guint		 index
+){
+	(void)g_atomic_int_dec_and_test(&self->reader_load[index]);
+}
+
+/*
+ * Whether @sql only reads, judged by its first keyword. A read goes to a
+ * read connection only when this says so; anything else -- an INSERT ...
+ * RETURNING sent through query_raw(), a PRAGMA, a WITH that may hide a
+ * write on PostgreSQL -- keeps the writer and its turn, as before.
+ */
+static gboolean
+sql_is_select(const gchar *sql)
 {
-	ReaderLease *previous = NULL;
-	ReaderLease *lease;
+	while (g_ascii_isspace(*sql) || '(' == *sql)
+		sql++;
+	return 0 == g_ascii_strncasecmp(sql, "SELECT", 6) &&
+		!g_ascii_isalnum(sql[6]) && '_' != sql[6];
+}
 
-	g_return_if_fail(VENTURE_IS_DATABASE(self));
-
-	for (lease = g_private_get(&reader_leases); NULL != lease; previous = lease, lease = lease->next)
-	{
-		if (lease->database != self)
-			continue;
-		if (NULL == previous)
-			g_private_set(&reader_leases, lease->next);
-		else
-			previous->next = lease->next;
-		/* Release takes the reference, closes any cursor left open and
-		 * rolls back anything a read began. */
-		orm_connection_pool_release(self->read_pool, lease->connection);
-		g_object_unref(lease->database);
-		g_free(lease);
-		return;
-	}
-	g_critical("venture_database_reader_end(): this thread holds no lease");
+/*
+ * Whether a read by the calling stack goes to a read connection: there
+ * are some, the stack does not hold the writer turn (the holder reads its
+ * own uncommitted writes through the writer), and the statement reads.
+ */
+static gboolean
+read_goes_to_reader(
+	VentureDatabase	*self,
+	const gchar	*sql
+){
+	return NULL != self->readers && !writer_turn_held(self) && sql_is_select(sql);
 }
 
 gboolean
@@ -2050,7 +2515,7 @@ venture_database_execute(
 
 	venture_database_check_thread(self, "venture_database_execute()");
 
-	if (!writer_turn_lock_write(self))
+	if (!writer_turn_lock_write(self, error))
 		return FALSE;
 
 	/* A failed nested post rolled back the outer transaction too. Never let
@@ -2087,6 +2552,88 @@ venture_database_execute(
 	return TRUE;
 }
 
+/*
+ * Sends a read (VENTURE_STATEMENT_QUERY or _QUERY_RECORDS): on a read
+ * connection when the calling stack does not hold the writer turn and
+ * there are some (read_goes_to_reader()), else on the writer under the
+ * turn, as every read went before step 5. Either way a fiber yields while
+ * the connection's thread runs it and a plain stack waits.
+ */
+static gboolean
+venture_database_read(
+	VentureDatabase		 *self,
+	VentureStatement	 *statement,
+	GError			**error
+){
+	g_autoptr(GError) local_error = NULL;
+	gboolean ok;
+
+	if (read_goes_to_reader(self, statement->sql))
+	{
+		guint reader;
+
+		/*
+		 * In memory there is no WAL: a read connection waits while
+		 * another stack's write transaction holds memdb's lock. A plain
+		 * stack on the fibers' thread would wait there with the main
+		 * loop in its hands -- and the fiber that holds the transaction
+		 * needs that loop to end it. As the loop's outermost caller it
+		 * runs the loop instead until the transaction is over, bounded
+		 * like the writer turn's wait (VENTURE #98 step 5). A fiber
+		 * waits on the read connection's thread and yields meanwhile.
+		 */
+		if (self->in_memory && NULL == venture_fiber_current() &&
+		    g_thread_self() == self->home_thread && 0 == g_main_depth())
+		{
+			gint64 deadline = g_get_monotonic_time() +
+				VENTURE_DB_PLAIN_WAIT_SECONDS * G_TIME_SPAN_SECOND;
+
+			while (0 != g_atomic_int_get(&self->tx_open) &&
+			       g_get_monotonic_time() < deadline &&
+			       g_main_context_acquire(NULL))
+			{
+				g_main_context_iteration(NULL, TRUE);
+				g_main_context_release(NULL);
+			}
+		}
+		reader = reader_pick(self);
+
+		__atomic_add_fetch(&self->statements, 1, __ATOMIC_RELAXED);
+		ok = venture_database_send_on(self,
+			g_ptr_array_index(self->readers, reader), statement, &local_error);
+		reader_done(self, reader);
+	}
+	else
+	{
+		if (!writer_turn_lock(self, error))
+			return FALSE;
+
+		/* PostgreSQL inserts use RETURNING through this path as well. */
+		if (DB_TX(self)->depth > 0 && NULL == DB_TX(self)->transaction)
+		{
+			writer_turn_unlock(self);
+			g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_DATABASE,
+				"The transaction was already rolled back");
+			return FALSE;
+		}
+
+		__atomic_add_fetch(&self->statements, 1, __ATOMIC_RELAXED);
+		ok = venture_database_send(self, statement, &local_error);
+		writer_turn_unlock(self);
+	}
+
+	if (!ok)
+	{
+		g_clear_object(&statement->result);
+		g_clear_pointer(&statement->records, g_ptr_array_unref);
+		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_DATABASE,
+		            "%s", (NULL != local_error) ? local_error->message
+		                                        : "query failed");
+		return FALSE;
+	}
+	return TRUE;
+}
+
 OrmResult *
 venture_database_query_raw(
 	VentureDatabase	 *self,
@@ -2094,71 +2641,17 @@ venture_database_query_raw(
 	GList		 *params,
 	GError		**error
 ){
-	g_autoptr(GError) local_error = NULL;
 	VentureStatement statement = { NULL };
-	OrmResult *result;
 
 	g_return_val_if_fail(VENTURE_IS_DATABASE(self), NULL);
 	g_return_val_if_fail(NULL != sql, NULL);
 
-	/* A parallel read worker reads through its own leased connection,
-	 * never the primary one and never under its lock. It is already off
-	 * the main thread, and sends on its own thread as it always has;
-	 * conversion step 5 replaces this path with reader connections. */
-	{
-		OrmConnection *leased = reader_lease_for(self);
-
-		if (NULL != leased)
-		{
-			__atomic_add_fetch(&self->statements, 1, __ATOMIC_RELAXED);
-			if (NULL != self->statement_hook)
-				self->statement_hook(self, sql, self->statement_hook_data);
-			venture_database_statement_delay(self);
-			result = (NULL != params)
-				? orm_connection_query_with_params(leased, sql, params, &local_error)
-				: orm_connection_query(leased, sql, &local_error);
-			if (NULL == result)
-			{
-				g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_DATABASE,
-				            "%s", (NULL != local_error) ? local_error->message
-				                                        : "query failed");
-				return NULL;
-			}
-			return result;
-		}
-	}
-
-	if (!writer_turn_lock(self))
-		return NULL;
-
-	/* PostgreSQL inserts use RETURNING through this path as well. */
-	if (DB_TX(self)->depth > 0 && NULL == DB_TX(self)->transaction)
-	{
-		writer_turn_unlock(self);
-		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_DATABASE,
-			"The transaction was already rolled back");
-		return NULL;
-	}
-
-	__atomic_add_fetch(&self->statements, 1, __ATOMIC_RELAXED);
 	statement.kind = VENTURE_STATEMENT_QUERY;
 	statement.sql = sql;
 	statement.params = params;
-	result = venture_database_send(self, &statement, &local_error)
-		? g_steal_pointer(&statement.result) : NULL;
-	g_clear_object(&statement.result);
-
-	writer_turn_unlock(self);
-
-	if (NULL == result)
-	{
-		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_DATABASE,
-		            "%s", (NULL != local_error) ? local_error->message
-		                                        : "query failed");
+	if (!venture_database_read(self, &statement, error))
 		return NULL;
-	}
-
-	return result;
+	return g_steal_pointer(&statement.result);
 }
 
 /* --- Transactions -------------------------------------------------------- */
@@ -2175,7 +2668,7 @@ venture_database_begin(
 
 	venture_database_check_thread(self, "venture_database_begin()");
 
-	if (!writer_turn_lock_write(self))
+	if (!writer_turn_lock_write(self, error))
 		return FALSE;
 
 	if (DB_TX(self)->depth > 0 && NULL == DB_TX(self)->transaction)
@@ -2203,6 +2696,7 @@ venture_database_begin(
 	statement.kind = VENTURE_STATEMENT_BEGIN;
 	if (venture_database_send(self, &statement, &local_error))
 		DB_TX(self)->transaction = g_steal_pointer(&statement.transaction);
+	g_atomic_int_set(&self->tx_open, NULL != DB_TX(self)->transaction);
 	g_clear_object(&statement.transaction);
 
 	if (NULL == DB_TX(self)->transaction)
@@ -2226,7 +2720,7 @@ venture_database_begin_serializable(VentureDatabase *self, GError **error)
 
 	venture_database_check_thread(self, "venture_database_begin_serializable()");
 
-	if (!writer_turn_lock_write(self))
+	if (!writer_turn_lock_write(self, error))
 		return FALSE;
 	if (DB_TX(self)->depth != 0)
 	{
@@ -2238,6 +2732,7 @@ venture_database_begin_serializable(VentureDatabase *self, GError **error)
 	statement.kind = VENTURE_STATEMENT_BEGIN_SERIALIZABLE;
 	if (venture_database_send(self, &statement, error))
 		DB_TX(self)->transaction = g_steal_pointer(&statement.transaction);
+	g_atomic_int_set(&self->tx_open, NULL != DB_TX(self)->transaction);
 	g_clear_object(&statement.transaction);
 	if (DB_TX(self)->transaction == NULL)
 	{
@@ -2312,6 +2807,7 @@ venture_database_commit(
 	statement.transaction = DB_TX(self)->transaction;
 	ok = venture_database_send(self, &statement, &local_error);
 	g_clear_object(&DB_TX(self)->transaction);
+	g_atomic_int_set(&self->tx_open, 0);
 	DB_TX(self)->owner = NULL;
 	writer_turn_unlock(self);
 
@@ -2361,6 +2857,7 @@ venture_database_rollback(VentureDatabase *self)
 		statement.transaction = DB_TX(self)->transaction;
 		(void)venture_database_send(self, &statement, NULL);
 		g_clear_object(&DB_TX(self)->transaction);
+		g_atomic_int_set(&self->tx_open, 0);
 		g_signal_emit(self, venture_database_signals[SIGNAL_TRANSACTION_FINISHED], 0, FALSE);
 	}
 
@@ -3223,7 +3720,7 @@ venture_database_save(VentureDatabase *self, VentureEntity *entity,
 	venture_database_check_thread(self, "venture_database_save()");
 	/* A failed child poisons the enclosing transaction. SQL after its
 	 * rollback would otherwise run in autocommit and escape the operation. */
-	if (!writer_turn_lock_write(self))
+	if (!writer_turn_lock_write(self, error))
 		return FALSE;
 	if (DB_TX(self)->depth != 0 && DB_TX(self)->transaction == NULL)
 	{
@@ -3311,7 +3808,7 @@ database_save_unwrapped(VentureDatabase *self, VentureEntity *entity,
 
 	created = !venture_entity_is_persisted(entity);
 
-	if (!writer_turn_lock(self))
+	if (!writer_turn_lock(self, error))
 		return FALSE;
 
 	/* Before the empty-diff fast path: identity edits must not bypass this. */
@@ -3513,7 +4010,11 @@ database_save_unwrapped(VentureDatabase *self, VentureEntity *entity,
 /* --- Reading ------------------------------------------------------------- */
 
 /*
- * Runs a statement and materialises the rows as records.
+ * Runs a statement and materialises the rows as records. Since VENTURE #98
+ * step 5 the records are built on the thread of the connection that read
+ * the rows (VENTURE_STATEMENT_QUERY_RECORDS): a read connection's for a
+ * stack without the writer turn, the writer's for its holder. The type is
+ * frozen here, on the main thread, before any job for it leaves it.
  */
 static GPtrArray *
 venture_database_fetch(
@@ -3523,26 +4024,56 @@ venture_database_fetch(
 	GList		 *params,
 	GError		**error
 ){
-	g_autoptr(OrmResult) result = NULL;
-	g_autoptr(GPtrArray) entities = NULL;
+	VentureStatement statement = { NULL };
 
-	result = venture_database_query_raw(self, sql, params, error);
-
-	if (NULL == result)
+	venture_entity_type_ensure_frozen(entity_type);
+	statement.kind = VENTURE_STATEMENT_QUERY_RECORDS;
+	statement.sql = sql;
+	statement.params = params;
+	statement.entity_type = entity_type;
+	if (!venture_database_read(self, &statement, error))
 		return NULL;
+	return g_steal_pointer(&statement.records);
+}
 
-	entities = g_ptr_array_new_with_free_func(g_object_unref);
+/*
+ * The next chunk of a find_each() walk, built from @rows on a connection's
+ * thread: a read connection's when there are any, else the writer's. No
+ * statement is sent and the turn is not needed: the rows were buffered by
+ * the walk's one query, so a chunk sees exactly what that query saw,
+ * whatever the walk's callback has written since.
+ */
+static GPtrArray *
+venture_database_build_chunk(
+	VentureDatabase	*self,
+	GType		 entity_type,
+	OrmResult	*rows
+){
+	VentureStatement statement = { NULL };
+	g_autoptr(GError) local_error = NULL;
+	gboolean ok;
 
-	while (orm_result_next(result))
+	statement.kind = VENTURE_STATEMENT_BUILD_CHUNK;
+	statement.entity_type = entity_type;
+	statement.result = rows;	/* borrowed */
+	if (NULL != self->readers)
 	{
-		VentureEntity *entity;
+		guint reader = reader_pick(self);
 
-		entity = g_object_new(entity_type, NULL);
-		venture_schema_populate_entity(entity, orm_result_get_row(result));
-		g_ptr_array_add(entities, entity);
+		ok = venture_database_send_on(self, g_ptr_array_index(self->readers, reader),
+		                              &statement, &local_error);
+		reader_done(self, reader);
 	}
-
-	return g_steal_pointer(&entities);
+	else
+		ok = venture_database_send_on(self, self->connection, &statement, &local_error);
+	statement.result = NULL;
+	if (!ok)
+	{
+		g_warning("Cannot build records of %s: %s", g_type_name(entity_type),
+		          (NULL != local_error) ? local_error->message : "failed");
+		g_clear_pointer(&statement.records, g_ptr_array_unref);
+	}
+	return statement.records;
 }
 
 VentureEntity *
@@ -3673,6 +4204,7 @@ venture_database_find_each(
 	}
 
 	entity_type = venture_query_get_entity_type(query);
+	venture_entity_type_ensure_frozen(entity_type);
 	sql = venture_query_to_sql(query, venture_database_dialect(self), FALSE,
 	                           &params);
 	result = venture_database_query_raw(self, sql, params, error);
@@ -3681,13 +4213,24 @@ venture_database_find_each(
 	if (NULL == result)
 		return FALSE;
 
-	while (orm_result_next(result))
+	/* Records are built VENTURE_DATABASE_BUILD_CHUNK at a time on a
+	 * connection's thread (step 5 addendum), handed to @func one by one
+	 * here; a walk that stops has built at most one chunk past it. */
+	for (;;)
 	{
-		g_autoptr(VentureEntity) entity = g_object_new(entity_type, NULL);
+		g_autoptr(GPtrArray) chunk = NULL;
+		gboolean go_on = TRUE;
+		guint i;
 
-		venture_schema_populate_entity(entity, orm_result_get_row(result));
-		__atomic_add_fetch(&self->streamed_rows, 1, __ATOMIC_RELAXED);
-		if (!func(entity, user_data))
+		chunk = venture_database_build_chunk(self, entity_type, result);
+		if (NULL == chunk || 0 == chunk->len)
+			break;
+		for (i = 0; i < chunk->len && go_on; i++)
+		{
+			__atomic_add_fetch(&self->streamed_rows, 1, __ATOMIC_RELAXED);
+			go_on = func(g_ptr_array_index(chunk, i), user_data);
+		}
+		if (!go_on || chunk->len < VENTURE_DATABASE_BUILD_CHUNK)
 			break;
 	}
 
@@ -3789,7 +4332,7 @@ venture_database_delete(
 	}
 
 	venture_database_context(self)->writes++;
-	ledger_lock = venture_database_turn_acquire(self);
+	ledger_lock = venture_database_turn_acquire(self, error);
 	if (NULL == ledger_lock)
 		return FALSE;
 	if (!venture_ledger_check_write(self, entity, NULL, TRUE, NULL, error))
@@ -3894,7 +4437,7 @@ venture_database_restore(
 	}
 
 	venture_database_context(self)->writes++;
-	ledger_lock = venture_database_turn_acquire(self);
+	ledger_lock = venture_database_turn_acquire(self, error);
 	if (NULL == ledger_lock)
 		return FALSE;
 	if (!venture_ledger_check_write(self, entity, NULL, TRUE, NULL, error))
@@ -3976,7 +4519,7 @@ venture_database_purge(
 	}
 
 	venture_database_context(self)->writes++;
-	ledger_lock = venture_database_turn_acquire(self);
+	ledger_lock = venture_database_turn_acquire(self, error);
 	if (NULL == ledger_lock)
 		return FALSE;
 	if (!venture_ledger_check_write(self, entity, NULL, TRUE, NULL, error))
@@ -4492,7 +5035,7 @@ venture_database_migrate(
 
 	g_return_val_if_fail(VENTURE_IS_DATABASE(self), FALSE);
 	g_return_val_if_fail(VENTURE_IS_ENTITY_REGISTRY(registry), FALSE);
-	lock = venture_database_turn_acquire(self);
+	lock = venture_database_turn_acquire(self, error);
 	if (NULL == lock)
 		return FALSE;
 	if (DB_TX(self)->depth != 0)
@@ -4533,7 +5076,7 @@ venture_stripe_save_owned(VentureDatabase *database, VentureEntity *entity,
 	const VentureActor *actor, GError **error)
 {
 	gboolean ok;
-	g_autoptr(VentureDatabaseTurn) locker = venture_database_turn_acquire(database);
+	g_autoptr(VentureDatabaseTurn) locker = venture_database_turn_acquire(database, error);
 
 	if (NULL == locker)
 		return FALSE;
@@ -4579,7 +5122,7 @@ VentureLeadService *
 venture_database_get_lead_service(VentureDatabase *self)
 {
 	g_return_val_if_fail(VENTURE_IS_DATABASE(self), NULL);
-	if (!writer_turn_lock(self))
+	if (!writer_turn_lock(self, NULL))
 		return NULL;
 	if (self->lead_service == NULL)
 		self->lead_service = g_object_new(VENTURE_TYPE_LEAD_SERVICE, "database", self, NULL);
@@ -4677,7 +5220,7 @@ venture_database_lock_scope(VentureDatabase *self)
 {
 	g_return_val_if_fail(VENTURE_IS_DATABASE(self), NULL);
 
-	return venture_database_turn_acquire(self);
+	return venture_database_turn_acquire(self, NULL);
 }
 
 guint64

@@ -104,11 +104,14 @@ save_owned(VenturePurchasingService *self, VentureEntity *record, const VentureA
 {
 	VentureEntity *previous = self->writing;
 	gboolean ok;
+	venture_database_turn_take(self->database);
+	previous = self->writing;
 	self->writing = record;
 	venture_database_permit_set(self->database, VENTURE_DB_PERMIT_PURCHASING_WRITING, record);
 	ok = venture_database_save(self->database, record, actor, error);
 	venture_database_permit_set(self->database, VENTURE_DB_PERMIT_PURCHASING_WRITING, previous);
 	self->writing = previous;
+	venture_database_turn_give(self->database);
 	return ok;
 }
 

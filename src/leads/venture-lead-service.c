@@ -1,6 +1,7 @@
 /* Copyright (C) 2026 Zach Podbielniak
  * SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "db/venture-database-context-private.h"
 #include <string.h>
 
 struct _VentureLeadService {
@@ -324,9 +325,11 @@ static gboolean
 write_record(VentureLeadService *self, VentureEntity *entity, const VentureActor *actor, GError **error)
 {
 	gboolean ok;
+	venture_database_turn_take(self->database);
 	self->writing = entity;
 	ok = venture_database_save(self->database, entity, actor, error);
 	self->writing = NULL;
+	venture_database_turn_give(self->database);
 	return ok;
 }
 
@@ -823,6 +826,7 @@ venture_lead_service_convert(VentureLeadService *self, VentureEntity *lead,
 	VentureLeadStatus state;
 	gint64 company_id, contact_id;
 	gboolean make_deal;
+	gboolean turn_taken = FALSE;
 	/* A converting callback must not start a second conversion before the
 	 * first has written its status, including conversion of another lead. */
 	if (self->database == NULL || self->converting)
@@ -860,6 +864,9 @@ venture_lead_service_convert(VentureLeadService *self, VentureEntity *lead,
 	{
 		refuse(error, VENTURE_ERROR_VALIDATION, "qualify the lead before conversion"); goto fail;
 	}
+	/* Every exit after the take gives it back (fail: below). */
+	venture_database_turn_take(self->database);
+	turn_taken = TRUE;
 	self->source = current;
 	{
 		g_autoptr(VentureEntity) snapshot = VENTURE_ENTITY(venture_lead_new());
@@ -914,6 +921,8 @@ venture_lead_service_convert(VentureLeadService *self, VentureEntity *lead,
 		!history(self, current, "Lead converted", "Company and contact linked; attribution retained", actor, error)) goto fail;
 	g_ptr_array_add(self->pending, g_object_ref(current));
 	self->source = NULL;
+	turn_taken = FALSE;
+	venture_database_turn_give(self->database);
 	if (!venture_database_commit(self->database, error))
 	{
 		self->converting = FALSE;
@@ -922,8 +931,10 @@ venture_lead_service_convert(VentureLeadService *self, VentureEntity *lead,
 	self->converting = FALSE;
 	return g_steal_pointer(&current);
 fail:
-	venture_database_rollback(self->database);
 	self->source = NULL;
+	if (turn_taken)
+		venture_database_turn_give(self->database);
+	venture_database_rollback(self->database);
 	self->converting = FALSE;
 	return NULL;
 }

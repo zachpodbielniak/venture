@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "db/venture-database-context-private.h"
 #include "sequences/venture-sequence-service-private.h"
 #include "sequences/venture-sequence-tracking-private.h"
 #include <string.h>
@@ -145,9 +146,11 @@ persist(VentureSequenceService *self, VentureEntity *row, const VentureActor *ac
 			g_object_set(row, "active-key", NULL, NULL);
 	}
 	/* A single-use permit is consumed before callbacks can re-enter. */
+	venture_database_turn_take(self->database);
 	self->writing = row;
 	ok = venture_database_save(self->database, row, actor, error);
 	self->writing = NULL;
+	venture_database_turn_give(self->database);
 	return ok;
 }
 

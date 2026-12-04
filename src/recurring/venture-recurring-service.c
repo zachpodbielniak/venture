@@ -252,6 +252,9 @@ occurrence_validate(VentureDatabase *database, VentureEntity *entity, VentureEnt
 static void
 permit(VentureRecurringService *self, VentureEntity *entity)
 {
+	/* Set under the writer turn and cleared before it is given back
+	 * (release_permit()): see venture_database_turn_take(). */
+	venture_database_turn_take(self->database);
 	self->writing = entity;
 }
 
@@ -259,6 +262,7 @@ static void
 release_permit(VentureRecurringService *self)
 {
 	self->writing = NULL;
+	venture_database_turn_give(self->database);
 }
 
 static gboolean

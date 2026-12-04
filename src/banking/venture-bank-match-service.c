@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "db/venture-database-context-private.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -282,9 +283,11 @@ static gboolean
 save_owned(VentureBankMatchService *self, VentureEntity *record, const VentureActor *actor, GError **error)
 {
 	gboolean ok;
+	venture_database_turn_take(self->database);
 	self->writing = record;
 	ok = venture_database_save(self->database, record, actor, error);
 	self->writing = NULL;
+	venture_database_turn_give(self->database);
 	return ok;
 }
 
@@ -1762,13 +1765,16 @@ unmatch_transaction(VentureBankMatchService *self, VentureEntity *transaction, c
 	for (i = 0; i < matches->len; i++)
 	{
 		VentureEntity *match = g_ptr_array_index(matches, i);
+		venture_database_turn_take(self->database);
 		self->writing = match;
 		if (!venture_database_delete(self->database, match, actor, error))
 		{
 			self->writing = NULL;
+			venture_database_turn_give(self->database);
 			return FALSE;
 		}
 		self->writing = NULL;
+		venture_database_turn_give(self->database);
 	}
 	g_object_set(transaction, "state", "unmatched", "match-id", (gint64)0, "exclusion-reason", NULL, NULL);
 	return save_owned(self, transaction, actor, error);
@@ -2238,13 +2244,16 @@ import_feed(VentureBankMatchService *self, VentureEntity *bank, JsonObject *args
 	}
 	if (count == 0)
 	{
+		venture_database_turn_take(self->database);
 		self->writing = statement;
 		if (!venture_database_delete(self->database, statement, actor, error))
 		{
 			self->writing = NULL;
+			venture_database_turn_give(self->database);
 			return NULL;
 		}
 		self->writing = NULL;
+		venture_database_turn_give(self->database);
 		return g_object_ref(bank);
 	}
 	return g_steal_pointer(&statement);
@@ -2324,9 +2333,11 @@ venture_bank_match_service_execute_impl(VentureBankMatchService *self, const gch
 		for (i = 0; i < matches->len; i++)
 		{
 			VentureEntity *match = g_ptr_array_index(matches, i);
+			venture_database_turn_take(self->database);
 			self->writing = match;
 			ok = venture_database_delete(self->database, match, actor, error);
 			self->writing = NULL;
+			venture_database_turn_give(self->database);
 			if (!ok) goto finish;
 		}
 		g_object_set(record, "state", !strcmp(action, "exclude") ? "excluded" : "unmatched",

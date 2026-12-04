@@ -74,6 +74,15 @@ automatic_fiber_sweep(Fixture *f, VentureStripeService *service, FakeTransport *
 	holder = venture_fiber_hold(key, f->database);
 	g_assert_nonnull(holder);
 	venture_fiber_wake(venture_fiber_new(automatic_sweep_run, automatic_sweep_done, NULL, &sweep));
+	/* Its reads yield on their statements first (VENTURE #98 step 5):
+	 * run the loop until it is queued for the customer. */
+	{
+		gint64 queued_by = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+
+		while (0 == venture_fiber_hold_waiting(key) && !sweep.done &&
+		       g_get_monotonic_time() < queued_by)
+			g_main_context_iteration(NULL, TRUE);
+	}
 	/* The sweep has read the permission, moved its next check on and is now
 	 * queued for the customer: proven by the queue, not by time. */
 	g_assert_false(sweep.done);
@@ -111,6 +120,14 @@ automatic_fiber_sweep(Fixture *f, VentureStripeService *service, FakeTransport *
 
 /* A saved payment-method ID is not authority to charge. Permission must come
  * from hosted setup and stay bound to the subscription's frozen terms. */
+/* Wakes the scheduler case's blocking loop for its deadline checks. */
+static gboolean
+scheduler_pulse(gpointer data)
+{
+	(void)data;
+	return G_SOURCE_CONTINUE;
+}
+
 static void
 test_automatic_authorization(Fixture *f, gconstpointer data)
 {
@@ -449,24 +466,24 @@ test_automatic_authorization(Fixture *f, gconstpointer data)
 		if (data && !g_strcmp0(data, "scheduler"))
 		{
 			gint64 deadline;
+			/* The loop blocks rather than polling with a sleep: since
+			 * VENTURE #98 step 5 every statement of the sweep yields, and a
+			 * 10 ms sleep per completion made a sweep take seconds. The
+			 * pulse wakes it for the deadline checks. */
+			guint pulse = g_timeout_add(50, scheduler_pulse, NULL);
 			venture_context_set_stripe_service(f->context, service);
 			venture_config_set_module_enabled(f->config, "billing", FALSE);
 			venture_stripe_collection_start(f->context);
 			deadline = g_get_monotonic_time() + 6 * G_TIME_SPAN_SECOND;
 			while (g_get_monotonic_time() < deadline)
-			{
-				while (g_main_context_iteration(NULL, FALSE)) { }
-				g_usleep(10000);
-			}
+				g_main_context_iteration(NULL, TRUE);
 			g_assert_cmpuint(((FakeTransport *)transport)->payment_calls, ==, 0);
 			g_test_message("Main-context timer with billing disabled: provider payment requests=%u", ((FakeTransport *)transport)->payment_calls);
 			venture_config_set_module_enabled(f->config, "billing", TRUE);
 			deadline = g_get_monotonic_time() + 7 * G_TIME_SPAN_SECOND;
 			while (!((FakeTransport *)transport)->payment_calls && g_get_monotonic_time() < deadline)
-			{
-				while (g_main_context_iteration(NULL, FALSE)) { }
-				g_usleep(10000);
-			}
+				g_main_context_iteration(NULL, TRUE);
+			g_source_remove(pulse);
 			g_assert_cmpuint(((FakeTransport *)transport)->payment_calls, ==, 1);
 			g_test_message("Billing enabled live: provider payment requests=%u; stopping timer", ((FakeTransport *)transport)->payment_calls);
 			venture_stripe_collection_stop(f->context);

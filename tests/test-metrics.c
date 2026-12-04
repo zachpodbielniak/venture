@@ -15,6 +15,7 @@
  */
 
 #include <venture.h>
+#include "db/venture-database-context-private.h"
 #include <libsoup/soup.h>
 #include <glib/gstdio.h>
 #include <math.h>
@@ -720,6 +721,9 @@ settle(Fixture *fixture)
 
 	while (g_main_context_iteration(NULL, FALSE))
 		;
+	/* A run's write-back may still be parked on its statements (VENTURE
+	 * #98 step 5): no source is ready while its connection works. */
+	g_assert_true(venture_database_wait_idle(fixture->database, 30));
 }
 
 /*

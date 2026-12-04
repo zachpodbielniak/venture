@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "db/venture-database-context-private.h"
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <openssl/crypto.h>
@@ -241,9 +242,11 @@ static gboolean
 save_owned(VentureIntegrationService *self, VentureEntity *entity, const VentureActor *actor, GError **error)
 {
 	gboolean ok;
+	venture_database_turn_take(self->database);
 	self->permit = entity;
 	ok = venture_database_save(self->database, entity, actor, error);
 	self->permit = NULL;
+	venture_database_turn_give(self->database);
 	return ok;
 }
 

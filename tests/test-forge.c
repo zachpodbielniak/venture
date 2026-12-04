@@ -13,6 +13,7 @@
  */
 
 #include <venture.h>
+#include "model/venture-entity-test-private.h"
 #include "venture-test-accounting.h"
 #include "venture-test-forge.h"
 #include "forge/venture-forgejo-client-private.h"
@@ -289,12 +290,14 @@ test_forge_origin_upgrade(void)
 	venture_entity_registry_get_default();
 	klass = g_type_class_ref(VENTURE_TYPE_FORGE);
 	flags = venture_entity_class_get_column_flags(klass, "base-url");
+	venture_entity_type_test_thaw(G_OBJECT_CLASS_TYPE(klass));
 	venture_entity_class_set_column_flags(klass, "base-url",
 		(flags & ~VENTURE_COLUMN_FLAG_UNIQUE_ORGANIZATION) | VENTURE_COLUMN_FLAG_UNIQUE);
 	database = venture_test_accounting_database(&error);
 	g_assert_no_error(error);
 	g_assert_true(venture_database_migrate(database, venture_entity_registry_get_default(), &error));
 	g_assert_no_error(error);
+	venture_entity_type_test_thaw(G_OBJECT_CLASS_TYPE(klass));
 	venture_entity_class_set_column_flags(klass, "base-url", flags);
 	g_object_set(first, "organization-id", (gint64)1, "name", "Retained account",
 		"base-url", "https://git.example.com", NULL);

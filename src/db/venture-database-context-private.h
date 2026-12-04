@@ -95,6 +95,47 @@ venture_database_stack_writes(VentureDatabase *self);
 gboolean
 venture_database_turn_is_mine(VentureDatabase *self);
 
+/*
+ * venture_database_turn_take / venture_database_turn_give:
+ *
+ * One level of the writer turn for a C span, without a variable to hold
+ * it: a service that sets a shared "this record may be written" field,
+ * saves, and clears the field takes the turn before the set and gives it
+ * after the clear (VENTURE #98 step 5). Since statements yield, another
+ * writer could otherwise set or clear the same field while this one is
+ * suspended inside its save; holding the turn across the whole span
+ * keeps the next writer out until the field is clear again. A take that
+ * is refused (a plain stack dispatched from the loop meeting a fiber's
+ * turn: BUSY and a g_critical()) leaves nothing to give, and the give
+ * then does nothing, so the pair stays balanced.
+ */
+/*
+ * venture_database_wait_idle:
+ * @self: a database
+ * @seconds: how long at most
+ *
+ * VENTURE #98 step 5: a fiber can be suspended half-way through a save,
+ * parked on its statement with the writer turn held. Whoever is about to
+ * tear down what such a fiber still uses (a context's dispose) waits here
+ * until no fiber is parked on a statement of @self and nobody holds its
+ * turn, running the default context as the loop's outermost caller would
+ * next. Anywhere else -- inside a dispatch, on a fiber, off the fibers'
+ * thread -- it only reports.
+ *
+ * Returns: %TRUE when @self is idle
+ */
+gboolean
+venture_database_wait_idle(
+	VentureDatabase	*self,
+	guint		 seconds
+);
+
+void
+venture_database_turn_take(VentureDatabase *self);
+
+void
+venture_database_turn_give(VentureDatabase *self);
+
 /* How many levels of the turn its holder has taken; 0 when it is free.
  * Read without the turn: for tests and diagnostics only. */
 gint

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "db/venture-database-context-private.h"
 
 struct _VentureCapitalService
 {
@@ -154,6 +155,7 @@ venture_capital_service_post_impl(VentureCapitalService *self, gint64 organizati
 	g_autoptr(GDateTime) effective = NULL;
 	gint64 debit = debit_account_id;
 	gint64 credit = credit_account_id;
+	gboolean turn_taken = FALSE;
 	g_return_val_if_fail(VENTURE_IS_CAPITAL_SERVICE(self), NULL);
 	if (!enabled(error))
 		return NULL;
@@ -209,6 +211,9 @@ venture_capital_service_post_impl(VentureCapitalService *self, gint64 organizati
 	row = VENTURE_ENTITY(venture_equity_transaction_new());
 	g_object_set(row, "organization-id", organization_id, "kind", kind, "amount", amount,
 		"occurred-at", when, "memo", memo, "debit-account-id", debit, "credit-account-id", credit, NULL);
+	/* Every exit after the take gives it back (fail: below). */
+	venture_database_turn_take(self->database);
+	turn_taken = TRUE;
 	self->permit = row;
 	if (!venture_database_save(self->database, row, actor, error))
 		goto fail;
@@ -220,11 +225,15 @@ venture_capital_service_post_impl(VentureCapitalService *self, gint64 organizati
 		goto fail;
 	g_object_set(row, "journal-id", venture_entity_get_id(g_ptr_array_index(journals, 0)), NULL);
 	self->permit = row;
+	turn_taken = FALSE;
+	venture_database_turn_give(self->database);
 	if (!venture_database_save(self->database, row, actor, error) || !venture_database_commit(self->database, error))
 		goto fail;
 	return g_steal_pointer(&row);
 fail:
 	self->permit = NULL;
+	if (turn_taken)
+		venture_database_turn_give(self->database);
 	venture_database_rollback(self->database);
 	return NULL;
 }

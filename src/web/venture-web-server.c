@@ -116,9 +116,9 @@ struct _VentureWebServer
 	guint16		 port;
 
 	/*
-	 * Whether record reads go to the read workers (venture-parallel.c):
-	 * set at start when server.read_workers is above zero, the database
-	 * can lend read connections and the install is not hosted.
+	 * Whether this server opened the database's read connections and
+	 * installed the render pool (venture-parallel.c): set at start when
+	 * server.read_workers is above zero.
 	 */
 	gboolean	 parallel_reads;
 
@@ -4181,158 +4181,72 @@ venture_web_api_get_answer(
 	return venture_web_json_response(node, 200);
 }
 
-/*
- * One read handed to a read worker. Authentication, the role checks and
- * the query were all made on the main thread; the worker reads as the
- * same reader (the access snapshot), through a connection of its own, and
- * hands back plain data. The response is built on the main thread.
- */
+/* A page rendered on the render pool (venture_parallel_run()). */
 typedef struct
 {
-	VentureWebServer	*server;
-	VentureDatabase		*database;
-	VentureAccessSnapshot	*reader;
-	HtmxResponse		*deferred;
-
-	/* A list ... */
-	VentureQuery		*query;
-	GPtrArray		*records;
-	gint64			 total;
-	gchar			*body;
-
-	/* ... or one record. */
-	GType			 entity_type;
-	gint64			 id;
-	gchar			*id_text;
-	VentureEntity		*record;
-
-	GError			*error;
-} VentureWebRead;
+	GPtrArray	*records;
+	gint64		 total;
+	gchar		*body;
+} VentureWebRender;
 
 static void
-venture_web_read_free(VentureWebRead *job)
+venture_web_render_page(gpointer data)
 {
-	g_clear_object(&job->server);
-	g_clear_object(&job->database);
-	g_clear_pointer(&job->reader, venture_access_snapshot_free);
-	g_clear_object(&job->deferred);
-	g_clear_object(&job->query);
-	g_clear_pointer(&job->records, g_ptr_array_unref);
-	g_clear_pointer(&job->body, g_free);
-	g_clear_pointer(&job->id_text, g_free);
-	g_clear_object(&job->record);
-	g_clear_error(&job->error);
-	g_free(job);
-}
+	VentureWebRender *render = data;
 
-/* On a read worker, inside the gate. */
-static void
-venture_web_read_run(gpointer data)
-{
-	VentureWebRead *job = data;
-	VentureAccessPolicy *policy = venture_database_get_access_policy(job->database);
-
-	venture_access_policy_bind_thread(policy);
-	if (venture_database_reader_begin(job->database, &job->error))
-	{
-		g_autoptr(VentureAccessScope) scope = venture_access_policy_enter_snapshot(policy, job->reader);
-
-		if (NULL != job->query)
-			job->records = venture_web_api_list_fetch(job->database, job->query, &job->total, &job->error);
-		else
-			job->record = venture_database_get(job->database, job->entity_type, job->id, &job->error);
-
-		g_clear_object(&scope);
-		venture_database_reader_end(job->database);
-	}
-	venture_access_policy_unbind_thread(policy);
-}
-
-/* Still on the worker, the gate given back: records into JSON. */
-static void
-venture_web_read_render(gpointer data)
-{
-	VentureWebRead *job = data;
-
-	if (NULL != job->records)
-	{
-		job->body = venture_web_api_list_render(job->records, job->total);
-		g_clear_pointer(&job->records, g_ptr_array_unref);
-	}
-}
-
-/* Back on the main thread: build the answer and let the message go. */
-static void
-venture_web_read_done(gpointer data)
-{
-	VentureWebRead *job = data;
-	g_autoptr(HtmxResponse) response = NULL;
-
-	if (NULL != job->query)
-		response = (NULL != job->body)
-			? venture_web_json_body_response(job->body, 200)
-			: venture_web_error_response(job->error);
-	else
-		response = venture_web_api_get_answer(job->server, job->record, job->id_text,
-		                                      g_steal_pointer(&job->error));
-
-	htmx_response_complete(job->deferred, response);
-	venture_web_read_free(job);
-}
-
-/* Queues @job and returns the placeholder the router answers with. */
-static HtmxResponse *
-venture_web_read_submit(VentureWebServer *self, VentureWebRead *job)
-{
-	VentureDatabase *database = venture_context_get_database(self->context);
-
-	job->server = g_object_ref(self);
-	job->database = g_object_ref(database);
-	job->reader = venture_access_policy_snapshot(venture_database_get_access_policy(database));
-	job->deferred = htmx_response_new_deferred();
-	venture_parallel_submit(venture_web_read_run, venture_web_read_render, venture_web_read_done, job);
-
-	return g_object_ref(job->deferred);
+	render->body = venture_web_api_list_render(render->records, render->total);
 }
 
 /*
- * Starts the read workers if this server may use them. Hosted installs
- * keep every request on the main thread: their per-workspace admission
- * and support scopes wrap the handler and were not written for an answer
- * that arrives after it returns.
+ * Renders a page of records to its JSON body. On a request fiber with the
+ * render pool running, the pool renders it and the fiber yields
+ * meanwhile, so the main loop goes on answering; otherwise in place.
+ */
+static gchar *
+venture_web_api_list_render_off_loop(
+	GPtrArray	*records,
+	gint64		 total
+){
+	VentureWebRender render;
+
+	render.records = records;
+	render.total = total;
+	render.body = NULL;
+	venture_parallel_run(venture_web_render_page, &render);
+	return render.body;
+}
+
+/*
+ * Starts the render pool and the database's read connections if this
+ * server may use them: server.read_workers above zero. Since VENTURE #98
+ * step 5 every request is a fiber and every read without the writer turn
+ * goes to a read connection, in hosted mode and for an in-memory database
+ * too; neither is excluded any more.
  */
 static void
 venture_web_parallel_start(VentureWebServer *self)
 {
 	VentureDatabase *database = venture_context_get_database(self->context);
 	g_autoptr(GError) error = NULL;
-	gboolean hosted = FALSE;
 	gint64 workers = 0;
 
 	if (self->parallel_reads)
 		return;
 
 	g_object_get(venture_context_get_config(self->context),
-	             "server-read-workers", &workers, "hosted-enabled", &hosted, NULL);
-	if (workers <= 0 || hosted ||
-	    venture_tenant_service_is_enabled(venture_tenant_service_get(database)))
+	             "server-read-workers", &workers, NULL);
+	if (workers <= 0)
 		return;
 
 	if (!venture_database_enable_parallel_reads(database, (guint)workers, &error))
 	{
-		g_debug("Record reads stay on the main thread: %s", error->message);
+		g_debug("Reads stay on the writer: %s", error->message);
 		return;
 	}
 
-	/* Made here, on the main thread, so no worker is the first to ask
-	 * for it and races another to create it. */
-	(void)venture_database_get_access_policy(database);
-	(void)venture_tenant_service_get(database);
-	(void)venture_entity_registry_get_default();
-
 	venture_parallel_install((guint)workers);
 	self->parallel_reads = TRUE;
-	g_message("Answering record reads on %" G_GINT64_FORMAT " worker threads", workers);
+	g_message("Reading on %" G_GINT64_FORMAT " connections, rendering on as many threads", workers);
 }
 
 static HtmxResponse *
@@ -4379,26 +4293,16 @@ venture_web_api_list(
 	if (NULL == query)
 		return venture_web_error_response(error);
 
-	/* To a read worker. Every route runs on a fiber, and the request is
-	 * answered when the worker's placeholder is (venture_web_later_done()
-	 * chains the two). The page is bounded and the filter already ran.
-	 * A person's ?q= query stays here, as it always has: its filter ran
-	 * on a query worker, and the page is built beside it. */
-	if (self->parallel_reads && !venture_web_has_lql(request))
-	{
-		VentureWebRead *job = g_new0(VentureWebRead, 1);
-
-		job->query = g_steal_pointer(&query);
-		return venture_web_read_submit(self, job);
-	}
-
+	/* Every route runs on a fiber (VENTURE #98 step 4a): these reads
+	 * yield while a read connection runs them, and the page is rendered
+	 * on the render pool while the fiber yields again (step 5). */
 	records = venture_web_api_list_fetch(venture_context_get_database(self->context),
 	                                     query, &total, &error);
 
 	if (NULL == records)
 		return venture_web_error_response(error);
 
-	body = venture_web_api_list_render(records, total);
+	body = venture_web_api_list_render_off_loop(records, total);
 	return venture_web_json_body_response(body, 200);
 }
 
@@ -4515,16 +4419,6 @@ venture_web_api_get(
 		return venture_web_error_response(error);
 
 	id_text = g_hash_table_lookup(params, "id");
-
-	if (self->parallel_reads)
-	{
-		VentureWebRead *job = g_new0(VentureWebRead, 1);
-
-		job->entity_type = entity_type;
-		job->id = g_ascii_strtoll(id_text, NULL, 10);
-		job->id_text = g_strdup(id_text);
-		return venture_web_read_submit(self, job);
-	}
 
 	record = venture_database_get(venture_context_get_database(self->context),
 	                              entity_type,
@@ -38423,6 +38317,10 @@ venture_web_server_start(
 
 	g_return_val_if_fail(VENTURE_IS_WEB_SERVER(self), FALSE);
 
+	/* Plugins and modules are loaded by now: fix the record types before
+	 * any request can build records off the main thread (VENTURE #98
+	 * step 5 addendum). */
+	venture_entity_types_freeze();
 	venture_web_parallel_start(self);
 
 	/* Honor the existing TLS settings. A partially configured certificate

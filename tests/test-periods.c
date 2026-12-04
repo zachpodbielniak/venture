@@ -9,6 +9,7 @@
 #include <libsoup/soup.h>
 #include <unistd.h>
 #include "venture-test-util.h"
+#include "model/venture-entity-test-private.h"
 
 typedef struct
 {
@@ -180,8 +181,10 @@ test_numbering_migration(void)
 	invoice_class = g_type_class_ref(VENTURE_TYPE_INVOICE);
 	account_flags = venture_entity_class_get_column_flags(account_class, "code");
 	invoice_flags = venture_entity_class_get_column_flags(invoice_class, "number");
+	venture_entity_type_test_thaw(G_OBJECT_CLASS_TYPE(account_class));
 	venture_entity_class_set_column_flags(account_class, "code",
 		VENTURE_COLUMN_FLAG_UNIQUE | VENTURE_COLUMN_FLAG_NOT_NULL | VENTURE_COLUMN_FLAG_INDEXED);
+	venture_entity_type_test_thaw(G_OBJECT_CLASS_TYPE(invoice_class));
 	venture_entity_class_set_column_flags(invoice_class, "number",
 		VENTURE_COLUMN_FLAG_UNIQUE | VENTURE_COLUMN_FLAG_NOT_NULL | VENTURE_COLUMN_FLAG_INDEXED);
 	database = venture_database_new("sqlite://:memory:", &error);
@@ -201,7 +204,9 @@ test_numbering_migration(void)
 	g_assert_true(venture_database_save(database, VENTURE_ENTITY(line), NULL, &error));
 	g_assert_no_error(error);
 	line_id = venture_entity_get_id(VENTURE_ENTITY(line));
+	venture_entity_type_test_thaw(G_OBJECT_CLASS_TYPE(account_class));
 	venture_entity_class_set_column_flags(account_class, "code", account_flags);
+	venture_entity_type_test_thaw(G_OBJECT_CLASS_TYPE(invoice_class));
 	venture_entity_class_set_column_flags(invoice_class, "number", invoice_flags);
 	g_assert_true(venture_database_migrate(database,
 		venture_entity_registry_get_default(), &error));

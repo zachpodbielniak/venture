@@ -1,17 +1,21 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /*
- * test-parallel.c - Record reads answered on worker threads
+ * test-parallel.c - Reads on read connections, pages on the render pool
  *
- * The read workers are fenced by a gate the main thread holds except
- * while it sleeps in poll(), and each worker judges as its own reader
- * through its own read-only connection. These tests hold the three things
- * that make that safe and the one that makes it worth having:
+ * VENTURE #98 step 5 removed the read workers' gate. A read by a stack
+ * that does not hold the writer turn is sent on a read-only connection,
+ * on that connection's own thread, and a fiber yields while it runs; a
+ * page of records is turned into JSON on the render pool
+ * (venture-parallel.c) while the request's fiber yields again. These
+ * tests hold what makes that safe and what makes it worth having:
  *
- *   - a job never runs beside code on the main thread, nested loops
- *     included (a wrong gate is a crash under load and nowhere else);
- *   - a worker's answer is byte for byte the main thread's;
- *   - readers on different threads never see each other's records;
- *   - jobs really do run side by side.
+ *   - the render pool runs beside a busy main thread (there is no gate
+ *     left to wait for) and its jobs run side by side;
+ *   - an answer built on the read connections is byte for byte the
+ *     answer built on the writer alone;
+ *   - readers on different requests never see each other's records;
+ *   - a read connection is read-only at the database, and the turn's
+ *     holder reads through the writer, not a read connection.
  */
 #include <venture.h>
 #include <libsoup/soup.h>
@@ -21,7 +25,7 @@
 
 #define RENDEZVOUS (3)
 
-/* --- The gate ------------------------------------------------------------ */
+/* --- The render pool ------------------------------------------------------ */
 
 typedef struct
 {
@@ -31,15 +35,16 @@ typedef struct
 	gint	 inside;
 	gint	 max_inside;
 	gint	 done;
+	GThread	*done_thread;
 	gboolean main_busy;	/* the main thread is running code */
 	gboolean overlapped;	/* a job ran while it was */
 	gboolean wait_for_company;
-} GateProbe;
+} PoolProbe;
 
 static void
 probe_job(gpointer data)
 {
-	GateProbe *probe = data;
+	PoolProbe *probe = data;
 	gint64 deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
 
 	g_mutex_lock(&probe->lock);
@@ -60,15 +65,16 @@ probe_job(gpointer data)
 static void
 probe_done(gpointer data)
 {
-	GateProbe *probe = data;
+	PoolProbe *probe = data;
 
 	g_mutex_lock(&probe->lock);
 	probe->done++;
+	probe->done_thread = g_thread_self();
 	g_mutex_unlock(&probe->lock);
 }
 
 static gint
-probe_get(GateProbe *probe, gint *field)
+probe_get(PoolProbe *probe, gint *field)
 {
 	gint value;
 
@@ -79,7 +85,7 @@ probe_get(GateProbe *probe, gint *field)
 }
 
 static void
-probe_iterate_until_done(GateProbe *probe, gint jobs)
+probe_iterate_until_done(PoolProbe *probe, gint jobs)
 {
 	gint64 deadline = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
 
@@ -89,14 +95,15 @@ probe_iterate_until_done(GateProbe *probe, gint jobs)
 }
 
 /*
- * Breaks if a job can run while the main thread is running code: the
- * main thread works for a while without iterating its loop, and no job
- * queued meanwhile may start until it goes idle.
+ * Breaks if the gate is back: the main thread works for a while without
+ * iterating its loop, and the jobs queued meanwhile must start anyway.
+ * Under the old gate none could until the main thread went idle. Their
+ * done callbacks still wait for the main loop, and run on its thread.
  */
 static void
-test_gate_waits_for_idle_main(void)
+test_pool_runs_beside_busy_main(void)
 {
-	GateProbe probe;
+	PoolProbe probe;
 	gint64 until;
 
 	memset(&probe, 0, sizeof probe);
@@ -107,18 +114,21 @@ test_gate_waits_for_idle_main(void)
 	g_mutex_lock(&probe.lock);
 	probe.main_busy = TRUE;
 	g_mutex_unlock(&probe.lock);
-	venture_parallel_submit(probe_job, NULL, probe_done, &probe);
-	venture_parallel_submit(probe_job, NULL, probe_done, &probe);
-	until = g_get_monotonic_time() + 200 * G_TIME_SPAN_MILLISECOND;
-	while (g_get_monotonic_time() < until)
+	venture_parallel_submit(probe_job, probe_done, &probe);
+	venture_parallel_submit(probe_job, probe_done, &probe);
+	until = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+	while (probe_get(&probe, &probe.started) < 2 && g_get_monotonic_time() < until)
 		g_thread_yield();
-	g_assert_cmpint(probe_get(&probe, &probe.started), ==, 0);
+	g_assert_cmpint(probe_get(&probe, &probe.started), ==, 2);
+	/* Nothing dispatched them back yet: the loop has not run. */
+	g_assert_cmpint(probe_get(&probe, &probe.done), ==, 0);
 	g_mutex_lock(&probe.lock);
 	probe.main_busy = FALSE;
 	g_mutex_unlock(&probe.lock);
 
 	probe_iterate_until_done(&probe, 2);
-	g_assert_false(probe.overlapped);
+	g_assert_true(probe.overlapped);
+	g_assert_true(probe.done_thread == g_thread_self());
 
 	venture_parallel_uninstall();
 	g_mutex_clear(&probe.lock);
@@ -126,11 +136,11 @@ test_gate_waits_for_idle_main(void)
 }
 
 /* Breaks if jobs are serialised: none would ever see RENDEZVOUS of them
- * inside the gate at once. */
+ * running at once. */
 static void
-test_gate_runs_jobs_together(void)
+test_pool_runs_jobs_together(void)
 {
-	GateProbe probe;
+	PoolProbe probe;
 	guint i;
 
 	memset(&probe, 0, sizeof probe);
@@ -140,7 +150,7 @@ test_gate_runs_jobs_together(void)
 	venture_parallel_install(RENDEZVOUS);
 
 	for (i = 0; i < RENDEZVOUS; i++)
-		venture_parallel_submit(probe_job, NULL, probe_done, &probe);
+		venture_parallel_submit(probe_job, probe_done, &probe);
 	probe_iterate_until_done(&probe, RENDEZVOUS);
 	g_assert_cmpint(probe.max_inside, ==, RENDEZVOUS);
 	g_assert_cmpuint(venture_parallel_get_max_concurrent(), >=, RENDEZVOUS);
@@ -150,186 +160,25 @@ test_gate_runs_jobs_together(void)
 	g_cond_clear(&probe.cond);
 }
 
-typedef struct
-{
-	GMutex	 lock;
-	GCond	 cond;
-	gboolean outside_reached;
-	gboolean released;
-	gint	 done;
-	GThread	*done_thread;
-} HandBack;
-
-/* The job's ungated phase: holds until the main thread has left its loop. */
+/* Breaks if venture_parallel_run() on a plain stack does not run the work
+ * in place: there is no loop to yield to, so it must not queue it. */
 static void
-hand_back_outside(gpointer data)
+run_marks(gpointer data)
 {
-	HandBack *hb = data;
+	GThread **thread = data;
 
-	g_mutex_lock(&hb->lock);
-	hb->outside_reached = TRUE;
-	g_cond_broadcast(&hb->cond);
-	while (!hb->released)
-		g_cond_wait(&hb->cond, &hb->lock);
-	g_mutex_unlock(&hb->lock);
+	*thread = g_thread_self();
 }
 
 static void
-hand_back_done(gpointer data)
+test_pool_run_in_place_on_plain_stack(void)
 {
-	HandBack *hb = data;
+	GThread *ran = NULL;
 
-	g_mutex_lock(&hb->lock);
-	hb->done++;
-	hb->done_thread = g_thread_self();
-	g_mutex_unlock(&hb->lock);
-}
-
-static void
-hand_back_job(gpointer data)
-{
-	(void)data;
-}
-
-static gboolean
-hand_back_tick(gpointer data)
-{
-	(void)data;
-	return G_SOURCE_CONTINUE;
-}
-
-/*
- * Breaks if a job's done callback can run anywhere but on the main
- * thread's loop. A job finishing while the main thread is between two
- * g_main_context_iteration() calls -- owning no context -- had its
- * callback run on the worker by g_main_context_invoke_full(), beside
- * whatever the main thread was doing, and the main thread's next
- * iteration then slept in poll() with nothing left to wake it: this
- * suite hung for hours in gate-runs-jobs-together that way.
- */
-static void
-test_done_runs_on_main_loop(void)
-{
-	HandBack hb;
-	gint64 deadline;
-	guint tick;
-	gint done;
-
-	memset(&hb, 0, sizeof hb);
-	g_mutex_init(&hb.lock);
-	g_cond_init(&hb.cond);
-	venture_parallel_install(1);
-	/* Something to wake each iteration while the job is in the gate. */
-	tick = g_timeout_add(10, hand_back_tick, NULL);
-
-	venture_parallel_submit(hand_back_job, hand_back_outside, hand_back_done, &hb);
-	deadline = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
-	for (;;)
-	{
-		gboolean reached;
-
-		g_mutex_lock(&hb.lock);
-		reached = hb.outside_reached;
-		g_mutex_unlock(&hb.lock);
-		if (reached || g_get_monotonic_time() >= deadline)
-			break;
-		g_main_context_iteration(NULL, TRUE);
-	}
-	g_source_remove(tick);
-	g_assert_true(hb.outside_reached);
-
-	/* Out of the loop, owning no context: let the job finish now. */
-	g_mutex_lock(&hb.lock);
-	hb.released = TRUE;
-	g_cond_broadcast(&hb.cond);
-	g_mutex_unlock(&hb.lock);
-	g_usleep(200 * G_TIME_SPAN_MILLISECOND);
-
-	g_mutex_lock(&hb.lock);
-	done = hb.done;
-	g_mutex_unlock(&hb.lock);
-	g_assert_cmpint(done, ==, 0);
-
-	/* The finished job must also have woken the loop. */
-	deadline = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
-	while (g_get_monotonic_time() < deadline)
-	{
-		g_mutex_lock(&hb.lock);
-		done = hb.done;
-		g_mutex_unlock(&hb.lock);
-		if (done > 0)
-			break;
-		g_main_context_iteration(NULL, FALSE);
-		g_usleep(1000);
-	}
-	g_assert_cmpint(done, ==, 1);
-	g_assert_true(hb.done_thread == g_thread_self());
-
+	venture_parallel_install(2);
+	venture_parallel_run(run_marks, &ran);
+	g_assert_true(ran == g_thread_self());
 	venture_parallel_uninstall();
-	g_mutex_clear(&hb.lock);
-	g_cond_clear(&hb.cond);
-}
-
-typedef struct
-{
-	GateProbe	*probe;
-	gboolean	 finished;
-} NestedRun;
-
-static gboolean
-nested_stop(gpointer data)
-{
-	g_main_loop_quit(data);
-	return G_SOURCE_REMOVE;
-}
-
-/* Runs a nested main loop for a while, as a handler waiting on a webhook
- * test or a feeds push does, with a job queued. */
-static gboolean
-nested_handler(gpointer data)
-{
-	NestedRun *run = data;
-	g_autoptr(GMainLoop) loop = g_main_loop_new(NULL, FALSE);
-
-	g_mutex_lock(&run->probe->lock);
-	run->probe->main_busy = TRUE;
-	g_mutex_unlock(&run->probe->lock);
-	venture_parallel_submit(probe_job, NULL, probe_done, run->probe);
-	g_timeout_add(200, nested_stop, loop);
-	g_main_loop_run(loop);
-	g_mutex_lock(&run->probe->lock);
-	run->probe->main_busy = FALSE;
-	g_mutex_unlock(&run->probe->lock);
-	run->finished = TRUE;
-	return G_SOURCE_REMOVE;
-}
-
-/* Breaks if a nested loop opens the gate: the handler running it is half
- * way through its work, and a job would run beside it. */
-static void
-test_gate_stays_shut_in_nested_loop(void)
-{
-	GateProbe probe;
-	NestedRun run;
-	gint64 deadline = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
-
-	memset(&probe, 0, sizeof probe);
-	g_mutex_init(&probe.lock);
-	g_cond_init(&probe.cond);
-	run.probe = &probe;
-	run.finished = FALSE;
-	venture_parallel_install(1);
-
-	g_idle_add(nested_handler, &run);
-	while (!run.finished && g_get_monotonic_time() < deadline)
-		g_main_context_iteration(NULL, TRUE);
-	g_assert_true(run.finished);
-	probe_iterate_until_done(&probe, 1);
-	g_assert_false(probe.overlapped);
-
-	venture_parallel_uninstall();
-	g_mutex_clear(&probe.lock);
-	g_cond_clear(&probe.cond);
 }
 
 /* --- Reads through a real server ----------------------------------------- */
@@ -536,14 +385,15 @@ fetch(Fixture *f, const gchar *path, const gchar *secret)
 }
 
 /*
- * Breaks if a worker answers differently from the main thread: the same
- * requests, by the same readers, against the same data, once with the
- * workers and once without, must be the same bytes. The viewer is judged
+ * Breaks if the read connections answer differently from the writer: the
+ * same requests, by the same readers, against the same data, once with
+ * read connections and the render pool and once without, must be the
+ * same bytes. The viewer is judged
  * row by row (its role reads only what it owns), the owner by the SQL
  * shortcut; a single record, a missing one and a page past the end too.
  */
 static void
-test_worker_answers_match_main_thread(void)
+test_reader_answers_match_writer(void)
 {
 	Fixture with;
 	Fixture without;
@@ -688,46 +538,53 @@ test_reads_beside_writes(void)
 	fixture_free(&f);
 }
 
-static gpointer
-lease_and_try_to_write(gpointer data)
+/* What `PRAGMA query_only` says on whichever connection a read reaches:
+ * 1 on a read connection, 0 on the writer. */
+static gint64
+query_only_here(VentureDatabase *db)
 {
-	VentureDatabase *db = data;
 	g_autoptr(GError) error = NULL;
 	g_autoptr(OrmResult) result = NULL;
 
-	g_assert_true(venture_database_reader_begin(db, &error));
+	result = venture_database_query_raw(db, "SELECT query_only FROM pragma_query_only", NULL, &error);
 	g_assert_no_error(error);
-	/* SQLite steps a statement lazily, so a refusal may surface at the
-	 * first fetch rather than at the query; either way the rows stay
-	 * (the caller counts them afterwards). */
-	result = venture_database_query_raw(db, "DELETE FROM companies", NULL, &error);
-	if (NULL != result)
-	{
-		while (orm_result_next(result))
-			;
-		g_assert_nonnull(orm_result_get_error(result));
-	}
-	else
-		g_assert_nonnull(error);
-	g_clear_pointer(&result, g_object_unref);
-	venture_database_reader_end(db);
-	return NULL;
+	g_assert_nonnull(result);
+	g_assert_true(orm_result_next(result));
+	return orm_row_get_integer(orm_result_get_row(result), 0);
 }
 
-/* Breaks if a leased connection can write: the read workers' only line
- * of defence against a write slipping into their path would then be a
- * g_critical in the code, not the database itself. */
+/*
+ * Breaks if a read without the turn reaches the writer, if a read
+ * connection can write, or if the turn's holder reads anywhere but the
+ * writer (it would not see its own uncommitted rows). A plain stack with
+ * no turn reads on a read connection, which the database itself keeps
+ * read-only; under a held turn the same read is the writer's.
+ */
 static void
-test_leased_connection_is_read_only(void)
+test_read_connection_is_read_only(void)
 {
 	Fixture f;
-	GThread *thread;
 	g_autofree gchar *after = NULL;
 
 	memset(&f, 0, sizeof f);
 	fixture_build(&f, 2);
-	thread = g_thread_new("lease", lease_and_try_to_write, f.database);
-	g_thread_join(thread);
+	g_assert_cmpint(query_only_here(f.database), ==, 1);
+	{
+		g_autoptr(VentureDatabaseTurn) turn = venture_database_lock_scope(f.database);
+
+		g_assert_nonnull(turn);
+		g_assert_cmpint(query_only_here(f.database), ==, 0);
+	}
+	g_assert_cmpint(query_only_here(f.database), ==, 1);
+
+	/* A write never routes to a read connection: it keeps the writer. */
+	{
+		g_autoptr(GError) error = NULL;
+
+		g_assert_true(venture_database_execute(f.database,
+			"UPDATE companies SET name = name WHERE 1 = 0", NULL, &error));
+		g_assert_no_error(error);
+	}
 	after = fetch(&f, "/api/v1/company?limit=1", f.owner_secret);
 	/* The default business's thirty, all still there. */
 	g_assert_nonnull(strstr(after, "\"total\" : 30"));
@@ -945,14 +802,14 @@ int
 main(int argc, char **argv)
 {
 	g_test_init(&argc, &argv, NULL);
-	g_test_add_func("/parallel/gate-waits-for-idle-main", test_gate_waits_for_idle_main);
-	g_test_add_func("/parallel/gate-runs-jobs-together", test_gate_runs_jobs_together);
-	g_test_add_func("/parallel/done-runs-on-main-loop", test_done_runs_on_main_loop);
-	g_test_add_func("/parallel/gate-stays-shut-in-nested-loop", test_gate_stays_shut_in_nested_loop);
-	g_test_add_func("/parallel/worker-answers-match-main-thread", test_worker_answers_match_main_thread);
+	g_test_add_func("/parallel/pool-runs-beside-busy-main", test_pool_runs_beside_busy_main);
+	g_test_add_func("/parallel/pool-runs-jobs-together", test_pool_runs_jobs_together);
+	g_test_add_func("/parallel/pool-run-in-place-on-plain-stack", test_pool_run_in_place_on_plain_stack);
+	g_test_add_func("/parallel/reader-answers-match-writer", test_reader_answers_match_writer);
 	g_test_add_func("/parallel/readers-never-cross", test_readers_never_cross);
 	g_test_add_func("/parallel/reads-beside-writes", test_reads_beside_writes);
-	g_test_add_func("/parallel/leased-connection-is-read-only", test_leased_connection_is_read_only);
+	g_test_add_func("/parallel/read-connection-is-read-only", test_read_connection_is_read_only);
 	g_test_add_func("/parallel/push-wait-leaves-reads-free", test_push_wait_leaves_reads_free);
+
 	return g_test_run();
 }

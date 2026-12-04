@@ -12,6 +12,7 @@
  */
 
 #include <venture.h>
+#include "model/venture-entity-test-private.h"
 
 /* --- Registry ------------------------------------------------------------ */
 
@@ -1090,6 +1091,7 @@ test_entity_property_layout_preserves_live_flags(void)
 	first = venture_entity_class_list_persistent_properties(klass, &n_first);
 	g_assert_cmpuint(n_first, >, 0);
 	original = venture_entity_class_get_column_flags(klass, "name");
+	venture_entity_type_test_thaw(G_OBJECT_CLASS_TYPE(klass));
 	venture_entity_class_set_column_flags(klass, "name",
 	                                      original | VENTURE_COLUMN_FLAG_TRANSIENT);
 	second = venture_entity_class_list_persistent_properties(klass, &n_second);
@@ -1099,6 +1101,7 @@ test_entity_property_layout_preserves_live_flags(void)
 	/* The returned container belongs to its caller, never to a cache. */
 	second[0] = NULL;
 	g_clear_pointer(&second, g_free);
+	venture_entity_type_test_thaw(G_OBJECT_CLASS_TYPE(klass));
 	venture_entity_class_set_column_flags(klass, "name", original);
 	second = venture_entity_class_list_persistent_properties(klass, &n_second);
 	g_assert_cmpuint(n_second, ==, n_first);

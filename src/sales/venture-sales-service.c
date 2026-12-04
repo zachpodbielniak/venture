@@ -205,10 +205,19 @@ static gboolean quota(VentureDatabase *db, VentureEntity *entity, GError **error
 }
 static gboolean write_evidence(VentureSalesService *self, VentureEntity *record, const VentureActor *actor, GError **error)
 {
-	VentureEntity *previous = self->writing;
+	VentureEntity *previous;
 	g_autoptr(VentureAccessScope) internal = venture_access_policy_enter(venture_database_get_access_policy(self->database), NULL);
 	gboolean result;
-	self->writing = record; result = venture_database_save(self->database, record, actor, error); self->writing = previous; return result;
+	/* The guard field is set and restored under the writer turn: since
+	 * statements yield, another writer could otherwise change it while
+	 * this save is suspended (VENTURE #98 step 5). */
+	venture_database_turn_take(self->database);
+	previous = self->writing;
+	self->writing = record;
+	result = venture_database_save(self->database, record, actor, error);
+	self->writing = previous;
+	venture_database_turn_give(self->database);
+	return result;
 }
 static gboolean assignment(VentureSalesService *self, VentureEntity *entity, VentureEntity *previous, const VentureActor *actor, GError **error)
 {

@@ -9,6 +9,7 @@
 #include <unistd.h>
 #include "venture-test-accounting.h"
 #include "venture-test-held.h"
+#include "core/venture-fiber-private.h"
 #include "venture-test-util.h"
 
 /* The fixture signs real ID tokens. Only the provider's HTTP server runs on
@@ -337,20 +338,57 @@ static void http_done(GObject *object, GAsyncResult *result, gpointer data)
 	HttpResult *out = data;
 	out->body = soup_session_send_and_read_finish(SOUP_SESSION(object), result, &out->error); out->done = TRUE;
 }
-static void auth_probe(SoupServer *server, SoupServerMessage *message, const gchar *path, GHashTable *query, gpointer data)
+/*
+ * One probe request, answered on a fiber as every route of the real server
+ * is (VENTURE #98 step 4a). Answered here on a plain stack, inside the
+ * loop's dispatch, it was refused BUSY whenever a timer fiber held the
+ * writer turn at that moment -- rare, but seen under the load of a full
+ * make test once statements yield (step 5).
+ */
+typedef struct
 {
-	VentureAuth *auth = data;
-	g_autoptr(HtmxRequest) request = htmx_request_new_from_message(message);
+	VentureAuth		*auth;
+	SoupServerMessage	*message;
+	gchar			*path;
+} ProbeCall;
+
+static void auth_probe_run(gpointer data)
+{
+	ProbeCall *call = data;
+	g_autoptr(HtmxRequest) request = htmx_request_new_from_message(call->message);
 	g_autoptr(VentureAuthPrincipal) principal = NULL;
 	g_autofree gchar *cookie = NULL;
 	gboolean ok;
+	if (!strcmp(call->path, "/challenge")) ok = venture_auth_mfa_challenge_user(call->auth, request) > 0;
+	else if (!strcmp(call->path, "/complete")) {
+		ok = venture_auth_complete_mfa(call->auth, request, htmx_request_get_form_value(request, "code"), "fixture-peer", &cookie, NULL);
+		if (cookie) soup_message_headers_append(soup_server_message_get_response_headers(call->message), "Set-Cookie", cookie);
+	} else { principal = venture_auth_authenticate(call->auth, request); ok = principal->authenticated; }
+	soup_server_message_set_status(call->message, ok ? 200 : 401, NULL);
+}
+
+/* On the loop once the fiber has returned: let the answer go. */
+static void auth_probe_done(gpointer data)
+{
+	ProbeCall *call = data;
+	soup_server_message_unpause(call->message);
+	g_object_unref(call->message);
+	g_free(call->path);
+	g_free(call);
+}
+
+static void auth_probe(SoupServer *server, SoupServerMessage *message, const gchar *path, GHashTable *query, gpointer data)
+{
+	ProbeCall *call = g_new0(ProbeCall, 1);
+	VentureFiber *fiber;
 	(void)server; (void)query;
-	if (!strcmp(path, "/challenge")) ok = venture_auth_mfa_challenge_user(auth, request) > 0;
-	else if (!strcmp(path, "/complete")) {
-		ok = venture_auth_complete_mfa(auth, request, htmx_request_get_form_value(request, "code"), "fixture-peer", &cookie, NULL);
-		if (cookie) soup_message_headers_append(soup_server_message_get_response_headers(message), "Set-Cookie", cookie);
-	} else { principal = venture_auth_authenticate(auth, request); ok = principal->authenticated; }
-	soup_server_message_set_status(message, ok ? 200 : 401, NULL);
+	call->auth = data;
+	call->message = g_object_ref(message);
+	call->path = g_strdup(path);
+	soup_server_message_pause(message);
+	fiber = venture_fiber_new(auth_probe_run, auth_probe_done, NULL, call);
+	g_assert_nonnull(fiber);
+	venture_fiber_wake(fiber);
 }
 static guint probe(VentureAuth *auth, const gchar *path, const gchar *cookie, const gchar *form, gchar **new_cookie)
 {
@@ -362,6 +400,8 @@ static guint probe(VentureAuth *auth, const gchar *path, const gchar *cookie, co
 	GSList *uris;
 	HttpResult result;
 	result.done = FALSE; result.body = NULL; result.error = NULL;
+	/* This thread runs the probe's fibers if no server has claimed it. */
+	venture_fiber_init();
 	soup_server_add_handler(server, NULL, auth_probe, auth, NULL);
 	g_assert_true(soup_server_listen_local(server, 0, SOUP_SERVER_LISTEN_IPV4_ONLY, &error)); g_assert_no_error(error);
 	uris = soup_server_get_uris(server); url = g_strdup_printf("http://127.0.0.1:%d%s", g_uri_get_port(uris->data), path);

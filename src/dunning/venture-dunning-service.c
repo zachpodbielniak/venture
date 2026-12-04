@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "db/venture-database-context-private.h"
 #include "latefees/venture-late-fee-private.h"
 #include <vk-kernels.h>
 #include <string.h>
@@ -303,9 +304,11 @@ static gboolean
 save_event(VentureDunningService *self, VentureEntity *event, const VentureActor *actor, GError **error)
 {
 	gboolean ok;
+	venture_database_turn_take(self->database);
 	self->permit = event;
 	ok = venture_database_save(self->database, event, actor, error);
 	self->permit = NULL;
+	venture_database_turn_give(self->database);
 	return ok;
 }
 

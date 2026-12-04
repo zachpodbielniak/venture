@@ -24,6 +24,13 @@ src/core/venture-fiber.c	venture_fiber_wait_end	plain-stack branch of the fiber 
 # --- Opening a database ----------------------------------------------------
 src/db/venture-database.c	venture_database_start_worker	once per database, when it is opened: iterates a private context until orm-glib's connection worker has started (orm-glib has no call that only starts it), dispatching nothing but that one no-op job; never the default context, and bounded by a thread start (VENTURE #98 step 2)
 
+# --- A plain stack waiting for the writer turn ---------------------------
+src/db/venture-database.c	writer_turn_take	only at g_main_depth() == 0, i.e. when the caller is the loop's outermost caller (start-up, a command-line tool, a test body between iterations), never inside a dispatch: it runs the default context, as that caller would next, until a fiber parked on its own statements gives the writer turn back, bounded by VENTURE_DB_PLAIN_WAIT_SECONDS; a plain stack dispatched from the loop is answered BUSY instead (VENTURE #98 step 5)
+
+src/db/venture-database.c	venture_database_wait_idle	only at g_main_depth() == 0 on the fibers' thread, outside any fiber (a context being disposed by its owner, a test body): runs the default context, as that caller would next, until no fiber is parked half-way through a save on this database, bounded by its seconds argument; anywhere else it only reports (VENTURE #98 step 5)
+
+src/db/venture-database.c	venture_database_read	in-memory databases only (memdb has no WAL), only at g_main_depth() == 0 outside a fiber: a plain stack that would wait on a read connection for another stack's write transaction -- which needs this loop to end -- runs the default context instead until it is over, bounded by VENTURE_DB_PLAIN_WAIT_SECONDS (VENTURE #98 step 5)
+
 # --- Loops of threads that are not the main thread ------------------------
 src/feeds/venture-series-worker.c	worker_thread	the feeds worker thread runs its own context's loop and drains it on the way out; never the main thread
 src/forge/venture-work-service.c	venture_work_service_thread	the forge agent thread runs its own context's loop; never the main thread

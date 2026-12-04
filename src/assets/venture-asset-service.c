@@ -165,9 +165,11 @@ save_internal(VentureAssetService *self, VentureDatabase *db, VentureEntity *ent
 	const VentureActor *actor, GError **error)
 {
 	gboolean ok;
+	venture_database_turn_take(db);
 	self->permit = entity;
 	ok = venture_database_save(db, entity, actor, error);
 	self->permit = NULL;
+	venture_database_turn_give(db);
 	return ok;
 }
 

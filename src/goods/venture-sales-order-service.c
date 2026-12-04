@@ -103,11 +103,14 @@ save_owned(VentureSalesOrderService *self, VentureEntity *record, const VentureA
 {
 	VentureEntity *previous = self->writing;
 	gboolean ok;
+	venture_database_turn_take(self->database);
+	previous = self->writing;
 	self->writing = record;
 	venture_database_permit_set(self->database, VENTURE_DB_PERMIT_SALES_ORDER_WRITING, record);
 	ok = venture_database_save(self->database, record, actor, error);
 	venture_database_permit_set(self->database, VENTURE_DB_PERMIT_SALES_ORDER_WRITING, previous);
 	self->writing = previous;
+	venture_database_turn_give(self->database);
 	return ok;
 }
 
@@ -598,12 +601,15 @@ venture_sales_order_service_set_draft_deleted(VentureSalesOrderService *self,
 		}
 	}
 	previous = self->writing;
+	venture_database_turn_take(self->database);
+	previous = self->writing;
 	self->writing = stored;
 	venture_database_permit_set(self->database, VENTURE_DB_PERMIT_SALES_ORDER_WRITING, stored);
 	ok = deleted ? venture_database_delete(self->database, stored, actor, error) :
 		venture_database_restore(self->database, stored, actor, error);
 	venture_database_permit_set(self->database, VENTURE_DB_PERMIT_SALES_ORDER_WRITING, previous);
 	self->writing = previous;
+	venture_database_turn_give(self->database);
 	if (!ok || !venture_database_commit(self->database, error)) goto fail;
 	return TRUE;
 fail:

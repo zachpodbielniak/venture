@@ -983,10 +983,12 @@ test_api_q(
 		not_done = api(f, f->ada_secret, path, 200);
 
 		/* Either way the filter ran on a query worker
-		 * (venture_web_query_off_loop()), never a read worker: its
-		 * fetches are read back on the main thread. Off the main loop
-		 * is what /lql-bar/runs/main-loop-stays-responsive pins. */
-		g_assert_cmpuint(venture_parallel_get_jobs_run(), ==, before);
+		 * (venture_web_query_off_loop()): its fetches are read back
+		 * on the request's fiber. Off the main loop is what
+		 * /lql-bar/runs/main-loop-stays-responsive pins. Since VENTURE
+		 * #98 step 5 the render pool has no read jobs, only pages: this
+		 * request's one page is its one job. */
+		g_assert_cmpuint(venture_parallel_get_jobs_run(), ==, before + 1);
 	}
 	{
 		g_autofree gchar *on = listed(not_done);

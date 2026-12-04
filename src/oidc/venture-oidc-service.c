@@ -75,8 +75,14 @@ gboolean venture_oidc_check_write(VentureDatabase *database, VentureEntity *enti
 static gboolean save(VentureOidcService *self, VentureEntity *entity, const VentureActor *actor, GError **error)
 {
 	gboolean ok;
-	VentureEntity *previous = self->writing;
-	self->writing = entity; ok = venture_database_save(self->database, entity, actor, error); self->writing = previous;
+	VentureEntity *previous;
+	/* Under the writer turn: see venture_database_turn_take(). */
+	venture_database_turn_take(self->database);
+	previous = self->writing;
+	self->writing = entity;
+	ok = venture_database_save(self->database, entity, actor, error);
+	self->writing = previous;
+	venture_database_turn_give(self->database);
 	return ok;
 }
 static gboolean safe_uri(VentureOidcService *self, const gchar *value)

@@ -18,6 +18,7 @@
  */
 
 #include "venture.h"
+#include "model/venture-entity-test-private.h"
 
 #include <string.h>
 
@@ -332,6 +333,8 @@ venture_entity_class_set_field_kind(
 	GHashTable *table;
 
 	g_return_if_fail(VENTURE_IS_ENTITY_CLASS(klass));
+	if (venture_entity_type_refuses_write(G_OBJECT_CLASS_TYPE(klass), "venture_entity_class_set_field_kind"))
+		return;
 	g_return_if_fail(NULL != property_name);
 
 	table = venture_entity_get_metadata_table(G_OBJECT_CLASS_TYPE(klass),
@@ -378,6 +381,8 @@ venture_entity_class_set_field_order(
 	GHashTable *table;
 
 	g_return_if_fail(VENTURE_IS_ENTITY_CLASS(klass));
+	if (venture_entity_type_refuses_write(G_OBJECT_CLASS_TYPE(klass), "venture_entity_class_set_field_order"))
+		return;
 	g_return_if_fail(NULL != property_name);
 
 	table = venture_entity_get_metadata_table(G_OBJECT_CLASS_TYPE(klass),
@@ -416,9 +421,22 @@ venture_entity_class_set_column_flags(
 	VentureColumnFlags	 flags
 ){
 	GHashTable *table;
+	VentureColumnFlags *stored;
 
 	g_return_if_fail(VENTURE_IS_ENTITY_CLASS(klass));
 	g_return_if_fail(NULL != property_name);
+
+	/* The same flags again is not a change: a fresh entity registry
+	 * re-applies the period constraints to a type that already has them
+	 * (venture_period_records_register_constraints()), frozen or not. */
+	table = venture_entity_get_metadata_table(G_OBJECT_CLASS_TYPE(klass),
+	                                          venture_entity_column_flags_quark(),
+	                                          FALSE);
+	stored = (NULL != table) ? g_hash_table_lookup(table, property_name) : NULL;
+	if (NULL != stored && *stored == flags)
+		return;
+	if (venture_entity_type_refuses_write(G_OBJECT_CLASS_TYPE(klass), "venture_entity_class_set_column_flags"))
+		return;
 
 	table = venture_entity_get_metadata_table(G_OBJECT_CLASS_TYPE(klass),
 	                                          venture_entity_column_flags_quark(),
@@ -479,6 +497,8 @@ venture_entity_class_set_labels(
 	VentureEntityLabels *labels;
 
 	g_return_if_fail(VENTURE_IS_ENTITY_CLASS(klass));
+	if (venture_entity_type_refuses_write(G_OBJECT_CLASS_TYPE(klass), "venture_entity_class_set_labels"))
+		return;
 	g_return_if_fail(NULL != singular);
 
 	/* Type data lives as long as the type, which is the process, so the
@@ -495,6 +515,8 @@ void
 venture_entity_class_set_working_copy(VentureEntityClass *klass)
 {
 	g_return_if_fail(VENTURE_IS_ENTITY_CLASS(klass));
+	if (venture_entity_type_refuses_write(G_OBJECT_CLASS_TYPE(klass), "venture_entity_class_set_working_copy"))
+		return;
 	g_type_set_qdata(G_OBJECT_CLASS_TYPE(klass),
 		g_quark_from_static_string("venture-working-copy"), GINT_TO_POINTER(1));
 }
@@ -521,6 +543,8 @@ venture_entity_class_set_audit_private(
 	const gchar *const	*properties
 ){
 	g_return_if_fail(VENTURE_IS_ENTITY_CLASS(klass));
+	if (venture_entity_type_refuses_write(G_OBJECT_CLASS_TYPE(klass), "venture_entity_class_set_audit_private"))
+		return;
 	g_return_if_fail(NULL != properties);
 
 	/* Type data, kept for the life of the process like the labels. */
@@ -626,6 +650,8 @@ venture_entity_class_set_create_path(
 	const gchar		*path
 ){
 	g_return_if_fail(VENTURE_IS_ENTITY_CLASS(klass));
+	if (venture_entity_type_refuses_write(G_OBJECT_CLASS_TYPE(klass), "venture_entity_class_set_create_path"))
+		return;
 	g_return_if_fail(NULL != path && '/' == path[0]);
 
 	/* Lives as long as the type, like the labels beside it. */
@@ -667,6 +693,8 @@ venture_entity_class_add_list_view(
 	VentureEntityListView *view;
 
 	g_return_if_fail(VENTURE_IS_ENTITY_CLASS(klass));
+	if (venture_entity_type_refuses_write(G_OBJECT_CLASS_TYPE(klass), "venture_entity_class_add_list_view"))
+		return;
 	g_return_if_fail(NULL != label && NULL != query && '\0' != query[0]);
 
 	/* Lives as long as the type, like the labels beside it. */
@@ -707,6 +735,8 @@ venture_entity_class_set_reference_view(
 	GHashTable *views;
 
 	g_return_if_fail(VENTURE_IS_ENTITY_CLASS(klass));
+	if (venture_entity_type_refuses_write(G_OBJECT_CLASS_TYPE(klass), "venture_entity_class_set_reference_view"))
+		return;
 	g_return_if_fail(NULL != field && NULL != view);
 
 	/* Lives as long as the type, like the labels beside it. */
@@ -778,6 +808,8 @@ venture_entity_class_set_commentable(
 	gboolean		 commentable
 ){
 	g_return_if_fail(VENTURE_IS_ENTITY_CLASS(klass));
+	if (venture_entity_type_refuses_write(G_OBJECT_CLASS_TYPE(klass), "venture_entity_class_set_commentable"))
+		return;
 
 	g_type_set_qdata(G_OBJECT_CLASS_TYPE(klass),
 		g_quark_from_static_string("venture-entity-no-comments"),
@@ -843,6 +875,8 @@ venture_entity_class_set_reference(
 	GHashTable *table;
 
 	g_return_if_fail(VENTURE_IS_ENTITY_CLASS(klass));
+	if (venture_entity_type_refuses_write(G_OBJECT_CLASS_TYPE(klass), "venture_entity_class_set_reference"))
+		return;
 	g_return_if_fail(NULL != property_name);
 	g_return_if_fail(NULL != target_entity_name);
 
@@ -948,6 +982,19 @@ venture_entity_class_property_layout(VentureEntityClass *klass, guint *count)
 		if (g_type_get_plugin(ancestor) != NULL)
 			return g_object_class_list_properties(G_OBJECT_CLASS(klass), count);
 
+	/* A frozen type's layout was filled at the freeze and never changes
+	 * again: read it without the lock (VENTURE #98 step 5 addendum). */
+	if (venture_entity_type_is_frozen(type))
+	{
+		layout = g_type_get_qdata(type, quark);
+		if (NULL != layout)
+		{
+			*count = layout->count;
+			return g_memdup2(layout->properties,
+			                 sizeof(GParamSpec *) * layout->count);
+		}
+	}
+
 	G_LOCK(venture_property_layout);
 	layout = g_type_get_qdata(type, quark);
 	if (layout == NULL)
@@ -964,6 +1011,155 @@ venture_entity_class_property_layout(VentureEntityClass *klass, guint *count)
 	copy = g_memdup2(layout->properties, sizeof(GParamSpec *) * layout->count);
 	G_UNLOCK(venture_property_layout);
 	return copy;
+}
+
+/* --- The freeze (VENTURE #98 step 5 addendum) ----------------------------- */
+
+/*
+ * Records are built on the database connections' threads, which read a
+ * type's class, its property layout and its column flags without a lock.
+ * That is safe only while none of it changes, so every type is frozen
+ * before the first job for it leaves the main thread: its class and enum
+ * classes referenced for good (no class_init after), every lazy per-type
+ * cache filled, and every metadata setter refused from then on.
+ */
+
+static gint	entity_types_frozen;	/* atomic */
+static GMutex	entity_freeze_lock;	/* one freezer at a time */
+
+static GQuark
+venture_entity_frozen_quark(void)
+{
+	static GQuark quark = 0;
+
+	if (0 == quark)
+		quark = g_quark_from_static_string("venture-entity-frozen");
+	return quark;
+}
+
+gboolean
+venture_entity_type_is_frozen(GType type)
+{
+	return NULL != g_type_get_qdata(type, venture_entity_frozen_quark());
+}
+
+gboolean
+venture_entity_types_are_frozen(void)
+{
+	return 0 != g_atomic_int_get(&entity_types_frozen);
+}
+
+gboolean
+venture_entity_type_refuses_write(
+	GType		 type,
+	const gchar	*what
+){
+	if (!venture_entity_type_is_frozen(type))
+		return FALSE;
+	g_critical("%s(): %s is frozen; record type metadata is fixed once "
+	           "records of it may be built off the main thread",
+	           what, g_type_name(type));
+	return TRUE;
+}
+
+/*
+ * A record nobody has seen has no notify handler, so the notifications
+ * populate_entity() raises on a connection's thread run nothing. A class
+ * closure for notify, or an override of how notifications are sent,
+ * would run code there instead: refuse to freeze such a type loudly.
+ */
+static void
+venture_entity_check_notify(GType type, GObjectClass *object_class)
+{
+	GObjectClass *base = g_type_class_peek(G_TYPE_OBJECT);
+
+	if (object_class->notify != base->notify ||
+	    object_class->dispatch_properties_changed != base->dispatch_properties_changed)
+		g_critical("%s overrides notify or dispatch_properties_changed; its "
+		           "records are built off the main thread, where that would run",
+		           g_type_name(type));
+}
+
+/* Called with entity_freeze_lock held. */
+static void
+venture_entity_freeze_one(GType type)
+{
+	VentureEntityClass *klass;
+	g_autofree GParamSpec **properties = NULL;
+	guint n_properties;
+	guint i;
+
+	if (venture_entity_type_is_frozen(type))
+		return;
+	if (VENTURE_TYPE_ENTITY != type)
+		venture_entity_freeze_one(g_type_parent(type));
+
+	/* Referenced for the life of the process: class_init has run, and no
+	 * last unref can ever finalize the class. */
+	klass = g_type_class_ref(type);
+	venture_entity_check_notify(type, G_OBJECT_CLASS(klass));
+
+	/* Fills the layout cache; refs the enum classes a row may name. */
+	properties = venture_entity_class_list_persistent_properties(klass, &n_properties);
+	for (i = 0; i < n_properties; i++)
+		if (G_TYPE_IS_ENUM(properties[i]->value_type))
+			(void)g_type_class_ref(properties[i]->value_type);
+
+	/* The name caches, filled through a prototype as every caller would. */
+	if (!G_TYPE_IS_ABSTRACT(type))
+	{
+		g_autoptr(VentureEntity) prototype = g_object_new(type, NULL);
+
+		(void)venture_entity_get_entity_name(prototype);
+		(void)venture_entity_get_table_name(prototype);
+		(void)venture_serializable_get_sensitive_fields(VENTURE_SERIALIZABLE(prototype));
+	}
+
+	g_type_set_qdata(type, venture_entity_frozen_quark(), GINT_TO_POINTER(1));
+}
+
+void
+venture_entity_type_ensure_frozen(GType type)
+{
+	g_return_if_fail(g_type_is_a(type, VENTURE_TYPE_ENTITY));
+
+	if (venture_entity_type_is_frozen(type))
+		return;
+	g_mutex_lock(&entity_freeze_lock);
+	venture_entity_freeze_one(type);
+	g_mutex_unlock(&entity_freeze_lock);
+}
+
+static void
+venture_entity_freeze_tree(GType type)
+{
+	g_autofree GType *children = NULL;
+	guint n_children;
+	guint i;
+
+	venture_entity_freeze_one(type);
+	children = g_type_children(type, &n_children);
+	for (i = 0; i < n_children; i++)
+		venture_entity_freeze_tree(children[i]);
+}
+
+void
+venture_entity_type_test_thaw(GType type)
+{
+	g_return_if_fail(g_type_is_a(type, VENTURE_TYPE_ENTITY));
+
+	g_mutex_lock(&entity_freeze_lock);
+	g_type_set_qdata(type, venture_entity_frozen_quark(), NULL);
+	g_mutex_unlock(&entity_freeze_lock);
+}
+
+void
+venture_entity_types_freeze(void)
+{
+	g_mutex_lock(&entity_freeze_lock);
+	venture_entity_freeze_tree(VENTURE_TYPE_ENTITY);
+	g_atomic_int_set(&entity_types_frozen, 1);
+	g_mutex_unlock(&entity_freeze_lock);
 }
 
 GParamSpec **
@@ -2997,6 +3193,8 @@ venture_entity_class_set_unique_partition(VentureEntityClass *klass, const gchar
 	GParamSpec *pspec;
 	GQuark quark = g_quark_from_static_string("venture-unique-partition");
 	g_return_if_fail(VENTURE_IS_ENTITY_CLASS(klass));
+	if (venture_entity_type_refuses_write(G_OBJECT_CLASS_TYPE(klass), "venture_entity_class_set_unique_partition"))
+		return;
 	g_return_if_fail(property != NULL);
 	pspec = g_object_class_find_property(G_OBJECT_CLASS(klass), property);
 	g_return_if_fail(pspec != NULL && G_PARAM_SPEC_VALUE_TYPE(pspec) == G_TYPE_INT64);
@@ -3031,6 +3229,8 @@ venture_entity_class_set_field_unique_scope(VentureEntityClass *klass,
 	GParamSpec *target;
 	GQuark marker = g_quark_from_static_string("venture-field-unique-scope");
 	g_return_if_fail(VENTURE_IS_ENTITY_CLASS(klass));
+	if (venture_entity_type_refuses_write(G_OBJECT_CLASS_TYPE(klass), "venture_entity_class_set_field_unique_scope"))
+		return;
 	g_return_if_fail(property != NULL);
 	pspec = g_object_class_find_property(G_OBJECT_CLASS(klass), property);
 	g_return_if_fail(pspec != NULL);

@@ -106,9 +106,12 @@ save_owned(VentureInventoryService *self, VentureEntity *record, const VentureAc
 {
 	VentureEntity *previous = self->writing;
 	gboolean ok;
+	venture_database_turn_take(self->database);
+	previous = self->writing;
 	self->writing = record;
 	ok = venture_database_save(self->database, record, actor, error);
 	self->writing = previous;
+	venture_database_turn_give(self->database);
 	return ok;
 }
 
