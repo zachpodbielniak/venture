@@ -217,6 +217,90 @@ test_frozen_metadata_refuses_writes(void)
 	g_assert_true(venture_entity_type_is_frozen(VENTURE_TYPE_COMPANY));
 }
 
+/* What @type's metadata reads, as one comparable string: its persistent
+ * properties in order, every property's column flags, and its names. */
+static gchar *
+metadata_text(GType type)
+{
+	g_autoptr(VentureEntityClass) klass = g_type_class_ref(type);
+	g_autofree GParamSpec **persistent = NULL;
+	g_autofree GParamSpec **all = NULL;
+	GString *text = g_string_new(g_type_name(type));
+	guint n_persistent;
+	guint n_all;
+	guint i;
+
+	persistent = venture_entity_class_list_persistent_properties(klass, &n_persistent);
+	g_assert_null(persistent[n_persistent]);
+	for (i = 0; i < n_persistent; i++)
+		g_string_append_printf(text, " %s", persistent[i]->name);
+	all = g_object_class_list_properties(G_OBJECT_CLASS(klass), &n_all);
+	for (i = 0; i < n_all; i++)
+		g_string_append_printf(text, " %s=%u", all[i]->name,
+			(guint)venture_entity_class_get_column_flags(klass, all[i]->name));
+	g_string_append_printf(text, " unknown=%u",
+		(guint)venture_entity_class_get_column_flags(klass, "no-such-property"));
+	if (!G_TYPE_IS_ABSTRACT(type))
+	{
+		g_autoptr(VentureEntity) prototype = g_object_new(type, NULL);
+
+		g_string_append_printf(text, " entity=%s table=%s",
+			venture_entity_get_entity_name(prototype),
+			venture_entity_get_table_name(prototype));
+	}
+	return g_string_free(text, FALSE);
+}
+
+/*
+ * Breaks if a frozen type's snapshot -- what records built and rendered
+ * off the main thread read without GLib's type lock (VENTURE #98 step 5,
+ * round 2) -- answers anything the lookups it stands in for would not:
+ * for every registered type, its persistent properties, every property's
+ * column flags and its names read the same from the snapshot as thawed,
+ * through the type's own metadata. A thaw drops the snapshot; the next
+ * freeze makes it again, and reads a change made while thawed.
+ */
+static void
+test_snapshot_matches_lookups(void)
+{
+	g_autoptr(VentureEntityClass) company = g_type_class_ref(VENTURE_TYPE_COMPANY);
+	g_autofree GType *registered = NULL;
+	VentureColumnFlags flags;
+	guint n_types;
+	guint i;
+
+	venture_entity_types_freeze();
+	registered = venture_entity_registry_list_types(venture_entity_registry_get_default(), &n_types);
+	g_assert_cmpuint(n_types, >, 100);
+	for (i = 0; i < n_types; i++)
+	{
+		g_autofree gchar *frozen = NULL;
+		g_autofree gchar *thawed = NULL;
+
+		g_assert_true(venture_entity_type_test_has_snapshot(registered[i]));
+		frozen = metadata_text(registered[i]);
+		venture_entity_type_test_thaw(registered[i]);
+		g_assert_false(venture_entity_type_test_has_snapshot(registered[i]));
+		thawed = metadata_text(registered[i]);
+		g_assert_cmpstr(frozen, ==, thawed);
+		venture_entity_type_ensure_frozen(registered[i]);
+		g_assert_true(venture_entity_type_test_has_snapshot(registered[i]));
+	}
+
+	/* A change made while thawed is what the next snapshot reads. */
+	flags = venture_entity_class_get_column_flags(company, "name");
+	venture_entity_type_test_thaw(VENTURE_TYPE_COMPANY);
+	venture_entity_class_set_column_flags(company, "name", flags ^ VENTURE_COLUMN_FLAG_INDEXED);
+	venture_entity_type_ensure_frozen(VENTURE_TYPE_COMPANY);
+	g_assert_true(venture_entity_type_test_has_snapshot(VENTURE_TYPE_COMPANY));
+	g_assert_cmpuint(venture_entity_class_get_column_flags(company, "name"), ==,
+		flags ^ VENTURE_COLUMN_FLAG_INDEXED);
+	venture_entity_type_test_thaw(VENTURE_TYPE_COMPANY);
+	venture_entity_class_set_column_flags(company, "name", flags);
+	venture_entity_type_ensure_frozen(VENTURE_TYPE_COMPANY);
+	g_assert_cmpuint(venture_entity_class_get_column_flags(company, "name"), ==, flags);
+}
+
 /*
  * Breaks if a record type ever runs code on notify: construction on a
  * connection's thread raises notifications, which must run nothing there.
@@ -260,5 +344,6 @@ main(int argc, char **argv)
 	g_test_add_func("/record-threads/no-notify-overrides", test_no_notify_overrides);
 	g_test_add_func("/record-threads/every-type-on-four-threads", test_every_type_on_four_threads);
 	g_test_add_func("/record-threads/frozen-metadata-refuses-writes", test_frozen_metadata_refuses_writes);
+	g_test_add_func("/record-threads/snapshot-matches-lookups", test_snapshot_matches_lookups);
 	return g_test_run();
 }

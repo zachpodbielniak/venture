@@ -249,6 +249,39 @@ venture_entity_get_metadata_table(
 }
 
 /*
+ * --- Frozen snapshots (VENTURE #98 step 5, round 2) ----------------------
+ *
+ * What the freeze fixes for a type -- its persistent properties, every
+ * property's column flags, its default entity and table names -- copied
+ * once into a VentureEntityFrozen. Every record built on a connection's
+ * thread and every page rendered on the render pool asks for these per
+ * record, and per property; read through g_type_get_qdata() each ask took
+ * GLib's process-wide type lock, and eight threads taking it together
+ * made each of them run at a third of its speed. A snapshot is read with
+ * no lock at all: the table of them is immutable once published, and a
+ * new table replaces it whole (venture_entity_frozen_publish()).
+ */
+typedef struct
+{
+	GParamSpec	**persistent;	/* NULL-terminated, refs held by the layout */
+	guint		  n_persistent;
+	GHashTable	 *flags;	/* property name -> GUINT_TO_POINTER(flags) */
+	const gchar	 *entity_name;	/* default get_entity_name(), or NULL */
+	const gchar	 *table_name;	/* default get_table_name(), or NULL */
+} VentureEntityFrozen;
+
+static GHashTable *entity_frozen_published;	/* atomic; GType -> VentureEntityFrozen */
+
+/* The snapshot of @type, or NULL while it is not frozen. Any thread. */
+static VentureEntityFrozen *
+venture_entity_frozen_get(GType type)
+{
+	GHashTable *table = g_atomic_pointer_get(&entity_frozen_published);
+
+	return (NULL != table) ? g_hash_table_lookup(table, GSIZE_TO_POINTER(type)) : NULL;
+}
+
+/*
  * Looks a key up in this type's table, then each ancestor's, stopping at
  * VentureEntity itself.
  */
@@ -453,11 +486,18 @@ venture_entity_class_get_column_flags(
 	VentureEntityClass	*klass,
 	const gchar		*property_name
 ){
+	VentureEntityFrozen *frozen;
 	gpointer value;
 	gboolean found;
 
 	g_return_val_if_fail(VENTURE_IS_ENTITY_CLASS(klass), VENTURE_COLUMN_FLAG_NONE);
 	g_return_val_if_fail(NULL != property_name, VENTURE_COLUMN_FLAG_NONE);
+
+	/* A frozen type answers from its snapshot, without the type lock. */
+	frozen = venture_entity_frozen_get(G_OBJECT_CLASS_TYPE(klass));
+	if (NULL != frozen &&
+	    g_hash_table_lookup_extended(frozen->flags, property_name, NULL, &value))
+		return (VentureColumnFlags)GPOINTER_TO_UINT(value);
 
 	value = venture_entity_lookup_metadata(G_OBJECT_CLASS_TYPE(klass),
 	                                       venture_entity_column_flags_quark(),
@@ -1027,6 +1067,85 @@ venture_entity_class_property_layout(VentureEntityClass *klass, guint *count)
 static gint	entity_types_frozen;	/* atomic */
 static GMutex	entity_freeze_lock;	/* one freezer at a time */
 
+/* The snapshot table being made, under entity_freeze_lock; published whole
+ * when the freezing call ends. Tables it replaces are never freed: a
+ * reader on another thread may still be looking in one. There is one per
+ * freezing call that changed anything, so a handful per process. */
+static GHashTable	*entity_frozen_building;
+static GPtrArray	*entity_frozen_retired;
+
+static const gchar *venture_entity_real_get_entity_name(VentureEntity *self);
+static const gchar *venture_entity_real_get_table_name(VentureEntity *self);
+
+/* Called with entity_freeze_lock held: a working copy of what is published. */
+static void
+venture_entity_frozen_begin(void)
+{
+	GHashTable *published = g_atomic_pointer_get(&entity_frozen_published);
+	GHashTableIter iter;
+	gpointer key;
+	gpointer value;
+
+	entity_frozen_building = g_hash_table_new(g_direct_hash, g_direct_equal);
+	if (NULL == published)
+		return;
+	g_hash_table_iter_init(&iter, published);
+	while (g_hash_table_iter_next(&iter, &key, &value))
+		g_hash_table_insert(entity_frozen_building, key, value);
+}
+
+/* Called with entity_freeze_lock held: the working copy replaces the
+ * published table in one store, which readers pick up whole or not. */
+static void
+venture_entity_frozen_publish(void)
+{
+	GHashTable *old;
+
+	old = g_atomic_pointer_exchange(&entity_frozen_published,
+	                                g_steal_pointer(&entity_frozen_building));
+	if (NULL == old)
+		return;
+	if (NULL == entity_frozen_retired)
+		entity_frozen_retired = g_ptr_array_new();
+	g_ptr_array_add(entity_frozen_retired, old);
+}
+
+/*
+ * Called with entity_freeze_lock held, from venture_entity_freeze_one()
+ * before its type is published: every call below takes its slow path, and
+ * reads exactly what that path would read for as long as the type stays
+ * frozen. The snapshot and what it points at live for the process.
+ */
+static void
+venture_entity_frozen_make(
+	GType			 type,
+	VentureEntityClass	*klass,
+	VentureEntity		*prototype
+){
+	VentureEntityFrozen *frozen;
+	g_autofree GParamSpec **layout = NULL;
+	guint n_layout;
+	guint i;
+
+	frozen = g_new0(VentureEntityFrozen, 1);
+	frozen->persistent = venture_entity_class_list_persistent_properties(klass,
+		&frozen->n_persistent);
+	/* Every property's flags, transient ones too: a caller may ask for
+	 * any of them. A name outside the layout takes the slow path. */
+	frozen->flags = g_hash_table_new(g_str_hash, g_str_equal);
+	layout = venture_entity_class_property_layout(klass, &n_layout);
+	for (i = 0; i < n_layout; i++)
+		g_hash_table_insert(frozen->flags, (gpointer)layout[i]->name,
+			GUINT_TO_POINTER(venture_entity_class_get_column_flags(klass,
+				layout[i]->name)));
+	if (NULL != prototype)
+	{
+		frozen->entity_name = venture_entity_real_get_entity_name(prototype);
+		frozen->table_name = venture_entity_real_get_table_name(prototype);
+	}
+	g_hash_table_replace(entity_frozen_building, GSIZE_TO_POINTER(type), frozen);
+}
+
 static GQuark
 venture_entity_frozen_quark(void)
 {
@@ -1105,7 +1224,8 @@ venture_entity_freeze_one(GType type)
 		if (G_TYPE_IS_ENUM(properties[i]->value_type))
 			(void)g_type_class_ref(properties[i]->value_type);
 
-	/* The name caches, filled through a prototype as every caller would. */
+	/* The name caches, filled through a prototype as every caller would;
+	 * then the snapshot the hot paths read without the type lock. */
 	if (!G_TYPE_IS_ABSTRACT(type))
 	{
 		g_autoptr(VentureEntity) prototype = g_object_new(type, NULL);
@@ -1113,7 +1233,10 @@ venture_entity_freeze_one(GType type)
 		(void)venture_entity_get_entity_name(prototype);
 		(void)venture_entity_get_table_name(prototype);
 		(void)venture_serializable_get_sensitive_fields(VENTURE_SERIALIZABLE(prototype));
+		venture_entity_frozen_make(type, klass, prototype);
 	}
+	else
+		venture_entity_frozen_make(type, klass, NULL);
 
 	g_type_set_qdata(type, venture_entity_frozen_quark(), GINT_TO_POINTER(1));
 }
@@ -1126,7 +1249,9 @@ venture_entity_type_ensure_frozen(GType type)
 	if (venture_entity_type_is_frozen(type))
 		return;
 	g_mutex_lock(&entity_freeze_lock);
+	venture_entity_frozen_begin();
 	venture_entity_freeze_one(type);
+	venture_entity_frozen_publish();
 	g_mutex_unlock(&entity_freeze_lock);
 }
 
@@ -1150,14 +1275,26 @@ venture_entity_type_test_thaw(GType type)
 
 	g_mutex_lock(&entity_freeze_lock);
 	g_type_set_qdata(type, venture_entity_frozen_quark(), NULL);
+	/* Its snapshot goes too, so the next freeze reads it afresh. */
+	venture_entity_frozen_begin();
+	g_hash_table_remove(entity_frozen_building, GSIZE_TO_POINTER(type));
+	venture_entity_frozen_publish();
 	g_mutex_unlock(&entity_freeze_lock);
+}
+
+gboolean
+venture_entity_type_test_has_snapshot(GType type)
+{
+	return NULL != venture_entity_frozen_get(type);
 }
 
 void
 venture_entity_types_freeze(void)
 {
 	g_mutex_lock(&entity_freeze_lock);
+	venture_entity_frozen_begin();
 	venture_entity_freeze_tree(VENTURE_TYPE_ENTITY);
+	venture_entity_frozen_publish();
 	g_atomic_int_set(&entity_types_frozen, 1);
 	g_mutex_unlock(&entity_freeze_lock);
 }
@@ -1168,6 +1305,7 @@ venture_entity_class_list_persistent_properties(
 	guint			*n_properties
 ){
 	g_autofree GParamSpec **all = NULL;
+	VentureEntityFrozen *frozen;
 	GParamSpec **kept;
 	guint n_all;
 	guint n_kept;
@@ -1175,6 +1313,15 @@ venture_entity_class_list_persistent_properties(
 
 	g_return_val_if_fail(VENTURE_IS_ENTITY_CLASS(klass), NULL);
 	g_return_val_if_fail(NULL != n_properties, NULL);
+
+	/* A frozen type's list was made at the freeze: a copy, no lock. */
+	frozen = venture_entity_frozen_get(G_OBJECT_CLASS_TYPE(klass));
+	if (NULL != frozen)
+	{
+		*n_properties = frozen->n_persistent;
+		return g_memdup2(frozen->persistent,
+		                 sizeof(GParamSpec *) * (frozen->n_persistent + 1));
+	}
 
 	all = venture_entity_class_property_layout(klass, &n_all);
 	kept = g_new0(GParamSpec *, n_all + 1);
@@ -1260,6 +1407,13 @@ venture_entity_real_get_entity_name(VentureEntity *self)
 		quark = g_quark_from_static_string("venture-entity-name");
 
 	type = G_OBJECT_TYPE(self);
+	{
+		VentureEntityFrozen *frozen = venture_entity_frozen_get(type);
+
+		/* Frozen: from the snapshot, without the type lock. */
+		if (NULL != frozen && NULL != frozen->entity_name)
+			return frozen->entity_name;
+	}
 	cached = g_type_get_qdata(type, quark);
 
 	if (NULL != cached)
@@ -1298,6 +1452,13 @@ venture_entity_real_get_table_name(VentureEntity *self)
 		quark = g_quark_from_static_string("venture-entity-table");
 
 	type = G_OBJECT_TYPE(self);
+	{
+		VentureEntityFrozen *frozen = venture_entity_frozen_get(type);
+
+		/* Frozen: from the snapshot, without the type lock. */
+		if (NULL != frozen && NULL != frozen->table_name)
+			return frozen->table_name;
+	}
 	cached = g_type_get_qdata(type, quark);
 
 	if (NULL != cached)

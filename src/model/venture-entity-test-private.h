@@ -28,6 +28,21 @@ G_BEGIN_DECLS
 void
 venture_entity_type_test_thaw(GType type);
 
+/*
+ * venture_entity_type_test_has_snapshot:
+ * @type: a #VentureEntity type
+ *
+ * Test hook (VENTURE #98 step 5, round 2): whether @type's frozen
+ * snapshot is published -- the copy of its persistent properties, column
+ * flags and default names that records built and rendered off the main
+ * thread read without GLib's type lock. Made by every freeze, dropped by
+ * venture_entity_type_test_thaw() (that type's only).
+ *
+ * Returns: %TRUE if @type answers from a snapshot
+ */
+gboolean
+venture_entity_type_test_has_snapshot(GType type);
+
 G_END_DECLS
 
 #endif /* VENTURE_ENTITY_TEST_PRIVATE_H */
