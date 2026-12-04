@@ -92,7 +92,7 @@ gchar *venture_oidc_service_begin_hosted(VentureOidcService *self, const gchar *
 	if (!budget(self, peer, error)) return NULL;
 	g_object_get(self->config, "hosted-identity-issuer", &issuer, "hosted-identity-browser-client", &client, NULL);
 	discovery_uri = g_strconcat(issuer, g_str_has_suffix(issuer, "/") ? ".well-known/openid-configuration" : "/.well-known/openid-configuration", NULL);
-	discovery = http_json(discovery_uri, NULL, error); if (!discovery) return NULL;
+	discovery = http_json(self->database, discovery_uri, NULL, error); if (!discovery) return NULL;
 	metadata = json_node_get_object(discovery);
 	authorize = member(metadata, "authorization_endpoint"); token = member(metadata, "token_endpoint"); jwks = member(metadata, "jwks_uri");
 	if (g_strcmp0(member(metadata, "issuer"), issuer) || !same_origin(self, issuer, authorize) ||
@@ -143,7 +143,7 @@ VentureTenantIdentity *venture_oidc_service_finish_hosted(VentureOidcService *se
 	if (g_strcmp0(issuer, a->issuer) || g_strcmp0(client, a->client)) { denied(error); goto done; }
 	form = soup_form_encode("grant_type", "authorization_code", "code", code, "client_id", a->client,
 		"redirect_uri", callback, "code_verifier", a->verifier, NULL);
-	response = http_json(a->token_uri, form, error); if (!response) goto done;
+	response = http_json(self->database, a->token_uri, form, error); if (!response) goto done;
 	token = member(json_node_get_object(response), "id_token");
 	if (!token || !*token) { denied(error); goto done; }
 	subject = venture_oidc_verifier_subject(a->validator, a->issuer, a->client, token, a->nonce, error); if (!subject) goto done;

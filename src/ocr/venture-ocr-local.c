@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "core/venture-fiber-private.h"
 #include <glib/gstdio.h>
 #ifdef VENTURE_HAVE_OCR_RASTER
 #include <gdk-pixbuf/gdk-pixbuf.h>
@@ -24,11 +25,19 @@ static void local_finalize(GObject *object)
 static void venture_ocr_local_class_init(VentureOcrLocalClass *klass) { G_OBJECT_CLASS(klass)->finalize = local_finalize; }
 static void venture_ocr_local_init(VentureOcrLocal *self) { self->timeout_ms = 30000; }
 
-/* A private context keeps this synchronous adapter from dispatching unrelated
- * application/database callbacks while a page is half-written. All three
- * callbacks are drained, including after timeout, before stack state dies. */
-typedef struct { GSubprocess *process; GMainContext *context; GCancellable *io; GString *out;
+/* One run of the engine: its two pipes read and its exit waited for. All
+ * three callbacks are drained, including after timeout, before stack state
+ * dies; the task is answered when the last one has run. */
+typedef struct { GTask *task; GSubprocess *process; GCancellable *io; GString *out;
 	guint pending; gboolean stopped; GError *error; } ProcessRun;
+static void process_settled(ProcessRun *run)
+{
+	GTask *task;
+	if (--run->pending > 0) return;
+	task = g_steal_pointer(&run->task);
+	g_task_return_boolean(task, TRUE);
+	g_object_unref(task);
+}
 typedef struct { ProcessRun *run; GInputStream *stream; gboolean stdout_stream; gchar buffer[8192]; } ReadPipe;
 static void stop_process(ProcessRun *run)
 {
@@ -66,7 +75,7 @@ static void read_pipe_done(GObject *source, GAsyncResult *result, gpointer data)
 		return;
 	}
 	if (error != NULL && run->error == NULL) run->error = g_steal_pointer(&error);
-	run->pending--;
+	process_settled(run);
 }
 static void process_waited(GObject *source, GAsyncResult *result, gpointer data)
 {
@@ -74,23 +83,40 @@ static void process_waited(GObject *source, GAsyncResult *result, gpointer data)
 	g_autoptr(GError) error = NULL;
 	if (!g_subprocess_wait_finish(G_SUBPROCESS(source), result, &error) && run->error == NULL)
 		run->error = g_steal_pointer(&error);
-	run->pending--;
+	process_settled(run);
 }
+/*
+ * Runs the engine once, bounded by @timeout_ms, and returns its stdout.
+ *
+ * Waited for the fiber's way (venture_fiber_wait_begin()): an OCR step
+ * answered by the action route runs on a fiber, which yields while the
+ * engine works, and the server goes on serving. A plain stack -- the
+ * configuration probe, a test -- or another thread blocks on a private
+ * context that dispatches only this run, as it always did; but no request
+ * blocks the main thread for the engine's whole deadline any longer
+ * (ticket #98). Never called with a transaction open.
+ */
 static gchar *run_process(const gchar *const *argv, guint timeout_ms, GCancellable *cancellable, GError **error)
 {
 	g_autoptr(GSubprocess) process = NULL;
-	g_autoptr(GMainContext) context = g_main_context_new();
+	g_autoptr(GMainContext) waited_on = NULL;
+	g_autoptr(GAsyncResult) result = NULL;
 	g_autoptr(GCancellable) io = g_cancellable_new();
 	g_autoptr(GSource) timer = g_timeout_source_new(timeout_ms);
 	g_autoptr(GString) output = g_string_new(NULL);
+	VentureFiberWait *wait;
 	ProcessRun run;
 	ReadPipe pipes[2];
 	gulong cancelled = 0;
 	guint i;
+	/* Begun before the spawn, so the child's watch, its pipes and the
+	 * deadline all belong to the context the wait runs. */
+	wait = venture_fiber_wait_begin(NULL);
 	process = g_subprocess_newv(argv, G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE, error);
-	if (process == NULL) return NULL;
-	run.process = process; run.context = context; run.io = io; run.out = output; run.pending = 3; run.stopped = FALSE; run.error = NULL;
-	g_main_context_push_thread_default(context);
+	if (process == NULL) { venture_fiber_wait_abandon(wait); return NULL; }
+	run.task = g_task_new(NULL, NULL, venture_fiber_wait_ready, wait);
+	run.process = process; run.io = io; run.out = output; run.pending = 3; run.stopped = FALSE; run.error = NULL;
+	waited_on = g_main_context_ref_thread_default();
 	for (i = 0; i < 2; i++) {
 		pipes[i].run = &run; pipes[i].stdout_stream = i == 0;
 		pipes[i].stream = i == 0 ? g_subprocess_get_stdout_pipe(process) : g_subprocess_get_stderr_pipe(process);
@@ -98,12 +124,13 @@ static gchar *run_process(const gchar *const *argv, guint timeout_ms, GCancellab
 			G_PRIORITY_DEFAULT, io, read_pipe_done, &pipes[i]);
 	}
 	g_subprocess_wait_async(process, NULL, process_waited, &run);
-	g_source_set_callback(timer, process_deadline, &run, NULL); g_source_attach(timer, context);
+	g_source_set_callback(timer, process_deadline, &run, NULL);
+	g_source_set_static_name(timer, "venture-ocr-deadline");
+	g_source_attach(timer, waited_on);
 	if (cancellable != NULL) cancelled = g_cancellable_connect(cancellable, G_CALLBACK(process_cancelled), &run, NULL);
-	while (run.pending > 0) g_main_context_iteration(context, TRUE);
+	result = venture_fiber_wait_end(wait);
 	if (cancelled != 0) g_cancellable_disconnect(cancellable, cancelled);
 	g_source_destroy(timer);
-	g_main_context_pop_thread_default(context);
 	if (run.error != NULL) { g_propagate_error(error, run.error); return NULL; }
 	if (cancellable != NULL && g_cancellable_set_error_if_cancelled(cancellable, error)) return NULL;
 	if (!g_subprocess_get_successful(process)) {

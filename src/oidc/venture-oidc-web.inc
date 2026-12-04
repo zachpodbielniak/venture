@@ -20,7 +20,7 @@ static HtmxResponse *venture_oidc_web_redirect(VentureWebServer *self, const gch
 	htmx_response_add_header(response, "Referrer-Policy", "no-referrer");
 	return response;
 }
-static HtmxResponse *venture_oidc_web_start(HtmxRequest *request, GHashTable *params, gpointer data)
+static HtmxResponse *venture_oidc_web_start_perform(HtmxRequest *request, GHashTable *params, gpointer data)
 {
 	VentureWebServer *self = data;
 	VentureOidcService *service = venture_oidc_service_get(venture_context_get_database(self->context));
@@ -44,7 +44,18 @@ static HtmxResponse *venture_oidc_web_start(HtmxRequest *request, GHashTable *pa
 	if (!url) return venture_web_error_response(error);
 	return venture_oidc_web_redirect(self, url, browser);
 }
-static HtmxResponse *venture_oidc_web_callback(HtmxRequest *request, GHashTable *params, gpointer data)
+/*
+ * GET /auth/oidc/start and POST /account/oidc/link ask the provider for its
+ * configuration: answered from a fiber, whose wait yields while the
+ * provider answers (ticket #98).
+ */
+static HtmxResponse *venture_oidc_web_start(HtmxRequest *request, GHashTable *params, gpointer data)
+{
+	if (venture_web_waits_later(data))
+		return venture_web_answer_later(data, request, params, venture_oidc_web_start_perform);
+	return venture_oidc_web_start_perform(request, params, data);
+}
+static HtmxResponse *venture_oidc_web_callback_perform(HtmxRequest *request, GHashTable *params, gpointer data)
 {
 	VentureWebServer *self = data;
 	g_autoptr(VentureAuthPrincipal) principal = venture_auth_authenticate(self->auth, request);
@@ -79,6 +90,14 @@ static HtmxResponse *venture_oidc_web_callback(HtmxRequest *request, GHashTable 
 		return venture_web_error_response(error);
 	response = venture_oidc_web_redirect(self, mfa_pending ? "/login/mfa" : "/", NULL);
 	htmx_response_append_header(response, "Set-Cookie", cookie); return response;
+}
+/* GET /auth/oidc/callback exchanges the code and verifies the ID token:
+ * answered from a fiber, as sign-in's start is. */
+static HtmxResponse *venture_oidc_web_callback(HtmxRequest *request, GHashTable *params, gpointer data)
+{
+	if (venture_web_waits_later(data))
+		return venture_web_answer_later(data, request, params, venture_oidc_web_callback_perform);
+	return venture_oidc_web_callback_perform(request, params, data);
 }
 static HtmxResponse *venture_oidc_web_settings(HtmxRequest *request, GHashTable *params, gpointer data)
 {

@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "db/venture-database-context-private.h"
+#include "core/venture-fiber-private.h"
 #include "venture-oidc-verifier-private.h"
 #include <libsoup/soup.h>
 #include <string.h>
@@ -125,13 +127,23 @@ gchar *venture_oidc_service_callback_uri(VentureOidcService *self, GError **erro
 	return g_strconcat(base, "/auth/oidc/callback", NULL);
 }
 typedef struct {
+	GTask *task;		/* answered once, when the exchange ends */
 	SoupMessage *message;
 	GInputStream *stream;
 	GCancellable *cancel;
 	GByteArray *bytes;
-	gboolean done;
 	GError *error;
 } HttpRead;
+/* The response stream goes before the task is answered: dropping it ends
+ * the message, which libsoup does on the context the exchange ran on --
+ * on a plain stack the wait's private one, gone once the wait ends. */
+static void http_settle(HttpRead *read)
+{
+	GTask *task = g_steal_pointer(&read->task);
+	g_clear_object(&read->stream);
+	g_task_return_boolean(task, TRUE);
+	g_object_unref(task);
+}
 static gboolean http_deadline(gpointer data) { g_cancellable_cancel(data); return G_SOURCE_REMOVE; }
 static void http_read_more(HttpRead *read);
 static void http_read_done(GObject *object, GAsyncResult *result, gpointer data)
@@ -139,9 +151,9 @@ static void http_read_done(GObject *object, GAsyncResult *result, gpointer data)
 	HttpRead *read = data;
 	g_autoptr(GBytes) bytes = g_input_stream_read_bytes_finish(G_INPUT_STREAM(object), result, &read->error);
 	gsize length = bytes ? g_bytes_get_size(bytes) : 0;
-	if (!bytes || !length) { read->done = TRUE; return; }
+	if (!bytes || !length) { http_settle(read); return; }
 	if (length > OIDC_MAX_RESPONSE - read->bytes->len) {
-		g_set_error_literal(&read->error, G_IO_ERROR, G_IO_ERROR_NO_SPACE, "OIDC response exceeds its bound"); read->done = TRUE; return;
+		g_set_error_literal(&read->error, G_IO_ERROR, G_IO_ERROR_NO_SPACE, "OIDC response exceeds its bound"); http_settle(read); return;
 	}
 	g_byte_array_append(read->bytes, g_bytes_get_data(bytes, NULL), length); http_read_more(read);
 }
@@ -151,34 +163,51 @@ static void http_sent(GObject *object, GAsyncResult *result, gpointer data)
 {
 	HttpRead *read = data;
 	read->stream = soup_session_send_finish(SOUP_SESSION(object), result, &read->error);
-	if (!read->stream || soup_message_get_status(read->message) != 200) { read->done = TRUE; return; }
+	if (!read->stream || soup_message_get_status(read->message) != 200) { http_settle(read); return; }
 	http_read_more(read);
 }
-static JsonNode *http_json(const gchar *uri, const gchar *form, GError **error)
+/*
+ * One request to the identity provider, its JSON answer read whole.
+ *
+ * Waited for the fiber's way (venture_fiber_wait_begin()): sign-in and its
+ * callback answer from a fiber, which yields while the provider answers,
+ * and the server goes on serving. A plain stack blocks on a private
+ * context that dispatches only this exchange, as it always did; but no
+ * sign-in blocks the main thread for the provider's timeout any longer
+ * (ticket #98). Never called with a transaction open.
+ */
+static JsonNode *http_json(VentureDatabase *database, const gchar *uri, const gchar *form, GError **error)
 {
-	g_autoptr(GMainContext) context = g_main_context_new();
+	g_autoptr(GMainContext) waited_on = NULL;
+	g_autoptr(GAsyncResult) done = NULL;
 	g_autoptr(GSource) deadline = g_timeout_source_new(5000);
 	g_autoptr(GCancellable) cancel = g_cancellable_new();
 	g_autoptr(SoupSession) session = NULL;
 	g_autoptr(SoupMessage) message = soup_message_new(form ? "POST" : "GET", uri);
 	g_autoptr(GByteArray) bytes = g_byte_array_new();
 	g_autoptr(GError) parse_error = NULL;
+	VentureFiberWait *wait;
 	JsonNode *result = NULL;
 	HttpRead read;
 	if (!message) { denied(error); return NULL; }
 	read.message = message; read.stream = NULL; read.cancel = cancel;
-	read.bytes = bytes; read.done = FALSE; read.error = NULL;
+	read.bytes = bytes; read.error = NULL;
 	soup_message_set_flags(message, SOUP_MESSAGE_NO_REDIRECT);
 	if (form) { g_autoptr(GBytes) body = g_bytes_new(form, strlen(form)); soup_message_set_request_body_from_bytes(message, "application/x-www-form-urlencoded", body); }
 	/* Both total time and bytes are bounded. A provider trickling bytes must
-	 * not hold the application thread indefinitely despite an idle timeout. */
-	g_main_context_push_thread_default(context);
+	 * not hold the sign-in indefinitely despite an idle timeout. Begun before
+	 * the session is made, so it and the deadline belong to the context the
+	 * wait runs. */
+	wait = venture_fiber_wait_begin(database);
+	read.task = g_task_new(NULL, NULL, venture_fiber_wait_ready, wait);
 	session = soup_session_new_with_options("timeout", 10, "user-agent", "VENTURE OIDC", NULL);
-	g_source_set_callback(deadline, http_deadline, cancel, NULL); g_source_attach(deadline, context);
+	waited_on = g_main_context_ref_thread_default();
+	g_source_set_callback(deadline, http_deadline, cancel, NULL);
+	g_source_set_static_name(deadline, "venture-oidc-deadline");
+	g_source_attach(deadline, waited_on);
 	soup_session_send_async(session, message, G_PRIORITY_DEFAULT, cancel, http_sent, &read);
-	while (!read.done) g_main_context_iteration(context, TRUE);
-	g_source_destroy(deadline); g_clear_object(&read.stream);
-	g_main_context_pop_thread_default(context);
+	done = venture_fiber_wait_end(wait);
+	g_source_destroy(deadline);
 	if (!read.error && soup_message_get_status(message) == 200 && !memchr(bytes->data, 0, bytes->len)) {
 		g_byte_array_append(bytes, (const guchar *)"", 1);
 		result = venture_json_parse((gchar *)bytes->data, &parse_error);
@@ -349,7 +378,7 @@ gchar *venture_oidc_service_begin(VentureOidcService *self, const gchar *uuid, g
 	if (!client || !*client || strlen(client) > 255) { denied(error); return NULL; }
 	callback = venture_oidc_service_callback_uri(self, error); if (!callback) return NULL;
 	discovery_uri = g_strconcat(issuer, g_str_has_suffix(issuer, "/") ? ".well-known/openid-configuration" : "/.well-known/openid-configuration", NULL);
-	discovery = http_json(discovery_uri, NULL, error); if (!discovery) return NULL;
+	discovery = http_json(self->database, discovery_uri, NULL, error); if (!discovery) return NULL;
 	metadata = json_node_get_object(discovery);
 	authorize = member(metadata, "authorization_endpoint"); token = member(metadata, "token_endpoint"); jwks = member(metadata, "jwks_uri");
 	if (g_strcmp0(member(metadata, "issuer"), issuer) || !same_origin(self, issuer, authorize) ||
@@ -454,7 +483,7 @@ VentureOidcIdentity *venture_oidc_service_finish(VentureOidcService *self, const
 	callback = venture_oidc_service_callback_uri(self, error); if (!callback) goto done;
 	form = soup_form_encode("grant_type", "authorization_code", "code", code, "client_id", a->client,
 		"client_secret", secret, "redirect_uri", callback, "code_verifier", a->verifier, NULL);
-	response = http_json(a->token_uri, form, error); if (!response) goto done;
+	response = http_json(self->database, a->token_uri, form, error); if (!response) goto done;
 	token = member(json_node_get_object(response), "id_token");
 	if (!token || !*token) { denied(error); goto done; }
 	subject = venture_oidc_verifier_subject(a->validator, a->issuer, a->client, token, a->nonce, error); if (!subject) goto done;
@@ -530,7 +559,7 @@ venture_oidc_service_quarantine(VentureOidcService *self, GError **error)
 		return fail(error, VENTURE_ERROR_PERMISSION_DENIED, "OIDC quarantine requires explicit hosted operator maintenance");
 	/* Default installs never created this optional table. A disabled module
 	 * can still retain identities, so inspect schema rather than enablement. */
-	columns = venture_schema_get_existing_columns(venture_database_get_connection(self->database), "oidc_identities", error);
+	columns = venture_database_writer_columns(self->database, "oidc_identities", error);
 	if (!columns) return FALSE;
 	if (g_hash_table_size(columns) == 0) {
 		g_hash_table_remove_all(self->attempts);

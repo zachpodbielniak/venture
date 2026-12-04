@@ -1015,6 +1015,135 @@ test_max_bytes_refuses(
 		json_object_get_array_member(json_node_get_object(small), "rows"), 0), "n"), ==, 1024);
 }
 
+/* --- changepoints max wrap (VENTURE #79) ----------------------------------- */
+
+/*
+ * One changepoints answer from POST /api/v1/query: HTTP 200,
+ * venture.query/1, the four input rows in order, each still carrying
+ * v and v_segment. Prints the body so a pass records what came back.
+ */
+static void
+assert_changepoints_rows(
+	JsonNode	*answer,
+	guint		 status,
+	const gchar	*label
+){
+	static const gint64 expect_v[4] = { 1, 5, 1, 9 };
+	static const gchar *expect_t[4] = { "0s", "1s", "2s", "3s" };
+	JsonObject *root;
+	JsonArray *rows;
+	JsonArray *columns;
+	gboolean saw_segment = FALSE;
+	g_autofree gchar *text = NULL;
+	guint i;
+
+	text = venture_json_to_string(answer, FALSE);
+	g_test_message("%s -> %u %s", label, status, text);
+
+	g_assert_cmpuint(status, ==, 200);
+	g_assert_true(JSON_NODE_HOLDS_OBJECT(answer));
+	root = json_node_get_object(answer);
+	g_assert_cmpstr(json_object_get_string_member(root, "schema"), ==,
+	                "venture.query/1");
+	rows = json_object_get_array_member(root, "rows");
+	g_assert_cmpuint(json_array_get_length(rows), ==, 4);
+	g_assert_cmpint(json_object_get_int_member(root, "row_count"), ==, 4);
+
+	columns = json_object_get_array_member(root, "columns");
+	for (i = 0; i < json_array_get_length(columns); i++)
+	{
+		const gchar *name;
+
+		name = json_object_get_string_member(
+			json_array_get_object_element(columns, i), "name");
+		if (0 == strcmp(name, "v_segment"))
+		{
+			saw_segment = TRUE;
+			g_assert_cmpstr(json_object_get_string_member(
+				json_array_get_object_element(columns, i), "type"), ==, "Int");
+		}
+	}
+	g_assert_true(saw_segment);
+
+	/*
+	 * max at G_MAXUINT caps nothing: one segment, mean 4, no changepoint
+	 * flag, the four values in input order.
+	 */
+	for (i = 0; i < 4; i++)
+	{
+		JsonObject *row = json_array_get_object_element(rows, i);
+
+		g_assert_cmpstr(json_object_get_string_member(row, "t"), ==, expect_t[i]);
+		g_assert_cmpint(json_object_get_int_member(row, "v"), ==, expect_v[i]);
+		g_assert_cmpint(json_object_get_int_member(row, "v_segment"), ==, 0);
+		g_assert_cmpfloat(json_object_get_double_member(row, "v_level"), ==, 4.0);
+		g_assert_false(json_object_get_boolean_member(row, "v_changepoint"));
+	}
+}
+
+/*
+ * VENTURE #79: `changepoints ... max: 4294967295` and
+ * `max: 4294967294 + 1` must not wrap max + 1 to 0. That wrap, in
+ * src/stats/lql-stats-changepoint.c before LQL v0.23.1, asked for a
+ * ~16 GiB memmove and SIGSEGV'd the server on one POST /api/v1/query.
+ * v0.23.1 answers 200 with the four rows in one segment (v_segment 0,
+ * v_level 4, v_changepoint false): a max at G_MAXUINT caps nothing.
+ * The child is address-space capped, so a build still
+ * carrying the wrap dies in the trap instead of paging the machine,
+ * and the following ticket query shows the server is still up.
+ */
+static void
+test_changepoints_max_wrap(
+	Fixture		*f,
+	gconstpointer	 data
+){
+	static const struct
+	{
+		const gchar	*label;
+		const gchar	*query;
+	} cases[2] = {
+		{
+			"max: 4294967295",
+			"data {t: 0us, v: 1}, {t: 1s, v: 5}, {t: 2s, v: 1}, {t: 3s, v: 9}"
+			" | changepoints v, time: t, max: 4294967295"
+		},
+		{
+			"max: 4294967294 + 1",
+			"data {t: 0us, v: 1}, {t: 1s, v: 5}, {t: 2s, v: 1}, {t: 3s, v: 9}"
+			" | changepoints v, time: t, max: 4294967294 + 1"
+		}
+	};
+	g_autoptr(JsonNode) after = NULL;
+	guint status = 0;
+	guint i;
+
+	(void)data;
+
+	if (!g_test_subprocess())
+	{
+		g_test_trap_subprocess(NULL, 120 * G_USEC_PER_SEC, G_TEST_SUBPROCESS_DEFAULT);
+		g_test_trap_assert_passed();
+		return;
+	}
+
+	cap_address_space((guint64)3 * 1073741824);
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++)
+	{
+		g_autoptr(JsonNode) answer = NULL;
+
+		answer = api_query(f, f->admin_secret, cases[i].query, &status);
+		assert_changepoints_rows(answer, status, cases[i].label);
+	}
+
+	/* The server is still there. */
+	after = api_query(f, f->admin_secret, "fetch ticket | fields id | limit 1", &status);
+	g_test_message("after -> %u", status);
+	g_assert_cmpuint(status, ==, 200);
+	g_assert_cmpuint(json_array_get_length(json_object_get_array_member(
+		json_node_get_object(after), "rows")), ==, 1);
+}
+
 /* --- Where a query runs ------------------------------------------------------ */
 
 /*
@@ -2033,6 +2162,7 @@ main(
 	ADD("/lql/query/runs/cancel-mid-query", test_cancel_mid_query);
 	g_test_add_func("/lql/query/bounds/max-bytes-setting", test_max_bytes);
 	ADD("/lql/query/bounds/max-bytes-refuses", test_max_bytes_refuses);
+	ADD("/lql/query/bounds/changepoints-max-wrap", test_changepoints_max_wrap);
 	ADD("/lql/query/csv", test_csv);
 	ADD("/lql/query/money/one-figure-per-currency", test_per_currency);
 	ADD("/lql/query/widget/runs-as-the-viewer", test_widget_scope);

@@ -1401,3 +1401,7 @@ The token form now refuses malformed day counts. The neighboring token
 tests cover revocation, one-time reveal and anonymous refusal;
 =/account-identity/member-mints-own-token= and =/accountant/token-snapshot=
 cover hosted membership and the intersection of captured and live authority.
+
+* Midnight instants under a faked clock (VENTURE #80)
+
+=/payables/midnight-instant-api= and =/receivables/midnight-instant= need the clock at the first second of a UTC day, which nothing in VENTURE can replace. Each reruns itself with =g_test_trap_subprocess_with_envp()= under libfaketime (=LD_PRELOAD=/usr/lib64/libfaketime.so.1=, =FAKETIME="@<today> 00:00:00"=, =FAKETIME_DONT_FAKE_MONOTONIC=1= so main-loop timeouts are real), with =locale.timezone= set to America/New_York, where the business day is still yesterday. The payables one goes through the REST API: =<D>T00:00:00.000Z= and =<D>T00:00:00+00:00= are accepted, answered and stored as =<D>T00:00:00.000000Z=, and shown as yesterday in New York; =<D>T00:00:00Z= is the calendar date /D/ and refused with a message naming the instant's spelling. Without the package (Fedora: =libfaketime=) both tests skip. =/payables/date-spellings= needs no clock: it pins which spellings are calendar dates and which are instants, and that a midnight instant stays one through =venture_time_to_string()=, a save and reload, and the JSON an archive restore or a federation patch reads back.

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include <venture.h>
+#include "db/venture-database-context-private.h"
 #include "stripe/venture-stripe-service-private.h"
 
 static void
@@ -15,7 +16,7 @@ venture_stripe_actions_set_context(VentureDatabase *database, VentureContext *co
 {
 	GWeakRef *reference = g_new0(GWeakRef, 1);
 	g_weak_ref_init(reference, context);
-	g_object_set_data_full(G_OBJECT(database), "venture-stripe-action-context", reference, stripe_context_free);
+	venture_database_permit_set_full(database, VENTURE_DB_PERMIT_STRIPE_ACTION, reference, stripe_context_free);
 }
 
 static gboolean
@@ -48,7 +49,7 @@ stripe_action_invoke(VentureAction *action, VentureEntity *entity, GHashTable *p
 	const VentureActor *actor, GError **error)
 {
 	VentureDatabase *database = venture_action_get_data(action);
-	GWeakRef *reference = g_object_get_data(G_OBJECT(database), "venture-stripe-action-context");
+	GWeakRef *reference = venture_database_permit_get(database, VENTURE_DB_PERMIT_STRIPE_ACTION);
 	g_autoptr(VentureContext) context = reference ? g_weak_ref_get(reference) : NULL;
 	g_autoptr(VentureStripeService) configured = NULL;
 	g_autoptr(VentureFiberHold) hold = NULL;
@@ -73,6 +74,7 @@ stripe_action_invoke(VentureAction *action, VentureEntity *entity, GHashTable *p
 	 * refuses: the customer's, the Setup's, a collection's. Held for the
 	 * whole action, so the second waits for the first and then finds its
 	 * work done. The services below take the same hold again and count. */
+	/* Lock order: business (src/billing/ lightsite_hold()), then customer; this is the customer. */
 	hold = venture_stripe_service_hold_record(service, entity);
 	if (!g_strcmp0(name, "payment_link"))
 	{

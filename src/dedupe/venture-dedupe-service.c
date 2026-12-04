@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "db/venture-database-context-private.h"
 #include <string.h>
 /*
  * Duplicate companies and contacts that already exist. Capture-time
@@ -607,7 +608,7 @@ static gboolean
 table_exists(VentureDedupeService *self, const gchar *table, gboolean *exists, GError **error)
 {
 	g_autoptr(GError) local = NULL;
-	g_autoptr(OrmInspector) inspector = orm_inspector_new(venture_database_get_connection(self->database), &local);
+	g_autoptr(OrmInspector) inspector = venture_database_writer_inspector(self->database, &local);
 	if (inspector != NULL)
 		*exists = orm_inspector_has_table(inspector, table, NULL, &local);
 	if (local != NULL) {

@@ -357,6 +357,34 @@ venture_web_server_render_page(
 	const gchar		*content
 );
 
+/**
+ * venture_web_server_install_stall_probe:
+ * @self: a #VentureWebServer
+ * @block_ms: how long GET /__test__/stall blocks the main thread, 1..120000
+ *
+ * Registers GET /__test__/stall, which sleeps @block_ms on the main thread
+ * and answers 200. For the stall-watchdog test only: it does nothing unless
+ * g_test_init() has run, and nothing registers the route otherwise, so a
+ * production server has no such path.
+ */
+void
+venture_web_server_install_stall_probe(
+	VentureWebServer	*self,
+	guint			 block_ms
+);
+
+/**
+ * venture_web_server_stall_probe_busy:
+ *
+ * %TRUE while the stall probe's handler is inside its sleep. Any thread.
+ * %FALSE when the probe was never installed, and again as soon as the
+ * sleep returns, which is still before the main context moves on.
+ *
+ * Returns: whether the probe is holding the main thread
+ */
+gboolean
+venture_web_server_stall_probe_busy(void);
+
 G_END_DECLS
 
 #endif /* VENTURE_WEB_SERVER_H */

@@ -1,3 +1,4 @@
+#include "db/venture-database-context-private.h"
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 
 static void forms_payment_context_free(gpointer data)
@@ -126,7 +127,7 @@ static gboolean forms_payment_limits(VentureDatabase *database, VentureEntity *f
 
 static VentureStripeService *forms_payment_provider(VentureDatabase *database, gint64 organization, GError **error)
 {
-	GWeakRef *reference = g_object_get_data(G_OBJECT(database), "venture-forms-payment-context");
+	GWeakRef *reference = venture_database_permit_get(database, VENTURE_DB_PERMIT_FORMS_PAYMENT);
 	g_autoptr(VentureContext) context = reference != NULL ? g_weak_ref_get(reference) : NULL;
 	VentureStripeService *service = context != NULL ? venture_context_get_stripe_service(context) : NULL;
 	if (venture_entity_registry_lookup(venture_entity_registry_get_default(), "stripe_checkout") == G_TYPE_INVALID)

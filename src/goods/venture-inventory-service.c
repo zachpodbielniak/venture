@@ -1,6 +1,7 @@
 /* Copyright (C) 2026 Zach Podbielniak
  * SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "db/venture-database-context-private.h"
 
 #include <vk-kernels.h>
 #include "goods/venture-stock-engine.h"
@@ -2125,8 +2126,8 @@ venture_goods_check_write(VentureDatabase *database, VentureEntity *record, gboo
 	inventory = venture_inventory_service_get(database);
 	if (inventory->writing == record)
 		return TRUE;
-	if (g_object_get_data(G_OBJECT(database), "venture-purchasing-writing") == record ||
-		g_object_get_data(G_OBJECT(database), "venture-sales-order-writing") == record)
+	if (venture_database_permit_get(database, VENTURE_DB_PERMIT_PURCHASING_WRITING) == record ||
+		venture_database_permit_get(database, VENTURE_DB_PERMIT_SALES_ORDER_WRITING) == record)
 		return TRUE;
 	/* A movement row is the stock engine's history too: deleting it would
 	 * leave the engine holding stock the rows no longer show. A count is

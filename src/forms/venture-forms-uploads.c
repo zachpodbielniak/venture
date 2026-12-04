@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture-forms-private.h"
+#include "db/venture-database-context-private.h"
+#include "core/venture-fiber-private.h"
 #include <glib/gstdio.h>
 #include <string.h>
 #include <fcntl.h>
@@ -40,9 +42,10 @@ static gboolean upload_fail(GError **error, const gchar *message)
 	venture_set_error_validation(error, "Upload", "%s", message); return FALSE;
 }
 
-/* A private context drains only scanner I/O, never application callbacks.
+/* One scan: the file written to the scanner's stdin, its exit waited for.
  * Output is discarded so a noisy scanner cannot fill memory or leak bytes. */
 typedef struct {
+	GTask *task;		/* answered once, when communicate ends */
 	GSubprocess *process;
 	GCancellable *io;
 	GError *error;
@@ -64,8 +67,11 @@ static gboolean upload_scan_timeout(gpointer data)
 static void upload_scan_done(GObject *source, GAsyncResult *result, gpointer data)
 {
 	UploadScanRun *run = data;
+	GTask *task = g_steal_pointer(&run->task);
 	g_subprocess_communicate_finish(G_SUBPROCESS(source), result, NULL, NULL, &run->error);
 	run->done = TRUE;
+	g_task_return_boolean(task, TRUE);
+	g_object_unref(task);
 }
 
 /* Only async-signal-safe operations are permitted after fork. A separate
@@ -76,16 +82,28 @@ static void upload_scan_child(gpointer data)
 	if (setsid() < 0) _exit(127);
 }
 
-static gboolean upload_scan_process(const gchar *executable, const gchar *mime,
+/*
+ * Runs the configured scanner over one file, bounded by @deadline.
+ *
+ * Waited for the fiber's way (venture_fiber_wait_begin()): the public form
+ * post answers from a fiber, which yields while the scanner runs, and the
+ * server goes on serving. A plain stack (a test, a support-scope request)
+ * blocks on a private context that dispatches only this scan, as it
+ * always did -- but no request on the main thread blocks the loop for a
+ * scanner's whole deadline any longer (ticket #98).
+ */
+static gboolean upload_scan_process(VentureDatabase *database, const gchar *executable, const gchar *mime,
 	GBytes *bytes, gint64 deadline, GError **error)
 {
 	const gchar *argv[] = { executable, mime, NULL };
 	g_autoptr(GSubprocess) process = NULL;
 	g_autoptr(GSubprocessLauncher) launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDIN_PIPE |
 		G_SUBPROCESS_FLAGS_STDOUT_SILENCE | G_SUBPROCESS_FLAGS_STDERR_SILENCE);
-	g_autoptr(GMainContext) context = g_main_context_new();
+	g_autoptr(GMainContext) waited_on = NULL;
+	g_autoptr(GAsyncResult) result = NULL;
 	g_autoptr(GCancellable) io = g_cancellable_new();
 	g_autoptr(GSource) timer = g_timeout_source_new(0);
+	VentureFiberWait *wait;
 	UploadScanRun run;
 	gboolean accepted;
 	if (g_get_monotonic_time() >= deadline)
@@ -94,18 +112,26 @@ static gboolean upload_scan_process(const gchar *executable, const gchar *mime,
 		return FALSE;
 	}
 	g_subprocess_launcher_set_child_setup(launcher, upload_scan_child, NULL, NULL);
+	/* Begun before the spawn, so the child's watch, its pipes and the
+	 * deadline all belong to the context the wait runs. */
+	wait = venture_fiber_wait_begin(database);
 	process = g_subprocess_launcher_spawnv(launcher, argv, error);
-	if (process == NULL) return FALSE;
+	if (process == NULL)
+	{
+		venture_fiber_wait_abandon(wait);
+		return FALSE;
+	}
+	run.task = g_task_new(NULL, NULL, venture_fiber_wait_ready, wait);
 	run.process = process; run.io = io; run.error = NULL; run.done = FALSE; run.expired = FALSE;
 	run.group = g_subprocess_get_identifier(process) != NULL ? (pid_t)g_ascii_strtoll(g_subprocess_get_identifier(process), NULL, 10) : 0;
-	g_main_context_push_thread_default(context);
+	waited_on = g_main_context_ref_thread_default();
 	g_source_set_ready_time(timer, deadline);
 	g_source_set_callback(timer, upload_scan_timeout, &run, NULL);
-	g_source_attach(timer, context);
+	g_source_set_static_name(timer, "venture-forms-scan-deadline");
+	g_source_attach(timer, waited_on);
 	g_subprocess_communicate_async(process, bytes, io, upload_scan_done, &run);
-	while (!run.done) g_main_context_iteration(context, TRUE);
+	result = venture_fiber_wait_end(wait);
 	g_source_destroy(timer);
-	g_main_context_pop_thread_default(context);
 	/* Cancellation of communicate cancels its wait too. Reap the killed
 	 * child before releasing the buffers or accepting another upload. */
 	if (run.expired)
@@ -139,7 +165,7 @@ static gboolean upload_storage_fail(GError **error, const gchar *operation, gint
 
 static gchar *upload_root(VentureDatabase *database, GError **error)
 {
-	GWeakRef *reference = g_object_get_data(G_OBJECT(database), "venture-forms-payment-context");
+	GWeakRef *reference = venture_database_permit_get(database, VENTURE_DB_PERMIT_FORMS_PAYMENT);
 	g_autoptr(VentureContext) context = reference != NULL ? g_weak_ref_get(reference) : NULL;
 	if (context == NULL) { g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_INITIALIZED, "Attachment storage is unavailable"); return NULL; }
 	return g_build_filename(venture_config_get_state_dir(venture_context_get_config(context)), "attachments", NULL);
@@ -390,7 +416,7 @@ void venture_forms_upload_part_free(gpointer data)
 static gboolean upload_scan_parts(VentureDatabase *database, GPtrArray *fields,
 	GPtrArray *parts, GError **error)
 {
-	GWeakRef *reference = g_object_get_data(G_OBJECT(database), "venture-forms-payment-context");
+	GWeakRef *reference = venture_database_permit_get(database, VENTURE_DB_PERMIT_FORMS_PAYMENT);
 	g_autoptr(VentureContext) context = reference != NULL ? g_weak_ref_get(reference) : NULL;
 	g_autofree gchar *executable = NULL;
 	UploadScanner *scanner = g_object_get_data(G_OBJECT(database), "venture-forms-upload-scanner");
@@ -417,7 +443,7 @@ static gboolean upload_scan_parts(VentureDatabase *database, GPtrArray *fields,
 		if (mime == NULL) return FALSE;
 		if (!upload_type_allowed(field->file_types, mime))
 			return upload_fail(error, "this file's content type is not allowed for the question");
-		if (!venture_string_is_empty(executable) && !upload_scan_process(executable, mime, part->bytes, deadline, error)) return FALSE;
+		if (!venture_string_is_empty(executable) && !upload_scan_process(database, executable, mime, part->bytes, deadline, error)) return FALSE;
 		if (scanner != NULL && scanner->scanner != NULL && !scanner->scanner(part->bytes, mime, scanner->data, error))
 		{
 			if (error != NULL && *error == NULL) upload_fail(error, "the file scanner refused this attachment");

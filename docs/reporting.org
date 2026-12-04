@@ -423,7 +423,7 @@ Built in the configured zone instead, as periods once were, 1 March sat five hou
 
 A true instant -- a payment recorded from a webhook at 21:00 on the last evening of a month in New York -- is judged against the same UTC boundaries and so falls in the next month. That is the smaller error of the two: it touches only events stamped in the last few hours of a period, where the old rule moved every calendar date on the first of one.
 
-=venture_time_to_date_string()= shows a value at exactly midnight UTC as the calendar date it is, in any zone, and converts anything else to the zone it is given. A list page rendered in New York used to show 1 March as 28 February while the record page showed 1 March.
+=venture_time_to_date_string()= shows a calendar date as the date it is, in any zone, and converts anything else to the zone it is given. A calendar date is an untagged midnight UTC; an instant that falls on that midnight (sent as =...T00:00:00.000Z=, with an offset, as an epoch or as =now=) is tagged as an instant and converted like any other -- see [[file:api.org::*Calendar dates and instants][Calendar dates and instants]]. A list page rendered in New York used to show 1 March as 28 February while the record page showed 1 March.
 
 * Writing one
 

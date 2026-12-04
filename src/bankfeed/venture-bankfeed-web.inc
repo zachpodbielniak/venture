@@ -1,14 +1,14 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-typedef struct { gboolean done; gint imported; GError *error; } BankfeedSyncWait;
-static void
-bankfeed_sync_finished(GObject *source, GAsyncResult *result, gpointer data)
-{
-	BankfeedSyncWait *wait = data;
-	wait->imported = venture_bankfeed_service_sync_finish(VENTURE_BANKFEED_SERVICE(source), result, &wait->error);
-	wait->done = TRUE;
-}
+/*
+ * POST /bankfeed/:id/sync and /api/v1/bankfeed/:id/sync. Answered from a
+ * fiber (bankfeed_sync() below): the provider's answer is waited for by
+ * yielding, and the server goes on meanwhile. It once waited in a nested
+ * run of the default main context, which kept the read workers' gate shut
+ * and held every request beneath it for as long as the bank took (ticket
+ * #98).
+ */
 static HtmxResponse *
-bankfeed_sync(HtmxRequest *request, GHashTable *params, gpointer data)
+bankfeed_sync_perform(HtmxRequest *request, GHashTable *params, gpointer data)
 {
 	VentureWebServer *self = data;
 	g_autoptr(VentureAuthPrincipal) principal = NULL;
@@ -60,23 +60,25 @@ bankfeed_sync(HtmxRequest *request, GHashTable *params, gpointer data)
 			to = g_date_time_new_from_iso8601(iso, NULL);
 		}
 	}
-	{
-		BankfeedSyncWait wait = { FALSE, -1, NULL };
-		g_autoptr(GCancellable) cancel = g_cancellable_new();
-		venture_bankfeed_service_sync_async(service, id != NULL ? g_ascii_strtoll(id, NULL, 10) : 0,
-			from, to, &actor, cancel, bankfeed_sync_finished, &wait);
-		while (!wait.done)
-			g_main_context_iteration(NULL, TRUE);
-		imported = wait.imported;
-		if (wait.error != NULL)
-			g_propagate_error(&error, wait.error);
-	}
+	imported = venture_bankfeed_service_sync(service, id != NULL ? g_ascii_strtoll(id, NULL, 10) : 0,
+		from, to, &actor, &error);
 	if (imported < 0) return venture_web_error_response(error);
 	if (htmx_request_get_form_value(request, "action") != NULL)
 		return venture_web_redirect_to("/bankfeed");
 	json_object_set_int_member(object, "imported", imported);
 	json_node_take_object(node, g_steal_pointer(&object));
 	return venture_web_json_response(node, 200);
+}
+
+/* The sync waits on a provider: answered from a fiber, except under a
+ * support scope, which stays on its dispatch and blocks on a private
+ * context instead (venture_web_waits_later()). */
+static HtmxResponse *
+bankfeed_sync(HtmxRequest *request, GHashTable *params, gpointer data)
+{
+	if (venture_web_waits_later(data))
+		return venture_web_answer_later(data, request, params, bankfeed_sync_perform);
+	return bankfeed_sync_perform(request, params, data);
 }
 
 /*
@@ -174,7 +176,7 @@ bankfeed_ui(HtmxRequest *request, GHashTable *params, gpointer data)
 }
 
 static HtmxResponse *
-bankfeed_settings(HtmxRequest *request, GHashTable *params, gpointer data)
+bankfeed_settings_perform(HtmxRequest *request, GHashTable *params, gpointer data)
 {
 	static const gint roles[] = { VENTURE_ORGANIZATION_ROLE_OWNER, VENTURE_ORGANIZATION_ROLE_ADMIN };
 	VentureWebServer *self = data;
@@ -293,6 +295,21 @@ bankfeed_settings(HtmxRequest *request, GHashTable *params, gpointer data)
 		htmx_response_add_header(reply, "Cache-Control", "no-store");
 		return reply;
 	}
+}
+
+/*
+ * GET/POST /bankfeed/:id/settings. Its "Sync and test" runs a real sync,
+ * which waits on the provider: that post is answered from a fiber, as the
+ * sync route is; everything else answers here.
+ */
+static HtmxResponse *
+bankfeed_settings(HtmxRequest *request, GHashTable *params, gpointer data)
+{
+	if (htmx_request_get_method(request) == HTMX_METHOD_POST &&
+	    !g_strcmp0(htmx_request_get_form_value(request, "operation"), "test") &&
+	    venture_web_waits_later(data))
+		return venture_web_answer_later(data, request, params, bankfeed_settings_perform);
+	return bankfeed_settings_perform(request, params, data);
 }
 
 static void

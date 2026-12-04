@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture-business-events-private.h"
+#include "db/venture-database-context-private.h"
 
 #define WRITE_PERMIT "venture-business-events-permit"
 
@@ -111,7 +112,7 @@ venture_business_events_capture(VentureDatabase *database, VentureEntity *entity
 	if (!venture_entity_registry_is_type_enabled(venture_entity_registry_get_default(), "webhook"))
 	{
 		g_autoptr(GError) inspection_error = NULL;
-		g_autoptr(OrmInspector) inspector = orm_inspector_new(venture_database_get_connection(database), &inspection_error);
+		g_autoptr(OrmInspector) inspector = venture_database_writer_inspector(database, &inspection_error);
 		gboolean present = inspector != NULL && orm_inspector_has_table(inspector, "webhooks", NULL, &inspection_error);
 		if (inspection_error != NULL)
 		{

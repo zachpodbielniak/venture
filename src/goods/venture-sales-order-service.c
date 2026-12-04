@@ -1,6 +1,7 @@
 /* Copyright (C) 2026 Zach Podbielniak
  * SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "db/venture-database-context-private.h"
 #include <string.h>
 
 struct _VentureSalesOrderService {
@@ -103,9 +104,9 @@ save_owned(VentureSalesOrderService *self, VentureEntity *record, const VentureA
 	VentureEntity *previous = self->writing;
 	gboolean ok;
 	self->writing = record;
-	g_object_set_data(G_OBJECT(self->database), "venture-sales-order-writing", record);
+	venture_database_permit_set(self->database, VENTURE_DB_PERMIT_SALES_ORDER_WRITING, record);
 	ok = venture_database_save(self->database, record, actor, error);
-	g_object_set_data(G_OBJECT(self->database), "venture-sales-order-writing", previous);
+	venture_database_permit_set(self->database, VENTURE_DB_PERMIT_SALES_ORDER_WRITING, previous);
 	self->writing = previous;
 	return ok;
 }
@@ -598,10 +599,10 @@ venture_sales_order_service_set_draft_deleted(VentureSalesOrderService *self,
 	}
 	previous = self->writing;
 	self->writing = stored;
-	g_object_set_data(G_OBJECT(self->database), "venture-sales-order-writing", stored);
+	venture_database_permit_set(self->database, VENTURE_DB_PERMIT_SALES_ORDER_WRITING, stored);
 	ok = deleted ? venture_database_delete(self->database, stored, actor, error) :
 		venture_database_restore(self->database, stored, actor, error);
-	g_object_set_data(G_OBJECT(self->database), "venture-sales-order-writing", previous);
+	venture_database_permit_set(self->database, VENTURE_DB_PERMIT_SALES_ORDER_WRITING, previous);
 	self->writing = previous;
 	if (!ok || !venture_database_commit(self->database, error)) goto fail;
 	return TRUE;

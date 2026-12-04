@@ -61,7 +61,7 @@ venture_web_federation_receive(HtmxRequest *request, GHashTable *params, gpointe
 /* Local auth is checked separately from peer auth. A signed federation
  * request cannot call this endpoint or become a local owner/editor. */
 static HtmxResponse *
-venture_web_api_federation(HtmxRequest *request, GHashTable *params, gpointer data)
+venture_web_api_federation_perform(HtmxRequest *request, GHashTable *params, gpointer data)
 {
 	VentureWebServer *self = data;
 	g_autoptr(GError) error = NULL;
@@ -125,6 +125,20 @@ venture_web_api_federation(HtmxRequest *request, GHashTable *params, gpointer da
 	if (!result && !error)
 		g_set_error_literal(&error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT, "Unknown or invalid federation operation");
 	return result ? venture_web_json_response(result, 200) : venture_web_error_response(error);
+}
+
+/*
+ * POST /api/v1/federation. Most of its actions ask the peer, whose answer
+ * is waited for by yielding: so it answers from a fiber, and the server
+ * goes on meanwhile. It once waited in a nested GMainLoop on the default
+ * context, up to 15 s per exchange (ticket #98).
+ */
+static HtmxResponse *
+venture_web_api_federation(HtmxRequest *request, GHashTable *params, gpointer data)
+{
+	if (venture_web_waits_later(data))
+		return venture_web_answer_later(data, request, params, venture_web_api_federation_perform);
+	return venture_web_api_federation_perform(request, params, data);
 }
 
 static HtmxResponse *
@@ -259,7 +273,7 @@ venture_web_ui_federation_replica(HtmxRequest *request, GHashTable *params, gpoi
 }
 
 static HtmxResponse *
-venture_web_ui_federation_write(HtmxRequest *request, GHashTable *params, gpointer data)
+venture_web_ui_federation_write_perform(HtmxRequest *request, GHashTable *params, gpointer data)
 {
 	VentureWebServer *self = data;
 	g_autoptr(VentureAuthPrincipal) principal = NULL;
@@ -336,4 +350,20 @@ venture_web_ui_federation_write(HtmxRequest *request, GHashTable *params, gpoint
 	}
 	destination = g_strdup_printf("/federation/replicas/%" G_GINT64_FORMAT, venture_entity_get_id(replica));
 	return venture_web_redirect_to(destination);
+}
+
+/*
+ * POST /federation/pull and /federation/replicas/:id/:action. A pull or a
+ * sync asks the peer: those answer from a fiber, as the API does; resolve
+ * and edit are local and answer here.
+ */
+static HtmxResponse *
+venture_web_ui_federation_write(HtmxRequest *request, GHashTable *params, gpointer data)
+{
+	const gchar *action = g_hash_table_lookup(params, "action");
+
+	if ((NULL == g_hash_table_lookup(params, "id") || !g_strcmp0(action, "sync")) &&
+	    venture_web_waits_later(data))
+		return venture_web_answer_later(data, request, params, venture_web_ui_federation_write_perform);
+	return venture_web_ui_federation_write_perform(request, params, data);
 }

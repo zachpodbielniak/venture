@@ -125,8 +125,10 @@ Save the domain and its DKIM selector as a =marketing_sending_domain=
 record and the page checks it every time it opens (at most ten domains).
 
 DNS goes through an injectable resolver (=VentureDnsResolver=); the default
-is GResolver's TXT lookup on a private main context with a five-second
-deadline, so the server's own loop is not driven underneath a request.
+is GResolver's TXT lookup with a five-second deadline, waited for the
+fiber's way: the deliverability pages and the domain-health API answer from
+a fiber, which yields for each lookup, so neither the server's loop nor its
+thread is held underneath a request (ticket #98).
 Tests use a fake and never touch the network. *Limits:* this reads public
 DNS only. It cannot see what your relay actually signs or whether SPF
 covers the server that really sends; send yourself a test message and

@@ -24,6 +24,23 @@
 G_BEGIN_DECLS
 
 /**
+ * venture_json_format_instant:
+ * @when: (nullable): the instant or calendar date to format
+ *
+ * The one spelling of a #GDateTime in JSON, shared by the generic
+ * serializer and every hand-built object. A calendar date, an untagged
+ * midnight UTC, is exactly "YYYY-MM-DDT00:00:00Z". An instant tagged at
+ * that same midnight (venture_time_as_instant()) is
+ * "YYYY-MM-DDT00:00:00.000000Z", so a client that reads the field and
+ * writes the text back keeps the instant. Every other value keeps the
+ * ISO 8601 spelling it had before this helper existed.
+ *
+ * Returns: (transfer full) (nullable): the formatted timestamp, or %NULL
+ */
+gchar *
+venture_json_format_instant(GDateTime *when);
+
+/**
  * venture_json_node_from_value:
  * @value: the value to encode
  *

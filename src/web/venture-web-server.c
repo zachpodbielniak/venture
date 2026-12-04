@@ -180,6 +180,10 @@ struct _VentureWebServer
 	 * runs a nested loop. Main thread. */
 	guint metrics_in_flight;
 
+	/* venture_stall_watch_start() was called for this server. stop() and
+	 * finalize() both drop it, and only the first drop counts. */
+	gboolean	 stall_watching;
+
 	/*
 	 * Every GET pattern registered through
 	 * venture_web_server_add_classified_route(), core and extension
@@ -252,7 +256,15 @@ venture_web_server_finalize(GObject *object)
 
 	self = VENTURE_WEB_SERVER(object);
 
-	/* Read jobs hold a reference on the server, so none is left here. */
+	/* Read jobs hold a reference on the server, so none is left here.
+	 * Drop the stall watcher before the context: the last server in the
+	 * process joins that thread here when stop() was not called. */
+	if (self->stall_watching)
+	{
+		self->stall_watching = FALSE;
+		venture_stall_watch_stop();
+	}
+
 	if (self->parallel_reads)
 	{
 		self->parallel_reads = FALSE;
@@ -6613,9 +6625,11 @@ venture_web_datetime_local(VentureWebServer *self, GDateTime *when)
 
 /*
  * What a datetime box posted -- YYYY-MM-DDTHH:MM, optionally :SS, no zone --
- * as an ISO instant, reading the wall time in the business's zone. NULL for
- * anything else (a bare date, an ISO string with its own zone, a word like
- * "today"), which the ordinary parser reads as it always has.
+ * as an ISO instant, reading the wall time in the business's zone. At midnight
+ * UTC the fraction is spelled out, because "...T00:00:00Z" names a calendar
+ * date (VENTURE #93). NULL for anything else (a bare date, an ISO string with
+ * its own zone, a word like "today"), which the ordinary parser reads as it
+ * always has.
  */
 static gchar *
 venture_web_datetime_from_local(VentureWebServer *self, const gchar *text)
@@ -6623,6 +6637,7 @@ venture_web_datetime_from_local(VentureWebServer *self, const gchar *text)
 	gint year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0;
 	gint consumed = 0;
 	g_autoptr(GDateTime) local = NULL;
+	g_autoptr(GDateTime) instant = NULL;
 
 	if (NULL == text)
 		return NULL;
@@ -6642,7 +6657,34 @@ venture_web_datetime_from_local(VentureWebServer *self, const gchar *text)
 	                        hour, minute, (gdouble)second);
 	if (NULL == local)
 		return NULL;
-	return venture_time_to_string(local);
+	instant = venture_time_as_instant(local);
+	return venture_time_to_string(instant);
+}
+
+/*
+ * Whether a datetime box came back exactly as it was drawn over a calendar
+ * date. The box cannot say "date", so reading it would turn that date into an
+ * instant; the caller leaves the stored value alone instead.
+ */
+static gboolean
+venture_web_datetime_left_date(
+	VentureWebServer	*self,
+	VentureEntity		*record,
+	const gchar		*name,
+	const gchar		*submitted
+){
+	g_auto(GValue) value = G_VALUE_INIT;
+	g_autofree gchar *drawn = NULL;
+	GDateTime *when;
+
+	if (!venture_entity_get_field(record, name, &value) ||
+	    !G_VALUE_HOLDS(&value, G_TYPE_DATE_TIME))
+		return FALSE;
+	when = g_value_get_boxed(&value);
+	if ((NULL == when) || !venture_time_is_calendar_date(when))
+		return FALSE;
+	drawn = venture_web_datetime_local(self, when);
+	return 0 == g_strcmp0(drawn, submitted);
 }
 
 static void
@@ -11380,9 +11422,14 @@ venture_web_apply_form(
 			g_autofree gchar *instant = NULL;
 
 			/* A datetime box posts wall time with no zone; it is the
-			 * business's wall time. A date alone is read as before. */
+			 * business's wall time. A date alone is read as before.
+			 * An untouched box over a calendar date changes nothing. */
 			if (VENTURE_FIELD_KIND_DATETIME == venture_field_spec_get_kind(spec))
+			{
+				if (venture_web_datetime_left_date(self, record, name, submitted))
+					continue;
 				instant = venture_web_datetime_from_local(self, submitted);
+			}
 			if (!venture_entity_set_field_from_string(record, name,
 			                                          instant != NULL ? instant : submitted,
 			                                          error))
@@ -18936,6 +18983,23 @@ venture_web_api_health(
 	json_builder_end_array(builder);
 
 	/*
+	 * How late the main loop has been. These two numbers are the process,
+	 * not the business: a healthcheck can see a stall without learning
+	 * how many changes are waiting. That queue stays behind the viewer
+	 * role at /api/v1/confirmations.
+	 */
+	{
+		guint64 stalls;
+		gint64 stall_max_ms;
+
+		venture_stall_stats(&stalls, &stall_max_ms);
+		json_builder_set_member_name(builder, "main_loop_stalls");
+		json_builder_add_int_value(builder, (gint64)stalls);
+		json_builder_set_member_name(builder, "main_loop_stall_max_ms");
+		json_builder_add_int_value(builder, stall_max_ms);
+	}
+
+	/*
 	 * And nothing beyond that. This route is the one deliberate
 	 * exception to the authentication rule -- a container healthcheck
 	 * runs before anybody has credentials -- so it may say what this
@@ -19347,7 +19411,7 @@ venture_web_api_whoami(
 			json_builder_set_member_name(builder, "expires_at");
 			if (NULL != expires)
 			{
-				g_autofree gchar *at = g_date_time_format_iso8601(expires);
+				g_autofree gchar *at = venture_json_format_instant(expires);
 
 				json_builder_add_string_value(builder, at);
 			}
@@ -36570,7 +36634,7 @@ venture_web_webhook_load(
  * POST /webhooks/:id/test - send a ping and wait for the answer.
  */
 static HtmxResponse *
-venture_web_ui_webhook_test(
+venture_web_ui_webhook_test_perform(
 	HtmxRequest	*request,
 	GHashTable	*params,
 	gpointer	 user_data
@@ -36594,6 +36658,20 @@ venture_web_ui_webhook_test(
 		return venture_web_error_response(error);
 
 	return venture_web_redirect_to("/webhooks");
+}
+
+/* The Test answers from a fiber: the far end may take its timeout. */
+static HtmxResponse *
+venture_web_ui_webhook_test(
+	HtmxRequest	*request,
+	GHashTable	*params,
+	gpointer	 user_data
+){
+	if (venture_web_waits_later(user_data))
+		return venture_web_answer_later(user_data, request, params,
+		                                venture_web_ui_webhook_test_perform);
+
+	return venture_web_ui_webhook_test_perform(request, params, user_data);
 }
 
 /*
@@ -36713,7 +36791,7 @@ venture_web_api_webhooks(
 }
 
 static HtmxResponse *
-venture_web_api_webhook_test(
+venture_web_api_webhook_test_perform(
 	HtmxRequest	*request,
 	GHashTable	*params,
 	gpointer	 user_data
@@ -36740,6 +36818,20 @@ venture_web_api_webhook_test(
 	node = venture_serializable_to_json(VENTURE_SERIALIZABLE(delivery), FALSE);
 
 	return venture_web_json_response(node, 200);
+}
+
+/* POST /api/v1/webhooks/:id/test, answered from a fiber as the page's is. */
+static HtmxResponse *
+venture_web_api_webhook_test(
+	HtmxRequest	*request,
+	GHashTable	*params,
+	gpointer	 user_data
+){
+	if (venture_web_waits_later(user_data))
+		return venture_web_answer_later(user_data, request, params,
+		                                venture_web_api_webhook_test_perform);
+
+	return venture_web_api_webhook_test_perform(request, params, user_data);
 }
 
 static HtmxResponse *
@@ -37446,6 +37538,51 @@ venture_web_api_ticket_draft(
 #include "oidc/venture-oidc-hosted-web.inc"
 #include "tenant/venture-tenant-web.inc"
 
+/*
+ * Outermost middleware: the name of the request is on the stall stack for
+ * the whole dispatch, including the middleware inside this one, and comes
+ * off when that dispatch returns. htmx-glib's terminal step is the static
+ * router_dispatch() in htmx-server.c; this is the venture side of it.
+ */
+static void
+venture_stall_dispatch_middleware(
+	HtmxContext		*context,
+	HtmxMiddlewareNext	 next,
+	gpointer		 next_data,
+	gpointer		 user_data
+){
+	HtmxRequest *request;
+	const gchar *path;
+	const gchar *method;
+	g_autofree gchar *name = NULL;
+
+	(void)user_data;
+
+	request = htmx_context_get_request(context);
+
+	if (NULL == request)
+	{
+		venture_stall_set_dispatch("(unknown)");
+		next(context, next_data);
+		venture_stall_set_dispatch(NULL);
+		return;
+	}
+
+	path = htmx_request_get_path(request);
+	method = htmx_method_to_string(htmx_request_get_method(request));
+
+	if (NULL == path || '\0' == path[0])
+		path = "(unknown)";
+
+	if (NULL == method || '\0' == method[0])
+		method = "REQUEST";
+
+	name = g_strdup_printf("%s %s", method, path);
+	venture_stall_set_dispatch(name);
+	next(context, next_data);
+	venture_stall_set_dispatch(NULL);
+}
+
 VentureWebServer *
 venture_web_server_new(
 	VentureContext	 *context,
@@ -37509,7 +37646,19 @@ venture_web_server_new(
 
 	/* Timing first, so it wraps everything -- the 404 included. */
 	venture_web_metrics_describe(venture_metrics_for_context(context));
+	venture_stall_attach(venture_metrics_for_context(context));
 	htmx_server_use(self->server, venture_web_metrics_middleware, self, NULL);
+
+	/*
+	 * Outermost, so the name is set for the whole dispatch and cleared
+	 * when it returns. htmx-glib's terminal handler is router_dispatch()
+	 * in htmx-server.c (static, the last step of handle_request()); this
+	 * is the venture side of that entry. The path is known before the
+	 * router matches, which is what a stall inside the middleware below
+	 * still needs to be able to name.
+	 */
+	htmx_middleware_use_before(htmx_server_get_middleware(self->server),
+	                           venture_stall_dispatch_middleware, self, NULL);
 
 	/* The catch-all 404, wrapped around every route below. */
 	htmx_server_use(self->server, venture_web_not_found_middleware, self,
@@ -38197,6 +38346,28 @@ venture_web_server_adopt_bound_port(
 	self->base_url = g_strdup_printf("%s://%s:%u", scheme, host, (guint)bound);
 }
 
+/* One reference on the process-wide watcher. stop() and finalize() both
+ * call the matching drop, and the flag makes the second a no-op. */
+static void
+venture_web_server_watch_stalls(VentureWebServer *self)
+{
+	if (self->stall_watching)
+		return;
+
+	venture_stall_watch_start(venture_context_get_config(self->context));
+	self->stall_watching = TRUE;
+}
+
+static void
+venture_web_server_unwatch_stalls(VentureWebServer *self)
+{
+	if (!self->stall_watching)
+		return;
+
+	self->stall_watching = FALSE;
+	venture_stall_watch_stop();
+}
+
 gboolean
 venture_web_server_start(
 	VentureWebServer	 *self,
@@ -38249,6 +38420,7 @@ venture_web_server_start(
 			venture_federation_sync_start(self->context);
 			venture_stripe_collection_start(self->context);
 			venture_mail_delivery_start(self->context);
+			venture_web_server_watch_stalls(self);
 			return TRUE;
 		}
 	}
@@ -38273,6 +38445,7 @@ venture_web_server_start(
 	venture_federation_sync_start(self->context);
 	venture_stripe_collection_start(self->context);
 	venture_mail_delivery_start(self->context);
+	venture_web_server_watch_stalls(self);
 	return TRUE;
 }
 
@@ -38281,6 +38454,7 @@ venture_web_server_stop(VentureWebServer *self)
 {
 	g_return_if_fail(VENTURE_IS_WEB_SERVER(self));
 
+	venture_web_server_unwatch_stalls(self);
 	venture_federation_sync_stop(self->context);
 	venture_stripe_collection_stop(self->context);
 	venture_mail_delivery_stop(self->context);
@@ -38308,4 +38482,56 @@ venture_web_server_get_port(VentureWebServer *self)
 	g_return_val_if_fail(VENTURE_IS_WEB_SERVER(self), 0);
 
 	return self->port;
+}
+
+/* Non-zero while GET /__test__/stall is inside its sleep. The stall test
+ * reads it from another thread, because the main thread is the one asleep. */
+static gint stall_probe_busy;
+
+gboolean
+venture_web_server_stall_probe_busy(void)
+{
+	return g_atomic_int_get(&stall_probe_busy) > 0;
+}
+
+/* Sleeps on the thread that dispatched it, which is the main thread.
+ * Production never registers this; see venture_web_server_install_stall_probe(). */
+static HtmxResponse *
+venture_stall_probe_route(
+	HtmxRequest	*request,
+	GHashTable	*params,
+	gpointer	 user_data
+){
+	guint block_ms;
+	HtmxResponse *response;
+
+	(void)request;
+	(void)params;
+
+	block_ms = GPOINTER_TO_UINT(user_data);
+	g_atomic_int_inc(&stall_probe_busy);
+	g_usleep((gulong)block_ms * 1000UL);
+	(void)g_atomic_int_dec_and_test(&stall_probe_busy);
+
+	response = htmx_response_new_with_content("stalled");
+	htmx_response_set_status(response, 200);
+	htmx_response_set_content_type(response, "text/plain; charset=utf-8");
+
+	return response;
+}
+
+void
+venture_web_server_install_stall_probe(
+	VentureWebServer	*self,
+	guint			 block_ms
+){
+	g_return_if_fail(VENTURE_IS_WEB_SERVER(self));
+	g_return_if_fail(block_ms > 0);
+	g_return_if_fail(block_ms <= 120000);
+	g_return_if_fail(g_test_initialized());
+
+	venture_web_server_add_classified_route(self, HTMX_METHOD_GET,
+		"/__test__/stall", VENTURE_DATA_CLASS_REFERENCE,
+		VENTURE_HOSTED_ROUTE_NONE, venture_stall_probe_route,
+		GUINT_TO_POINTER(block_ms));
 }

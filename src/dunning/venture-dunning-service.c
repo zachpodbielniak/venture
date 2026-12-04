@@ -2649,7 +2649,7 @@ append_next_reminder(VentureContext *context, gint64 invoice_id, VentureDunningT
 			g_strdup_printf("next: collection escalation on %s (step %d)", day, index + 1) :
 			g_strdup_printf("next reminder: step %d on %s", index + 1, day);
 	}
-	iso = g_date_time_format_iso8601(at);
+	iso = venture_json_format_instant(at);
 	builder = json_builder_new();
 	json_builder_begin_object(builder);
 	json_builder_set_member_name(builder, "kind");
@@ -2700,7 +2700,7 @@ venture_dunning_append_timeline(VentureContext *context, const gchar *target_typ
 		g_autoptr(GDateTime) sent_at = when(event, "sent-at");
 		g_autoptr(GDateTime) queued_at = when(event, "queued-at");
 		GDateTime *at = sent_at ? sent_at : (queued_at ? queued_at : venture_entity_get_created_at(event));
-		g_autofree gchar *iso = at ? g_date_time_format_iso8601(at) : NULL;
+		g_autofree gchar *iso = at ? venture_json_format_instant(at) : NULL;
 		json_builder_begin_object(builder);
 		json_builder_set_member_name(builder, "kind");
 		json_builder_add_string_value(builder, "reminder");

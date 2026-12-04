@@ -135,8 +135,13 @@ static void test_window_legacy(Fixture *f, gconstpointer unused)
 		g_assert_true(venture_database_execute(f->db, sql, NULL, &error)); g_assert_no_error(error);
 	}
 	g_assert_true(g_file_get_contents(path, &script, NULL, &error)); g_assert_no_error(error);
-	g_assert_true(venture_migrations_execute_sql(venture_database_get_connection(f->db), script, &error)); g_assert_no_error(error);
 	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(f->db);
+		g_assert_nonnull(writer_turn);
+		g_assert_true(venture_migrations_execute_sql(venture_database_get_connection(f->db), script, &error));
+	}
+
+	g_assert_no_error(error);	{
 		g_autoptr(VentureEntity) sub = venture_database_get(f->db, VENTURE_TYPE_CUSTOMER_SUBSCRIPTION, subscription, &error);
 		g_assert_no_error(error); g_object_get(sub, "external-id", &identity, NULL);
 		g_assert_cmpstr(identity, ==, expected);

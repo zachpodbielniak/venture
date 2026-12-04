@@ -734,6 +734,213 @@ test_leased_connection_is_read_only(void)
 	fixture_free(&f);
 }
 
+/* --- A request waiting in place holds nobody else (ticket #98) ----------- */
+
+/*
+ * A push's run held open on the feeds worker: its commit hook waits for
+ * the test to let it go, so a ?wait=1 request is waiting for as long as
+ * the test likes. The hook tells the main loop when the run has reached
+ * it -- by a source, as anything off the main thread must.
+ */
+typedef struct
+{
+	GMutex		 lock;
+	GCond		 cond;
+	gboolean	 entered;
+	gboolean	 released;
+	Fixture		*fixture;
+	SoupSession	*session;
+	SoupMessage	*get;
+	gint64		 get_started;
+	guint		 get_deadline;	/* the source, until it fires */
+	gint64		 get_took;	/* -1 until it answers */
+	guint		 get_status;
+	SoupMessage	*push;
+	GBytes		*push_body;
+	gboolean	 push_done;
+} HeldPush;
+
+static void
+held_push_release(HeldPush *held)
+{
+	g_mutex_lock(&held->lock);
+	held->released = TRUE;
+	g_cond_broadcast(&held->cond);
+	g_mutex_unlock(&held->lock);
+}
+
+static void
+held_push_get_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+	HeldPush *held = data;
+	g_autoptr(GBytes) body = soup_session_send_and_read_finish(SOUP_SESSION(source), result, NULL);
+
+	held->get_took = g_get_monotonic_time() - held->get_started;
+	held->get_status = soup_message_get_status(held->get);
+	/* Answered: the run may finish now. */
+	held_push_release(held);
+}
+
+/* The record GET's second is up: let the run go, so a base that holds the
+ * GET behind the push still ends, and the GET's time says what happened. */
+static gboolean
+held_push_get_deadline(gpointer data)
+{
+	HeldPush *held = data;
+
+	held->get_deadline = 0;
+	held_push_release(held);
+	return G_SOURCE_REMOVE;
+}
+
+/* On the main loop, once the run is held: a record GET, timed. */
+static gboolean
+held_push_start_get(gpointer data)
+{
+	HeldPush *held = data;
+	g_autofree gchar *path = g_strdup_printf("/api/v1/company/%" G_GINT64_FORMAT, held->fixture->some_company);
+	g_autofree gchar *url = g_strconcat(venture_web_server_get_base_url(held->fixture->server), path, NULL);
+	g_autofree gchar *bearer = g_strconcat("Bearer ", held->fixture->owner_secret, NULL);
+
+	held->get = soup_message_new("GET", url);
+	soup_message_headers_replace(soup_message_get_request_headers(held->get), "Authorization", bearer);
+	held->get_started = g_get_monotonic_time();
+	soup_session_send_and_read_async(held->session, held->get, G_PRIORITY_DEFAULT, NULL,
+		held_push_get_done, held);
+	held->get_deadline = g_timeout_add(1000, held_push_get_deadline, held);
+	return G_SOURCE_REMOVE;
+}
+
+/* The feeds worker, after a unit of the push is committed: hold here. */
+static void
+held_push_commit(VentureSeriesStore *store, VentureFeedSource *source, gconstpointer frozen,
+	VentureFeedRun *run, gpointer data)
+{
+	HeldPush *held = data;
+	gint64 end = g_get_monotonic_time() + 30 * G_TIME_SPAN_SECOND;
+	GSource *later;
+
+	(void)store;
+	(void)source;
+	(void)frozen;
+	(void)run;
+
+	g_mutex_lock(&held->lock);
+	if (held->entered)
+	{
+		g_mutex_unlock(&held->lock);
+		return;
+	}
+	held->entered = TRUE;
+	g_mutex_unlock(&held->lock);
+
+	later = g_idle_source_new();
+	g_source_set_callback(later, held_push_start_get, held, NULL);
+	g_source_attach(later, g_main_context_default());
+	g_source_unref(later);
+
+	g_mutex_lock(&held->lock);
+	while (!held->released)
+		if (!g_cond_wait_until(&held->cond, &held->lock, end))
+			break;
+	g_mutex_unlock(&held->lock);
+}
+
+static void
+held_push_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+	HeldPush *held = data;
+
+	held->push_body = soup_session_send_and_read_finish(SOUP_SESSION(source), result, NULL);
+	held->push_done = TRUE;
+}
+
+/*
+ * Breaks if a request waiting for something -- a push's run, with ?wait=1
+ * -- holds the server: while the run is held open on the feeds worker, a
+ * record GET by another client must still be answered within a second.
+ * Once the wait was a nested main loop inside the push's handler; the
+ * read workers' gate opens only from the outermost loop, so every record
+ * read waited for the whole push (ticket #98: tsmctl pushing every half
+ * hour, nginx answering 504 for a minute at a time). The push itself must
+ * still be answered with its run, as tsmctl expects.
+ */
+static void
+test_push_wait_leaves_reads_free(void)
+{
+	Fixture f;
+	HeldPush held;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureEntity) source = NULL;
+	g_autoptr(GBytes) lines = NULL;
+	g_autofree gchar *url = NULL;
+	g_autofree gchar *bearer = NULL;
+	g_autofree gchar *answer = NULL;
+	gint64 deadline;
+	static const gchar body[] = "{\"type\":\"account\",\"key\":\"held\",\"kind\":\"character\"}\n";
+
+	memset(&f, 0, sizeof f);
+	memset(&held, 0, sizeof held);
+	fixture_build(&f, 2);
+	g_assert_true(venture_database_has_parallel_reads(f.database));
+	g_object_set(f.config, "feeds-enabled", TRUE, NULL);
+	g_assert_true(venture_database_migrate(f.database, venture_entity_registry_get_default(), &error));
+	g_assert_no_error(error);
+
+	g_mutex_init(&held.lock);
+	g_cond_init(&held.cond);
+	held.fixture = &f;
+	held.get_took = -1;
+	held.session = soup_session_new_with_options("timeout", 60, NULL);
+	g_assert_true(venture_feeds_add_hook(f.context, "held-open", NULL, held_push_commit, NULL,
+		&held, NULL));
+
+	source = VENTURE_ENTITY(venture_data_source_new());
+	venture_entity_set_organization_id(source, f.organizations[0]);
+	g_object_set(source, "name", "Held", "provider", "push", "currency", "USD", NULL);
+	g_assert_true(venture_database_save(f.database, source, NULL, &error));
+	g_assert_no_error(error);
+
+	/* The push, waited on; it answers only after the GET has its chance. */
+	url = g_strdup_printf("%s/api/v1/feeds/%" G_GINT64_FORMAT "/push?wait=1",
+		venture_web_server_get_base_url(f.server), venture_entity_get_id(source));
+	bearer = g_strconcat("Bearer ", f.owner_secret, NULL);
+	held.push = soup_message_new("POST", url);
+	soup_message_headers_replace(soup_message_get_request_headers(held.push), "Authorization", bearer);
+	lines = g_bytes_new_static(body, strlen(body));
+	soup_message_set_request_body_from_bytes(held.push, "application/x-ndjson", lines);
+	soup_session_send_and_read_async(held.session, held.push, G_PRIORITY_DEFAULT, NULL, held_push_done, &held);
+
+	deadline = g_get_monotonic_time() + 60 * G_TIME_SPAN_SECOND;
+	while ((!held.push_done || held.get_took < 0) && g_get_monotonic_time() < deadline)
+		g_main_context_iteration(NULL, TRUE);
+
+	g_assert_true(held.entered);
+	g_assert_true(held.push_done);
+	g_assert_cmpint(held.get_took, >=, 0);
+	g_assert_cmpuint(held.get_status, ==, 200);
+	g_test_message("record GET answered in %" G_GINT64_FORMAT " ms with the push held",
+		held.get_took / 1000);
+	if (held.get_took >= G_USEC_PER_SEC)
+		g_error("a record GET took %" G_GINT64_FORMAT " ms while a push waited (?wait=1): "
+		        "the wait is holding the server", held.get_took / 1000);
+
+	/* And the push is answered with its run, as tsmctl expects. */
+	g_assert_cmpuint(soup_message_get_status(held.push), ==, 200);
+	answer = g_strndup(g_bytes_get_data(held.push_body, NULL), g_bytes_get_size(held.push_body));
+	g_assert_nonnull(strstr(answer, "\"finished\""));
+	g_assert_nonnull(strstr(answer, "\"trigger\" : \"push\""));
+
+	g_clear_handle_id(&held.get_deadline, g_source_remove);
+	g_clear_object(&held.get);
+	g_clear_object(&held.push);
+	g_clear_pointer(&held.push_body, g_bytes_unref);
+	g_clear_object(&held.session);
+	fixture_free(&f);
+	g_mutex_clear(&held.lock);
+	g_cond_clear(&held.cond);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -746,5 +953,6 @@ main(int argc, char **argv)
 	g_test_add_func("/parallel/readers-never-cross", test_readers_never_cross);
 	g_test_add_func("/parallel/reads-beside-writes", test_reads_beside_writes);
 	g_test_add_func("/parallel/leased-connection-is-read-only", test_leased_connection_is_read_only);
+	g_test_add_func("/parallel/push-wait-leaves-reads-free", test_push_wait_leaves_reads_free);
 	return g_test_run();
 }

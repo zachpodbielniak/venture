@@ -406,11 +406,18 @@ test_binding_migration(Fixture *f, gconstpointer data)
 {
 	g_autoptr(GError) error = NULL;
 	g_autoptr(OrmResult) result = NULL;
-	OrmConnection *connection = venture_database_get_connection(f->database);
-	OrmDialectType dialect = orm_engine_get_dialect_type(orm_connection_get_engine(connection));
+	OrmConnection *connection = NULL;
+	OrmDialectType dialect;
 	const gchar *ddl;
 	gboolean migrated;
+
 	(void)data;
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(f->database);
+		g_assert_nonnull(writer_turn);
+		connection = venture_database_get_connection(f->database);
+	}
+	dialect = orm_engine_get_dialect_type(orm_connection_get_engine(connection));
 	if (dialect == ORM_DIALECT_SQLITE)
 		ddl = "DROP TABLE stripe_events; CREATE TABLE stripe_events (id INTEGER PRIMARY KEY AUTOINCREMENT, organization_id BIGINT, uuid TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT, version BIGINT, connection_id BIGINT, \"event_id\" TEXT UNIQUE, plugin_note TEXT); CREATE INDEX plugin_event_note ON stripe_events(plugin_note); CREATE TRIGGER plugin_event_insert AFTER INSERT ON stripe_events BEGIN UPDATE stripe_events SET plugin_note = 'trigger-kept' WHERE id = NEW.id; END; INSERT INTO stripe_events(id, organization_id, event_id) VALUES (100, 1, 'deleted'); DELETE FROM stripe_events WHERE id = 100";
 	else

@@ -11,6 +11,8 @@
  */
 
 #include <venture.h>
+#include <string.h>
+#include "db/venture-database-test-private.h"
 
 typedef struct
 {
@@ -49,10 +51,14 @@ fixture_set_up(
 	 */
 	if (NULL != uri)
 	{
-		g_assert_true(orm_connection_execute(
-			venture_database_get_connection(fixture->database),
-			"DROP SCHEMA public CASCADE; CREATE SCHEMA public;",
-			&error));
+		{
+			g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(fixture->database);
+			g_assert_nonnull(writer_turn);
+			g_assert_true(orm_connection_execute(
+				venture_database_get_connection(fixture->database),
+				"DROP SCHEMA public CASCADE; CREATE SCHEMA public;",
+				&error));
+		}
 		g_assert_no_error(error);
 	}
 
@@ -86,8 +92,12 @@ test_database_migrate_creates_tables(
 	g_autoptr(GHashTable) columns = NULL;
 	g_autoptr(GError) error = NULL;
 
-	columns = venture_schema_get_existing_columns(
-		venture_database_get_connection(fixture->database), "sales", &error);
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(fixture->database);
+		g_assert_nonnull(writer_turn);
+		columns = venture_schema_get_existing_columns(
+			venture_database_get_connection(fixture->database), "sales", &error);
+	}
 
 	g_assert_no_error(error);
 	g_assert_nonnull(columns);
@@ -1754,6 +1764,38 @@ test_database_transaction_commit(
 	                ==, 1);
 }
 
+/* The callback runs with the turn already held, so the raw connection
+ * is the one the turn handed it. */
+static gboolean
+test_database_writer_sees_the_connection(
+	VentureDatabase	 *database,
+	OrmConnection	 *connection,
+	gpointer	  data,
+	GError		**error
+){
+	OrmConnection **seen = data;
+
+	(void)error;
+	*seen = venture_database_get_connection(database);
+	return *seen == connection;
+}
+
+static void
+test_database_run_on_writer_holds_the_turn(void)
+{
+	g_autoptr(VentureDatabase) database = NULL;
+	g_autoptr(GError) error = NULL;
+	OrmConnection *seen = NULL;
+
+	database = venture_database_new("sqlite://:memory:", &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(database);
+	g_assert_true(venture_database_run_on_writer(database,
+		test_database_writer_sees_the_connection, &seen, &error));
+	g_assert_no_error(error);
+	g_assert_nonnull(seen);
+}
+
 /*
  * A nested begin/commit pair must leave the lock exactly as it found it.
  *
@@ -1904,6 +1946,247 @@ test_database_inner_rollback_fails_the_outer_commit(
 	                ==, 0);
 }
 
+/* --- Test hooks ---------------------------------------------------------- */
+
+#define TEST_STATEMENT_DELAY_MS (25)
+
+/*
+ * The slow-statement hook (VENTURE #98) slows every statement by at least
+ * its delay, and setting it back to 0 turns it off. Only a lower bound is
+ * asserted: an upper bound would be a timing test on a loaded machine.
+ */
+static void
+test_database_statement_delay(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureQuery) query = NULL;
+	guint64 before;
+	guint64 sent;
+	gint64 started;
+	gint64 elapsed;
+	gint64 count;
+
+	query = venture_query_new(VENTURE_TYPE_ORGANIZATION);
+
+	venture_database_set_statement_delay(fixture->database, TEST_STATEMENT_DELAY_MS);
+	before = venture_database_get_statement_count(fixture->database);
+	started = g_get_monotonic_time();
+	count = venture_database_count(fixture->database, query, &error);
+	elapsed = g_get_monotonic_time() - started;
+	sent = venture_database_get_statement_count(fixture->database) - before;
+	g_assert_no_error(error);
+	g_assert_cmpint(count, >=, 1);
+	g_assert_cmpuint(sent, >=, 1);
+	g_assert_cmpint(elapsed, >=, (gint64)sent * TEST_STATEMENT_DELAY_MS * G_TIME_SPAN_MILLISECOND);
+
+	/* Off again: the same count still answers, and the hook is per database. */
+	venture_database_set_statement_delay(fixture->database, 0);
+	count = venture_database_count(fixture->database, query, &error);
+	g_assert_no_error(error);
+	g_assert_cmpint(count, >=, 1);
+}
+
+/*
+ * What the statement hook saw: how many statements, how many of them on
+ * the thread that runs the test (the main thread), and whether a BEGIN,
+ * a COMMIT and a ROLLBACK went by. The hook runs on whichever thread
+ * sends the statement, so the counters are atomic and the flags are set
+ * under a mutex.
+ */
+typedef struct
+{
+	GThread	*main_thread;
+	gint	 sent;
+	gint	 on_main;
+	GMutex	 lock;
+	gboolean saw_begin;
+	gboolean saw_commit;
+	gboolean saw_rollback;
+	gchar	*first_on_main;
+} StatementThreads;
+
+static void
+record_statement_thread(
+	VentureDatabase	*database,
+	const gchar	*sql,
+	gpointer	 user_data
+){
+	StatementThreads *seen = user_data;
+
+	g_atomic_int_inc(&seen->sent);
+	g_mutex_lock(&seen->lock);
+	if (g_thread_self() == seen->main_thread)
+	{
+		seen->on_main++;
+		if (NULL == seen->first_on_main)
+			seen->first_on_main = g_strdup(sql);
+	}
+	if (0 == g_strcmp0(sql, "BEGIN"))
+		seen->saw_begin = TRUE;
+	else if (0 == g_strcmp0(sql, "COMMIT"))
+		seen->saw_commit = TRUE;
+	else if (0 == g_strcmp0(sql, "ROLLBACK"))
+		seen->saw_rollback = TRUE;
+	g_mutex_unlock(&seen->lock);
+}
+
+/*
+ * VENTURE #98, conversion step 2: every statement the database layer
+ * sends -- reads, writes, raw SQL, and the BEGIN, COMMIT and ROLLBACK of a
+ * transaction -- is sent on the connection's own thread, never on the
+ * thread that called. The calls themselves still wait, so the test is
+ * ordinary sequential code; what it checks is where the statements ran.
+ */
+static void
+test_database_statements_leave_the_main_thread(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	VentureDatabase *database = fixture->database;
+	StatementThreads seen;
+	g_autoptr(VentureVenture) kept = NULL;
+	g_autoptr(VentureVenture) undone = NULL;
+	g_autoptr(VentureEntity) loaded = NULL;
+	g_autoptr(VentureQuery) query = NULL;
+	g_autoptr(GPtrArray) found = NULL;
+	g_autoptr(OrmResult) rows = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *update_sql = NULL;
+	g_autofree gchar *count_sql = NULL;
+
+	memset(&seen, 0, sizeof(seen));
+	g_mutex_init(&seen.lock);
+	seen.main_thread = g_thread_self();
+	venture_database_set_statement_hook(database, record_statement_thread, &seen);
+
+	/* A save, which is a transaction of several statements, and a read. */
+	kept = create_venture(fixture, "kept");
+	loaded = venture_database_get(database, VENTURE_TYPE_VENTURE,
+		venture_entity_get_id(VENTURE_ENTITY(kept)), &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(loaded);
+
+	/* A list and a count. */
+	query = venture_query_new(VENTURE_TYPE_VENTURE);
+	found = venture_database_find(database, query, &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(found->len, >=, 1);
+	g_assert_cmpint(venture_database_count(database, query, &error), >=, 1);
+	g_assert_no_error(error);
+
+	/* A transaction that commits, around an update. */
+	g_assert_true(venture_database_begin(database, &error));
+	g_object_set(kept, "name", "kept-renamed", NULL);
+	g_assert_true(venture_database_save(database, VENTURE_ENTITY(kept), NULL, &error));
+	g_assert_true(venture_database_commit(database, &error));
+	g_assert_no_error(error);
+
+	/* One that rolls back: its row must not survive, which also shows the
+	 * statements ran inside the transaction they belong to. */
+	g_assert_true(venture_database_begin(database, &error));
+	undone = venture_venture_new();
+	g_object_set(undone, "name", "undone", "slug", "undone", NULL);
+	venture_entity_set_organization_id(VENTURE_ENTITY(undone),
+	                                   fixture->organization_id);
+	g_assert_true(venture_database_save(database, VENTURE_ENTITY(undone), NULL, &error));
+	g_assert_no_error(error);
+	venture_database_rollback(database);
+	g_assert_null(venture_database_get(database, VENTURE_TYPE_VENTURE,
+		venture_entity_get_id(VENTURE_ENTITY(undone)), NULL));
+
+	/* Raw SQL both ways, and a delete. */
+	update_sql = g_strdup_printf("UPDATE %s SET name = name WHERE id = 0",
+		venture_entity_get_table_name(VENTURE_ENTITY(kept)));
+	count_sql = g_strdup_printf("SELECT COUNT(*) FROM %s",
+		venture_entity_get_table_name(VENTURE_ENTITY(kept)));
+	g_assert_true(venture_database_execute(database, update_sql, NULL, &error));
+	g_assert_no_error(error);
+	rows = venture_database_query_raw(database, count_sql, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_true(orm_result_next(rows));
+	g_assert_true(venture_database_delete(database, VENTURE_ENTITY(kept), NULL, &error));
+	g_assert_no_error(error);
+
+	venture_database_set_statement_hook(database, NULL, NULL);
+
+	g_test_message("%d statements, %d on the main thread (first: %s)",
+	               seen.sent, seen.on_main,
+	               (NULL != seen.first_on_main) ? seen.first_on_main : "none");
+	/* Enough went by for "none on the main thread" to mean something,
+	 * including the transaction's own statements. */
+	g_assert_cmpint(seen.sent, >=, 10);
+	g_assert_true(seen.saw_begin);
+	g_assert_true(seen.saw_commit);
+	g_assert_true(seen.saw_rollback);
+	g_assert_cmpstr(seen.first_on_main, ==, NULL);
+	g_assert_cmpint(seen.on_main, ==, 0);
+
+	g_free(seen.first_on_main);
+	g_mutex_clear(&seen.lock);
+}
+
+/*
+ * An in-memory database is one shared memdb database, not a private
+ * ":memory:" one per connection: a second connection the same process
+ * opens on its engine sees the rows the first wrote. A second in-memory
+ * VentureDatabase is still a database of its own.
+ */
+static void
+test_database_memory_connections_share_rows(void)
+{
+	g_autoptr(VentureDatabase) database = NULL;
+	g_autoptr(VentureDatabase) other = NULL;
+	g_autoptr(OrmConnection) second = NULL;
+	g_autoptr(OrmResult) rows = NULL;
+	g_autoptr(OrmResult) missing = NULL;
+	g_autoptr(GError) error = NULL;
+
+	database = venture_database_new("sqlite://:memory:", &error);
+	g_assert_no_error(error);
+	g_assert_true(venture_database_execute(database,
+		"CREATE TABLE shared_rows (value INTEGER)", NULL, &error));
+	g_assert_true(venture_database_execute(database,
+		"INSERT INTO shared_rows (value) VALUES (41), (42)", NULL, &error));
+	g_assert_no_error(error);
+
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(database);
+		g_assert_nonnull(writer_turn);
+		second = orm_engine_connect(orm_connection_get_engine(
+			venture_database_get_connection(database)), &error);
+	}
+	g_assert_no_error(error);
+	g_assert_nonnull(second);
+	rows = orm_connection_query(second,
+		"SELECT COUNT(*), MAX(value) FROM shared_rows", &error);
+	g_assert_no_error(error);
+	g_assert_true(orm_result_next(rows));
+	g_assert_cmpint(orm_row_get_integer(orm_result_get_row(rows), 0), ==, 2);
+	g_assert_cmpint(orm_row_get_integer(orm_result_get_row(rows), 1), ==, 42);
+	g_clear_object(&rows);
+
+	/* And the other way round: a write on the second is read by the first. */
+	g_assert_true(orm_connection_execute(second,
+		"INSERT INTO shared_rows (value) VALUES (43)", &error));
+	g_assert_no_error(error);
+	rows = venture_database_query_raw(database,
+		"SELECT COUNT(*) FROM shared_rows", NULL, &error);
+	g_assert_no_error(error);
+	g_assert_true(orm_result_next(rows));
+	g_assert_cmpint(orm_row_get_integer(orm_result_get_row(rows), 0), ==, 3);
+	orm_connection_close(second);
+
+	/* Two in-memory databases are not one. */
+	other = venture_database_new("sqlite://:memory:", &error);
+	g_assert_no_error(error);
+	missing = venture_database_query_raw(other, "SELECT COUNT(*) FROM shared_rows",
+	                                     NULL, &error);
+	g_assert_null(missing);
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_DATABASE);
+}
+
 /* --- Schema evolution ---------------------------------------------------- */
 
 static void
@@ -1919,16 +2202,24 @@ test_database_adds_missing_columns(
 		"ALTER TABLE ventures DROP COLUMN \"color\"", NULL, &error));
 	g_assert_no_error(error);
 
-	g_assert_true(venture_schema_create_table(
-		venture_database_get_connection(fixture->database),
-		VENTURE_TYPE_VENTURE, &error));
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(fixture->database);
+		g_assert_nonnull(writer_turn);
+		g_assert_true(venture_schema_create_table(
+			venture_database_get_connection(fixture->database),
+			VENTURE_TYPE_VENTURE, &error));
+	}
 	g_assert_no_error(error);
 
-	/* Adding a field must be a non-event: the column appears on next
-	 * startup and nothing has to be migrated by hand. */
-	columns = venture_schema_get_existing_columns(
-		venture_database_get_connection(fixture->database), "ventures",
-		&error);
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(fixture->database);
+		g_assert_nonnull(writer_turn);
+		/* Adding a field must be a non-event: the column appears on next
+		 * startup and nothing has to be migrated by hand. */
+		columns = venture_schema_get_existing_columns(
+			venture_database_get_connection(fixture->database), "ventures",
+			&error);
+	}
 	g_assert_true(g_hash_table_contains(columns, "color"));
 }
 
@@ -2282,6 +2573,12 @@ main(
 	ADD("/database/seeds-tax-categories-conservatively",
 	    test_database_seeds_tax_categories_conservatively);
 
+	ADD("/database/statement-delay", test_database_statement_delay);
+	ADD("/database/statements-leave-the-main-thread",
+	    test_database_statements_leave_the_main_thread);
+	g_test_add_func("/database/memory-connections-share-rows",
+	                test_database_memory_connections_share_rows);
+
 	ADD("/database/save-and-get", test_database_save_and_get);
 	ADD("/database/chat-round-trip", test_database_chat_round_trip);
 	ADD("/database/invoice-line-amount", test_database_invoice_line_amount);
@@ -2349,6 +2646,8 @@ main(
 
 	ADD("/database/transaction-rollback", test_database_transaction_rollback);
 	ADD("/database/transaction-commit", test_database_transaction_commit);
+	g_test_add_func("/database/run-on-writer-holds-the-turn",
+	                test_database_run_on_writer_holds_the_turn);
 	ADD("/database/nested-transaction-releases-the-lock",
 	    test_database_nested_transaction_releases_the_lock);
 	ADD("/database/unmatched-commit-is-a-no-op",

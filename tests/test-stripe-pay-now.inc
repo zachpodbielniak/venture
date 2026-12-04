@@ -840,7 +840,12 @@ static gint64
 pay_now_count(Fixture *f, const gchar *sql)
 {
 	g_autoptr(GError) error = NULL;
-	g_autoptr(OrmResult) result = orm_connection_query(venture_database_get_connection(f->database), sql, &error);
+	g_autoptr(OrmResult) result = NULL;
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(f->database);
+		g_assert_nonnull(writer_turn);
+		result = orm_connection_query(venture_database_get_connection(f->database), sql, &error);
+	}
 	g_assert_no_error(error);
 	g_assert_true(orm_result_next(result));
 	return orm_row_get_integer(orm_result_get_row(result), 0);
@@ -857,13 +862,21 @@ test_pay_now_origin_migration(Fixture *f, gconstpointer data)
 	g_autoptr(GError) error = NULL;
 	g_autoptr(GPtrArray) links = NULL;
 	g_autofree gchar *shared = NULL, *migration = NULL, *url = NULL;
-	OrmConnection *connection = venture_database_get_connection(f->database);
-	OrmDialectType dialect = orm_engine_get_dialect_type(orm_connection_get_engine(connection));
-	const gchar *old_index = dialect == ORM_DIALECT_SQLITE
-		? "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'uq_stripe_payment_links_organization_invoice_id_when_enabled'"
-		: "SELECT CAST(COUNT(*) AS BIGINT) FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'uq_stripe_payment_links_organization_invoice_id_when_enabled'";
+	OrmConnection *connection = NULL;
+	OrmDialectType dialect;
+	const gchar *old_index;
 	gint origin;
 	gboolean ok;
+
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(f->database);
+		g_assert_nonnull(writer_turn);
+		connection = venture_database_get_connection(f->database);
+	}
+	dialect = orm_engine_get_dialect_type(orm_connection_get_engine(connection));
+	old_index = dialect == ORM_DIALECT_SQLITE
+		? "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'uq_stripe_payment_links_organization_invoice_id_when_enabled'"
+		: "SELECT CAST(COUNT(*) AS BIGINT) FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'uq_stripe_payment_links_organization_invoice_id_when_enabled'";
 	(void)data;
 	pay_now_prepare(f, &p, TRUE, FALSE, TRUE);
 	pay_now_issue(f, &p);

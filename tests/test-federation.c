@@ -5,6 +5,9 @@
 #include <glib/gstdio.h>
 #include <string.h>
 #include "venture-test-util.h"
+#include "venture-test-fiber.h"
+#include <libsoup/soup.h>
+#include "venture-test-held.h"
 
 /* A new plugin type participates through one class metadata declaration. */
 #define VENTURE_TYPE_FEDERATION_TEST_RECORD (venture_federation_test_record_get_type())
@@ -127,6 +130,10 @@ copy_template(const gchar *template, const gchar *destination)
 	g_assert_no_error(error);
 }
 
+/* Set around setup() by setup_held(): the servers read on workers, so a
+ * main loop run in place (whose gate holds the workers shut) shows. */
+static gboolean setup_parallel_reads;
+
 static void
 setup(Fixture *fixture, gconstpointer data)
 {
@@ -156,6 +163,8 @@ setup(Fixture *fixture, gconstpointer data)
 			"federation-ca-file", cert, "server-port", (gint64)0,
 			"server-tls-certificate", cert, "server-tls-private-key", tls_key,
 			"server-base-url", "https://normal-web.example", NULL);
+		if (setup_parallel_reads)
+			g_object_set(fixture->config[i], "server-read-workers", (gint64)2, NULL);
 		fixture->database[i] = venture_database_new(uri, &error);
 		g_assert_no_error(error);
 		/* Not migrated again: the copy is the migrated schema already, and
@@ -214,6 +223,82 @@ teardown(Fixture *fixture, gconstpointer data)
 	g_assert_cmpint(g_get_monotonic_time() - fixture->started, <, FEDERATION_CASE_BUDGET_US);
 }
 
+/*
+ * The calls that ask a peer, made on a fiber (venture-test-fiber.h): the
+ * peer is the other server of this same process, served by the default
+ * context, which a plain stack's wait would never dispatch (ticket #98:
+ * the wait no longer nests the main loop).
+ */
+typedef struct
+{
+	gint			 kind;
+	VentureContext		*context;
+	gint64			 id;
+	JsonNode		*operation;
+	const gchar		*type;
+	const gchar		*uuid;
+	gint64			 offset;
+	const VentureActor	*actor;
+	GError			**error;
+	gpointer		 answer;
+} FiberCall;
+
+static void
+fiber_call_run(gpointer data)
+{
+	FiberCall *call = data;
+
+	switch (call->kind)
+	{
+	case 0:
+		call->answer = venture_federation_request(call->context, call->id, call->operation, call->error);
+		break;
+	case 1:
+		call->answer = venture_federation_replica_pull(call->context, call->id, call->type, call->uuid, call->actor, call->error);
+		break;
+	case 2:
+		call->answer = venture_federation_replica_sync(call->context, call->id, call->actor, call->error);
+		break;
+	default:
+		call->answer = venture_federation_collection_pull(call->context, call->id, call->type, call->offset, call->actor, call->error);
+		break;
+	}
+}
+
+static JsonNode *
+fiber_request(VentureContext *context, gint64 peer, JsonNode *operation, GError **error)
+{
+	FiberCall call = { 0, context, peer, operation, NULL, NULL, 0, NULL, error, NULL };
+	venture_test_on_fiber(fiber_call_run, &call);
+	return call.answer;
+}
+
+static VentureEntity *
+fiber_replica_pull(VentureContext *context, gint64 peer, const gchar *type, const gchar *uuid,
+	const VentureActor *actor, GError **error)
+{
+	FiberCall call = { 1, context, peer, NULL, type, uuid, 0, actor, error, NULL };
+	venture_test_on_fiber(fiber_call_run, &call);
+	return call.answer;
+}
+
+static VentureEntity *
+fiber_replica_sync(VentureContext *context, gint64 id, const VentureActor *actor, GError **error)
+{
+	FiberCall call = { 2, context, id, NULL, NULL, NULL, 0, actor, error, NULL };
+	venture_test_on_fiber(fiber_call_run, &call);
+	return call.answer;
+}
+
+static JsonNode *
+fiber_collection_pull(VentureContext *context, gint64 peer, const gchar *collection, gint64 offset,
+	const VentureActor *actor, GError **error)
+{
+	FiberCall call = { 3, context, peer, NULL, collection, NULL, offset, actor, error, NULL };
+	venture_test_on_fiber(fiber_call_run, &call);
+	return call.answer;
+}
+
 static JsonNode *
 operation(Fixture *fixture, const gchar *action)
 {
@@ -228,7 +313,7 @@ operation(Fixture *fixture, const gchar *action)
 static JsonNode *
 call(Fixture *fixture, JsonNode *op, GError **error)
 {
-	return venture_federation_request(fixture->context[1], fixture->peer[1], op, error);
+	return fiber_request(fixture->context[1], fixture->peer[1], op, error);
 }
 
 static void
@@ -383,7 +468,7 @@ static VentureEntity *
 pull(Fixture *fixture)
 {
 	g_autoptr(GError) error = NULL;
-	VentureEntity *replica = venture_federation_replica_pull(fixture->context[1], fixture->peer[1],
+	VentureEntity *replica = fiber_replica_pull(fixture->context[1], fixture->peer[1],
 		"venture", venture_entity_get_uuid(fixture->record), NULL, &error);
 	g_assert_no_error(error);
 	g_assert_nonnull(replica);
@@ -423,7 +508,7 @@ test_offline_merge(Fixture *fixture, gconstpointer data)
 	(void)data;
 	venture_web_server_stop(fixture->server[0]);
 	edited = edit(fixture, replica, "{\"name\":\"Offline local\"}");
-	synced = venture_federation_replica_sync(fixture->context[1], venture_entity_get_id(edited), NULL, &error);
+	synced = fiber_replica_sync(fixture->context[1], venture_entity_get_id(edited), NULL, &error);
 	g_assert_null(synced);
 	g_assert_nonnull(error);
 	g_clear_error(&error);
@@ -441,7 +526,7 @@ test_offline_merge(Fixture *fixture, gconstpointer data)
 	g_assert_no_error(error);
 	g_assert_true(venture_web_server_start(fixture->server[0], &error));
 	g_assert_no_error(error);
-	synced = venture_federation_replica_sync(fixture->context[1], venture_entity_get_id(edited), NULL, &error);
+	synced = fiber_replica_sync(fixture->context[1], venture_entity_get_id(edited), NULL, &error);
 	g_assert_no_error(error);
 	g_assert_nonnull(synced);
 	assert_field(synced, "name", "Offline local");
@@ -499,7 +584,7 @@ test_conflict(Fixture *fixture, gconstpointer data)
 	(void)data;
 	g_object_set(fixture->record, "name", "Remote", NULL);
 	save(fixture, 0, fixture->record);
-	synced = venture_federation_replica_sync(fixture->context[1], venture_entity_get_id(edited), NULL, &error);
+	synced = fiber_replica_sync(fixture->context[1], venture_entity_get_id(edited), NULL, &error);
 	g_assert_no_error(error);
 	g_assert_nonnull(synced);
 	assert_field(synced, "name", "Local");
@@ -508,11 +593,11 @@ test_conflict(Fixture *fixture, gconstpointer data)
 	g_assert_nonnull(strstr(conflicts, "Remote"));
 	/* Repeated sync must not erase an unresolved conflict by moving its base. */
 	g_clear_object(&synced);
-	synced = venture_federation_replica_sync(fixture->context[1], venture_entity_get_id(edited), NULL, &error);
+	synced = fiber_replica_sync(fixture->context[1], venture_entity_get_id(edited), NULL, &error);
 	g_assert_no_error(error);
 	resolved = edit(fixture, synced, "{\"name\":\"Agreed\"}");
 	g_clear_object(&synced);
-	synced = venture_federation_replica_sync(fixture->context[1], venture_entity_get_id(resolved), NULL, &error);
+	synced = fiber_replica_sync(fixture->context[1], venture_entity_get_id(resolved), NULL, &error);
 	g_assert_no_error(error);
 	assert_field(synced, "name", "Agreed");
 }
@@ -587,7 +672,7 @@ test_hosted_outbound(Fixture *fixture, gconstpointer data)
 		}
 		venture_federation_sync_stop(fixture->context[1]);
 		assert_home(fixture, "Shared business", venture_entity_get_version(fixture->record));
-		result = venture_federation_replica_sync(fixture->context[1], venture_entity_get_id(edited), NULL, &error);
+		result = fiber_replica_sync(fixture->context[1], venture_entity_get_id(edited), NULL, &error);
 		g_assert_no_error(error);
 		g_assert_nonnull(result);
 		assert_home(fixture, "Operator reviewed edit", venture_entity_get_version(fixture->record) + 1);
@@ -637,7 +722,7 @@ test_merge_matrix(Fixture *fixture, gconstpointer data)
 	}
 	for (i = 0; i < 3; i++)
 	{
-		current = venture_federation_replica_sync(fixture->context[1], id, NULL, &error);
+		current = fiber_replica_sync(fixture->context[1], id, NULL, &error);
 		g_assert_null(current);
 		g_assert_nonnull(error);
 		g_clear_error(&error);
@@ -652,7 +737,7 @@ test_merge_matrix(Fixture *fixture, gconstpointer data)
 	restart_home(fixture);
 	for (i = 0; i < 3; i++)
 	{
-		current = venture_federation_replica_sync(fixture->context[1], id, NULL, &error);
+		current = fiber_replica_sync(fixture->context[1], id, NULL, &error);
 		g_assert_no_error(error);
 		g_assert_nonnull(current);
 		assert_status(current, conflict ? "conflict" : "clean");
@@ -682,7 +767,7 @@ test_conflict_history(Fixture *fixture, gconstpointer data)
 		g_object_set(fixture->record, "name", remote, NULL);
 		save(fixture, 0, fixture->record);
 		g_clear_object(&synced);
-		synced = venture_federation_replica_sync(fixture->context[1], venture_entity_get_id(edited), NULL, &error);
+		synced = fiber_replica_sync(fixture->context[1], venture_entity_get_id(edited), NULL, &error);
 		g_assert_no_error(error);
 		g_object_get(synced, "conflicts", &text, NULL);
 		conflicts = venture_json_parse(text, NULL);
@@ -745,7 +830,7 @@ test_local_race(Fixture *fixture, gconstpointer data)
 	race.replica = replica;
 	race.fired = FALSE;
 	g_idle_add(local_edit_during_request, &race);
-	result = venture_federation_replica_sync(fixture->context[1], venture_entity_get_id(replica), NULL, &error);
+	result = fiber_replica_sync(fixture->context[1], venture_entity_get_id(replica), NULL, &error);
 	g_assert_true(race.fired);
 	g_assert_null(result);
 	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT);
@@ -753,7 +838,7 @@ test_local_race(Fixture *fixture, gconstpointer data)
 	result = venture_database_get(fixture->database[1], VENTURE_TYPE_FEDERATION_REPLICA, venture_entity_get_id(replica), NULL);
 	assert_field(result, "name", "Concurrent local");
 	g_clear_object(&result);
-	result = venture_federation_replica_sync(fixture->context[1], venture_entity_get_id(replica), NULL, &error);
+	result = fiber_replica_sync(fixture->context[1], venture_entity_get_id(replica), NULL, &error);
 	g_assert_no_error(error);
 	assert_status(result, "clean");
 	assert_home(fixture, "Concurrent local", venture_entity_get_version(fixture->record) + 1);
@@ -790,14 +875,14 @@ test_remote_race(Fixture *fixture, gconstpointer data)
 	g_object_set(fixture->record, "description", "Trigger a persisted pull", NULL);
 	save(fixture, 0, fixture->record);
 	handler = g_signal_connect(fixture->database[1], "entity-saved", G_CALLBACK(remote_edit_after_pull), &race);
-	result = venture_federation_replica_sync(fixture->context[1], venture_entity_get_id(edited), NULL, &error);
+	result = fiber_replica_sync(fixture->context[1], venture_entity_get_id(edited), NULL, &error);
 	g_signal_handler_disconnect(fixture->database[1], handler);
 	g_assert_true(race.fired);
 	g_assert_null(result);
 	g_assert_nonnull(error);
 	g_clear_error(&error);
 	assert_home(fixture, "Concurrent remote", venture_entity_get_version(fixture->record));
-	result = venture_federation_replica_sync(fixture->context[1], venture_entity_get_id(edited), NULL, &error);
+	result = fiber_replica_sync(fixture->context[1], venture_entity_get_id(edited), NULL, &error);
 	g_assert_no_error(error);
 	assert_status(result, "conflict");
 	assert_field(result, "name", "Pending local");
@@ -815,7 +900,7 @@ test_pending_revocation(Fixture *fixture, gconstpointer data)
 	(void)data;
 	g_object_set(fixture->grant, "active", FALSE, NULL);
 	save(fixture, 0, fixture->grant);
-	result = venture_federation_replica_sync(fixture->context[1], venture_entity_get_id(edited), NULL, &error);
+	result = fiber_replica_sync(fixture->context[1], venture_entity_get_id(edited), NULL, &error);
 	g_assert_null(result);
 	g_assert_nonnull(error);
 	g_clear_error(&error);
@@ -825,7 +910,7 @@ test_pending_revocation(Fixture *fixture, gconstpointer data)
 	g_object_set(fixture->grant, "active", TRUE, NULL);
 	save(fixture, 0, fixture->grant);
 	g_clear_object(&result);
-	result = venture_federation_replica_sync(fixture->context[1], venture_entity_get_id(edited), NULL, &error);
+	result = fiber_replica_sync(fixture->context[1], venture_entity_get_id(edited), NULL, &error);
 	g_assert_no_error(error);
 	assert_status(result, "clean");
 	assert_home(fixture, "Keep my draft", venture_entity_get_version(fixture->record) + 1);
@@ -861,7 +946,7 @@ test_null_reference_merge(Fixture *fixture, gconstpointer data)
 	edited = edit(fixture, replica, "{\"idea_id\":null}");
 	g_object_set(fixture->record, "description", "Remote description", NULL);
 	save(fixture, 0, fixture->record);
-	synced = venture_federation_replica_sync(fixture->context[1], venture_entity_get_id(edited), NULL, &error);
+	synced = fiber_replica_sync(fixture->context[1], venture_entity_get_id(edited), NULL, &error);
 	g_assert_no_error(error);
 	assert_status(synced, "clean");
 	assert_field(synced, "description", "Remote description");
@@ -886,7 +971,7 @@ test_pin_change_pending(Fixture *fixture, gconstpointer data)
 	/* An owner changing the pin cannot silently retarget existing drafts. */
 	g_object_set(peer, "public-key", fixture->pub[1], NULL);
 	save(fixture, 1, peer);
-	result = venture_federation_replica_sync(fixture->context[1], venture_entity_get_id(edited), NULL, &error);
+	result = fiber_replica_sync(fixture->context[1], venture_entity_get_id(edited), NULL, &error);
 	g_assert_null(result);
 	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT);
 	result = venture_database_get(fixture->database[1], VENTURE_TYPE_FEDERATION_REPLICA, venture_entity_get_id(edited), NULL);
@@ -905,7 +990,7 @@ test_resolve_choice(Fixture *fixture, gconstpointer data)
 	g_autoptr(GError) error = NULL;
 	g_object_set(fixture->record, "name", "Remote choice", NULL);
 	save(fixture, 0, fixture->record);
-	synced = venture_federation_replica_sync(fixture->context[1], venture_entity_get_id(edited), NULL, &error);
+	synced = fiber_replica_sync(fixture->context[1], venture_entity_get_id(edited), NULL, &error);
 	g_assert_no_error(error);
 	/* A stale conflict screen cannot resolve a newer local version. */
 	resolved = venture_federation_replica_resolve(fixture->context[1], venture_entity_get_id(synced),
@@ -918,7 +1003,7 @@ test_resolve_choice(Fixture *fixture, gconstpointer data)
 	g_assert_no_error(error);
 	g_assert_nonnull(resolved);
 	g_clear_object(&synced);
-	synced = venture_federation_replica_sync(fixture->context[1], venture_entity_get_id(resolved), NULL, &error);
+	synced = fiber_replica_sync(fixture->context[1], venture_entity_get_id(resolved), NULL, &error);
 	g_assert_no_error(error);
 	assert_status(synced, "clean");
 	assert_home(fixture, keep_local ? "Local choice" : "Remote choice",
@@ -1022,7 +1107,7 @@ test_revoked_field_resolution(Fixture *fixture, gconstpointer data)
 	(void)data;
 	g_object_set(fixture->grant, "fields", "name", "write-fields", "name", NULL);
 	save(fixture, 0, fixture->grant);
-	synced = venture_federation_replica_sync(fixture->context[1], venture_entity_get_id(edited), NULL, &error);
+	synced = fiber_replica_sync(fixture->context[1], venture_entity_get_id(edited), NULL, &error);
 	g_assert_no_error(error);
 	assert_field(synced, "description", "Local draft");
 	resolved = venture_federation_replica_resolve(fixture->context[1], venture_entity_get_id(synced),
@@ -1066,7 +1151,7 @@ test_restart_and_lost_ack(Fixture *fixture, gconstpointer data)
 	fixture->server[1] = venture_web_server_new(fixture->context[1], &error);
 	g_assert_no_error(error);
 	/* Outbound synchronization needs no local listener. */
-	synced = venture_federation_replica_sync(fixture->context[1], id, NULL, &error);
+	synced = fiber_replica_sync(fixture->context[1], id, NULL, &error);
 	g_assert_no_error(error);
 	assert_field(synced, "name", "Durable edit");
 	g_object_get(synced, "status", &status, NULL);
@@ -1081,7 +1166,7 @@ static void
 test_collection(Fixture *fixture, gconstpointer data)
 {
 	g_autoptr(GError) error = NULL;
-	g_autoptr(JsonNode) result = venture_federation_collection_pull(fixture->context[1], fixture->peer[1], "business", 0, NULL, &error);
+	g_autoptr(JsonNode) result = fiber_collection_pull(fixture->context[1], fixture->peer[1], "business", 0, NULL, &error);
 	(void)data;
 	g_assert_no_error(error);
 	g_assert_nonnull(result);
@@ -1099,13 +1184,17 @@ test_future_type(Fixture *fixture, gconstpointer data)
 	(void)data;
 	g_assert_true(venture_entity_registry_register(venture_entity_registry_get_default(), VENTURE_TYPE_FEDERATION_TEST_RECORD, &error));
 	g_assert_no_error(error);
-	g_assert_true(venture_schema_create_table(venture_database_get_connection(fixture->database[0]), VENTURE_TYPE_FEDERATION_TEST_RECORD, &error));
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(fixture->database[0]);
+		g_assert_nonnull(writer_turn);
+		g_assert_true(venture_schema_create_table(venture_database_get_connection(fixture->database[0]), VENTURE_TYPE_FEDERATION_TEST_RECORD, &error));
+	}
 	g_assert_no_error(error);
 	g_object_set(record, "name", "New plugin type", "detail", "Extension data", NULL);
 	save(fixture, 0, record);
 	g_object_set(fixture->grant, "record-type", type, "record-uuid", venture_entity_get_uuid(record), "fields", "name,detail", "write-fields", "detail", NULL);
 	save(fixture, 0, fixture->grant);
-	replica = venture_federation_replica_pull(fixture->context[1], fixture->peer[1], type, venture_entity_get_uuid(record), NULL, &error);
+	replica = fiber_replica_pull(fixture->context[1], fixture->peer[1], type, venture_entity_get_uuid(record), NULL, &error);
 	g_assert_no_error(error);
 	g_assert_nonnull(replica);
 	assert_field(replica, "detail", "Extension data");
@@ -1155,6 +1244,179 @@ test_upgrade_stays_private(void)
 	venture_test_remove_tree(directory);
 }
 
+/* --- A request waiting on a peer holds nobody else (ticket #98) --------- */
+
+static void
+setup_held(Fixture *fixture, gconstpointer data)
+{
+	setup_parallel_reads = TRUE;
+	setup(fixture, data);
+	setup_parallel_reads = FALSE;
+}
+
+/* A peer that takes the request and answers only when the test lets it. */
+typedef struct
+{
+	SoupServer *server;
+	SoupServerMessage *message;
+	VentureTestHeld *held;
+	gchar *origin;
+	gint64 peer_id;
+} HeldPeer;
+
+static void
+held_peer_handler(SoupServer *server, SoupServerMessage *message, const gchar *path,
+	GHashTable *query, gpointer data)
+{
+	HeldPeer *peer = data;
+	(void)server; (void)path; (void)query;
+	if (peer->message != NULL)
+	{
+		soup_server_message_set_status(message, 503, NULL);
+		return;
+	}
+	peer->message = g_object_ref(message);
+	soup_server_message_pause(message);
+	venture_test_held_reached(peer->held);
+}
+
+static void
+held_peer_release(gpointer data)
+{
+	HeldPeer *peer = data;
+	if (peer->message == NULL) return;
+	soup_server_message_set_status(peer->message, 503, NULL);
+	soup_server_message_unpause(peer->message);
+}
+
+/* A held peer on server 1's books, sharing server 0's pin, and the harness
+ * aimed at server 1. */
+static void
+held_peer_start(Fixture *fixture, HeldPeer *peer, VentureTestHeld *held, gchar **bearer,
+	GTlsDatabase **trust, gchar **read_path, gboolean move_peer)
+{
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *cert = g_canonicalize_filename("tests/fixtures/federation/tls-cert.pem", NULL);
+	g_autofree gchar *tls_key = g_canonicalize_filename("tests/fixtures/federation/tls-key.pem", NULL);
+	g_autoptr(GTlsCertificate) certificate = g_tls_certificate_new_from_files(cert, tls_key, &error);
+	g_autoptr(VentureEntity) record = NULL;
+	g_autoptr(VentureEntity) company = VENTURE_ENTITY(venture_company_new());
+	GSList *uris;
+	g_assert_no_error(error);
+	memset(peer, 0, sizeof *peer);
+	memset(held, 0, sizeof *held);
+	peer->held = held;
+	peer->server = soup_server_new("tls-certificate", certificate, NULL);
+	soup_server_add_handler(peer->server, NULL, held_peer_handler, peer, NULL);
+	g_assert_true(soup_server_listen_local(peer->server, 0, SOUP_SERVER_LISTEN_IPV4_ONLY | SOUP_SERVER_LISTEN_HTTPS, &error));
+	g_assert_no_error(error);
+	uris = soup_server_get_uris(peer->server);
+	peer->origin = g_strdup_printf("https://127.0.0.1:%d", g_uri_get_port(uris->data));
+	g_slist_free_full(uris, (GDestroyNotify)g_uri_unref);
+	if (move_peer)
+	{
+		/* Server 1's own peer, moved to the held origin: its replicas'
+		 * pins still match, so their reconnect asks there. */
+		record = venture_database_get(fixture->database[1], VENTURE_TYPE_FEDERATION_PEER, fixture->peer[1], &error);
+		g_assert_no_error(error);
+		g_object_set(record, "origin", peer->origin, NULL);
+		g_assert_true(venture_database_save(fixture->database[1], record, NULL, &error));
+		g_assert_no_error(error);
+	}
+	else
+	{
+		/* A peer of its own; a pin is unique, so it gets server 1's. */
+		record = VENTURE_ENTITY(venture_federation_peer_new());
+		g_object_set(record, "name", "Held peer", "origin", peer->origin, "public-key", fixture->pub[1], "active", TRUE, NULL);
+		save(fixture, 1, record);
+	}
+	peer->peer_id = venture_entity_get_id(record);
+	g_object_set(company, "name", "Read beside the wait", NULL);
+	save(fixture, 1, company);
+	*read_path = g_strdup_printf("/api/v1/company/%" G_GINT64_FORMAT, venture_entity_get_id(company));
+	*bearer = venture_test_held_bearer(fixture->database[1], "held-owner");
+	*trust = g_tls_file_database_new(cert, &error);
+	g_assert_no_error(error);
+	held->base_url = fixture->origin[1];
+	held->read_path = *read_path;
+	held->authorization = *bearer;
+	held->tls_database = *trust;
+	held->release = held_peer_release;
+	held->release_data = peer;
+}
+
+static void
+held_peer_stop(HeldPeer *peer)
+{
+	g_clear_object(&peer->message);
+	soup_server_disconnect(peer->server);
+	g_clear_object(&peer->server);
+	g_free(peer->origin);
+}
+
+/*
+ * Breaks if POST /api/v1/federation waits on the peer in place: while the
+ * peer holds the identity exchange, a record GET by another client must be
+ * answered within a second. It once ran a nested GMainLoop on the default
+ * context for up to 15 s per exchange.
+ */
+static void
+test_held_api(Fixture *fixture, gconstpointer data)
+{
+	HeldPeer peer;
+	VentureTestHeld held;
+	g_autofree gchar *bearer = NULL;
+	g_autofree gchar *read_path = NULL;
+	g_autofree gchar *body = NULL;
+	g_autoptr(GTlsDatabase) trust = NULL;
+	SoupMessage *remote;
+	(void)data;
+	held_peer_start(fixture, &peer, &held, &bearer, &trust, &read_path, FALSE);
+	body = g_strdup_printf("{\"action\":\"remote\",\"peer_id\":%" G_GINT64_FORMAT ","
+		"\"operation\":{\"action\":\"get\",\"type\":\"venture\",\"uuid\":\"%s\"}}",
+		peer.peer_id, venture_entity_get_uuid(fixture->record));
+	remote = venture_test_held_run(&held, "POST", "/api/v1/federation", "application/json", body,
+		"federation request");
+	/* The peer was let go with a 503: the request is answered, refused. */
+	g_assert_cmpuint(soup_message_get_status(remote), >=, 400);
+	venture_test_held_clear(&held);
+	held_peer_stop(&peer);
+}
+
+/*
+ * Breaks if the reconnect timer's sync waits on the peer in place: a
+ * replica of the held peer is synced by the timer, and while the peer
+ * holds it a record GET must be answered within a second.
+ */
+static void
+test_held_reconnect(Fixture *fixture, gconstpointer data)
+{
+	HeldPeer peer;
+	VentureTestHeld held;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureEntity) replica = NULL;
+	g_autofree gchar *bearer = NULL;
+	g_autofree gchar *read_path = NULL;
+	g_autoptr(GTlsDatabase) trust = NULL;
+	gint64 deadline;
+	(void)data;
+	replica = fiber_replica_pull(fixture->context[1], fixture->peer[1], "venture",
+		venture_entity_get_uuid(fixture->record), NULL, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(replica);
+	held_peer_start(fixture, &peer, &held, &bearer, &trust, &read_path, TRUE);
+	venture_federation_sync_start_every(fixture->context[1], FEDERATION_TEST_SYNC_MS);
+	venture_test_held_run(&held, NULL, NULL, NULL, NULL, "federation reconnect");
+	venture_federation_sync_stop(fixture->context[1]);
+	deadline = g_get_monotonic_time() + 20 * G_TIME_SPAN_SECOND;
+	while (g_object_get_data(G_OBJECT(fixture->context[1]), "federation-sync-busy") != NULL &&
+	       g_get_monotonic_time() < deadline)
+		g_main_context_iteration(NULL, TRUE);
+	g_assert_null(g_object_get_data(G_OBJECT(fixture->context[1]), "federation-sync-busy"));
+	venture_test_held_clear(&held);
+	held_peer_stop(&peer);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1192,6 +1454,8 @@ main(int argc, char **argv)
 	g_test_add("/federation/restart-lost-ack", Fixture, NULL, setup, test_restart_and_lost_ack, teardown);
 	g_test_add("/federation/collection", Fixture, NULL, setup, test_collection, teardown);
 	g_test_add("/federation/future-type", Fixture, NULL, setup, test_future_type, teardown);
+	g_test_add("/federation/held/api", Fixture, NULL, setup_held, test_held_api, teardown);
+	g_test_add("/federation/held/reconnect", Fixture, NULL, setup_held, test_held_reconnect, teardown);
 	g_test_add_func("/federation/upgrade-private", test_upgrade_stays_private);
 	{
 		int status = g_test_run();

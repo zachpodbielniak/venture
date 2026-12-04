@@ -88,7 +88,11 @@ test_without_webhooks(void)
 	context = venture_context_new(config, database);
 	g_assert_true(venture_database_migrate(database, venture_entity_registry_get_default(), &error));
 	g_assert_no_error(error);
-	inspector = orm_inspector_new(venture_database_get_connection(database), &error);
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(database);
+		g_assert_nonnull(writer_turn);
+		inspector = orm_inspector_new(venture_database_get_connection(database), &error);
+	}
 	g_assert_no_error(error);
 	g_assert_false(orm_inspector_has_table(inspector, "webhooks", NULL, &error));
 	g_assert_no_error(error);

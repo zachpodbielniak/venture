@@ -28,10 +28,27 @@ G_BEGIN_DECLS
 /**
  * venture_time_now:
  *
- * Returns: (transfer full): the current instant in UTC
+ * Returns: (transfer full): the current instant in UTC; at exactly
+ *   midnight UTC it is tagged as an instant (see venture_time_as_instant())
  */
 GDateTime *
 venture_time_now(void);
+
+/**
+ * venture_time_as_instant:
+ * @when: a point in time
+ *
+ * Marks @when as an instant rather than a calendar date. Only exactly
+ * midnight UTC is ambiguous -- it is also how a calendar date is stored --
+ * so only then does the result differ: it is the same moment, held in an
+ * offset-zero zone that venture_time_is_calendar_date() recognises and that
+ * venture_time_to_string() writes as "YYYY-MM-DDT00:00:00.000000Z". Any
+ * other value comes back as it was.
+ *
+ * Returns: (transfer full): @when as an instant
+ */
+GDateTime *
+venture_time_as_instant(GDateTime *when);
 
 /**
  * venture_time_from_string:
@@ -49,6 +66,13 @@ venture_time_now(void);
  *     beyond the year 5000
  *   - "now", "today", "yesterday", "tomorrow"
  *
+ * A date without a time of day ("YYYY-MM-DD", "today" ...) is a calendar
+ * date, midnight UTC on that day. So is exactly "YYYY-MM-DDT00:00:00Z",
+ * which is how venture_time_to_string() writes a calendar date. Any other
+ * text with a time of day is an instant, and one that lands on midnight UTC
+ * ("2026-11-28T00:00:00.000Z", "...+00:00", an epoch, "now") is returned
+ * tagged as one; see venture_time_as_instant().
+ *
  * Returns: (transfer full) (nullable): the parsed instant in UTC, or %NULL
  */
 GDateTime *
@@ -62,7 +86,9 @@ venture_time_from_string(
  * @when: (nullable): the instant to format
  *
  * Formats as ISO 8601 in UTC. This is the canonical stored and transmitted
- * form.
+ * form. A calendar date is "YYYY-MM-DDT00:00:00Z"; an instant tagged by
+ * venture_time_as_instant() is "YYYY-MM-DDT00:00:00.000000Z", so reading it
+ * back with venture_time_from_string() keeps it an instant.
  *
  * Returns: (transfer full) (nullable): the formatted timestamp, or %NULL
  */
@@ -159,11 +185,16 @@ venture_time_equal(
  * venture_time_is_calendar_date:
  * @date: an instant
  *
- * A date picker submits a calendar date as midnight UTC; a precise instant
- * almost never lands there. Settlement's date rules and the recurring sweep
- * both need the distinction, so it lives in one place.
+ * A calendar date is stored as midnight UTC on its day. An instant that
+ * falls on that midnight is tagged as one when it is parsed from text with a
+ * time of day, read from the clock, or passed through
+ * venture_time_as_instant(), and is never a calendar date. An untagged
+ * midnight -- every value stored before the tag existed, or a day built in
+ * memory -- is still taken for a calendar date. Settlement's date rules and
+ * the recurring sweep both need the distinction, so it lives in one place.
  *
- * Returns: %TRUE if @date is exactly midnight UTC
+ * Returns: %TRUE if @date is exactly midnight UTC and not tagged as an
+ *   instant
  */
 gboolean
 venture_time_is_calendar_date(

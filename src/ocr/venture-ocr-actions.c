@@ -55,12 +55,17 @@ static VentureEntity *invoke(VentureAction *action, VentureEntity *entity, GHash
 	if (g_str_equal(name, "step")) return venture_ocr_service_step(service, entity, NULL, actor, error);
 	return venture_ocr_service_control(service, entity, name, string_param(params, "text"), actor, error);
 }
+/* A step runs the OCR engine, which may take its whole deadline: it is
+ * declared waits-on-provider, so the record action route answers it from a
+ * fiber that yields while the engine works (ticket #98). */
 static void register_action(VentureDatabase *database, const gchar *type, const gchar *name, const gchar *label,
 	gboolean type_level, GPtrArray *parameters)
 {
+	gboolean runs_engine = g_str_equal(name, "step");
 	g_autoptr(VentureAction) action = g_object_new(VENTURE_TYPE_ACTION, "data-class", VENTURE_DATA_CLASS_TENANT, "type-name", type, "name", name,
 		"label", label, "description", label, "parameters", parameters, "stageable", TRUE,
-		"type-level", type_level, "service-transaction", TRUE, "roles", VENTURE_USER_ROLE_EDITOR, NULL);
+		"type-level", type_level, "service-transaction", TRUE, "roles", VENTURE_USER_ROLE_EDITOR,
+		"waits-on-provider", runs_engine, NULL);
 	g_autoptr(GError) error = NULL;
 	if (!venture_action_registry_register(venture_database_get_action_registry(database), action, allowed, invoke, database, NULL, &error))
 		g_error("OCR action registration: %s", error->message);

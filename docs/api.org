@@ -173,7 +173,7 @@ falls back rather than guesses.
 
 | Method   | Path                                | Purpose                              |
 |----------+-------------------------------------+--------------------------------------|
-| =GET=    | =/api/v1/health=                    | liveness, version, backend, AI state, =features= |
+| =GET=    | =/api/v1/health=                    | liveness, version, backend, AI state, =features=, =main_loop_stalls=, =main_loop_stall_max_ms= |
 | =GET=    | =/api/v1/whoami=                    | the caller: actor, role, user, token, organizations |
 | =GET=    | =/api/v1/forge_repo/resolve?url== | the repository a git remote names ([[file:forge.org][Git forges]]) |
 | =POST=   | =/api/v1/runs/external=             | start a run done outside VENTURE ([[file:forge.org][Git forges]]) |
@@ -475,7 +475,14 @@ lines and an account's =login=, which an older build refuses whole; see
 [[file:plugins.org][Plugins]]). It says what the build can do and deliberately not what the install is
 doing — health is the one route with no authentication, and how many changes
 are waiting is business activity, behind the viewer role at
-=/api/v1/confirmations=.
+=/api/v1/confirmations=. The exception is the process's own main loop:
+=main_loop_stalls= and =main_loop_stall_max_ms= are how many times it was late
+past =server.stall_warn_ms=, and the longest of those, since the server
+started. A stall is counted when it is first noticed, which is while the
+loop is still stopped, and the log line is =main loop stalled for more than N ms during <route>=.
+When the loop runs again a second line names the final duration, =main loop stall during <route> ended after M ms=,
+and the maximum rises to M if M is longer. A stall that never ends is already in the count.
+They are not the books. See [[file:architecture.org::*Main-loop stalls][Main-loop stalls]].
 
 Ask before assuming. =?stage=1= is an unknown query parameter to an older
 build, an unknown parameter on a write route is *ignored*, and the write a
@@ -745,6 +752,10 @@ Money accepts several forms — ~"12.34"~, ~"$12.34"~, ~"12.34 EUR"~, or the
 object form ~{"amount": 1234, "currency": "USD", "exponent": 2}~. Dates accept
 ISO 8601 or =YYYY-MM-DD=. Enumerations accept their nick in any case, with
 hyphens or underscores.
+
+** Calendar dates and instants
+
+A time field holds either a calendar date or an instant, and the spelling says which. A calendar date is stored as midnight UTC on its day and written back as exactly =YYYY-MM-DDT00:00:00Z=; send it as =YYYY-MM-DD= (or =today=, =yesterday=, =tomorrow=), or as that exact =T00:00:00Z= text, which is how every response, export, archive and federation peer writes it, so a date read from VENTURE and sent back stays a date. A calendar date names a business day: it is never converted to another zone, and the financial services judge it against today's business date in =locale.timezone=, so west of UTC tomorrow's date is refused as future-dated even after its UTC midnight has passed. Anything else with a time of day is an instant, including one at exactly midnight UTC: =2026-11-28T00:00:00.000Z=, =2026-11-28T00:00:00+00:00=, =2026-11-27T19:00:00-05:00=, =2026-11-28 00:00:00=, an epoch number or =now=. An instant at midnight UTC is stored and returned as =YYYY-MM-DDT00:00:00.000000Z=, fraction spelled out, so it reads back as the instant it is and sorts with the other instants of that second. Hand-built JSON uses =venture_json_format_instant()=, the same helper as the generic serializer, so a midnight instant does not come back as the calendar-date spelling. A client that stamps events with the clock to the second should send a fraction or an offset: at the first second of a UTC day, =<D>T00:00:00Z= is the calendar date /D/, which in New York is still tomorrow, and a payment dated with it is refused with "A financial event cannot be dated in the future: /D/ is a calendar date after today's business date ... To mean the instant at midnight UTC, send /D/T00:00:00.000Z or a time with an offset" (VENTURE #80). Values stored before this distinction existed are read as they always were: an untagged midnight UTC is a calendar date. The web form follows the same rule: what a date-and-time box posts is an instant (at midnight UTC it is written with the fraction), a date box posts a calendar date, and a date-and-time box left as drawn over a stored calendar date keeps that date (VENTURE #93).
 
 Responses always carry both the exact value and a formatted twin, so a
 consumer that does not understand minor units still reports the right figure:

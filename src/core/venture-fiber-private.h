@@ -10,6 +10,7 @@
 #define VENTURE_FIBER_PRIVATE_H
 
 #include <glib.h>
+#include <gio/gio.h>
 
 G_BEGIN_DECLS
 
@@ -53,6 +54,38 @@ venture_fiber_wake(VentureFiber *self);
 VentureFiber *
 venture_fiber_current(void);
 
+/*
+ * venture_fiber_stack:
+ *
+ * The fiber whose stack is in use on this thread, including while that
+ * fiber runs a nested main loop. %NULL on a plain stack and on every
+ * other thread. venture_fiber_current() is %NULL for the nested loop;
+ * this is not, because the loop is still that fiber's stack.
+ */
+VentureFiber *
+venture_fiber_stack(void);
+
+/*
+ * venture_fiber_set_stack_hook:
+ * @hook: (nullable): called with the fiber being left and the one being
+ *   entered, on every switch, including a fiber whose own swap is %NULL
+ * @data: for @hook
+ *
+ * One hook for the process. The database uses it to point the calling
+ * thread at the stack that is now running. Passing %NULL removes it.
+ */
+typedef void (*VentureFiberStackHook)(
+	VentureFiber	*leaving,
+	VentureFiber	*entering,
+	gpointer	 data
+);
+
+void
+venture_fiber_set_stack_hook(
+	VentureFiberStackHook	 hook,
+	gpointer		 data
+);
+
 void
 venture_fiber_yield(void);
 
@@ -89,7 +122,75 @@ venture_fiber_release(VentureFiberHold *hold);
 guint
 venture_fiber_hold_waiting(const gchar *key);
 
+/*
+ * venture_fiber_hold_busy:
+ * @key: a key venture_fiber_hold() was given
+ *
+ * Returns: %TRUE when a stack other than the caller's holds @key; for a
+ *   plain stack venture_fiber_hold() answered %NULL, which then leaves its
+ *   work for later instead of running beside the holder
+ */
+gboolean
+venture_fiber_hold_busy(const gchar *key);
+
+/*
+ * venture_fiber_holds_prefixed:
+ * @prefix: the start of a family of keys
+ *
+ * Returns: %TRUE when the calling stack holds a key starting with @prefix;
+ *   for asserting a lock order between two families of holds
+ */
+gboolean
+venture_fiber_holds_prefixed(const gchar *prefix);
+
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(VentureFiberHold, venture_fiber_release)
+
+/*
+ * One asynchronous call waited for without a nested main loop: yielded on
+ * a fiber, on a private context on a plain stack. See the "Waits" part of
+ * venture-fiber.c.
+ *
+ *   wait = venture_fiber_wait_begin(database);
+ *   something_async(..., venture_fiber_wait_ready, wait);
+ *   result = venture_fiber_wait_end(wait);
+ *   answer = something_finish(..., result, &error);
+ *   g_object_unref(result);
+ *
+ * Needs VentureDatabase and GAsyncResult: include <venture.h> first.
+ */
+typedef struct _VentureFiberWait VentureFiberWait;
+
+VentureFiberWait *
+venture_fiber_wait_begin(VentureDatabase *database);
+
+gboolean
+venture_fiber_wait_yields(const VentureFiberWait *wait);
+
+void
+venture_fiber_wait_ready(
+	GObject		*source,
+	GAsyncResult	*result,
+	gpointer	 data
+);
+
+GAsyncResult *
+venture_fiber_wait_end(VentureFiberWait *wait);
+
+void
+venture_fiber_wait_abandon(VentureFiberWait *wait);
+
+/*
+ * Work the main thread does by itself (a timer, an automation handler)
+ * that may wait: run as a fiber of its own, so that its waits yield. See
+ * venture_fiber_spawn() in venture-fiber.c. Needs VentureDatabase.
+ */
+gboolean
+venture_fiber_spawn(
+	VentureDatabase		*database,
+	VentureFiberFunc	 func,
+	gpointer		 data,
+	GDestroyNotify		 destroy
+);
 
 G_END_DECLS
 

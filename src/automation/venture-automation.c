@@ -11,6 +11,7 @@
  */
 
 #include "venture.h"
+#include "core/venture-fiber-private.h"
 
 #include <podomation.h>
 
@@ -651,6 +652,15 @@ venture_automation_builtin_trampoline(
 	return venture_automation_builtins[index].func(&call, params, result);
 }
 
+static const struct
+{
+	const gchar *name;
+	const gchar *description;
+} venture_automation_builtin_events[] = {
+	{ "bankfeed_synced", "A scheduled bank import (bankfeed_sync) ended" },
+	{ "commerce_imported", "A shop import (commerce_import) ended" },
+};
+
 void
 venture_automation_register_builtins(VentureAutomationHandlerRegistry *registry)
 {
@@ -666,6 +676,20 @@ venture_automation_register_builtins(VentureAutomationHandlerRegistry *registry)
 			"A record was written or deleted", &error))
 		{
 			/* Only a registry that already had it; nothing to undo. */
+			g_debug("venture_automation: %s", error->message);
+			g_clear_error(&error);
+		}
+	}
+
+	/* The answers of the two built-ins that start their work and return
+	 * at once (ticket #98): what they once answered, raised when the
+	 * work ends. */
+	for (i = 0; i < G_N_ELEMENTS(venture_automation_builtin_events); i++)
+	{
+		if (!venture_automation_handler_registry_add_event(registry,
+			venture_automation_builtin_events[i].name,
+			venture_automation_builtin_events[i].description, &error))
+		{
 			g_debug("venture_automation: %s", error->message);
 			g_clear_error(&error);
 		}

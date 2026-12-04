@@ -1,8 +1,10 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "db/venture-database-context-private.h"
 #include <glib/gstdio.h>
 #include <string.h>
 #include <errno.h>
+#include <sqlite3.h>
 
 /*
  * Scheduled, retained, verified backups. The accounting snapshot itself is
@@ -302,11 +304,20 @@ write_organization_snapshot(VentureBackupScheduleService *self, gint64 org, cons
 
 /* SQLite copies itself consistently with VACUUM INTO, in this process and
  * without a thread. PostgreSQL has no in-process equivalent; pg_dump is the
- * tool and the place an operator attaches it is documented. */
+ * tool and the place an operator attaches it is documented.
+ *
+ * The target is named as a URI with the default VFS spelled out. VACUUM
+ * INTO opens its target with the source database's VFS, and an in-memory
+ * database is a memdb one (VENTURE #98): a bare path would make a second
+ * in-memory database of that name and leave nothing on disk. Every SQLite
+ * handle is opened with SQLITE_OPEN_URI, so the URI is understood. */
 static gboolean
 write_installation_copy(VentureBackupScheduleService *self, const gchar *path, GError **error)
 {
 	g_autoptr(GString) sql = NULL;
+	g_autofree gchar *escaped = NULL;
+	g_autofree gchar *target = NULL;
+	sqlite3_vfs *vfs;
 	const gchar *p;
 	if (venture_database_get_backend(self->database) != VENTURE_DATABASE_BACKEND_SQLITE)
 	{
@@ -316,8 +327,13 @@ write_installation_copy(VentureBackupScheduleService *self, const gchar *path, G
 	}
 	if (venture_database_has_transaction(self->database))
 		return refuse(error, "an installation copy needs no open transaction");
+	vfs = sqlite3_vfs_find(NULL);
+	if (vfs == NULL)
+		return refuse(error, "SQLite has no default VFS to write the copy with");
+	escaped = g_uri_escape_string(path, "/", FALSE);
+	target = g_strdup_printf("file:%s?vfs=%s", escaped, vfs->zName);
 	sql = g_string_new("VACUUM INTO '");
-	for (p = path; *p != '\0'; p++)
+	for (p = target; *p != '\0'; p++)
 	{
 		if (*p == '\'')
 			g_string_append_c(sql, '\'');
@@ -582,8 +598,7 @@ static gint
 table_exists(VentureDatabase *database, GType type, GError **error)
 {
 	g_autoptr(VentureEntity) prototype = g_object_new(type, NULL);
-	g_autoptr(GHashTable) columns = venture_schema_get_existing_columns(
-		venture_database_get_connection(database), venture_entity_get_table_name(prototype), error);
+	g_autoptr(GHashTable) columns = venture_database_writer_columns(database, venture_entity_get_table_name(prototype), error);
 	return columns == NULL ? -1 : g_hash_table_size(columns) != 0;
 }
 

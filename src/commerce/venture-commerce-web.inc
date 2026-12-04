@@ -1,6 +1,12 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
+/*
+ * POST /api/v1/commerce/import. The shop's pages are read through the bank
+ * feed transport, whose synchronous GET yields a fiber while the shop
+ * answers: so the route answers from one (commerce_import() below). It
+ * once waited in a nested run of the default main context (ticket #98).
+ */
 static HtmxResponse *
-commerce_import(HtmxRequest *request, GHashTable *params, gpointer data)
+commerce_import_perform(HtmxRequest *request, GHashTable *params, gpointer data)
 {
 	VentureWebServer *self = data;
 	g_autoptr(VentureAuthPrincipal) principal = NULL;
@@ -59,7 +65,15 @@ commerce_import(HtmxRequest *request, GHashTable *params, gpointer data)
 }
 
 static HtmxResponse *
-commerce_settings(HtmxRequest *request, GHashTable *params, gpointer data)
+commerce_import(HtmxRequest *request, GHashTable *params, gpointer data)
+{
+	if (venture_web_waits_later(data))
+		return venture_web_answer_later(data, request, params, commerce_import_perform);
+	return commerce_import_perform(request, params, data);
+}
+
+static HtmxResponse *
+commerce_settings_perform(HtmxRequest *request, GHashTable *params, gpointer data)
 {
 	static const gint roles[] = { VENTURE_ORGANIZATION_ROLE_OWNER, VENTURE_ORGANIZATION_ROLE_ADMIN };
 	VentureWebServer *self = data;
@@ -156,4 +170,19 @@ commerce_settings(HtmxRequest *request, GHashTable *params, gpointer data)
 	if (binding) g_string_append(content, "<button name=\"operation\" value=\"test\">Test connection</button><button name=\"operation\" value=\"disconnect\">Disconnect</button>");
 	g_string_append(content, "</form>");
 	return venture_web_html_response(venture_web_page(self, request, "/organizations", "Commerce settings", content->str), failed ? 400 : 200);
+}
+
+/*
+ * GET/POST /organizations/:id/settings/commerce. "Test connection" reads
+ * the shop's identity, which waits on the shop: that post answers from a
+ * fiber, as the import does; everything else answers here.
+ */
+static HtmxResponse *
+commerce_settings(HtmxRequest *request, GHashTable *params, gpointer data)
+{
+	if (htmx_request_get_method(request) == HTMX_METHOD_POST &&
+	    !g_strcmp0(htmx_request_get_form_value(request, "operation"), "test") &&
+	    venture_web_waits_later(data))
+		return venture_web_answer_later(data, request, params, commerce_settings_perform);
+	return commerce_settings_perform(request, params, data);
 }

@@ -1,6 +1,7 @@
 /* Copyright (C) 2026 Zach Podbielniak
  * SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "db/venture-database-context-private.h"
 #include "receivables/venture-settlement-private.h"
 
 #include <vk-kernels.h>
@@ -222,7 +223,7 @@ find_rows_among(VentureSettlementService *self, GType type, const gchar *field,
 	if (G_TYPE_INVALID == venture_entity_registry_lookup(venture_entity_registry_get_default(),
 		venture_entity_get_entity_name(prototype)))
 	{
-		g_autoptr(OrmInspector) inspector = orm_inspector_new(venture_database_get_connection(self->database), error);
+		g_autoptr(OrmInspector) inspector = venture_database_writer_inspector(self->database, error);
 		if (NULL == inspector)
 			return NULL;
 		if (!orm_inspector_has_table(inspector, venture_entity_get_table_name(prototype), NULL, error))
@@ -651,6 +652,30 @@ check_customer(VentureSettlementService *self, VentureEntity *record, GError **e
 	return customer != NULL && same_owner(record, customer, error);
 }
 
+/*
+ * A calendar date after today's business date, whose midnight UTC has
+ * already passed: only west of UTC, in the hours before the business day
+ * catches up. "YYYY-MM-DDT00:00:00Z" is how VENTURE writes a calendar date,
+ * so a client that meant the instant at that midnight -- a clock read in the
+ * first second of the UTC day -- lands here too (VENTURE #80). Say which
+ * day it was read as and how to send the instant instead.
+ */
+static gboolean
+refuse_future_calendar_date(GDateTime *date, GDateTime *today, GError **error)
+{
+	g_autoptr(GDateTime) date_utc = g_date_time_to_utc(date);
+	g_autoptr(GDateTime) today_utc = g_date_time_to_utc(today);
+	g_autofree gchar *day = g_date_time_format(date_utc, "%Y-%m-%d");
+	g_autofree gchar *business_day = g_date_time_format(today_utc, "%Y-%m-%d");
+	g_autofree gchar *message = NULL;
+
+	message = g_strdup_printf("A financial event cannot be dated in the future: %s is a calendar "
+		"date after today's business date %s (%sT00:00:00Z is how a calendar date is written). "
+		"To mean the instant at midnight UTC, send %sT00:00:00.000Z or a time with an offset",
+		day, business_day, day, day);
+	return refuse(error, VENTURE_ERROR_VALIDATION, message);
+}
+
 static gboolean
 check_date(VentureSettlementService *self, GDateTime *date, GDateTime *earliest, GError **error)
 {
@@ -673,8 +698,10 @@ check_date(VentureSettlementService *self, GDateTime *date, GDateTime *earliest,
 	today = venture_settlement_service_today(self);
 	if (venture_time_equal(date, today))
 		return TRUE;
-	if (g_date_time_compare(date, now) > 0 || (venture_time_is_calendar_date(date) && g_date_time_compare(date, today) > 0))
+	if (g_date_time_compare(date, now) > 0)
 		return refuse(error, VENTURE_ERROR_VALIDATION, "A financial event cannot be dated in the future");
+	if (venture_time_is_calendar_date(date) && g_date_time_compare(date, today) > 0)
+		return refuse_future_calendar_date(date, today, error);
 	return TRUE;
 }
 

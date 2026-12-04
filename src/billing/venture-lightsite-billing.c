@@ -2,6 +2,7 @@
 #include "venture.h"
 #include <string.h>
 #include "core/venture-fiber-private.h"
+#include "stripe/venture-stripe-service-private.h"
 
 /*
  * Lightsite billing: the operator billing each Lightsite customer business from
@@ -1087,9 +1088,48 @@ static VentureFiberHold *
 lightsite_hold(VentureDatabase *database, gint64 billing, gint64 business)
 {
 	g_autofree gchar *key = NULL;
+	/* Lock order: business, then customer (lightsite_customer_hold()). A
+	 * stack that holds a customer and asks for a business could wait on a
+	 * stack doing the reverse; refused loudly instead (fatal in tests). */
+	g_return_val_if_fail(!venture_fiber_holds_prefixed(VENTURE_STRIPE_PARTY_KEY_PREFIX), NULL);
 	if (venture_database_has_transaction(database)) return NULL;
 	key = g_strdup_printf(LIGHTSITE_HOLD_FORMAT, billing, business);
 	return venture_fiber_hold(key, database);
+}
+
+/*
+ * The Stripe service's hold for the business's customer company in the
+ * billing organization (venture_stripe_hold_party()), taken under
+ * lightsite_hold() and let go before it. The business's hold keeps two
+ * hosted operations apart; this one keeps a hosted operation apart from
+ * the Stripe record actions on the same customer's subscription,
+ * authorization and invoices (authorize_payment, verify, collect,
+ * collect_due) and from the collection sweep, which hold the customer and
+ * nothing else (VENTURE #78). Without it a hosted Setup and an
+ * authorize_payment action reused one reservation and sent one key
+ * (venture-authorization-<uuid>) at once, and a publish and a collect
+ * action one collection's keys (venture-collection-<uuid>-<step>): Stripe's
+ * 409, a 500 to whoever came second.
+ *
+ * Always after lightsite_hold(), never the other way round; nothing that
+ * holds a customer then asks for a business, so no two stacks wait on
+ * each other. The company is found by its reference to the business,
+ * which an enrollment fixes and nothing changes. %NULL as lightsite_hold()
+ * answers it, and when the business has no customer yet: then nothing
+ * else bills it either.
+ */
+static VentureFiberHold *
+lightsite_customer_hold(VentureDatabase *database, gint64 billing, gint64 business)
+{
+	g_autoptr(VentureAccessScope) internal = NULL;
+	g_autoptr(VentureEntity) company = NULL;
+	g_autoptr(GError) ignored = NULL;
+	if (venture_database_has_transaction(database)) return NULL;
+	/* Lock order: business, then customer -- this one is second. */
+	internal = venture_access_policy_enter(venture_database_get_access_policy(database), NULL);
+	company = customer_company(database, billing, business, &ignored);
+	if (!company) return NULL;
+	return venture_stripe_hold_party(database, billing, venture_entity_get_id(company), 0);
 }
 
 #include "venture-lightsite-enrollment.inc"

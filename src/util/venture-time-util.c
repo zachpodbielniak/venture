@@ -19,10 +19,110 @@
  */
 #define VENTURE_TIME_MILLISECOND_THRESHOLD (100000000000LL)
 
+/*
+ * Calendar dates and instants (VENTURE #80).
+ *
+ * A calendar date is stored as midnight UTC on its day, written
+ * "2026-11-28T00:00:00Z". An instant that happens to fall on that same
+ * midnight -- a client stamping "now" in the first second of a UTC day --
+ * used to be indistinguishable from it, so a payment made at 00:00:00Z was
+ * read as tomorrow's date west of UTC and refused as future-dated.
+ *
+ * The distinction now travels with the value:
+ *
+ * - In memory, an instant at exactly midnight UTC is held in a zone of its
+ *   own: UTC offset zero, but created with g_time_zone_new_offset(), whose
+ *   identifier ("+00:00:00") nothing else produces -- GLib's ISO 8601 parser
+ *   names its zones "UTC" or "+00:00", and venture_time_from_string()
+ *   converts everything else to UTC. GDateTime is immutable and the boxed
+ *   copy is a ref, so the tag survives a GObject property round trip and
+ *   g_date_time_add_*(); only an explicit zone conversion drops it.
+ * - In text, the instant is written with its fraction spelled out,
+ *   "2026-11-28T00:00:00.000000Z": still RFC 3339, and it sorts exactly where
+ *   venture_query_bind_time() puts range operands, which are padded the same
+ *   way. A calendar date keeps the spelling it always had, so storage and
+ *   API output for every value that already exists are unchanged.
+ * - Reading text back, the exact spelling "YYYY-MM-DDT00:00:00Z" is a
+ *   calendar date, because that is how VENTURE itself writes one: archive
+ *   restore, federation and a client echoing a field it read all hand it
+ *   back in that form. Any other spelling with a time of day -- a fraction,
+ *   an offset, "YYYY-MM-DD HH:MM:SS", an epoch number, "now" -- that lands on
+ *   midnight UTC is the instant it says.
+ *
+ * Only an untagged midnight is still judged by the old rule: a stored value
+ * from before this change, or one built in memory by truncating to a day.
+ */
+#define VENTURE_TIME_CALENDAR_SPELLING "%Y-%m-%dT00:00:00Z"
+
+/* The zone that tags an instant at midnight UTC. Created once and never
+ * freed: GTimeZone is immutable and safe to share between threads. */
+static GTimeZone *
+venture_time_instant_zone(void)
+{
+	static GTimeZone *zone = NULL;
+
+	if (g_once_init_enter_pointer(&zone))
+		g_once_init_leave_pointer(&zone, g_time_zone_new_offset(0));
+
+	return zone;
+}
+
+/* Whether @when carries the instant tag described above. */
+static gboolean
+venture_time_has_instant_tag(GDateTime *when)
+{
+	return 0 == g_strcmp0(
+		g_time_zone_get_identifier(g_date_time_get_timezone(when)),
+		g_time_zone_get_identifier(venture_time_instant_zone()));
+}
+
+/* Exactly midnight UTC, to the microsecond. */
+static gboolean
+venture_time_is_utc_midnight(GDateTime *when)
+{
+	g_autoptr(GDateTime) utc = NULL;
+
+	utc = g_date_time_to_utc(when);
+
+	return (NULL != utc) &&
+	       (0 == g_date_time_get_hour(utc)) &&
+	       (0 == g_date_time_get_minute(utc)) &&
+	       (0 == g_date_time_get_second(utc)) &&
+	       (0 == g_date_time_get_microsecond(utc));
+}
+
+/*
+ * Takes @when (transfer full) and returns it as an instant: tagged when it
+ * is exactly midnight UTC, untouched otherwise, since only midnight is
+ * ambiguous. Returns NULL for NULL.
+ */
+static GDateTime *
+venture_time_take_instant(GDateTime *when)
+{
+	g_autoptr(GDateTime) owned = when;
+
+	if (NULL == owned)
+		return NULL;
+
+	if (!venture_time_is_utc_midnight(owned) || venture_time_has_instant_tag(owned))
+		return g_steal_pointer(&owned);
+
+	return g_date_time_to_timezone(owned, venture_time_instant_zone());
+}
+
 GDateTime *
 venture_time_now(void)
 {
-	return g_date_time_new_now_utc();
+	/* The clock is an instant even in the microsecond it reads midnight. */
+	return venture_time_take_instant(g_date_time_new_now_utc());
+}
+
+GDateTime *
+venture_time_as_instant(GDateTime *when)
+{
+	g_return_val_if_fail(NULL != when, NULL);
+
+	return venture_time_take_instant(g_date_time_ref(when));
 }
 
 GDateTime *
@@ -80,21 +180,55 @@ venture_time_from_string(
 		parsed = g_date_time_new_from_iso8601(trimmed, utc);
 
 		if (NULL != parsed)
-			return g_date_time_to_utc(parsed);
+		{
+			g_autoptr(GDateTime) in_utc = g_date_time_to_utc(parsed);
+			g_autofree gchar *calendar = NULL;
+
+			if (NULL == in_utc)
+				return NULL;
+
+			/* VENTURE's own spelling of a calendar date stays one;
+			 * every other spelling of a time of day is an instant.
+			 * See the comment at the top of this file. */
+			calendar = g_date_time_format(in_utc, VENTURE_TIME_CALENDAR_SPELLING);
+
+			if (0 == g_strcmp0(calendar, trimmed))
+				return g_steal_pointer(&in_utc);
+
+			return venture_time_take_instant(g_steal_pointer(&in_utc));
+		}
 	}
 
-	/* "YYYY-MM-DD HH:MM:SS" and "YYYY-MM-DD HH:MM", assumed UTC. */
+	/* "YYYY-MM-DD HH:MM:SS" and "YYYY-MM-DD HH:MM", assumed UTC: a time of
+	 * day was written, so this is an instant even at 00:00. */
 	if (6 == sscanf(trimmed, "%4d-%2d-%2d %2d:%2d:%2d",
 	                &year, &month, &day, &hour, &minute, &second))
 	{
-		return g_date_time_new(utc, year, month, day,
-		                       hour, minute, (gdouble)second);
+		return venture_time_take_instant(g_date_time_new(utc, year, month, day,
+		                                                 hour, minute, (gdouble)second));
 	}
 
 	if (5 == sscanf(trimmed, "%4d-%2d-%2d %2d:%2d",
 	                &year, &month, &day, &hour, &minute))
 	{
-		return g_date_time_new(utc, year, month, day, hour, minute, 0.0);
+		return venture_time_take_instant(g_date_time_new(utc, year, month, day,
+		                                                 hour, minute, 0.0));
+	}
+
+	/* "YYYY-MM-DDTHH:MM", what an HTML datetime box submits, assumed UTC.
+	 * GLib's ISO 8601 parser wants the seconds, and without this the
+	 * date-only reading below matched its first ten characters and
+	 * dropped the time of day. */
+	{
+		gint consumed = 0;
+
+		if ((5 == sscanf(trimmed, "%4d-%2d-%2dT%2d:%2d%n",
+		                 &year, &month, &day, &hour, &minute, &consumed)) &&
+		    ('\0' == trimmed[consumed]))
+		{
+			return venture_time_take_instant(g_date_time_new(utc, year, month, day,
+			                                                 hour, minute, 0.0));
+		}
 	}
 
 	/* A bare calendar day becomes midnight UTC. An expense dated
@@ -126,10 +260,11 @@ venture_time_from_string(
 		if ((0 == errno) && (NULL != end) && ('\0' == *end) &&
 		    (trimmed != end))
 		{
+			/* An epoch number is always an instant. */
 			if (epoch > VENTURE_TIME_MILLISECOND_THRESHOLD)
-				return g_date_time_new_from_unix_utc(epoch / 1000);
+				return venture_time_take_instant(g_date_time_new_from_unix_utc(epoch / 1000));
 
-			return g_date_time_new_from_unix_utc(epoch);
+			return venture_time_take_instant(g_date_time_new_from_unix_utc(epoch));
 		}
 	}
 
@@ -157,6 +292,11 @@ venture_time_to_string(GDateTime *when)
 	if (NULL == utc)
 		return NULL;
 
+	/* An instant at midnight UTC spells its fraction out, so it is not
+	 * read back as the calendar date "...T00:00:00Z" names. */
+	if (venture_time_has_instant_tag(when))
+		return g_date_time_format(utc, "%Y-%m-%dT%H:%M:%S.%fZ");
+
 	return g_date_time_format_iso8601(utc);
 }
 
@@ -177,14 +317,11 @@ venture_time_to_date_string(
 	 * (venture_time_from_string() on "2026-03-01", or on "today"), and a
 	 * calendar date has no zone to convert: rendered in New York, 1 March
 	 * became 28 February on every list while the record page, which reads
-	 * the stored value, still said 1 March. A real instant lands there
-	 * exactly only by coincidence, so it keeps the caller's zone. */
+	 * the stored value, still said 1 March. An instant that falls on that
+	 * midnight is tagged as one and keeps the caller's zone like any other. */
 	utc = g_date_time_to_utc(when);
 
-	if ((NULL != utc) && (0 == g_date_time_get_hour(utc)) &&
-	    (0 == g_date_time_get_minute(utc)) &&
-	    (0 == g_date_time_get_second(utc)) &&
-	    (0 == g_date_time_get_microsecond(utc)))
+	if ((NULL != utc) && venture_time_is_calendar_date(when))
 		return g_date_time_format(utc, "%Y-%m-%d");
 
 	tz = (NULL != timezone) ? g_time_zone_ref(timezone) : g_time_zone_new_utc();
@@ -336,15 +473,16 @@ gboolean
 venture_time_is_calendar_date(
 	GDateTime	*date
 ){
-	g_autoptr(GDateTime) utc = NULL;
-
 	g_return_val_if_fail(NULL != date, FALSE);
 
-	utc = g_date_time_to_utc(date);
+	/* A value that says it is an instant is one. An untagged midnight UTC
+	 * is still taken for a calendar date: that is how every date has always
+	 * been stored, and a stored instant from before the tag existed cannot
+	 * be told apart from one. */
+	if (venture_time_has_instant_tag(date))
+		return FALSE;
 
-	return (0 == g_date_time_get_hour(utc)) &&
-	       (0 == g_date_time_get_minute(utc)) &&
-	       (0.0 == g_date_time_get_seconds(utc));
+	return venture_time_is_utc_midnight(date);
 }
 
 static gint

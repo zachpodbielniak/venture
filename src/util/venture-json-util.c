@@ -11,6 +11,29 @@
 #include <stdlib.h>
 #include <string.h>
 
+gchar *
+venture_json_format_instant(GDateTime *when)
+{
+	g_autoptr(GDateTime) in_utc = NULL;
+
+	if (NULL == when)
+		return NULL;
+
+	/* Same test the generic serializer grew for VENTURE #80. Converting
+	 * to UTC drops the instant tag, which is the only thing that tells a
+	 * midnight instant apart from the calendar date stored as that
+	 * midnight. venture_time_to_string() spells the fraction out;
+	 * everything else keeps the ISO 8601 it always had, including the
+	 * bare "T00:00:00Z" of a calendar date. */
+	in_utc = g_date_time_to_utc(when);
+
+	if ((NULL != in_utc) && !venture_time_is_calendar_date(when) &&
+	    venture_time_is_calendar_date(in_utc))
+		return venture_time_to_string(when);
+
+	return g_date_time_format_iso8601(when);
+}
+
 JsonNode *
 venture_json_node_from_value(const GValue *value)
 {
@@ -106,7 +129,9 @@ venture_json_node_from_value(const GValue *value)
 		if (NULL == when)
 			return json_node_new(JSON_NODE_NULL);
 
-		text = g_date_time_format_iso8601(when);
+		/* venture_json_format_instant() is the one rule: a tagged
+		 * midnight stays an instant, a calendar date stays a date. */
+		text = venture_json_format_instant(when);
 
 		return json_node_init_string(json_node_alloc(), text);
 	}

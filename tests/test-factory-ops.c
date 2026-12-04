@@ -193,9 +193,13 @@ fixture_set_up(
 	 * from an empty one, for the reason test-database.c gives. */
 	if (NULL != uri)
 	{
-		g_assert_true(orm_connection_execute(
-			venture_database_get_connection(fixture->database),
-			"DROP SCHEMA public CASCADE; CREATE SCHEMA public;", &error));
+		{
+			g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(fixture->database);
+			g_assert_nonnull(writer_turn);
+			g_assert_true(orm_connection_execute(
+				venture_database_get_connection(fixture->database),
+				"DROP SCHEMA public CASCADE; CREATE SCHEMA public;", &error));
+		}
 		g_assert_no_error(error);
 	}
 

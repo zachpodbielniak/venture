@@ -132,7 +132,19 @@ venture_stripe_service_collect_due(VentureStripeService *self, GDateTime *now,
 		 * this sweep is one of those actions too, answered from a fiber, and
 		 * the two would otherwise send one collection's idempotency key at
 		 * once. Taken with no transaction open, and let go after each. */
+		/* Lock order: business (src/billing/ lightsite_hold()), then customer; this is the customer. */
 		hold = stripe_party_hold(self, stripe_number(current, "company-id"), 0);
+		/* The timer runs this sweep on a plain stack, which cannot wait for
+		 * the hold. It runs to its end while the fiber that holds it -- a
+		 * hosted publish, a collect action -- is suspended mid-call, so
+		 * going on would send that fiber's collection keys while they are
+		 * in flight (VENTURE #78). Left for later instead: the check was
+		 * already moved a minute on above, and is not counted. */
+		if (!hold && stripe_party_busy(self, stripe_number(current, "company-id"), 0))
+		{
+			g_clear_object(&current);
+			continue;
+		}
 		ok = stripe_collect_authorization(self, current, now, actor, &item_error);
 		g_clear_pointer(&hold, venture_fiber_release);
 		g_clear_object(&current);

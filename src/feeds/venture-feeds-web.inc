@@ -1222,9 +1222,14 @@ venture_feeds_web_credentials(
  * with a note, when the run took longer or when VENTURE_FEEDS_PUSH_WAITERS
  * requests were already waiting. A source with VENTURE_FEEDS_PUSHES_IN_FLIGHT
  * pushes not yet stored is 409.
+ *
+ * A waiting request is answered from a fiber (venture_feeds_web_push()
+ * below): it yields until the run is written, and the main loop -- every
+ * other request, the read workers -- goes on meanwhile. It never waits in
+ * a nested main loop (ticket #98).
  */
 static HtmxResponse *
-venture_feeds_web_push(
+venture_feeds_web_push_perform(
 	HtmxRequest	*request,
 	GHashTable	*params,
 	gpointer	 data
@@ -1244,9 +1249,10 @@ venture_feeds_web_push(
 	HtmxResponse *gate;
 	GBytes *body;
 	gboolean wait;
+	gboolean waited;
 	gint64 organization_id;
 	gint64 max_push_mb;
-	gint64 run_id;
+	gint64 run_id = 0;
 
 	gate = venture_web_api_require(self, request, VENTURE_USER_ROLE_EDITOR);
 
@@ -1348,9 +1354,8 @@ venture_feeds_web_push(
 		return venture_web_json_response(node, 202);
 	}
 
-	/* Each waiter is a nested loop under the one before it; past the
-	 * bound the push is queued like any other and said to be unwaited,
-	 * rather than holding every earlier waiter behind this one. */
+	/* Past the bound the push is queued like any other and said to be
+	 * unwaited. */
 	if (venture_feeds_service_count_push_waiters(service) >= VENTURE_FEEDS_PUSH_WAITERS)
 	{
 		g_autofree gchar *note = NULL;
@@ -1363,7 +1368,40 @@ venture_feeds_web_push(
 		return venture_web_json_response(node, 202);
 	}
 
-	if (!venture_feeds_service_wait_push(service, push_id, VENTURE_FEEDS_PUSH_WAIT_SECONDS, &run_id))
+	/*
+	 * Yielded until the run is written or the wait is up: the service
+	 * answers the wait from wherever it writes the run. Only a fiber can
+	 * wait so; a plain stack (a request under a support scope stays on
+	 * its own dispatch) would have to block the main loop the run is
+	 * written from, so it is answered as unwaited, as past the bound.
+	 */
+	{
+		g_autoptr(VentureFeedsService) held = g_object_ref(service);
+		g_autoptr(GAsyncResult) result = NULL;
+		VentureFiberWait *pause;
+
+		pause = venture_fiber_wait_begin(venture_context_get_database(self->context));
+
+		if (!venture_fiber_wait_yields(pause))
+		{
+			g_autofree gchar *note = NULL;
+
+			venture_fiber_wait_abandon(pause);
+			note = g_strdup_printf("Not waited for: this request cannot wait here; see "
+			                       "GET /api/v1/feeds/%" G_GINT64_FORMAT "/runs",
+			                       venture_entity_get_id(source));
+			json_object_set_string_member(root, "status", "queued");
+			json_object_set_string_member(root, "note", note);
+			return venture_web_json_response(node, 202);
+		}
+
+		venture_feeds_service_wait_push_async(held, push_id, VENTURE_FEEDS_PUSH_WAIT_SECONDS,
+		                                      NULL, venture_fiber_wait_ready, pause);
+		result = venture_fiber_wait_end(pause);
+		waited = venture_feeds_service_wait_push_finish(held, result, &run_id, NULL);
+	}
+
+	if (!waited)
 	{
 		g_autofree gchar *note = NULL;
 
@@ -1389,6 +1427,27 @@ venture_feeds_web_push(
 		json_object_set_null_member(root, "run");
 
 	return venture_web_json_response(node, 200);
+}
+
+/*
+ * POST /api/v1/feeds/:id/push. With ?wait=1 it is answered from a fiber of
+ * the main loop (venture_web_answer_later()), whose wait for the run
+ * yields; anything else -- including a malformed wait, which the route
+ * refuses -- answers on this dispatch, at once, as always.
+ */
+static HtmxResponse *
+venture_feeds_web_push(
+	HtmxRequest	*request,
+	GHashTable	*params,
+	gpointer	 data
+){
+	const gchar *wait_text = htmx_request_get_query_param(request, "wait");
+
+	if (((0 == g_strcmp0(wait_text, "1")) || (0 == g_strcmp0(wait_text, "true"))) &&
+	    venture_web_waits_later(data))
+		return venture_web_answer_later(data, request, params, venture_feeds_web_push_perform);
+
+	return venture_feeds_web_push_perform(request, params, data);
 }
 
 /*

@@ -1145,10 +1145,20 @@ static void test_migration_guard(Fixture *f, gconstpointer data)
 	g_assert_true(g_file_get_contents(path, &sql, NULL, &error)); g_assert_no_error(error);
 	g_assert_true(venture_database_begin(f->db, &error)); g_assert_no_error(error);
 	g_assert_true(venture_database_execute(f->db, "DROP INDEX uq_attribution_submissions_organization_submission_key", NULL, &error)); g_assert_no_error(error);
-	g_assert_false(venture_migrations_execute_sql(venture_database_get_connection(f->db), sql, &error)); g_assert_nonnull(error); g_clear_error(&error);
-	venture_database_rollback(f->db);
-	g_assert_true(venture_migrations_execute_sql(venture_database_get_connection(f->db), sql, &error)); g_assert_no_error(error);
-}
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(f->db);
+		g_assert_nonnull(writer_turn);
+		g_assert_false(venture_migrations_execute_sql(venture_database_get_connection(f->db), sql, &error));
+	}
+
+	g_assert_nonnull(error); g_clear_error(&error);	venture_database_rollback(f->db);
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(f->db);
+		g_assert_nonnull(writer_turn);
+		g_assert_true(venture_migrations_execute_sql(venture_database_get_connection(f->db), sql, &error));
+	}
+
+	g_assert_no_error(error);}
 #include "attribution-boundaries.inc"
 
 int main(int argc, char **argv)

@@ -212,12 +212,12 @@ static HtmxResponse *venture_web_marketing_current(HtmxRequest *request, GHashTa
 	json_builder_begin_object(builder);
 	json_builder_set_member_name(builder, "state"); json_builder_add_string_value(builder, state);
 	if (recorded_at) {
-		stamp = g_date_time_format_iso8601(recorded_at);
+		stamp = venture_json_format_instant(recorded_at);
 		json_builder_set_member_name(builder, "recorded_at"); json_builder_add_string_value(builder, stamp);
 		g_clear_pointer(&stamp, g_free);
 	}
 	if (withdrawn_at) {
-		stamp = g_date_time_format_iso8601(withdrawn_at);
+		stamp = venture_json_format_instant(withdrawn_at);
 		json_builder_set_member_name(builder, "withdrawn_at"); json_builder_add_string_value(builder, stamp);
 	}
 	json_builder_end_object(builder);

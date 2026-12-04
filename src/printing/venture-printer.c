@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "core/venture-fiber-private.h"
 
 typedef struct
 {
-	GMainLoop			*loop;
+	GTask				*task;		/* answered once, when the exchange ends */
 	GCancellable		*cancel;
 	GSocketConnection	*connection;
 	GBytes				*bytes;
@@ -14,13 +15,16 @@ typedef struct
 	gboolean			expired;
 } PrinterCall;
 
-/* Only completion callbacks stop the loop, keeping callback state alive until cancellation
- * finishes. */
+/* Only completion callbacks end the exchange, keeping callback state alive until cancellation
+ * finishes. Each chain of callbacks ends here exactly once. */
 static void
 call_done(
 	PrinterCall	*call
 ){
-	g_main_loop_quit(call->loop);
+	GTask	*task = g_steal_pointer(&call->task);
+
+	g_task_return_boolean(task, TRUE);
+	g_object_unref(task);
 }
 
 /* Cancel the entire exchange so DNS, writes and status reads share one deadline. */
@@ -137,33 +141,52 @@ connected(
 	}
 }
 
+/*
+ * One exchange with a printer, bounded by its timeout: connect, then a
+ * print's bytes or a status query and its two answers.
+ *
+ * Waited for the fiber's way (venture_fiber_wait_begin()): the printing
+ * routes answer from a fiber, which yields while the printer takes its
+ * time; a plain stack blocks on a private context that dispatches only
+ * this exchange. It once ran a GMainLoop on the thread-default context,
+ * which on the main thread is the default one, so every request of the
+ * server ran nested inside a print (ticket #98).
+ */
 GBytes *
 venture_printer_exchange(
 	const VenturePrinter	*printer,
 	GBytes					*bytes,
 	GError					**error
 ){
-	g_autoptr(GSocketClient)	client = g_socket_client_new();
+	g_autoptr(GSocketClient)	client = NULL;
 	g_autoptr(GCancellable)		cancel = g_cancellable_new();
-	g_autoptr(GMainLoop)		loop = g_main_loop_new(g_main_context_get_thread_default(), FALSE);
+	g_autoptr(GMainContext)		waited_on = NULL;
+	g_autoptr(GAsyncResult)		result = NULL;
 	g_autoptr(GSource)			deadline = NULL;
 	g_autofree gchar			*host = NULL;
+	VentureFiberWait			*wait;
 	PrinterCall					call;
 	GBytes						*answer = NULL;
 
 	memset(&call, 0, sizeof call);
-	call.loop = loop;
+	/* Begun first, so the client, its sockets and the deadline all belong
+	 * to the context the wait runs. */
+	wait = venture_fiber_wait_begin(NULL);
+	call.task = g_task_new(NULL, NULL, venture_fiber_wait_ready, wait);
 	call.cancel = cancel;
 	call.bytes = bytes ? g_bytes_ref(bytes) : NULL;
-	/* Snapshot before iterating: config reload can run in the nested loop. */
+	/* Snapshot before waiting: config reload can run meanwhile. */
 	host = g_strdup(printer->host);
+	client = g_socket_client_new();
 	g_socket_client_set_enable_proxy(client, FALSE);
 	g_socket_client_set_timeout(client, printer->timeout);
+	waited_on = g_main_context_ref_thread_default();
 	deadline = g_timeout_source_new(printer->timeout * 1000);
 	g_source_set_callback(deadline, call_expired, &call, NULL);
-	g_source_attach(deadline, g_main_loop_get_context(loop));
+	g_source_set_static_name(deadline, "venture-printer-deadline");
+	g_source_attach(deadline, waited_on);
 	g_socket_client_connect_to_host_async(client, host, printer->port, cancel, connected, &call);
-	g_main_loop_run(loop);
+	result = venture_fiber_wait_end(wait);
 	g_source_destroy(deadline);
 
 	if (call.expired)

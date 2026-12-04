@@ -14,14 +14,44 @@
  * nor by a plain stack while a fiber holds it (a plain stack never waits);
  * the caller then goes on as before.
  */
+static gchar *
+stripe_party_key(gint64 organization_id, gint64 company_id, gint64 contact_id)
+{
+	return g_strdup_printf(VENTURE_STRIPE_PARTY_KEY_PREFIX "%" G_GINT64_FORMAT ":%s:%" G_GINT64_FORMAT, organization_id,
+		company_id ? "company" : "contact", company_id ? company_id : contact_id);
+}
+
 static VentureFiberHold *
 stripe_party_hold(VentureStripeService *self, gint64 company_id, gint64 contact_id)
 {
+	return venture_stripe_hold_party(self->database, self->organization_id, company_id, contact_id);
+}
+
+/* See venture-stripe-service-private.h. */
+VentureFiberHold *
+venture_stripe_hold_party(VentureDatabase *database, gint64 organization_id, gint64 company_id, gint64 contact_id)
+{
 	g_autofree gchar *key = NULL;
-	if ((!company_id && !contact_id) || venture_database_has_transaction(self->database)) return NULL;
-	key = g_strdup_printf("venture-stripe-party:%" G_GINT64_FORMAT ":%s:%" G_GINT64_FORMAT, self->organization_id,
-		company_id ? "company" : "contact", company_id ? company_id : contact_id);
-	return venture_fiber_hold(key, self->database);
+	g_return_val_if_fail(VENTURE_IS_DATABASE(database), NULL);
+	if ((!company_id && !contact_id) || venture_database_has_transaction(database)) return NULL;
+	key = stripe_party_key(organization_id, company_id, contact_id);
+	return venture_fiber_hold(key, database);
+}
+
+/*
+ * Whether another stack holds the party's hold: what a plain stack that
+ * was just answered %NULL by stripe_party_hold() asks before it goes on.
+ * A plain stack cannot wait, but it runs to its end while the fiber that
+ * holds the party is suspended mid-call, so going on would send that
+ * fiber's in-flight keys (VENTURE #78). Such a caller backs off instead.
+ */
+static gboolean
+stripe_party_busy(VentureStripeService *self, gint64 company_id, gint64 contact_id)
+{
+	g_autofree gchar *key = NULL;
+	if (!company_id && !contact_id) return FALSE;
+	key = stripe_party_key(self->organization_id, company_id, contact_id);
+	return venture_fiber_hold_busy(key);
 }
 
 /* The same, for the party @invoice_id bills; none for an unreadable one,
@@ -82,6 +112,7 @@ stripe_customer(VentureStripeService *self, gint64 company_id, gint64 contact_id
 	g_autoptr(VentureFiberHold) hold = NULL;
 	gchar *customer_id = NULL;
 	if (!customer) return NULL;
+	/* Lock order: business (src/billing/ lightsite_hold()), then customer; this is the customer. */
 	hold = stripe_party_hold(self, company_id, contact_id);
 	links = find_id(self, VENTURE_TYPE_STRIPE_CUSTOMER_LINK, field, party_id, error);
 	if (!links) return NULL;

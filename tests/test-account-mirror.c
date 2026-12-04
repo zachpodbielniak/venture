@@ -176,7 +176,7 @@ push(
 	g_assert_true(venture_feeds_service_push(service_of(fixture), ID(source), body, &push_id,
 	                                         &error));
 	g_assert_no_error(error);
-	g_assert_true(venture_feeds_service_wait_push(service_of(fixture), push_id, 60, &run_id));
+	g_assert_true(venture_test_wait_push(service_of(fixture), push_id, 60, &run_id));
 	g_assert_cmpint(run_id, >, 0);
 	settle(fixture);
 

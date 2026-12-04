@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "core/venture-fiber-private.h"
 #include <string.h>
 
 static JsonNode *
@@ -272,7 +273,7 @@ venture_federation_replica_pull(VentureContext *context, gint64 peer_id,
 	}
 	else
 	{
-		/* Another request can finish a pull while the HTTP main loop runs.
+		/* Another request can finish a pull while this one waits on the peer.
 		 * Refuse a duplicate instead of splitting the working copy in two. */
 		g_autoptr(VentureEntity) concurrent = sync_find(context, peer_id, type, uuid, error);
 		if (concurrent || (error && *error))
@@ -528,25 +529,64 @@ venture_federation_collection_pull(VentureContext *context, gint64 peer_id,
 	return g_steal_pointer(&report);
 }
 
-/* One replica per tick keeps reconnect work bounded. Async HTTP is pumped on
- * the main context and never gives a database operation to a worker thread. */
+/* One reconnect: a replica synced on a fiber of its own. */
+typedef struct
+{
+	VentureContext *context;
+	gint64 replica_id;
+} SyncJob;
+
+static void
+sync_job_free(gpointer data)
+{
+	SyncJob *job = data;
+	g_object_set_data(G_OBJECT(job->context), "federation-sync-busy", NULL);
+	g_object_unref(job->context);
+	g_free(job);
+}
+
+/* The peer's answers are waited for by yielding (fed_http()), so the
+ * server goes on serving while a peer takes its time. */
+static void
+sync_job_run(gpointer data)
+{
+	SyncJob *job = data;
+	g_autoptr(VentureEntity) synced = NULL;
+	g_autoptr(GError) error = NULL;
+	VentureActor actor;
+	actor.kind = VENTURE_ACTOR_KIND_SYSTEM;
+	actor.name = "federation reconnect";
+	actor.prompt = NULL;
+	actor.request_id = NULL;
+	actor.approved_by = NULL;
+	synced = venture_federation_replica_sync(job->context, job->replica_id, &actor, &error);
+	/* A down peer is routine. Preserve the working copy and try again next
+	 * rotation, without logging remote data or creating an endless audit. */
+	if (!synced && error) g_debug("Federation replica %" G_GINT64_FORMAT " awaits reconnect: %s", job->replica_id, error->message);
+}
+
+/* One replica per tick keeps reconnect work bounded. The sync runs on a
+ * fiber of its own (venture_fiber_spawn()) and never gives a database
+ * operation to a worker thread; a tick that finds the last one still
+ * waiting on its peer leaves it be. It once ran the sync right here,
+ * waiting on the peer in a nested main loop (ticket #98). */
 static gboolean
 sync_tick(gpointer data)
 {
 	g_autoptr(VentureContext) context = g_object_ref(data);
 	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_FEDERATION_REPLICA);
 	g_autoptr(GPtrArray) rows = NULL;
-	g_autoptr(VentureEntity) synced = NULL;
 	g_autoptr(GError) error = NULL;
 	gint64 last = (gint64)GPOINTER_TO_SIZE(g_object_get_data(G_OBJECT(context), "federation-sync-last"));
-	VentureActor actor;
-	/* Timers are never explicit operator work, even when a nested loop is
-	 * driven inside a maintenance scope. Standalone reconnect must also
-	 * wait until unrelated caller and transaction scopes have unwound. */
+	SyncJob *job;
+	/* Timers are never explicit operator work, even inside a maintenance
+	 * scope. Standalone reconnect must also wait until unrelated caller
+	 * and transaction scopes have unwound. */
 	if (!venture_context_module_enabled(context, "federation") ||
 	    venture_tenant_service_is_enabled(venture_tenant_service_get(venture_context_get_database(context))) ||
 	    venture_database_has_transaction(venture_context_get_database(context)) ||
-	    venture_access_policy_get_actor(venture_database_get_access_policy(venture_context_get_database(context))))
+	    venture_access_policy_get_actor(venture_database_get_access_policy(venture_context_get_database(context))) ||
+	    g_object_get_data(G_OBJECT(context), "federation-sync-busy"))
 		return G_SOURCE_CONTINUE;
 	venture_query_add_filter_int(query, "id", VENTURE_FILTER_OP_GT, last, NULL);
 	venture_query_add_order(query, "id", VENTURE_SORT_ASCENDING, NULL);
@@ -559,15 +599,11 @@ sync_tick(gpointer data)
 	}
 	last = venture_entity_get_id(g_ptr_array_index(rows, 0));
 	g_object_set_data(G_OBJECT(context), "federation-sync-last", GSIZE_TO_POINTER((gsize)last));
-	actor.kind = VENTURE_ACTOR_KIND_SYSTEM;
-	actor.name = "federation reconnect";
-	actor.prompt = NULL;
-	actor.request_id = NULL;
-	actor.approved_by = NULL;
-	synced = venture_federation_replica_sync(context, last, &actor, &error);
-	/* A down peer is routine. Preserve the working copy and try again next
-	 * rotation, without logging remote data or creating an endless audit. */
-	if (!synced && error) g_debug("Federation replica %" G_GINT64_FORMAT " awaits reconnect: %s", last, error->message);
+	job = g_new0(SyncJob, 1);
+	job->context = g_object_ref(context);
+	job->replica_id = last;
+	g_object_set_data(G_OBJECT(context), "federation-sync-busy", GINT_TO_POINTER(1));
+	venture_fiber_spawn(venture_context_get_database(context), sync_job_run, job, sync_job_free);
 	return G_SOURCE_CONTINUE;
 }
 

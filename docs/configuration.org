@@ -500,7 +500,9 @@ The stores themselves, the providers and the worker are in [[file:market-data.or
 
 ** Metrics
 
-=GET /metrics= answers in the Prometheus text format (see [[file:market-data.org::*Metrics][Market data: Metrics]] for the families). It says what the install is doing -- request rates, every feed's runs, every venue's age -- so it is never public, and =metrics.access= (=VENTURE_METRICS_ACCESS=) decides who may read it:
+=GET /metrics= answers in the Prometheus text format (see [[file:market-data.org::*Metrics][Market data: Metrics]] for the feed families). It says what the install is doing -- request rates, every feed's runs, every venue's age -- so it is never public, and =metrics.access= (=VENTURE_METRICS_ACCESS=) decides who may read it:
+
+The main loop adds two families of its own, since the watcher started (a server start; a restart clears them): =venture_main_loop_stalls_total=, how many times the loop was late by more than =server.stall_warn_ms=, and =venture_main_loop_stall_max_milliseconds=, the longest of those. The stall is counted, and one warning is logged, when the lateness is first noticed, while the loop is still stopped. A second line, when the loop runs again, carries the final duration. =GET /api/v1/health= reports the same pair as =main_loop_stalls= and =main_loop_stall_max_ms=. See [[file:architecture.org::*Main-loop stalls][Main-loop stalls]].
 
 | Value               | Who                                                                                                   |
 |---------------------+-------------------------------------------------------------------------------------------------------|
@@ -525,6 +527,7 @@ do not alter the transport budget of existing connections.
 | =max_connections= | 128 | 1..4096 accepted connections on this workspace listener |
 | =request_timeout= | 60 | 1..3600 seconds; absolute receive deadline and keep-alive idle deadline |
 | =read_workers= | 4 | 0..64 threads answering =GET /api/v1/:type= and =GET /api/v1/:type/:id= in parallel, each on a read-only connection of its own (0 answers every request on the main thread; hosted installs and an in-memory SQLite database always do). See [[file:architecture.org::*Concurrency][Concurrency]] |
+| =stall_warn_ms= | 1000 | 250..600000. Milliseconds the 250 ms main-loop heartbeat may be late before that lateness is one stall, logged once at detection and once when the loop runs again. =VENTURE_SERVER_STALL_WARN_MS=. See [[file:architecture.org::*Main-loop stalls][Main-loop stalls]] |
 
 Invalid limits fail before the server executable opens its database or creates a
 workspace binding. Embedded server construction validates before initializing its

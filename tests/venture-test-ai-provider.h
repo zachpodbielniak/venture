@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #pragma once
 #include "venture-test-util.h"
+#include <sqlite3.h>
 
 typedef struct {
 	VentureDatabase *database;
@@ -552,7 +553,10 @@ static void test_ai_restart(AiFixture *f, gconstpointer data)
 	g_assert_true(venture_database_execute(f->database, "UPDATE ai_usages SET state = 'reserved'", NULL, &error)); g_assert_no_error(error);
 	g_clear_object(&provider); g_clear_object(&configured); g_clear_object(&f->context);
 	if (!postgres) {
-		sql = g_strdup_printf("VACUUM INTO '%s'", path);
+		/* The fixture database is an in-memory memdb one, and VACUUM INTO
+		 * opens its target with the source's VFS: name the default VFS so
+		 * the copy reaches the disk (VENTURE #98). */
+		sql = g_strdup_printf("VACUUM INTO 'file:%s?vfs=%s'", path, sqlite3_vfs_find(NULL)->zName);
 		g_assert_true(venture_database_execute(f->database, sql, NULL, &error)); g_assert_no_error(error);
 		g_clear_pointer(&sql, g_free); uri = g_strconcat("sqlite://", path, NULL);
 	} else uri = g_strdup(postgres);

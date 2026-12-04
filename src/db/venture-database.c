@@ -6,9 +6,12 @@
  */
 
 #include "venture.h"
+#include "core/venture-fiber-private.h"
+#include "db/venture-database-context-private.h"
 #include "goods/venture-stock-engine.h"
 #include "core/venture-business-events-private.h"
 #include "db/venture-database-snapshot-private.h"
+#include "db/venture-database-test-private.h"
 #include "sequences/venture-sequence-service-private.h"
 #include "ledger/venture-ledger-private.h"
 #include "db/venture-migrations.h"
@@ -18,6 +21,7 @@
 #include "sales/venture-sales-private.h"
 
 #include <string.h>
+#include <unistd.h>
 
 static gboolean
 stripe_owned(VentureEntity *entity)
@@ -41,25 +45,37 @@ struct _VentureDatabase
 
 	OrmEngine		*engine;
 	OrmConnection		*connection;
-	OrmTransaction		*transaction;
 	VentureDatabaseBackend	 backend;
 	gchar			*uri;
 
 	/*
-	 * How many begins are open, and which thread opened them.
-	 *
-	 * The lock is taken once per begin and released once per matching
-	 * commit or rollback, so the recursive count returns to zero when the
-	 * outermost pair closes. Both are needed: without the depth an inner
-	 * commit would commit the outer transaction, and without the owner a
-	 * commit issued with no begin would release a level this thread never
-	 * took. Either one leaks a level, which is invisible while everything
-	 * is single-threaded and a permanent, silent deadlock the first time
-	 * anything else touches the database.
+	 * The writer turn. The recursive mutex still blocks another thread.
+	 * turn_owner is the stack that holds it (a fiber, or a plain stack's
+	 * token), because two fibers share a thread and a thread-owned mutex
+	 * would let the second one in. turn_depth is how many levels this
+	 * stack has taken. Both move only on that stack. An unlocked read
+	 * is safe because only the owning stack can match its own key.
 	 */
-	guint			 transaction_depth;
+	GRecMutex		 lock;
+	gpointer		 turn_owner;
+	gint			 turn_depth;
+
+	/* Stack key to VentureDbContext. Not the turn: a reader on another
+	 * stack looks its own context up while this one holds the turn. */
+	GMutex			 contexts_mu;
+	GHashTable		*contexts;
+
+	/*
+	 * Forms and stripe install a context weak ref once, on the stack
+	 * that built the database. A request fiber has its own context and
+	 * still has to see those two. Write-guard permits stay on the
+	 * stack. Both arrays move under contexts_mu.
+	 */
+	/* 12 is VENTURE_DB_CONTEXT_PERMITS. Only the installed two are used. */
+	gpointer		 installed_permit[12];
+	GDestroyNotify		 installed_destroy[12];
+
 	VentureMailOutbox *mail_outbox;
-	GThread			*transaction_owner;
 
 	/* Statements sent, for venture_database_get_statement_count(). */
 	guint64			 statements;
@@ -68,12 +84,33 @@ struct _VentureDatabase
 	guint64			 streamed_rows;
 
 	/*
-	 * Serialises every operation on the primary connection: every write,
-	 * every transaction and every read the main thread makes. SQLite
-	 * admits one writer at a time regardless, and one writer connection
-	 * behind a mutex leaves no interleaving to get wrong.
+	 * Test hook: milliseconds every statement sleeps before it is sent
+	 * (venture_database_set_statement_delay()). Read without the lock,
+	 * because a read worker's leased path never takes it. 0 in production.
 	 */
-	GRecMutex		 lock;
+	guint			 statement_delay_ms;
+
+	/*
+	 * Test hook: called on the thread that sends each statement
+	 * (venture_database_set_statement_hook()). Set while nothing is
+	 * running and read on the connection's worker, which only ever sees
+	 * it through orm-glib's queue hand-off, so a plain pair of fields is
+	 * enough. NULL in production.
+	 */
+	VentureDatabaseStatementHook	 statement_hook;
+	gpointer			 statement_hook_data;
+
+	/*
+	 * What the last venture_database_execute() on the primary connection
+	 * changed, read on the worker in the same job as the statement so no
+	 * other statement can come between them. Written and read under the
+	 * lock.
+	 */
+	gint64			 last_changes;
+	gint64			 last_insert_rowid;
+
+	/* Opened on "sqlite://:memory:" (as a shared memdb, see _new()). */
+	gboolean		 in_memory;
 
 	/*
 	 * Read-only connections for the parallel read workers
@@ -105,7 +142,6 @@ struct _VentureDatabase
 	 * through venture_database_save(), so every writer gets the check.
 	 */
 	GPtrArray		*validators;
-	VentureEntity *stripe_write_permit;
 	VentureAssetService *asset_service;
 	VentureAccessPolicy *access_policy;
 	VentureBillingService *billing;
@@ -126,6 +162,12 @@ typedef struct
 	gpointer		 user_data;
 	GDestroyNotify		 destroy;
 } VentureDatabaseValidator;
+
+typedef struct _VentureDbContext VentureDbContext;
+static void venture_database_drop_contexts(VentureDatabase *self);
+static void venture_database_context_open(VentureDatabase *self);
+static VentureDbContext *venture_database_context(VentureDatabase *self);
+#define DB_TX(db) (venture_database_context((db)))
 
 static void
 venture_database_validator_free(gpointer data)
@@ -168,9 +210,12 @@ venture_database_finalize(GObject *object)
 	g_clear_object(&self->deal_service);
 	g_clear_object(&self->sequence_service);
 	g_clear_object(&self->actions);
-	g_clear_object(&self->transaction);
 	g_clear_object(&self->billing);
 	g_clear_object(&self->lead_service);
+
+	/* Transactions live in the per-stack contexts. Release them before
+	 * the connection they were opened on is closed. */
+	venture_database_drop_contexts(self);
 
 	if (NULL != self->read_pool)
 	{
@@ -282,6 +327,7 @@ venture_database_init(VentureDatabase *self)
 	/* Recursive, because a write inside a transaction re-enters through
 	 * the same lock and a plain mutex would deadlock on itself. */
 	g_rec_mutex_init(&self->lock);
+	venture_database_context_open(self);
 	self->home_thread = g_thread_self();
 	self->validators = g_ptr_array_new_with_free_func(
 		venture_database_validator_free);
@@ -309,6 +355,224 @@ venture_database_get_quote_service(VentureDatabase *self)
 	if (self->quote_service == NULL)
 		self->quote_service = g_object_new(VENTURE_TYPE_QUOTE_SERVICE, "database", self, NULL);
 	return self->quote_service;
+}
+
+/* --- The executor -------------------------------------------------------- */
+
+static void venture_database_statement_delay(VentureDatabase *self);
+
+/*
+ * VENTURE #98, conversion step 2. Every statement the database layer sends
+ * on its primary connection is handed to that connection's orm-glib worker
+ * thread, and the calling thread waits for it there exactly as it used to
+ * wait inside SQLite or libpq. Nothing a caller can see changes: the same
+ * statements, in the same order, under the same lock. What changes is the
+ * thread the backend handle is used on, which is the groundwork for the
+ * later steps, where the caller stops waiting.
+ *
+ * Rows are read into memory on the worker (orm_result_buffer()) before
+ * the result crosses back, so reading it never reaches for the connection
+ * again and a result held across a later statement is not a cursor still
+ * open on it.
+ */
+
+/* The worker's start-up job: there is nothing to do but exist. */
+static gboolean
+venture_database_worker_noop(
+	OrmConnection	 *connection,
+	gpointer	  user_data,
+	GCancellable	 *cancellable,
+	GError		**error
+){
+	return TRUE;
+}
+
+typedef struct
+{
+	GAsyncResult	*result;
+} WorkerStart;
+
+static void
+venture_database_worker_started(
+	GObject		*source,
+	GAsyncResult	*result,
+	gpointer	 user_data
+){
+	WorkerStart *start = user_data;
+
+	start->result = g_object_ref(result);
+}
+
+/*
+ * Starts @connection's worker thread. orm-glib makes it on the first
+ * asynchronous call and from then on runs the synchronous API on it too,
+ * in order; it has no public call that only starts it, so this queues a
+ * job that does nothing and waits for its answer on a private context,
+ * which keeps the caller's own main context (and every source on it)
+ * out of the wait.
+ */
+static gboolean
+venture_database_start_worker(
+	OrmConnection	 *connection,
+	GError		**error
+){
+	g_autoptr(GMainContext) context = g_main_context_new();
+	WorkerStart start = { NULL };
+	gboolean ok;
+
+	g_main_context_push_thread_default(context);
+	orm_connection_run_async(connection, venture_database_worker_noop,
+	                         NULL, NULL, NULL,
+	                         venture_database_worker_started, &start);
+	while (NULL == start.result)
+		g_main_context_iteration(context, TRUE);
+	g_main_context_pop_thread_default(context);
+
+	ok = orm_connection_run_finish(connection, start.result, error);
+	g_object_unref(start.result);
+	return ok;
+}
+
+typedef enum
+{
+	VENTURE_STATEMENT_EXECUTE,
+	VENTURE_STATEMENT_QUERY,
+	VENTURE_STATEMENT_BEGIN,
+	VENTURE_STATEMENT_BEGIN_SERIALIZABLE,
+	VENTURE_STATEMENT_COMMIT,
+	VENTURE_STATEMENT_ROLLBACK
+} VentureStatementKind;
+
+/*
+ * One statement for the worker, on the waiting caller's stack: the caller
+ * is blocked in orm_connection_run() for as long as the worker can see it.
+ */
+typedef struct
+{
+	VentureDatabase		*database;
+	VentureStatementKind	 kind;
+	const gchar		*sql;		/* For the hook; NULL for begin/end */
+	GList			*params;
+
+	/* In for commit and rollback, out for the begins. */
+	OrmTransaction		*transaction;
+
+	/* Out: a buffered result, and what an execute changed. */
+	OrmResult		*result;
+	gint64			 changes;
+	gint64			 last_insert_rowid;
+} VentureStatement;
+
+/* The text the hook is given for a statement that has none of its own. */
+static const gchar *
+venture_statement_label(VentureStatement *statement)
+{
+	switch (statement->kind)
+	{
+	case VENTURE_STATEMENT_BEGIN:
+		return "BEGIN";
+	case VENTURE_STATEMENT_BEGIN_SERIALIZABLE:
+		return "BEGIN SERIALIZABLE";
+	case VENTURE_STATEMENT_COMMIT:
+		return "COMMIT";
+	case VENTURE_STATEMENT_ROLLBACK:
+		return "ROLLBACK";
+	case VENTURE_STATEMENT_EXECUTE:
+	case VENTURE_STATEMENT_QUERY:
+	default:
+		return statement->sql;
+	}
+}
+
+/*
+ * Runs on the connection's worker (an OrmConnectionRunFunc). The
+ * synchronous orm-glib calls below see they are already on the worker and
+ * run inline. It touches nothing but @connection and the statement: no
+ * registry, no signal, no access policy, all of which belong to the main
+ * thread.
+ */
+static gboolean
+venture_database_statement_send(
+	OrmConnection	 *connection,
+	gpointer	  user_data,
+	GCancellable	 *cancellable,
+	GError		**error
+){
+	VentureStatement *statement = user_data;
+	VentureDatabase *self = statement->database;
+
+	if (NULL != self->statement_hook)
+		self->statement_hook(self, venture_statement_label(statement),
+		                     self->statement_hook_data);
+	venture_database_statement_delay(self);
+
+	switch (statement->kind)
+	{
+	case VENTURE_STATEMENT_EXECUTE:
+		if (!((NULL != statement->params)
+			? orm_connection_execute_with_params(connection, statement->sql,
+			                                     statement->params, error)
+			: orm_connection_execute(connection, statement->sql, error)))
+			return FALSE;
+		statement->changes = orm_connection_get_changes(connection);
+		statement->last_insert_rowid =
+			orm_connection_get_last_insert_rowid(connection);
+		return TRUE;
+
+	case VENTURE_STATEMENT_QUERY:
+		statement->result = (NULL != statement->params)
+			? orm_connection_query_with_params(connection, statement->sql,
+			                                   statement->params, error)
+			: orm_connection_query(connection, statement->sql, error);
+		if (NULL == statement->result)
+			return FALSE;
+		/* Every row is read here, so the result leaves the worker as
+		 * plain memory. A result that cannot be read whole is closed
+		 * and reported. */
+		if (!orm_result_buffer(statement->result, error))
+		{
+			g_clear_object(&statement->result);
+			return FALSE;
+		}
+		return TRUE;
+
+	case VENTURE_STATEMENT_BEGIN:
+		statement->transaction =
+			orm_connection_begin_transaction(connection, error);
+		return NULL != statement->transaction;
+
+	case VENTURE_STATEMENT_BEGIN_SERIALIZABLE:
+		statement->transaction =
+			orm_connection_begin_transaction_with_isolation(connection,
+				ORM_ISOLATION_SERIALIZABLE, error);
+		return NULL != statement->transaction;
+
+	case VENTURE_STATEMENT_COMMIT:
+		return orm_transaction_commit(statement->transaction, error);
+
+	case VENTURE_STATEMENT_ROLLBACK:
+		return orm_transaction_rollback(statement->transaction, error);
+
+	default:
+		g_assert_not_reached();
+	}
+	return FALSE;
+}
+
+/*
+ * Sends @statement on the primary connection's worker and waits for it.
+ * The caller holds the lock, as it did when it called the backend itself.
+ */
+static gboolean
+venture_database_send(
+	VentureDatabase		 *self,
+	VentureStatement	 *statement,
+	GError			**error
+){
+	statement->database = self;
+	return orm_connection_run(self->connection,
+	                          venture_database_statement_send, statement,
+	                          NULL, error);
 }
 
 /* --- Opening ------------------------------------------------------------- */
@@ -351,7 +615,31 @@ venture_database_new(
 			g_mkdir_with_parents(directory, 0700);
 		}
 
-		self->engine = orm_engine_new_sqlite(path, &local_error);
+		/*
+		 * A private ":memory:" database belongs to its one connection;
+		 * a second connection opened on the same engine would see a
+		 * different, empty database. Name it instead, in SQLite's memdb
+		 * VFS, so every connection this process opens on the engine
+		 * shares it (VENTURE #98). The name is unique per database
+		 * object, so two databases opened on ":memory:" stay as apart
+		 * as they always were, and the memory is freed when the last
+		 * connection to it closes. orm-glib opens every SQLite handle
+		 * with SQLITE_OPEN_URI and a 5 s busy timeout, so a connection
+		 * that meets another's write lock waits rather than fails.
+		 */
+		if (0 == g_strcmp0(path, ":memory:"))
+		{
+			static gint memory_serial = 0;
+			g_autofree gchar *memdb = NULL;
+
+			memdb = g_strdup_printf("file:/venture-%d-%d?vfs=memdb",
+			                        (gint)getpid(),
+			                        g_atomic_int_add(&memory_serial, 1));
+			self->engine = orm_engine_new_sqlite(memdb, &local_error);
+			self->in_memory = TRUE;
+		}
+		else
+			self->engine = orm_engine_new_sqlite(path, &local_error);
 	}
 	else
 	{
@@ -379,12 +667,28 @@ venture_database_new(
 		return NULL;
 	}
 
+	/*
+	 * Give the connection its worker thread before the first statement,
+	 * so every statement it ever sends -- these pragmas, migrations,
+	 * every read and write -- runs there and none on the thread that
+	 * opened it (VENTURE #98, "Thread model").
+	 */
+	if (!venture_database_start_worker(self->connection, &local_error))
+	{
+		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_DATABASE,
+		            "Cannot start the database thread for %s: %s", safe_uri,
+		            (NULL != local_error) ? local_error->message
+		                                  : "unknown failure");
+		return NULL;
+	}
+
 	if (VENTURE_DATABASE_BACKEND_SQLITE == self->backend)
 	{
 		/* Write-ahead logging lets a reader run while a write is in
 		 * flight, which matters because the web UI polls while an
 		 * import or an automation is writing. Foreign keys are off by
-		 * default in SQLite and have to be asked for. */
+		 * default in SQLite and have to be asked for. A memdb database
+		 * keeps its own journal mode and ignores the first. */
 		orm_connection_execute(self->connection, "PRAGMA journal_mode=WAL",
 		                       NULL);
 		orm_connection_execute(self->connection, "PRAGMA foreign_keys=ON",
@@ -554,10 +858,498 @@ venture_database_get_backend(VentureDatabase *self)
 	return self->backend;
 }
 
+/* --- Per-stack context and the writer turn (VENTURE #98 step 3) -------- */
+
+#define VENTURE_DB_CONTEXT_PERMITS (12)
+
+struct _VentureDbContext
+{
+	guint			 depth;
+	GThread			*owner;
+	OrmTransaction		*transaction;
+	VentureEntity		*stripe_write_permit;
+	gpointer		 permits[VENTURE_DB_CONTEXT_PERMITS];
+	GDestroyNotify		 permit_destroy[VENTURE_DB_CONTEXT_PERMITS];
+};
+
+static void plain_stack_key_free(gpointer key);
+
+static GMutex			 live_mu;
+static GSList			*live_databases;
+static __thread VentureFiber	*db_tls_fiber;
+static GPrivate			 plain_stack_key = G_PRIVATE_INIT(plain_stack_key_free);
+static VentureDbContext		 fallen_context;
+
+static void
+venture_database_context_free(gpointer data)
+{
+	VentureDbContext *ctx = data;
+	guint i;
+
+	/* Switching stacks does not come through here. A free means the
+	 * fiber is gone, or the database is. An open transaction then has
+	 * nobody left to commit it. */
+	if (0 != ctx->depth)
+		g_critical("A stack was dropped with a transaction still open");
+	g_clear_object(&ctx->transaction);
+	for (i = 0; i < VENTURE_DB_CONTEXT_PERMITS; i++)
+	{
+		if (NULL != ctx->permit_destroy[i] && NULL != ctx->permits[i])
+			ctx->permit_destroy[i](ctx->permits[i]);
+		ctx->permits[i] = NULL;
+		ctx->permit_destroy[i] = NULL;
+	}
+	g_free(ctx);
+}
+
+static void
+db_on_stack(VentureFiber *leaving, VentureFiber *entering, gpointer data)
+{
+	(void)leaving;
+	(void)data;
+	db_tls_fiber = entering;
+}
+
+static void
+db_install_stack_hook_once(void)
+{
+	static gsize once = 0;
+
+	if (g_once_init_enter(&once))
+	{
+		venture_fiber_set_stack_hook(db_on_stack, NULL);
+		db_tls_fiber = venture_fiber_stack();
+		g_once_init_leave(&once, 1);
+	}
+}
+
+static gpointer
+db_stack_key(void)
+{
+	gpointer key;
+	VentureFiber *fiber;
+
+	db_install_stack_hook_once();
+	if (NULL != db_tls_fiber)
+		return db_tls_fiber;
+	/* Entered this fiber before the hook existed: the switch that
+	 * got us here did not record it. The next switch will. */
+	fiber = venture_fiber_stack();
+	if (NULL != fiber)
+	{
+		db_tls_fiber = fiber;
+		return fiber;
+	}
+	key = g_private_get(&plain_stack_key);
+	if (NULL == key)
+	{
+		key = g_new(gint, 1);
+		g_private_set(&plain_stack_key, key);
+	}
+	return key;
+}
+
+static VentureDbContext *
+venture_database_context(VentureDatabase *self)
+{
+	gpointer key;
+	VentureDbContext *ctx;
+
+	key = db_stack_key();
+	g_mutex_lock(&self->contexts_mu);
+	if (NULL == self->contexts)
+	{
+		g_mutex_unlock(&self->contexts_mu);
+		g_critical("The database context was used after it was dropped");
+		return &fallen_context;
+	}
+	ctx = g_hash_table_lookup(self->contexts, key);
+	if (NULL == ctx)
+	{
+		ctx = g_new0(VentureDbContext, 1);
+		g_hash_table_insert(self->contexts, key, ctx);
+	}
+	g_mutex_unlock(&self->contexts_mu);
+	return ctx;
+}
+
+static void
+venture_database_context_open(VentureDatabase *self)
+{
+	g_mutex_init(&self->contexts_mu);
+	self->contexts = g_hash_table_new_full(g_direct_hash, g_direct_equal,
+		NULL, venture_database_context_free);
+	g_mutex_lock(&live_mu);
+	live_databases = g_slist_prepend(live_databases, self);
+	g_mutex_unlock(&live_mu);
+	db_install_stack_hook_once();
+}
+
+static void
+venture_database_drop_contexts(VentureDatabase *self)
+{
+	guint i;
+
+	g_mutex_lock(&live_mu);
+	live_databases = g_slist_remove(live_databases, self);
+	g_mutex_lock(&self->contexts_mu);
+	/* The installed refs are not in any stack context, so the hash
+	 * destroy does not free them. Their notifies only clear a weak
+	 * ref; they do not take this mutex again. */
+	for (i = 0; i < VENTURE_DB_CONTEXT_PERMITS; i++)
+	{
+		if (NULL != self->installed_destroy[i] &&
+		    NULL != self->installed_permit[i])
+			self->installed_destroy[i](self->installed_permit[i]);
+		self->installed_permit[i] = NULL;
+		self->installed_destroy[i] = NULL;
+	}
+	if (NULL != self->contexts)
+	{
+		g_hash_table_destroy(self->contexts);
+		self->contexts = NULL;
+	}
+	g_mutex_unlock(&self->contexts_mu);
+	g_mutex_unlock(&live_mu);
+	g_mutex_clear(&self->contexts_mu);
+}
+
+static gboolean
+writer_turn_held(VentureDatabase *self)
+{
+	/* Unlocked: only the owning stack can match its own key. */
+	return g_atomic_int_get(&self->turn_depth) > 0
+		&& g_atomic_pointer_get(&self->turn_owner) == db_stack_key();
+}
+
+static gboolean
+writer_turn_lock(VentureDatabase *self)
+{
+	gpointer stack;
+	gint depth;
+	gpointer owner;
+
+	stack = db_stack_key();
+	/* Unlocked: only the owning stack can match its own key. */
+	depth = g_atomic_int_get(&self->turn_depth);
+	owner = g_atomic_pointer_get(&self->turn_owner);
+	if (depth > 0 && owner == stack)
+	{
+		g_atomic_int_set(&self->turn_depth, depth + 1);
+		g_rec_mutex_lock(&self->lock);
+		return TRUE;
+	}
+
+	g_rec_mutex_lock(&self->lock);
+	depth = g_atomic_int_get(&self->turn_depth);
+	owner = g_atomic_pointer_get(&self->turn_owner);
+	if (depth > 0 && owner != stack)
+	{
+		/* Same thread, other fiber: the recursive mutex let this
+		 * stack in. Give back only the level just taken. */
+		g_rec_mutex_unlock(&self->lock);
+		g_critical("The writer turn is held by another fiber on this thread");
+		return FALSE;
+	}
+	g_atomic_pointer_set(&self->turn_owner, stack);
+	g_atomic_int_set(&self->turn_depth, 1);
+	return TRUE;
+}
+
+static void
+writer_turn_unlock(VentureDatabase *self)
+{
+	gpointer stack;
+	gint depth;
+
+	stack = db_stack_key();
+	depth = g_atomic_int_get(&self->turn_depth);
+	if (g_atomic_pointer_get(&self->turn_owner) != stack || 0 == depth)
+	{
+		g_critical("The writer turn is not held by this stack");
+		return;
+	}
+	depth--;
+	g_atomic_int_set(&self->turn_depth, depth);
+	if (0 == depth)
+		g_atomic_pointer_set(&self->turn_owner, NULL);
+	g_rec_mutex_unlock(&self->lock);
+}
+
+struct _VentureDatabaseTurn
+{
+	VentureDatabase	*database;
+	gboolean	 held;
+};
+
+static VentureDatabaseTurn *
+venture_database_turn_acquire(VentureDatabase *self)
+{
+	VentureDatabaseTurn *turn;
+
+	if (!writer_turn_lock(self))
+		return NULL;
+	turn = g_new0(VentureDatabaseTurn, 1);
+	turn->database = self;
+	turn->held = TRUE;
+	return turn;
+}
+
+void
+venture_database_turn_free(VentureDatabaseTurn *turn)
+{
+	if (NULL == turn)
+		return;
+	if (turn->held)
+		writer_turn_unlock(turn->database);
+	g_free(turn);
+}
+
+/* Set once at install, read from whatever stack handles the request. */
+static gboolean
+permit_is_installed(gint permit)
+{
+	return permit == VENTURE_DB_PERMIT_FORMS_PAYMENT
+		|| permit == VENTURE_DB_PERMIT_STRIPE_ACTION;
+}
+
+void
+venture_database_permit_set_full(
+	VentureDatabase	*self,
+	gint		 permit,
+	gpointer	 value,
+	GDestroyNotify	 destroy
+){
+	VentureDbContext *ctx;
+
+	g_return_if_fail(VENTURE_IS_DATABASE(self));
+	g_return_if_fail(permit >= 0 && permit < VENTURE_DB_CONTEXT_PERMITS);
+	if (permit_is_installed(permit))
+	{
+		g_mutex_lock(&self->contexts_mu);
+		if (self->installed_permit[permit] != value &&
+		    NULL != self->installed_destroy[permit] &&
+		    NULL != self->installed_permit[permit])
+			self->installed_destroy[permit](
+				self->installed_permit[permit]);
+		self->installed_permit[permit] = value;
+		self->installed_destroy[permit] =
+			(NULL == value) ? NULL : destroy;
+		g_mutex_unlock(&self->contexts_mu);
+		return;
+	}
+	ctx = venture_database_context(self);
+	if (ctx->permits[permit] != value &&
+	    NULL != ctx->permit_destroy[permit] &&
+	    NULL != ctx->permits[permit])
+		ctx->permit_destroy[permit](ctx->permits[permit]);
+	ctx->permits[permit] = value;
+	ctx->permit_destroy[permit] = (NULL == value) ? NULL : destroy;
+}
+
+void
+venture_database_permit_set(
+	VentureDatabase	*self,
+	gint		 permit,
+	gpointer	 value
+){
+	venture_database_permit_set_full(self, permit, value, NULL);
+}
+
+gpointer
+venture_database_permit_get(
+	VentureDatabase	*self,
+	gint		 permit
+){
+	gpointer value;
+
+	g_return_val_if_fail(VENTURE_IS_DATABASE(self), NULL);
+	g_return_val_if_fail(permit >= 0 && permit < VENTURE_DB_CONTEXT_PERMITS, NULL);
+	if (permit_is_installed(permit))
+	{
+		g_mutex_lock(&self->contexts_mu);
+		value = self->installed_permit[permit];
+		g_mutex_unlock(&self->contexts_mu);
+		return value;
+	}
+
+	return venture_database_context(self)->permits[permit];
+}
+
+static void
+db_drop_stack_key(gpointer key)
+{
+	GSList *link;
+
+	if (NULL == key)
+		return;
+	g_mutex_lock(&live_mu);
+	for (link = live_databases; NULL != link; link = link->next)
+	{
+		VentureDatabase *database = link->data;
+
+		g_mutex_lock(&database->contexts_mu);
+		if (NULL != database->contexts)
+			g_hash_table_remove(database->contexts, key);
+		g_mutex_unlock(&database->contexts_mu);
+	}
+	g_mutex_unlock(&live_mu);
+}
+
+/* The thread is gone. Drop every context that key named, then the key. */
+static void
+plain_stack_key_free(gpointer key)
+{
+	db_drop_stack_key(key);
+	g_free(key);
+}
+
+void
+venture_database_fiber_disposed(gpointer fiber)
+{
+	db_drop_stack_key(fiber);
+}
+
+gboolean
+venture_database_run_on_writer(
+	VentureDatabase			 *self,
+	VentureDatabaseWriterFunc	  func,
+	gpointer			  user_data,
+	GError				**error
+){
+	g_autoptr(VentureDatabaseTurn) turn = NULL;
+
+	g_return_val_if_fail(VENTURE_IS_DATABASE(self), FALSE);
+	g_return_val_if_fail(NULL != func, FALSE);
+	turn = venture_database_turn_acquire(self);
+	if (NULL == turn)
+		return FALSE;
+	return func(self, self->connection, user_data, error);
+}
+
+typedef struct
+{
+	const gchar	*table;
+	GHashTable	*columns;
+} WriterColumns;
+
+static gboolean
+writer_columns_cb(
+	VentureDatabase	 *database,
+	OrmConnection	 *connection,
+	gpointer	  data,
+	GError		**error
+){
+	WriterColumns *call = data;
+
+	(void)database;
+	call->columns = venture_schema_get_existing_columns(connection, call->table, error);
+	return NULL != call->columns;
+}
+
+GHashTable *
+venture_database_writer_columns(
+	VentureDatabase	 *self,
+	const gchar	 *table,
+	GError		**error
+){
+	WriterColumns call;
+
+	call.table = table;
+	call.columns = NULL;
+	if (!venture_database_run_on_writer(self, writer_columns_cb, &call, error))
+		return NULL;
+	return call.columns;
+}
+
+static gboolean
+writer_inspector_cb(
+	VentureDatabase	 *database,
+	OrmConnection	 *connection,
+	gpointer	  data,
+	GError		**error
+){
+	OrmInspector **inspector = data;
+
+	(void)database;
+	*inspector = orm_inspector_new(connection, error);
+	return NULL != *inspector;
+}
+
+OrmInspector *
+venture_database_writer_inspector(
+	VentureDatabase	 *self,
+	GError		**error
+){
+	OrmInspector *inspector = NULL;
+
+	if (!venture_database_run_on_writer(self, writer_inspector_cb, &inspector, error))
+		return NULL;
+	return inspector;
+}
+
+typedef struct
+{
+	GType type;
+} WriterType;
+
+static gboolean
+writer_create_table_cb(
+	VentureDatabase	 *database,
+	OrmConnection	 *connection,
+	gpointer	  data,
+	GError		**error
+){
+	WriterType *call = data;
+
+	(void)database;
+	return venture_schema_create_table(connection, call->type, error);
+}
+
+gboolean
+venture_database_writer_create_table(
+	VentureDatabase	 *self,
+	GType		  type,
+	GError		**error
+){
+	WriterType call;
+
+	call.type = type;
+	return venture_database_run_on_writer(self, writer_create_table_cb, &call, error);
+}
+
+static gboolean
+writer_in_transaction_cb(
+	VentureDatabase	 *database,
+	OrmConnection	 *connection,
+	gpointer	  data,
+	GError		**error
+){
+	gboolean *active = data;
+
+	(void)database;
+	(void)error;
+	*active = orm_connection_in_transaction(connection);
+	return TRUE;
+}
+
+gboolean
+venture_database_writer_in_transaction(VentureDatabase *self)
+{
+	gboolean active = FALSE;
+
+	if (!venture_database_run_on_writer(self, writer_in_transaction_cb, &active, NULL))
+		return FALSE;
+	return active;
+}
+
+/* --- end of the turn ---------------------------------------------------- */
+
 OrmConnection *
 venture_database_get_connection(VentureDatabase *self)
 {
 	g_return_val_if_fail(VENTURE_IS_DATABASE(self), NULL);
+	g_return_val_if_fail(writer_turn_held(self), NULL);
 
 	return self->connection;
 }
@@ -590,6 +1382,67 @@ venture_database_check_thread(
 }
 
 /* --- Parallel reads ------------------------------------------------------ */
+
+/*
+ * Sleeps for the test hook's delay, on whichever thread is sending the
+ * statement: the main thread under the primary connection's lock, or a
+ * read worker on its leased connection. A slow database is then slow
+ * exactly where a real one would be (VENTURE #98).
+ */
+static void
+venture_database_statement_delay(VentureDatabase *self)
+{
+	guint delay_ms;
+
+	delay_ms = __atomic_load_n(&self->statement_delay_ms, __ATOMIC_RELAXED);
+	if (delay_ms > 0)
+		g_usleep((gulong)delay_ms * G_TIME_SPAN_MILLISECOND);
+}
+
+/*
+ * venture_database_set_statement_delay:
+ * @self: a #VentureDatabase
+ * @delay_ms: milliseconds each statement sleeps before it is sent; 0 for none
+ *
+ * Test hook for VENTURE #98: makes every statement sent through @self --
+ * on the primary connection or a read worker's leased one -- take at least
+ * @delay_ms longer, so a test can tell work that waits on the database
+ * from work that does not. Declared in venture-database-test-private.h,
+ * which is neither installed nor introspected.
+ */
+void
+venture_database_set_statement_delay(
+	VentureDatabase	*self,
+	guint		 delay_ms
+){
+	g_return_if_fail(VENTURE_IS_DATABASE(self));
+
+	__atomic_store_n(&self->statement_delay_ms, delay_ms, __ATOMIC_RELAXED);
+}
+
+/*
+ * venture_database_set_statement_hook:
+ * @self: a #VentureDatabase
+ * @hook: (nullable) (scope notified): called with each statement, on the
+ *   thread that sends it; %NULL to stop
+ * @user_data: (closure hook): data for @hook
+ *
+ * Test hook for VENTURE #98: lets a test see which thread every statement
+ * the database layer sends runs on. Set it while no statement is running.
+ * Declared in venture-database-test-private.h, which is neither installed
+ * nor introspected.
+ */
+void
+venture_database_set_statement_hook(
+	VentureDatabase			*self,
+	VentureDatabaseStatementHook	 hook,
+	gpointer			 user_data
+){
+	g_return_if_fail(VENTURE_IS_DATABASE(self));
+
+	self->statement_hook = hook;
+	self->statement_hook_data = user_data;
+}
 
 /* The connections this thread has leased, one per database. */
 typedef struct ReaderLease ReaderLease;
@@ -632,6 +1485,21 @@ venture_database_enable_parallel_reads(
 
 	if (NULL != self->read_pool)
 		return TRUE;
+
+	/*
+	 * An in-memory database is a shared memdb now, so a pool on it would
+	 * open, but nothing above this layer is ready for its readers yet:
+	 * they arrive with conversion step 5. Until then it answers every
+	 * read on the main thread, as it did when each :memory: connection
+	 * was a different, empty database.
+	 */
+	if (self->in_memory)
+	{
+		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_DATABASE,
+		                    "Parallel reads are not available: "
+		                    "the database is in memory");
+		return FALSE;
+	}
 
 	pool = orm_connection_pool_new(self->engine, connections, &local_error);
 	if (NULL == pool)
@@ -736,6 +1604,7 @@ venture_database_execute(
 	GError		**error
 ){
 	g_autoptr(GError) local_error = NULL;
+	VentureStatement statement = { NULL };
 	gboolean ok;
 
 	g_return_val_if_fail(VENTURE_IS_DATABASE(self), FALSE);
@@ -743,25 +1612,31 @@ venture_database_execute(
 
 	venture_database_check_thread(self, "venture_database_execute()");
 
-	g_rec_mutex_lock(&self->lock);
+	if (!writer_turn_lock(self))
+		return FALSE;
 
 	/* A failed nested post rolled back the outer transaction too. Never let
 	 * its caller's remaining writes escape into implicit autocommit. */
-	if (self->transaction_depth > 0 && NULL == self->transaction)
+	if (DB_TX(self)->depth > 0 && NULL == DB_TX(self)->transaction)
 	{
-		g_rec_mutex_unlock(&self->lock);
+		writer_turn_unlock(self);
 		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_DATABASE,
 			"The transaction was already rolled back");
 		return FALSE;
 	}
 
 	__atomic_add_fetch(&self->statements, 1, __ATOMIC_RELAXED);
-	ok = (NULL != params)
-		? orm_connection_execute_with_params(self->connection, sql,
-		                                     params, &local_error)
-		: orm_connection_execute(self->connection, sql, &local_error);
+	statement.kind = VENTURE_STATEMENT_EXECUTE;
+	statement.sql = sql;
+	statement.params = params;
+	ok = venture_database_send(self, &statement, &local_error);
+	if (ok)
+	{
+		self->last_changes = statement.changes;
+		self->last_insert_rowid = statement.last_insert_rowid;
+	}
 
-	g_rec_mutex_unlock(&self->lock);
+	writer_turn_unlock(self);
 
 	if (!ok)
 	{
@@ -782,19 +1657,25 @@ venture_database_query_raw(
 	GError		**error
 ){
 	g_autoptr(GError) local_error = NULL;
+	VentureStatement statement = { NULL };
 	OrmResult *result;
 
 	g_return_val_if_fail(VENTURE_IS_DATABASE(self), NULL);
 	g_return_val_if_fail(NULL != sql, NULL);
 
 	/* A parallel read worker reads through its own leased connection,
-	 * never the primary one and never under its lock. */
+	 * never the primary one and never under its lock. It is already off
+	 * the main thread, and sends on its own thread as it always has;
+	 * conversion step 5 replaces this path with reader connections. */
 	{
 		OrmConnection *leased = reader_lease_for(self);
 
 		if (NULL != leased)
 		{
 			__atomic_add_fetch(&self->statements, 1, __ATOMIC_RELAXED);
+			if (NULL != self->statement_hook)
+				self->statement_hook(self, sql, self->statement_hook_data);
+			venture_database_statement_delay(self);
 			result = (NULL != params)
 				? orm_connection_query_with_params(leased, sql, params, &local_error)
 				: orm_connection_query(leased, sql, &local_error);
@@ -809,24 +1690,27 @@ venture_database_query_raw(
 		}
 	}
 
-	g_rec_mutex_lock(&self->lock);
+	if (!writer_turn_lock(self))
+		return NULL;
 
 	/* PostgreSQL inserts use RETURNING through this path as well. */
-	if (self->transaction_depth > 0 && NULL == self->transaction)
+	if (DB_TX(self)->depth > 0 && NULL == DB_TX(self)->transaction)
 	{
-		g_rec_mutex_unlock(&self->lock);
+		writer_turn_unlock(self);
 		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_DATABASE,
 			"The transaction was already rolled back");
 		return NULL;
 	}
 
 	__atomic_add_fetch(&self->statements, 1, __ATOMIC_RELAXED);
-	result = (NULL != params)
-		? orm_connection_query_with_params(self->connection, sql, params,
-		                                   &local_error)
-		: orm_connection_query(self->connection, sql, &local_error);
+	statement.kind = VENTURE_STATEMENT_QUERY;
+	statement.sql = sql;
+	statement.params = params;
+	result = venture_database_send(self, &statement, &local_error)
+		? g_steal_pointer(&statement.result) : NULL;
+	g_clear_object(&statement.result);
 
-	g_rec_mutex_unlock(&self->lock);
+	writer_turn_unlock(self);
 
 	if (NULL == result)
 	{
@@ -847,24 +1731,26 @@ venture_database_begin(
 	GError		**error
 ){
 	g_autoptr(GError) local_error = NULL;
+	VentureStatement statement = { NULL };
 
 	g_return_val_if_fail(VENTURE_IS_DATABASE(self), FALSE);
 
 	venture_database_check_thread(self, "venture_database_begin()");
 
-	g_rec_mutex_lock(&self->lock);
+	if (!writer_turn_lock(self))
+		return FALSE;
 
-	if (self->transaction_depth > 0 && NULL == self->transaction)
+	if (DB_TX(self)->depth > 0 && NULL == DB_TX(self)->transaction)
 	{
-		g_rec_mutex_unlock(&self->lock);
+		writer_turn_unlock(self);
 		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_DATABASE,
 			"The transaction was already rolled back");
 		return FALSE;
 	}
 
-	self->transaction_depth++;
+	DB_TX(self)->depth++;
 
-	if (self->transaction_depth > 1)
+	if (DB_TX(self)->depth > 1)
 	{
 		/* Nested transactions are not attempted: a nested begin joins
 		 * the one already running so the outermost commit stays in
@@ -874,16 +1760,18 @@ venture_database_begin(
 		return TRUE;
 	}
 
-	self->transaction_owner = g_thread_self();
+	DB_TX(self)->owner = g_thread_self();
 
-	self->transaction = orm_connection_begin_transaction(self->connection,
-	                                                     &local_error);
+	statement.kind = VENTURE_STATEMENT_BEGIN;
+	if (venture_database_send(self, &statement, &local_error))
+		DB_TX(self)->transaction = g_steal_pointer(&statement.transaction);
+	g_clear_object(&statement.transaction);
 
-	if (NULL == self->transaction)
+	if (NULL == DB_TX(self)->transaction)
 	{
-		self->transaction_depth--;
-		self->transaction_owner = NULL;
-		g_rec_mutex_unlock(&self->lock);
+		DB_TX(self)->depth--;
+		DB_TX(self)->owner = NULL;
+		writer_turn_unlock(self);
 		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_DATABASE,
 		            "Cannot begin a transaction: %s",
 		            (NULL != local_error) ? local_error->message : "failed");
@@ -896,25 +1784,30 @@ venture_database_begin(
 gboolean
 venture_database_begin_serializable(VentureDatabase *self, GError **error)
 {
+	VentureStatement statement = { NULL };
+
 	venture_database_check_thread(self, "venture_database_begin_serializable()");
 
-	g_rec_mutex_lock(&self->lock);
-	if (self->transaction_depth != 0)
+	if (!writer_turn_lock(self))
+		return FALSE;
+	if (DB_TX(self)->depth != 0)
 	{
-		g_rec_mutex_unlock(&self->lock);
+		writer_turn_unlock(self);
 		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_PERMISSION_DENIED,
 			"A serializable operation must begin outside an enclosing business transaction");
 		return FALSE;
 	}
-	self->transaction = orm_connection_begin_transaction_with_isolation(self->connection,
-		ORM_ISOLATION_SERIALIZABLE, error);
-	if (self->transaction == NULL)
+	statement.kind = VENTURE_STATEMENT_BEGIN_SERIALIZABLE;
+	if (venture_database_send(self, &statement, error))
+		DB_TX(self)->transaction = g_steal_pointer(&statement.transaction);
+	g_clear_object(&statement.transaction);
+	if (DB_TX(self)->transaction == NULL)
 	{
-		g_rec_mutex_unlock(&self->lock);
+		writer_turn_unlock(self);
 		return FALSE;
 	}
-	self->transaction_depth = 1;
-	self->transaction_owner = g_thread_self();
+	DB_TX(self)->depth = 1;
+	DB_TX(self)->owner = g_thread_self();
 	return TRUE;
 }
 
@@ -939,6 +1832,7 @@ venture_database_commit(
 	GError		**error
 ){
 	g_autoptr(GError) local_error = NULL;
+	VentureStatement statement = { NULL };
 	gboolean ok;
 
 	g_return_val_if_fail(VENTURE_IS_DATABASE(self), FALSE);
@@ -947,16 +1841,16 @@ venture_database_commit(
 	 * what makes that safe rather than merely quiet: another thread may
 	 * legitimately hold a transaction, and releasing a level on its
 	 * behalf would unlock a mutex this thread never took. */
-	if ((0 == self->transaction_depth) ||
-	    (g_thread_self() != self->transaction_owner))
+	if ((0 == DB_TX(self)->depth) ||
+	    (g_thread_self() != DB_TX(self)->owner))
 		return TRUE;
 
-	self->transaction_depth--;
+	DB_TX(self)->depth--;
 
-	if (self->transaction_depth > 0)
+	if (DB_TX(self)->depth > 0)
 	{
 		/* An inner commit. Only the outermost one decides. */
-		g_rec_mutex_unlock(&self->lock);
+		writer_turn_unlock(self);
 		return TRUE;
 	}
 
@@ -966,20 +1860,22 @@ venture_database_commit(
 	 * carry on believing its writes landed. Once any level has rolled
 	 * back, the outermost commit fails.
 	 */
-	if (NULL == self->transaction)
+	if (NULL == DB_TX(self)->transaction)
 	{
-		self->transaction_owner = NULL;
-		g_rec_mutex_unlock(&self->lock);
+		DB_TX(self)->owner = NULL;
+		writer_turn_unlock(self);
 		venture_database_finished_abandoned(self);
 		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_DATABASE,
 		                    "The transaction was already rolled back");
 		return FALSE;
 	}
 
-	ok = orm_transaction_commit(self->transaction, &local_error);
-	g_clear_object(&self->transaction);
-	self->transaction_owner = NULL;
-	g_rec_mutex_unlock(&self->lock);
+	statement.kind = VENTURE_STATEMENT_COMMIT;
+	statement.transaction = DB_TX(self)->transaction;
+	ok = venture_database_send(self, &statement, &local_error);
+	g_clear_object(&DB_TX(self)->transaction);
+	DB_TX(self)->owner = NULL;
+	writer_turn_unlock(self);
 
 	{
 		g_autoptr(VentureAccessScope) internal = venture_access_policy_enter(venture_database_get_access_policy(self), NULL);
@@ -1004,12 +1900,12 @@ venture_database_rollback(VentureDatabase *self)
 
 	g_return_if_fail(VENTURE_IS_DATABASE(self));
 
-	if ((0 == self->transaction_depth) ||
-	    (g_thread_self() != self->transaction_owner))
+	if ((0 == DB_TX(self)->depth) ||
+	    (g_thread_self() != DB_TX(self)->owner))
 		return;
 
-	self->transaction_depth--;
-	abandoned = (0 == self->transaction_depth) && (NULL == self->transaction);
+	DB_TX(self)->depth--;
+	abandoned = (0 == DB_TX(self)->depth) && (NULL == DB_TX(self)->transaction);
 
 	/*
 	 * An inner rollback abandons the whole transaction rather than just
@@ -1018,18 +1914,22 @@ venture_database_rollback(VentureDatabase *self)
 	 * transaction and returns without committing, which is the point:
 	 * once any level has rolled back, the outermost must not succeed.
 	 */
-	if (NULL != self->transaction)
+	if (NULL != DB_TX(self)->transaction)
 	{
 		g_autoptr(VentureAccessScope) internal = venture_access_policy_enter(venture_database_get_access_policy(self), NULL);
-		orm_transaction_rollback(self->transaction, NULL);
-		g_clear_object(&self->transaction);
+		VentureStatement statement = { NULL };
+
+		statement.kind = VENTURE_STATEMENT_ROLLBACK;
+		statement.transaction = DB_TX(self)->transaction;
+		(void)venture_database_send(self, &statement, NULL);
+		g_clear_object(&DB_TX(self)->transaction);
 		g_signal_emit(self, venture_database_signals[SIGNAL_TRANSACTION_FINISHED], 0, FALSE);
 	}
 
-	if (0 == self->transaction_depth)
-		self->transaction_owner = NULL;
+	if (0 == DB_TX(self)->depth)
+		DB_TX(self)->owner = NULL;
 
-	g_rec_mutex_unlock(&self->lock);
+	writer_turn_unlock(self);
 
 	if (abandoned)
 		venture_database_finished_abandoned(self);
@@ -1091,7 +1991,7 @@ venture_database_record_audit(
 
 	/* Historical CRM rows retain their audit trail without becoming new
 	 * business events for notification, webhook or sending automations. */
-	if (g_object_get_data(G_OBJECT(self), "venture-crm-import-quiet") != NULL)
+	if (NULL != venture_database_permit_get(self, VENTURE_DB_PERMIT_CRM_IMPORT_QUIET))
 		return;
 
 	/* Notifications, outbound webhooks and automation are trusted service
@@ -1185,8 +2085,7 @@ venture_database_insert(
 
 		if (ok)
 		{
-			venture_entity_set_id(entity,
-				orm_connection_get_last_insert_rowid(self->connection));
+			venture_entity_set_id(entity, self->last_insert_rowid);
 		}
 	}
 
@@ -1208,7 +2107,7 @@ venture_database_update(
 	GList *values = NULL;
 	OrmDialectType dialect;
 	gboolean ok;
-	gint changes;
+	gint64 changes;
 	guint i;
 	guint placeholder;
 
@@ -1262,7 +2161,7 @@ venture_database_update(
 	values = g_list_append(values, orm_value_new_integer(expected_version));
 
 	ok = venture_database_execute(self, sql->str, values, error);
-	changes = orm_connection_get_changes(self->connection);
+	changes = self->last_changes;
 
 	g_list_free_full(values, (GDestroyNotify)orm_value_free);
 
@@ -1287,14 +2186,14 @@ venture_database_update(
 gboolean
 venture_database_snapshot_insert(VentureDatabase *self, VentureEntity *record, GError **error)
 {
-	g_return_val_if_fail(self->transaction_depth > 0 && self->transaction_owner == g_thread_self(), FALSE);
+	g_return_val_if_fail(DB_TX(self)->depth > 0 && DB_TX(self)->owner == g_thread_self(), FALSE);
 	return venture_database_insert(self, record, error);
 }
 
 gboolean
 venture_database_snapshot_update(VentureDatabase *self, VentureEntity *record, gint64 expected_version, GError **error)
 {
-	g_return_val_if_fail(self->transaction_depth > 0 && self->transaction_owner == g_thread_self(), FALSE);
+	g_return_val_if_fail(DB_TX(self)->depth > 0 && DB_TX(self)->owner == g_thread_self(), FALSE);
 	return venture_database_update(self, record, expected_version, error);
 }
 
@@ -1591,13 +2490,13 @@ database_save_dispatch(
 
 	if (stripe_owned(entity))
 	{
-		if (self->stripe_write_permit != entity)
+		if (DB_TX(self)->stripe_write_permit != entity)
 		{
 			g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION,
 				"Stripe evidence must be written through VentureStripeService");
 			return FALSE;
 		}
-		self->stripe_write_permit = NULL;
+		DB_TX(self)->stripe_write_permit = NULL;
 	}
 	{
 		gboolean handled;
@@ -1886,14 +2785,15 @@ venture_database_save(VentureDatabase *self, VentureEntity *entity,
 	venture_database_check_thread(self, "venture_database_save()");
 	/* A failed child poisons the enclosing transaction. SQL after its
 	 * rollback would otherwise run in autocommit and escape the operation. */
-	g_rec_mutex_lock(&self->lock);
-	if (self->transaction_depth != 0 && self->transaction == NULL)
+	if (!writer_turn_lock(self))
+		return FALSE;
+	if (DB_TX(self)->depth != 0 && DB_TX(self)->transaction == NULL)
 	{
-		g_rec_mutex_unlock(&self->lock);
+		writer_turn_unlock(self);
 		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_DATABASE, "The transaction was already rolled back");
 		return FALSE;
 	}
-	g_rec_mutex_unlock(&self->lock);
+	writer_turn_unlock(self);
 	/* Before anything reads an amount: a validator, a hook or a posting
 	 * must see "12.50" as the organization's money, not the install's. */
 	if (!venture_database_resolve_bare_money(self, entity, error))
@@ -1973,12 +2873,13 @@ database_save_unwrapped(VentureDatabase *self, VentureEntity *entity,
 
 	created = !venture_entity_is_persisted(entity);
 
-	g_rec_mutex_lock(&self->lock);
+	if (!writer_turn_lock(self))
+		return FALSE;
 
 	/* Before the empty-diff fast path: identity edits must not bypass this. */
 	if (!venture_ledger_check_write(self, entity, NULL, FALSE, &ledger_authorized, error))
 	{
-		g_rec_mutex_unlock(&self->lock);
+		writer_turn_unlock(self);
 		return FALSE;
 	}
 	/* Financial records dispatch before the ordinary write, so receipts,
@@ -1990,7 +2891,7 @@ database_save_unwrapped(VentureDatabase *self, VentureEntity *entity,
 		ok = venture_receivables_save_hook(self, entity, actor, &handled, &settlement_authorized, error);
 		if (!ok || handled)
 		{
-			g_rec_mutex_unlock(&self->lock);
+			writer_turn_unlock(self);
 			return ok;
 		}
 	}
@@ -2000,7 +2901,7 @@ database_save_unwrapped(VentureDatabase *self, VentureEntity *entity,
 		gboolean ok = venture_billing_save_hook(self, entity, actor, &handled, error);
 		if (!ok || handled)
 		{
-			g_rec_mutex_unlock(&self->lock);
+			writer_turn_unlock(self);
 			return ok;
 		}
 	}
@@ -2010,7 +2911,7 @@ database_save_unwrapped(VentureDatabase *self, VentureEntity *entity,
 		gboolean ok = venture_projects_save_hook(self, entity, actor, &handled, error);
 		if (!ok || handled)
 		{
-			g_rec_mutex_unlock(&self->lock);
+			writer_turn_unlock(self);
 			return ok;
 		}
 	}
@@ -2022,7 +2923,7 @@ database_save_unwrapped(VentureDatabase *self, VentureEntity *entity,
 		settlement_authorized = settlement_authorized || authorized;
 		if (!ok || handled)
 		{
-			g_rec_mutex_unlock(&self->lock);
+			writer_turn_unlock(self);
 			return ok;
 		}
 	}
@@ -2036,7 +2937,7 @@ database_save_unwrapped(VentureDatabase *self, VentureEntity *entity,
 
 		if (NULL == previous)
 		{
-			g_rec_mutex_unlock(&self->lock);
+			writer_turn_unlock(self);
 			g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND,
 			            "%s #%" G_GINT64_FORMAT " no longer exists",
 			            venture_entity_get_entity_name(entity),
@@ -2050,7 +2951,7 @@ database_save_unwrapped(VentureDatabase *self, VentureEntity *entity,
 		 * nothing worth auditing. */
 		if (0 == json_object_get_size(json_node_get_object(diff)))
 		{
-			g_rec_mutex_unlock(&self->lock);
+			writer_turn_unlock(self);
 			return TRUE;
 		}
 	}
@@ -2060,14 +2961,14 @@ database_save_unwrapped(VentureDatabase *self, VentureEntity *entity,
 	if (!venture_database_check_references(self, entity, previous, error) ||
 	    !venture_database_check_same_parent(self, entity, previous, error))
 	{
-		g_rec_mutex_unlock(&self->lock);
+		writer_turn_unlock(self);
 		return FALSE;
 	}
 
 	/* Likewise the validators, for the same reason. */
 	if (!settlement_authorized && !venture_periods_validate_financial(self, entity, previous, error))
 	{
-		g_rec_mutex_unlock(&self->lock);
+		writer_turn_unlock(self);
 		return FALSE;
 	}
 
@@ -2086,7 +2987,7 @@ database_save_unwrapped(VentureDatabase *self, VentureEntity *entity,
 			if (!validator->validate(self, entity, previous,
 			                         validator->user_data, error))
 			{
-				g_rec_mutex_unlock(&self->lock);
+				writer_turn_unlock(self);
 				return FALSE;
 			}
 		}
@@ -2096,7 +2997,7 @@ database_save_unwrapped(VentureDatabase *self, VentureEntity *entity,
 	 * whatever they let through still fails closed here. */
 	if (!venture_access_policy_validate_privacy(self, entity, previous, error))
 	{
-		g_rec_mutex_unlock(&self->lock);
+		writer_turn_unlock(self);
 		return FALSE;
 	}
 
@@ -2105,7 +3006,7 @@ database_save_unwrapped(VentureDatabase *self, VentureEntity *entity,
 	if (!ledger_authorized &&
 		!venture_ledger_check_write(self, entity, previous, FALSE, NULL, error))
 	{
-		g_rec_mutex_unlock(&self->lock);
+		writer_turn_unlock(self);
 		return FALSE;
 	}
 
@@ -2117,7 +3018,7 @@ database_save_unwrapped(VentureDatabase *self, VentureEntity *entity,
 		 * enclosing operation even if its caller ignores the save error. */
 		if (!venture_database_begin(self, error))
 		{
-			g_rec_mutex_unlock(&self->lock);
+			writer_turn_unlock(self);
 			return FALSE;
 		}
 		if (created)
@@ -2125,36 +3026,36 @@ database_save_unwrapped(VentureDatabase *self, VentureEntity *entity,
 			if (!venture_database_insert(self, entity, error))
 			{
 				venture_database_rollback(self);
-				g_rec_mutex_unlock(&self->lock);
+				writer_turn_unlock(self);
 				return FALSE;
 			}
 		}
 		else if (!venture_database_update(self, entity, expected_version, error))
 		{
 			venture_database_rollback(self);
-			g_rec_mutex_unlock(&self->lock);
+			writer_turn_unlock(self);
 			return FALSE;
 		}
 		if (!venture_custom_fields_sync(self, entity, actor, error))
 		{
 			venture_database_rollback(self);
-			g_rec_mutex_unlock(&self->lock);
+			writer_turn_unlock(self);
 			return FALSE;
 		}
 		if (!venture_business_events_capture(self, entity, previous, error))
 		{
 			venture_database_rollback(self);
-			g_rec_mutex_unlock(&self->lock);
+			writer_turn_unlock(self);
 			return FALSE;
 		}
 		if (!venture_database_commit(self, error))
 		{
-			g_rec_mutex_unlock(&self->lock);
+			writer_turn_unlock(self);
 			return FALSE;
 		}
 	}
 
-	g_rec_mutex_unlock(&self->lock);
+	writer_turn_unlock(self);
 
 	venture_database_record_audit(self,
 		created ? VENTURE_AUDIT_ACTION_CREATE : VENTURE_AUDIT_ACTION_UPDATE,
@@ -2418,7 +3319,7 @@ venture_database_delete(
 	GError			**error
 ){
 	g_autoptr(GDateTime) now = NULL;
-	g_autoptr(GRecMutexLocker) ledger_lock = NULL;
+	g_autoptr(VentureDatabaseTurn) ledger_lock = NULL;
 	gint64 expected_version;
 
 	g_return_val_if_fail(VENTURE_IS_DATABASE(self), FALSE);
@@ -2449,7 +3350,9 @@ venture_database_delete(
 		if (handled || !result) return result;
 	}
 
-	ledger_lock = g_rec_mutex_locker_new(&self->lock);
+	ledger_lock = venture_database_turn_acquire(self);
+	if (NULL == ledger_lock)
+		return FALSE;
 	if (!venture_ledger_check_write(self, entity, NULL, TRUE, NULL, error))
 		return FALSE;
 	if (stripe_owned(entity))
@@ -2535,7 +3438,7 @@ venture_database_restore(
 	GError			**error
 ){
 	gint64 expected_version;
-	g_autoptr(GRecMutexLocker) ledger_lock = NULL;
+	g_autoptr(VentureDatabaseTurn) ledger_lock = NULL;
 
 	g_return_val_if_fail(VENTURE_IS_DATABASE(self), FALSE);
 	g_return_val_if_fail(VENTURE_IS_ENTITY(entity), FALSE);
@@ -2551,7 +3454,9 @@ venture_database_restore(
 		if (handled || !result) return result;
 	}
 
-	ledger_lock = g_rec_mutex_locker_new(&self->lock);
+	ledger_lock = venture_database_turn_acquire(self);
+	if (NULL == ledger_lock)
+		return FALSE;
 	if (!venture_ledger_check_write(self, entity, NULL, TRUE, NULL, error))
 		return FALSE;
 	if (stripe_owned(entity))
@@ -2613,7 +3518,7 @@ venture_database_purge(
 	g_autofree gchar *table = NULL;
 	GList *params = NULL;
 	gboolean ok;
-	g_autoptr(GRecMutexLocker) ledger_lock = NULL;
+	g_autoptr(VentureDatabaseTurn) ledger_lock = NULL;
 
 	g_return_val_if_fail(VENTURE_IS_DATABASE(self), FALSE);
 	g_return_val_if_fail(VENTURE_IS_ENTITY(entity), FALSE);
@@ -2630,7 +3535,9 @@ venture_database_purge(
 		if (handled || !result) return result;
 	}
 
-	ledger_lock = g_rec_mutex_locker_new(&self->lock);
+	ledger_lock = venture_database_turn_acquire(self);
+	if (NULL == ledger_lock)
+		return FALSE;
 	if (!venture_ledger_check_write(self, entity, NULL, TRUE, NULL, error))
 		return FALSE;
 	if (stripe_owned(entity))
@@ -3136,7 +4043,7 @@ venture_database_migrate(
 	VentureEntityRegistry *registry,
 	GError **error
 ){
-	g_autoptr(GRecMutexLocker) lock = NULL;
+	g_autoptr(VentureDatabaseTurn) lock = NULL;
 	g_autoptr(OrmMigrator) migrator = NULL;
 	g_autoptr(GArray) applied = NULL;
 	g_autoptr(GArray) pending = NULL;
@@ -3144,8 +4051,10 @@ venture_database_migrate(
 
 	g_return_val_if_fail(VENTURE_IS_DATABASE(self), FALSE);
 	g_return_val_if_fail(VENTURE_IS_ENTITY_REGISTRY(registry), FALSE);
-	lock = g_rec_mutex_locker_new(&self->lock);
-	if (self->transaction_depth != 0)
+	lock = venture_database_turn_acquire(self);
+	if (NULL == lock)
+		return FALSE;
+	if (DB_TX(self)->depth != 0)
 	{
 		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT,
 			"Startup migrations require an idle database connection");
@@ -3183,11 +4092,13 @@ venture_stripe_save_owned(VentureDatabase *database, VentureEntity *entity,
 	const VentureActor *actor, GError **error)
 {
 	gboolean ok;
-	g_autoptr(GRecMutexLocker) locker = g_rec_mutex_locker_new(&database->lock);
+	g_autoptr(VentureDatabaseTurn) locker = venture_database_turn_acquire(database);
 
-	database->stripe_write_permit = entity;
+	if (NULL == locker)
+		return FALSE;
+	DB_TX(database)->stripe_write_permit = entity;
 	ok = venture_database_save(database, entity, actor, error);
-	database->stripe_write_permit = NULL;
+	DB_TX(database)->stripe_write_permit = NULL;
 	return ok;
 }
 
@@ -3209,11 +4120,11 @@ venture_database_get_access_policy(VentureDatabase *self)
 
 gboolean venture_database_has_transaction(VentureDatabase *self)
 {
-	gboolean active;
-	g_rec_mutex_lock(&self->lock);
-	active = self->transaction_depth != 0;
-	g_rec_mutex_unlock(&self->lock);
-	return active;
+	g_return_val_if_fail(VENTURE_IS_DATABASE(self), FALSE);
+
+	/* Not the turn. The other stack in test (c), and the idle that
+	 * waits out a transaction, both ask while the holder still has it. */
+	return DB_TX(self)->depth != 0;
 }
 
 VentureMailOutbox *venture_database_get_mail_outbox(VentureDatabase *self)
@@ -3227,10 +4138,11 @@ VentureLeadService *
 venture_database_get_lead_service(VentureDatabase *self)
 {
 	g_return_val_if_fail(VENTURE_IS_DATABASE(self), NULL);
-	g_rec_mutex_lock(&self->lock);
+	if (!writer_turn_lock(self))
+		return NULL;
 	if (self->lead_service == NULL)
 		self->lead_service = g_object_new(VENTURE_TYPE_LEAD_SERVICE, "database", self, NULL);
-	g_rec_mutex_unlock(&self->lock);
+	writer_turn_unlock(self);
 	return self->lead_service;
 }
 
@@ -3319,10 +4231,12 @@ venture_database_get_action_registry(VentureDatabase *self)
 	return self->actions;
 }
 
-GRecMutexLocker *
+VentureDatabaseTurn *
 venture_database_lock_scope(VentureDatabase *self)
 {
-	return g_rec_mutex_locker_new(&self->lock);
+	g_return_val_if_fail(VENTURE_IS_DATABASE(self), NULL);
+
+	return venture_database_turn_acquire(self);
 }
 
 guint64

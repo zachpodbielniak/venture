@@ -4,6 +4,9 @@
 #include <string.h>
 #include "venture-test-util.h"
 #include "venture-test-accounting.h"
+#include <libsoup/soup.h>
+#include "venture-test-held.h"
+#include "core/venture-fiber-private.h"
 
 typedef struct
 {
@@ -228,6 +231,91 @@ test_idempotent_import(Fixture *f, gconstpointer data)
 	g_assert_no_error(error);
 	g_assert_cmpint(imported, ==, 0);
 	g_assert_cmpuint(count_type(f, VENTURE_TYPE_INVOICE), ==, 1);
+}
+
+/* What a rule bound to commerce_imported was handed. */
+typedef struct { guint calls; gchar *imported; gchar *status; } ImportedWitness;
+static gboolean
+imported_witness(VentureContext *context, const gchar *name, GVariant *params, GVariant **result,
+	gpointer user_data, GError **error)
+{
+	ImportedWitness *witness = user_data;
+	(void)context; (void)name; (void)error;
+	witness->calls++;
+	g_free(witness->imported);
+	g_free(witness->status);
+	witness->imported = g_strdup(venture_automation_argument(params, 0));
+	witness->status = g_strdup(venture_automation_argument(params, 1));
+	if (result) *result = venture_automation_result_new(1, NULL, NULL);
+	return TRUE;
+}
+
+/*
+ * venture->commerce_import answers {'queued'} at once now (ticket #98): the
+ * import runs on a fiber of its own, and what the call once answered
+ * reaches a rule as the commerce_imported event. Breaks if the event is
+ * not registered, not raised, or raised without the count.
+ */
+static void
+test_import_event(Fixture *f, gconstpointer data)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureCommerceService) service = NULL;
+	g_autoptr(VentureAutomation) automation = NULL;
+	g_autoptr(GVariant) answer = NULL;
+	g_autofree gchar *dir = g_dir_make_tmp("venture-commerce-event-XXXXXX", NULL);
+	g_autofree gchar *pods = g_build_filename(dir, "automations.pod", NULL);
+	g_autofree gchar *org = g_strdup_printf("%" G_GINT64_FORMAT, f->org);
+	const gchar *arguments[] = { org, "fake", NULL };
+	ImportedWitness witness = { 0, NULL, NULL };
+	FakeConnector *connector;
+	gboolean queued = FALSE;
+	gint64 deadline;
+	(void)data;
+	/* As a server does: the import is spawned onto a fiber of its own. */
+	venture_fiber_init();
+	g_object_set(f->config, "state-dir", dir, "automation-enabled", TRUE, NULL);
+	service = venture_commerce_service_new(f->db, f->org, NULL, &error);
+	g_assert_no_error(error);
+	connector = g_object_new(fake_connector_get_type(), NULL);
+	g_ptr_array_add(connector->orders, order(f, "shopify:2001", "Scarf", "15 USD", TRUE));
+	venture_commerce_connector_registry_add_factory(venture_commerce_service_get_registry(service),
+		VENTURE_COMMERCE_CONNECTOR_FACTORY(connector));
+	venture_context_set_commerce_service(f->context, service);
+	g_assert_true(venture_automation_handler_registry_has_event(
+		venture_context_get_automation_handlers(f->context), "commerce_imported"));
+	g_assert_true(venture_automation_handler_registry_add(venture_context_get_automation_handlers(f->context),
+		"seen", NULL, imported_witness, &witness, NULL, &error));
+	g_assert_no_error(error);
+	g_assert_true(g_file_set_contents(pods,
+		"pod shop = venture->new();\n"
+		"shop->commerce_imported => venture->seen(\"{event->imported}\", \"{event->status}\");\n", -1, &error));
+	g_assert_no_error(error);
+	automation = venture_automation_new(f->context, &error);
+	g_assert_no_error(error);
+	venture_context_set_automation(f->context, automation);
+	g_assert_true(venture_automation_start(automation, &error));
+	g_assert_no_error(error);
+
+	g_assert_true(venture_automation_invoke(automation, "commerce_import", arguments, &answer, &error));
+	g_assert_no_error(error);
+	g_assert_true(g_variant_lookup(answer, "queued", "b", &queued));
+	g_assert_true(queued);
+	/* Nothing imported yet: the import waits for its fiber. */
+	g_assert_cmpuint(witness.calls, ==, 0);
+	deadline = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+	while (witness.calls == 0 && g_get_monotonic_time() < deadline)
+		g_main_context_iteration(NULL, TRUE);
+	g_assert_cmpuint(witness.calls, ==, 1);
+	g_assert_cmpstr(witness.imported, ==, "1");
+	g_assert_cmpstr(witness.status, ==, "ok");
+	g_assert_cmpuint(count_type(f, VENTURE_TYPE_INVOICE), ==, 1);
+
+	venture_automation_stop(automation);
+	venture_context_set_automation(f->context, NULL);
+	g_free(witness.imported);
+	g_free(witness.status);
+	venture_test_remove_tree(dir);
 }
 
 static void
@@ -838,6 +926,117 @@ static void test_malformed_provider_response(void)
 	}
 }
 
+/* --- An import waiting on the shop holds nobody else (ticket #98) ------- */
+
+/* A transport that answers only when the test lets it: the shop, held. */
+typedef struct { GObject parent; GTask *task; VentureTestHeld *held; guint calls; } HeldTransport;
+typedef struct { GObjectClass parent; } HeldTransportClass;
+GType held_transport_get_type(void);
+static void held_transport_iface(VentureBankFeedTransportInterface *iface);
+G_DEFINE_TYPE_WITH_CODE(HeldTransport, held_transport, G_TYPE_OBJECT,
+	G_IMPLEMENT_INTERFACE(VENTURE_TYPE_BANK_FEED_TRANSPORT, held_transport_iface))
+static void
+held_transport_get_async(VentureBankFeedTransport *transport, const gchar *url,
+	const gchar *authorization, GCancellable *cancellable,
+	GAsyncReadyCallback callback, gpointer user_data)
+{
+	HeldTransport *self = (HeldTransport *)transport;
+	g_autoptr(GTask) task = g_task_new(transport, cancellable, callback, user_data);
+	(void)url; (void)authorization;
+	self->calls++;
+	/* Only the first read is held; the shop answers the rest at once. */
+	if (self->calls > 1)
+	{
+		g_task_return_pointer(task, g_strdup("{\"orders\":[],\"shop\":{\"id\":1,\"myshopify_domain\":\"shop.myshopify.com\"}}"), g_free);
+		return;
+	}
+	self->task = g_steal_pointer(&task);
+	venture_test_held_reached(self->held);
+}
+static void
+held_transport_release(gpointer data)
+{
+	HeldTransport *self = data;
+	GTask *task = g_steal_pointer(&self->task);
+	if (task == NULL) return;
+	g_task_return_pointer(task, g_strdup("{\"orders\":[],\"shop\":{\"id\":1,\"myshopify_domain\":\"shop.myshopify.com\"}}"), g_free);
+	g_object_unref(task);
+}
+static void held_transport_iface(VentureBankFeedTransportInterface *iface) { iface->get_async = held_transport_get_async; }
+static void held_transport_class_init(HeldTransportClass *klass) { (void)klass; }
+static void held_transport_init(HeldTransport *self) { (void)self; }
+
+typedef struct
+{
+	gchar *dir;
+	VentureWebServer *server;
+	HeldTransport *transport;
+	gchar *read_path;
+} HeldShop;
+
+static void
+held_shop_start(Fixture *f, HeldShop *shop, VentureTestHeld *held)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureCommerceService) service = NULL;
+	memset(shop, 0, sizeof *shop);
+	shop->dir = g_dir_make_tmp("venture-commerce-held-XXXXXX", &error);
+	g_assert_no_error(error);
+	g_object_set(f->config, "state-dir", shop->dir, "server-bind-address", "127.0.0.1",
+		"server-port", (gint64)0, "security-require-auth", FALSE, NULL);
+	shop->transport = g_object_new(held_transport_get_type(), NULL);
+	shop->transport->held = held;
+	service = venture_commerce_service_new(f->db, f->org, VENTURE_BANK_FEED_TRANSPORT(shop->transport), &error);
+	g_assert_no_error(error);
+	venture_context_set_commerce_service(f->context, service);
+	shop->server = venture_web_server_new(f->context, &error);
+	g_assert_no_error(error);
+	g_assert_true(venture_web_server_start(shop->server, &error));
+	g_assert_no_error(error);
+	shop->read_path = g_strdup_printf("/api/v1/company/%" G_GINT64_FORMAT, f->company);
+	memset(held, 0, sizeof *held);
+	held->base_url = venture_web_server_get_base_url(shop->server);
+	held->read_path = shop->read_path;
+	held->release = held_transport_release;
+	held->release_data = shop->transport;
+}
+
+static void
+held_shop_stop(HeldShop *shop)
+{
+	venture_web_server_stop(shop->server);
+	g_clear_object(&shop->server);
+	g_clear_object(&shop->transport);
+	venture_test_remove_tree(shop->dir);
+	g_free(shop->dir);
+	g_free(shop->read_path);
+}
+
+/*
+ * Breaks if POST /api/v1/commerce/import waits for the shop in place: the
+ * shop's first page is held, and a record GET by another client must be
+ * answered within a second meanwhile. The transport's synchronous GET
+ * once iterated the default main context.
+ */
+static void
+test_import_route_leaves_reads_free(Fixture *f, gconstpointer data)
+{
+	HeldShop shop;
+	VentureTestHeld held;
+	g_autofree gchar *answer = NULL;
+	SoupMessage *import;
+	(void)data;
+	held_shop_start(f, &shop, &held);
+	import = venture_test_held_run(&held, "POST", "/api/v1/commerce/import", "application/json",
+		"{\"connector\":\"shopify\"}", "commerce import");
+	answer = venture_test_held_text(&held);
+	g_assert_cmpuint(soup_message_get_status(import), ==, 200);
+	g_assert_nonnull(strstr(answer, "\"imported\" : 0"));
+	venture_test_held_clear(&held);
+	held_shop_stop(&shop);
+}
+
+
 int
 main(int argc, char **argv)
 {
@@ -856,6 +1055,7 @@ main(int argc, char **argv)
 	g_test_add("/commerce/legacy-adoption", Fixture, NULL, setup, test_explicit_legacy_adoption, teardown);
 	g_test_add("/commerce/account-validation-test", Fixture, NULL, setup, test_shop_validation_and_test, teardown);
 	g_test_add("/commerce/idempotent-import", Fixture, NULL, setup, test_idempotent_import, teardown);
+	g_test_add("/commerce/import-event", Fixture, NULL, setup, test_import_event, teardown);
 	g_test_add("/commerce/failure-rollback", Fixture, NULL, setup, test_failure_rolls_back, teardown);
 	g_test_add("/commerce/shopify-currency-cancelled", Fixture, NULL, setup, test_shopify_currency_and_cancelled, teardown);
 	g_test_add("/commerce/shopify-refuses-usd-default", Fixture, NULL, setup, test_shopify_refuses_bare_usd, teardown);
@@ -864,5 +1064,6 @@ main(int argc, char **argv)
 	g_test_add_func("/commerce/unsupported-amounts", test_shopify_unsupported_amounts);
 	g_test_add("/commerce/total-mismatch", Fixture, NULL, setup, test_shopify_total_mismatch, teardown);
 	g_test_add("/commerce/scoped-plugin", Fixture, NULL, setup, test_scoped_plugin_import, teardown);
+	g_test_add("/commerce/held/import-route", Fixture, NULL, setup, test_import_route_leaves_reads_free, teardown);
 	return g_test_run();
 }

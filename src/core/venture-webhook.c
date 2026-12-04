@@ -6,6 +6,7 @@
  */
 
 #include "venture.h"
+#include "core/venture-fiber-private.h"
 
 #include <libsoup/soup.h>
 #include <string.h>
@@ -1287,37 +1288,20 @@ venture_webhook_set_token(
 	return NULL != saved;
 }
 
+/* The bound on a Test's wait, past the session's own timeout. */
 typedef struct
 {
-	GMainLoop	*loop;
-	GBytes		*response;
-	GError		*error;
-	gboolean	 finished;
-} VentureWebhookWait;
-
-static void
-venture_webhook_test_done(
-	GObject		*source,
-	GAsyncResult	*result,
-	gpointer	 user_data
-){
-	VentureWebhookWait *wait = user_data;
-
-	wait->response = soup_session_send_and_read_finish(SOUP_SESSION(source),
-	                                                   result, &wait->error);
-	wait->finished = TRUE;
-
-	if (g_main_loop_is_running(wait->loop))
-		g_main_loop_quit(wait->loop);
-}
+	GCancellable	*cancel;
+	gboolean	 expired;
+} VentureWebhookGuard;
 
 static gboolean
-venture_webhook_test_timeout(gpointer user_data)
+venture_webhook_test_guard(gpointer user_data)
 {
-	VentureWebhookWait *wait = user_data;
+	VentureWebhookGuard *guard = user_data;
 
-	if (!wait->finished && g_main_loop_is_running(wait->loop))
-		g_main_loop_quit(wait->loop);
+	guard->expired = TRUE;
+	g_cancellable_cancel(guard->cancel);
 
 	return G_SOURCE_REMOVE;
 }
@@ -1330,7 +1314,11 @@ venture_webhook_test(
 ){
 	g_autoptr(SoupSession) session = NULL;
 	g_autoptr(SoupMessage) message = NULL;
-	g_autoptr(GMainLoop) loop = NULL;
+	g_autoptr(GCancellable) cancel = NULL;
+	g_autoptr(GMainContext) waited_on = NULL;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GBytes) response = NULL;
+	g_autoptr(GError) send_error = NULL;
 	g_autofree gchar *delivery_id = NULL;
 	g_autofree gchar *body = NULL;
 	g_autofree gchar *token = NULL;
@@ -1338,11 +1326,12 @@ venture_webhook_test(
 	g_autofree gchar *masked = NULL;
 	g_autofree gchar *failure = NULL;
 	g_autofree gchar *label = NULL;
-	VentureWebhookWait wait;
+	VentureWebhookGuard guard;
+	VentureFiberWait *wait;
 	VentureEntity *delivery;
+	GSource *bound;
 	gint64 started;
 	guint status = 0;
-	guint timeout_id;
 
 	g_return_val_if_fail(VENTURE_IS_CONTEXT(context), NULL);
 	g_return_val_if_fail(VENTURE_IS_WEBHOOK(webhook), NULL);
@@ -1359,69 +1348,74 @@ venture_webhook_test(
 	if (NULL == message)
 		return NULL;
 
+	/*
+	 * Somebody pressed Test and is waiting to be told whether the far end
+	 * is there, so the call has an answer before it returns. It is never
+	 * waited for by blocking the main loop: that stops every source in
+	 * the process, including whatever serves the far end when the far end
+	 * is this program -- the case an operator tries first, pointing a
+	 * webhook at their own install, which deadlocked until the timeout.
+	 *
+	 * Nor in a nested main loop, as it once was: that kept the read
+	 * workers' gate shut and every waiter beneath it held for as long as
+	 * this took (ticket #98). The routes answer from a fiber, which
+	 * yields here (venture_fiber_wait_begin()); a plain stack -- a test,
+	 * a request under a support scope -- waits on a private context with
+	 * nothing of the main loop's nested inside it.
+	 *
+	 * Made after the wait begins, so the session and the bound bind to
+	 * the context the wait runs.
+	 */
+	wait = venture_fiber_wait_begin(venture_context_get_database(context));
 	session = soup_session_new();
 	soup_session_set_timeout(session, VENTURE_WEBHOOK_TIMEOUT);
 	soup_session_set_user_agent(session, "VENTURE/" VENTURE_VERSION_S " ");
+	cancel = g_cancellable_new();
 	started = g_get_monotonic_time();
 
-	/*
-	 * Sent asynchronously and waited for in a nested main loop, rather
-	 * than with the blocking call this obviously wants to be.
-	 *
-	 * Somebody pressed Test and is waiting to be told whether the far
-	 * end is there, so the call has to have an answer before it
-	 * returns -- but blocking the main loop to get one stops every
-	 * source in the process, including whatever is serving the far end
-	 * when the far end happens to be this program. That is not a
-	 * hypothetical: it is exactly the case an operator tries first,
-	 * pointing a webhook at their own install to see what the body
-	 * looks like, and it deadlocked until the timeout.
-	 *
-	 * This is the ordinary GLib idiom for a synchronous wrapper around
-	 * an asynchronous call, and it is safe here for the reason the
-	 * nested loops in the automation engine are not: this one runs on
-	 * the main thread with no handler of ours on a worker underneath
-	 * it.
-	 */
-	loop = g_main_loop_new(NULL, FALSE);
-	wait.loop = loop;
-	wait.response = NULL;
-	wait.error = NULL;
-	wait.finished = FALSE;
+	/* A bound, in case the session's own timeout never fires: it cancels
+	 * the send, which then calls back, so the wait always ends. */
+	guard.cancel = cancel;
+	guard.expired = FALSE;
+	waited_on = g_main_context_ref_thread_default();
+	bound = g_timeout_source_new((guint)(VENTURE_WEBHOOK_TIMEOUT + 5) * 1000U);
+	g_source_set_callback(bound, venture_webhook_test_guard, &guard, NULL);
+	g_source_set_static_name(bound, "venture-webhook-test-bound");
+	g_source_attach(bound, waited_on);
 
 	soup_session_send_and_read_async(session, message, G_PRIORITY_DEFAULT,
-	                                 NULL, venture_webhook_test_done, &wait);
+	                                 cancel, venture_fiber_wait_ready, wait);
+	result = venture_fiber_wait_end(wait);
 
-	/* A guard, in case the session's own timeout never fires. */
-	timeout_id = g_timeout_add_seconds(VENTURE_WEBHOOK_TIMEOUT + 5,
-	                                   venture_webhook_test_timeout, &wait);
-	g_main_loop_run(loop);
-	g_source_remove(timeout_id);
+	g_source_destroy(bound);
+	g_source_unref(bound);
 
-	if (NULL != wait.response)
+	response = soup_session_send_and_read_finish(session, result, &send_error);
+
+	if (NULL != response)
 	{
 		gsize length = 0;
 		const gchar *data;
 
 		status = soup_message_get_status(message);
-		data = g_bytes_get_data(wait.response, &length);
+		data = g_bytes_get_data(response, &length);
 
 		if ((NULL != data) && (length > 0))
 			text = g_strndup(data, MIN(length,
 			                           (gsize)VENTURE_WEBHOOK_EXCERPT * 2));
 	}
 
+	/* Cut off by the bound, the send's error is the cancellation: what
+	 * happened is that the far end did not answer. (The bound may also
+	 * fire after the answer came and before this stack resumed.) */
 	masked = venture_webhook_redact(text, token);
-	failure = venture_webhook_redact((NULL != wait.error) ? wait.error->message
-	                                                      : (wait.finished ? NULL : "It did not answer"),
+	failure = venture_webhook_redact((guard.expired && NULL == response) ? "It did not answer"
+	                                               : ((NULL != send_error) ? send_error->message : NULL),
 	                                 token);
 	delivery = venture_webhook_record_delivery(context,
 		venture_entity_get_id(webhook), venture_entity_get_organization_id(webhook), "webhook.test", "webhook",
 		venture_entity_get_id(webhook), label, body, status, masked, failure,
 		(g_get_monotonic_time() - started) / 1000);
-
-	g_clear_pointer(&wait.response, g_bytes_unref);
-	g_clear_error(&wait.error);
 
 	return delivery;
 }

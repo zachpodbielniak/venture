@@ -283,6 +283,142 @@ test_utc_midnight_roundtrip(Fixture *f, gconstpointer data)
 	g_assert_cmpint(g_date_time_compare(before, persisted), ==, 0);
 }
 
+/* The value an edit page put in the box named @name. */
+static gchar *
+box_value(const gchar *page, const gchar *name)
+{
+	g_autofree gchar *lead = g_strdup_printf("name=\"%s\" value=\"", name);
+	const gchar *at = strstr(page, lead);
+	const gchar *end;
+
+	g_assert_nonnull(at);
+	at += strlen(lead);
+	end = strchr(at, '"');
+	g_assert_nonnull(end);
+	return g_strndup(at, end - at);
+}
+
+/* A job whose arrival window is stored from these two spellings. */
+static gint64
+job_with_window(Fixture *f, const gchar *from, const gchar *to)
+{
+	g_autoptr(GDateTime) start = venture_time_from_string(from, NULL);
+	g_autoptr(GDateTime) end = venture_time_from_string(to, NULL);
+	g_autoptr(VentureEntity) job = g_object_new(VENTURE_TYPE_JOB, "title", "Round trip",
+		"company-id", f->company, "window-start", start, "window-end", end, NULL);
+
+	venture_entity_set_organization_id(job, f->org);
+	save(f, job);
+	return venture_entity_get_id(job);
+}
+
+/* Open job @id's edit form, post both window boxes back exactly as drawn,
+ * and return the stored window start as VENTURE spells it. The title is
+ * changed so the row is really written: a save whose values are all the
+ * same moments writes nothing and would hide a respelled time. */
+static gchar *
+repost_window(Fixture *f, gint64 id)
+{
+	g_autofree gchar *path = g_strdup_printf("/e/job/%" G_GINT64_FORMAT, id);
+	g_autofree gchar *edit = g_strconcat(path, "/edit", NULL);
+	g_autofree gchar *page = NULL, *from = NULL, *to = NULL, *form = NULL;
+	g_autoptr(VentureEntity) job = NULL;
+	g_autoptr(VentureEntity) after = NULL;
+	g_autoptr(GDateTime) stored = NULL;
+
+	g_assert_cmpuint(request(f, "GET", edit, NULL, NULL, &page), ==, 200);
+	from = box_value(page, "window-start");
+	to = box_value(page, "window-end");
+	job = venture_database_get(f->db, VENTURE_TYPE_JOB, id, NULL);
+	g_assert_nonnull(job);
+	form = g_strdup_printf("title=Round+trip+edited&company-id=%" G_GINT64_FORMAT
+		"&window-start=%s&window-end=%s&version=%" G_GINT64_FORMAT,
+		f->company, from, to, venture_entity_get_version(job));
+	g_assert_cmpuint(request(f, "POST", path, form, NULL, NULL) / 100, ==, 3);
+	after = venture_database_get(f->db, VENTURE_TYPE_JOB, id, NULL);
+	g_assert_nonnull(after);
+	g_object_get(after, "window-start", &stored, NULL);
+	g_assert_nonnull(stored);
+	return venture_time_to_string(stored);
+}
+
+/* VENTURE #93: an instant at midnight UTC stays an instant through the
+ * date-and-time box, both when it was already stored and when it is typed
+ * (8 p.m. in New York). The form used to write it back in the spelling of
+ * a calendar date. */
+static void
+test_midnight_instant_form(Fixture *f, gconstpointer data)
+{
+	g_autofree gchar *stored = NULL, *typed = NULL, *form = NULL;
+	g_autoptr(GPtrArray) jobs = NULL;
+	g_autoptr(GDateTime) start = NULL;
+	gint64 id;
+
+	(void)data;
+	id = job_with_window(f, "2026-10-22T00:00:00.000Z", "2026-10-22T01:00:00Z");
+	stored = repost_window(f, id);
+	g_assert_cmpstr(stored, ==, "2026-10-22T00:00:00.000000Z");
+
+	form = g_strdup_printf("title=Evening&company-id=%" G_GINT64_FORMAT
+		"&window-start=2026-10-21T20:00&window-end=2026-10-21T21:00", f->company);
+	g_assert_cmpuint(request(f, "POST", "/e/job", form, NULL, NULL) / 100, ==, 3);
+	jobs = rows(f, VENTURE_TYPE_JOB);
+	g_assert_cmpuint(jobs->len, ==, 2);
+	g_object_get(g_ptr_array_index(jobs, 1), "window-start", &start, NULL);
+	typed = venture_time_to_string(start);
+	g_assert_cmpstr(typed, ==, "2026-10-22T00:00:00.000000Z");
+}
+
+/* A calendar date stays one: in a date box, and in a date-and-time box
+ * left as it was drawn. */
+static void
+test_calendar_date_form(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureEntity) plan = g_object_new(VENTURE_TYPE_MAINTENANCE_PLAN,
+		"name", "Annual service", "company-id", f->company, NULL);
+	g_autoptr(VentureEntity) after = NULL;
+	g_autoptr(GDateTime) day = venture_time_from_string("2026-10-21", NULL);
+	g_autoptr(GDateTime) visit = NULL;
+	g_autofree gchar *path = NULL, *edit = NULL, *page = NULL, *value = NULL;
+	g_autofree gchar *form = NULL, *spelled = NULL, *stored = NULL;
+	gint64 id;
+
+	(void)data;
+	g_object_set(plan, "next-visit", day, NULL);
+	venture_entity_set_organization_id(plan, f->org);
+	save(f, plan);
+	path = g_strdup_printf("/e/maintenance_plan/%" G_GINT64_FORMAT, venture_entity_get_id(plan));
+	edit = g_strconcat(path, "/edit", NULL);
+	g_assert_cmpuint(request(f, "GET", edit, NULL, NULL, &page), ==, 200);
+	value = box_value(page, "next-visit");
+	g_assert_cmpstr(value, ==, "2026-10-21");
+	form = g_strdup_printf("name=Annual+service+edited&company-id=%" G_GINT64_FORMAT
+		"&next-visit=%s&version=%" G_GINT64_FORMAT,
+		f->company, value, venture_entity_get_version(plan));
+	g_assert_cmpuint(request(f, "POST", path, form, NULL, NULL) / 100, ==, 3);
+	after = venture_database_get(f->db, VENTURE_TYPE_MAINTENANCE_PLAN, venture_entity_get_id(plan), NULL);
+	g_object_get(after, "next-visit", &visit, NULL);
+	spelled = venture_time_to_string(visit);
+	g_assert_cmpstr(spelled, ==, "2026-10-21T00:00:00Z");
+
+	id = job_with_window(f, "2026-10-22", "2026-10-23");
+	stored = repost_window(f, id);
+	g_assert_cmpstr(stored, ==, "2026-10-22T00:00:00Z");
+}
+
+/* An instant away from midnight comes back as the same instant. */
+static void
+test_instant_form(Fixture *f, gconstpointer data)
+{
+	g_autofree gchar *stored = NULL;
+	gint64 id;
+
+	(void)data;
+	id = job_with_window(f, "2026-10-21T12:30:00Z", "2026-10-21T14:00:00Z");
+	stored = repost_window(f, id);
+	g_assert_cmpstr(stored, ==, "2026-10-21T12:30:00Z");
+}
+
 /* A technician's day: their jobs on that day, earliest first, with what
  * they need at the door; nobody else's, no other day's, no cancelled. */
 static void
@@ -335,5 +471,8 @@ main(int argc, char *argv[])
 	g_test_add("/booking-times/old-date-value", Fixture, NULL, setup, test_old_date_value, teardown);
 	g_test_add("/booking-times/technician-day", Fixture, NULL, setup, test_technician_day, teardown);
 	g_test_add("/booking-times/utc-midnight-roundtrip", Fixture, NULL, setup, test_utc_midnight_roundtrip, teardown);
+	g_test_add("/booking-times/midnight-instant-form", Fixture, NULL, setup, test_midnight_instant_form, teardown);
+	g_test_add("/booking-times/calendar-date-form", Fixture, NULL, setup, test_calendar_date_form, teardown);
+	g_test_add("/booking-times/instant-form", Fixture, NULL, setup, test_instant_form, teardown);
 	return g_test_run();
 }

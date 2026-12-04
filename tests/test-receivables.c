@@ -2484,6 +2484,98 @@ test_midnight_boundary(Fixture *f, gconstpointer data)
 	}
 }
 
+/* Where Fedora's libfaketime package puts the preload library. */
+#define FAKETIME_LIBRARY "/usr/lib64/libfaketime.so.1"
+
+/* recv_pay() with the date exactly as a client spelled it. */
+static void
+recv_pay_text(Fixture *f, VentureEntity *invoice, const gchar *date, gboolean accept, const gchar *fragment)
+{
+	g_autoptr(VentureEntity) payment = NULL;
+	g_autoptr(GError) error = NULL;
+	gboolean ok;
+
+	payment = payment_new(f, venture_entity_get_id(invoice), "10 USD", date);
+	ok = venture_database_save(f->database, payment, NULL, &error);
+	if (accept)
+	{
+		g_assert_no_error(error);
+		g_assert_true(ok);
+		return;
+	}
+	g_assert_false(ok);
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
+	g_test_message("refused %s: %s", date, error->message);
+	g_assert_nonnull(strstr(error->message, fragment));
+}
+
+/*
+ * VENTURE #80 on the receivables side: at the first second of the UTC day D,
+ * with the business zone in New York (still D - 1), the instant at midnight
+ * UTC spelled as an instant is a receipt from a moment ago and is accepted;
+ * "DT00:00:00Z", VENTURE's spelling of the calendar date D, is tomorrow and
+ * is refused with a message naming the instant's spelling. The clock is
+ * faked by rerunning the test under libfaketime, as in test-payables.
+ */
+static void
+test_midnight_instant(Fixture *f, gconstpointer data)
+{
+	g_autoptr(GDateTime) now = NULL;
+	g_autoptr(GDateTime) today = NULL;
+	g_autoptr(VentureEntity) invoice = NULL;
+	g_autofree gchar *day = NULL;
+	g_autofree gchar *business_day = NULL;
+	g_autofree gchar *fraction = NULL;
+	g_autofree gchar *offset = NULL;
+	g_autofree gchar *canonical = NULL;
+
+	(void)data;
+	if (!g_test_subprocess())
+	{
+		g_auto(GStrv) envp = NULL;
+		g_autofree gchar *start = NULL;
+
+		if (!g_file_test(FAKETIME_LIBRARY, G_FILE_TEST_EXISTS))
+		{
+			g_test_skip("libfaketime is not installed (" FAKETIME_LIBRARY ")");
+			return;
+		}
+		now = venture_time_now();
+		start = g_date_time_format(now, "@%Y-%m-%d 00:00:00");
+		envp = g_get_environ();
+		envp = g_environ_setenv(envp, "LD_PRELOAD", FAKETIME_LIBRARY, TRUE);
+		envp = g_environ_setenv(envp, "FAKETIME", start, TRUE);
+		envp = g_environ_setenv(envp, "TZ", "UTC", TRUE);
+		envp = g_environ_setenv(envp, "FAKETIME_DONT_FAKE_MONOTONIC", "1", TRUE);
+		g_test_trap_subprocess_with_envp(NULL, (const gchar * const *)envp, 0,
+			G_TEST_SUBPROCESS_INHERIT_STDOUT | G_TEST_SUBPROCESS_INHERIT_STDERR);
+		g_test_trap_assert_passed();
+		return;
+	}
+
+	now = venture_time_now();
+	g_assert_cmpint(g_date_time_get_hour(now), ==, 0);
+	g_assert_cmpint(g_date_time_get_minute(now), ==, 0);
+	g_assert_cmpint(g_date_time_get_second(now), <, 30);
+	day = g_date_time_format(now, "%Y-%m-%d");
+	fraction = g_strconcat(day, "T00:00:00.000Z", NULL);
+	offset = g_strconcat(day, "T00:00:00+00:00", NULL);
+	canonical = g_strconcat(day, "T00:00:00Z", NULL);
+
+	g_object_set(f->config, "locale-timezone", "America/New_York", NULL);
+	today = venture_settlement_service_today(venture_settlement_service_get(f->database));
+	business_day = g_date_time_format(today, "%Y-%m-%d");
+	g_assert_cmpstr(business_day, !=, day);
+	invoice = issue_on(f, "MID-INSTANT", business_day);
+	recv_pay_text(f, invoice, fraction, TRUE, NULL);
+	recv_pay_text(f, invoice, offset, TRUE, NULL);
+	recv_pay_text(f, invoice, canonical, FALSE, "is a calendar date after today's business date");
+	recv_pay_text(f, invoice, canonical, FALSE, fraction);
+	/* A date typed without a time is the same calendar date, and the same
+	 * refusal. */
+	recv_pay_text(f, invoice, day, FALSE, "A financial event cannot be dated in the future");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2540,6 +2632,7 @@ main(int argc, char **argv)
 	ADD("immutable-history", test_immutable_history);
 	ADD("external-id-per-organization", test_external_id_per_organization);
 	ADD("midnight-boundary", test_midnight_boundary);
+	ADD("midnight-instant", test_midnight_instant);
 	for (i = 0; refusals[i] != NULL; i++)
 	{
 		g_autofree gchar *path = NULL;

@@ -1,6 +1,7 @@
 /* Copyright (C) 2026 Zach Podbielniak
  * SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "db/venture-database-context-private.h"
 #include <vk-kernels.h>
 #include <string.h>
 
@@ -216,7 +217,7 @@ schedule_validate(VentureDatabase *database, VentureEntity *entity, VentureEntit
 	if ((flag(entity, "subscription") || flag(entity, "projection-only") || number(entity, "reminder-days") > 0) &&
 		choice(entity, "kind") != 1 && choice(entity, "kind") != 2)
 		return refuse(error, "Household subscriptions and reminders need an outgoing bill or expense");
-	if (g_object_get_data(G_OBJECT(database), "household-reminder-writing") != entity)
+	if (venture_database_permit_get(database, VENTURE_DB_PERMIT_HOUSEHOLD_REMINDER) != entity)
 	{
 		g_autoptr(GDateTime) stamp = NULL, old_stamp = NULL;
 		g_object_get(entity, "reminder-date", &stamp, NULL);

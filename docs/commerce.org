@@ -128,6 +128,13 @@ The supplied =VentureBankFeedTransport= checks the binding before and after
 network I/O. Clients must use it for provider requests and pin their own
 allowed origin/paths; a plugin is trusted executable code, not a sandbox.
 Fetching and database checks remain on the database-owning main thread.
+The HTTP transport is asynchronous only; a connector's synchronous GET waits
+for it the fiber's way, so =POST /api/v1/commerce/import= and the account
+settings' "Test connection" answer from a fiber and the server goes on
+serving while the shop answers. =venture->commerce_import= starts the import
+on a fiber of its own and answers ={'queued': true}= at once; the outcome is
+logged and raised as the =commerce_imported= event with the orders imported
+(ticket #98; see [[file:automation.org::*Bank and shop import events][Automating VENTURE]]). The call once answered =imported= itself.
 The guard implements asynchronous transport explicitly: byte I/O may use the
 underlying transport worker, while preflight and completion checks retain the
 captured principal and organization on the originating main context.

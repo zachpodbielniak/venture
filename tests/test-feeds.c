@@ -23,6 +23,7 @@
 #include <unistd.h>
 
 #include "venture-test-util.h"
+#include "core/venture-fiber-private.h"
 
 /* A build without SQLite has no series store and no feeds worker. */
 #ifdef VENTURE_HAVE_SQLITE
@@ -2681,6 +2682,175 @@ test_feeds_test_action_is_bounded(
 	g_mutex_unlock(&stubborn_lock);
 }
 
+/* A provider that answers, empty, after a second and a half on its
+ * fetch thread: long enough for the main loop to turn many times. */
+static VentureFeedBatch *
+slow_fetch(
+	VentureFeedRequest	 *request,
+	gpointer		  user_data,
+	GError			**error
+){
+	(void)request;
+	(void)user_data;
+	(void)error;
+
+	g_usleep(G_USEC_PER_SEC * 3 / 2);
+
+	return venture_feed_batch_new();
+}
+
+/* A Test run on a fiber, and what the main loop did meanwhile. */
+typedef struct
+{
+	Fixture		*fixture;
+	gint64		 source_id;
+	gchar		*report;
+	GError		*error;
+	gboolean	 finished;
+	guint		 ticks;		/* of the outermost loop, while it waited */
+	guint		 nested_ticks;	/* of any loop nested under it */
+	gint64		 took;
+} FiberTest;
+
+static void
+fiber_test_run(gpointer data)
+{
+	FiberTest *run = data;
+	gint64 started = g_get_monotonic_time();
+
+	run->report = venture_feeds_service_test(service_of(run->fixture), run->source_id, NULL,
+	                                         &run->error);
+	run->took = g_get_monotonic_time() - started;
+}
+
+static void
+fiber_test_done(gpointer data)
+{
+	((FiberTest *)data)->finished = TRUE;
+}
+
+static gboolean
+fiber_test_tick(gpointer data)
+{
+	FiberTest *run = data;
+
+	/* The test's own loop is depth 1; a wait nested in a dispatch would
+	 * make this tick deeper. */
+	if (1 == g_main_depth())
+		run->ticks++;
+	else
+		run->nested_ticks++;
+
+	return G_SOURCE_CONTINUE;
+}
+
+/* Runs the Test of @source_id on a fiber, as the record action route
+ * does, turning the default loop until it finishes. */
+static void
+fiber_test(
+	Fixture		*fixture,
+	gint64		 source_id,
+	FiberTest	*run
+){
+	guint tick;
+
+	memset(run, 0, sizeof(*run));
+	run->fixture = fixture;
+	run->source_id = source_id;
+
+	venture_fiber_init();
+	tick = g_timeout_add(50, fiber_test_tick, run);
+	venture_fiber_wake(venture_fiber_new(fiber_test_run, fiber_test_done, NULL, run));
+
+	while (!run->finished)
+		g_main_context_iteration(NULL, TRUE);
+
+	g_source_remove(tick);
+}
+
+/*
+ * The Test action, answered from a fiber, yields while the provider
+ * fetches: the main loop keeps turning -- at its own depth, nothing nested
+ * -- and the report comes back when the provider answers.
+ *
+ * What breaks if this regresses: a Test press stops every request the
+ * server is serving for as long as the provider takes (ticket #98).
+ */
+static void
+test_feeds_test_action_yields_on_a_fiber(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(VentureDataSourceProvider) provider = NULL;
+	g_autoptr(GError) error = NULL;
+	FiberTest run;
+	gint64 id;
+
+	(void)user_data;
+
+	provider = venture_func_data_source_provider_new("slow", NULL, NULL, slow_fetch, NULL, NULL);
+	g_assert_true(venture_data_source_provider_registry_add(
+		venture_context_get_data_source_providers(fixture->context), provider, &error));
+	g_assert_no_error(error);
+	id = create_source(fixture, "Slow", "slow", "", "manual");
+
+	fiber_test(fixture, id, &run);
+
+	g_assert_no_error(run.error);
+	g_assert_nonnull(run.report);
+	g_assert_cmpint(run.took, >=, G_USEC_PER_SEC);
+	/* A second and a half of 50 ms ticks, all on the outermost loop. */
+	g_assert_cmpuint(run.ticks, >=, 10);
+	g_assert_cmpuint(run.nested_ticks, ==, 0);
+	g_free(run.report);
+}
+
+/*
+ * On a fiber too, a provider that ignores its cancellable is given its
+ * deadline and the grace, and the Test answers with a timeout -- while the
+ * main loop went on throughout.
+ *
+ * What breaks if this regresses: the fiber's wait has no bound of its
+ * own and a stubborn provider holds the request open for good.
+ */
+static void
+test_feeds_test_action_times_out_on_a_fiber(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(VentureDataSourceProvider) provider = NULL;
+	g_autoptr(GError) error = NULL;
+	FiberTest run;
+	gint64 id;
+
+	(void)user_data;
+
+	stubborn_released = FALSE;
+	provider = venture_func_data_source_provider_new("stubborn", NULL, NULL, stubborn_fetch,
+	                                                 NULL, NULL);
+	g_assert_true(venture_data_source_provider_registry_add(
+		venture_context_get_data_source_providers(fixture->context), provider, &error));
+	g_assert_no_error(error);
+	g_object_set(fixture->config, "feeds-request-timeout", (gint64)1, NULL);
+	id = create_source(fixture, "Stubborn", "stubborn", "", "manual");
+
+	fiber_test(fixture, id, &run);
+
+	g_assert_null(run.report);
+	g_assert_error(run.error, VENTURE_ERROR, VENTURE_ERROR_TIMEOUT);
+	g_assert_nonnull(strstr(run.error->message, "did not stop"));
+	g_assert_cmpint(run.took, <, 15 * G_USEC_PER_SEC);
+	g_assert_cmpuint(run.ticks, >=, 20);
+	g_assert_cmpuint(run.nested_ticks, ==, 0);
+	g_clear_error(&run.error);
+
+	/* Let the provider go; its late answer finds the Test given up. */
+	g_mutex_lock(&stubborn_lock);
+	stubborn_released = TRUE;
+	g_cond_broadcast(&stubborn_cond);
+	g_mutex_unlock(&stubborn_lock);
+}
+
 /* Waits, bounded, for a scheduled pass to have written to @id's store
  * and finished. */
 static void
@@ -2962,7 +3132,7 @@ push_and_wait(
 	g_assert_no_error(error);
 	g_assert_nonnull(push_id);
 
-	g_assert_true(venture_feeds_service_wait_push(service_of(fixture), push_id, 60, &run_id));
+	g_assert_true(venture_test_wait_push(service_of(fixture), push_id, 60, &run_id));
 	g_assert_cmpint(run_id, >, 0);
 	settle(fixture);
 
@@ -3442,78 +3612,143 @@ test_feeds_pushes_in_flight_are_bounded(
 	g_assert_no_error(error);
 
 	/* The last of the four answers, and so have the others before it. */
-	g_assert_true(venture_feeds_service_wait_push(service_of(fixture), last, 60, &run_id));
+	g_assert_true(venture_test_wait_push(service_of(fixture), last, 60, &run_id));
 	settle(fixture);
 	g_assert_true(venture_feeds_service_push(service_of(fixture), source_id, body, NULL, &error));
 	g_assert_no_error(error);
 	settle(fixture);
 }
 
-/* What the nested waits below saw, the innermost first. */
+/* Counts the waits answered, and keeps whether the last was "written". */
 typedef struct
 {
-	Fixture		*fixture;
-	guint		 depth;
-	guint		 waiters_seen;
-	gboolean	 third_answered;
-	gint64		 third_took;
-} PushWaitNest;
+	guint		 answered;
+	gboolean	 written;
+	gint64		 answered_at;
+} PushWaitTally;
 
-static gboolean
-push_wait_nest(gpointer data)
-{
-	PushWaitNest *nest = data;
-	VentureFeedsService *service = service_of(nest->fixture);
-	g_autofree gchar *id = NULL;
-	gint64 started;
+static void
+push_wait_tally(
+	GObject		*source,
+	GAsyncResult	*result,
+	gpointer	 data
+){
+	PushWaitTally *tally = data;
 
-	id = g_strdup_printf("never-%u", nest->depth);
-
-	/* Two waits, each nesting a loop that runs the next idle; the third
-	 * finds both waiting and must answer at once. */
-	if (nest->depth < VENTURE_FEEDS_PUSH_WAITERS)
-	{
-		nest->depth++;
-		g_idle_add(push_wait_nest, nest);
-		g_assert_false(venture_feeds_service_wait_push(service, id, 1, NULL));
-		return G_SOURCE_REMOVE;
-	}
-
-	nest->waiters_seen = venture_feeds_service_count_push_waiters(service);
-	started = g_get_monotonic_time();
-	nest->third_answered = !venture_feeds_service_wait_push(service, id, 30, NULL);
-	nest->third_took = g_get_monotonic_time() - started;
-
-	return G_SOURCE_REMOVE;
+	tally->written = venture_feeds_service_wait_push_finish(VENTURE_FEEDS_SERVICE(source), result,
+	                                                        NULL, NULL);
+	tally->answered_at = g_get_monotonic_time();
+	tally->answered++;
 }
 
 /*
- * Waiting on a push nests a main loop, and nested loops end last in,
- * first out; at most VENTURE_FEEDS_PUSH_WAITERS wait at once and the next
- * is answered without waiting.
+ * At most VENTURE_FEEDS_PUSH_WAITERS wait on pushes at once; the next is
+ * answered without waiting, at once. None of them runs a loop: the two
+ * held waits are pending tasks, and the third's answer is not held behind
+ * them.
  *
- * What breaks if this regresses: every ?wait=1 request stacks a loop on
- * the one before, and the first producer's answer waits on the last
- * producer's run, however long that takes.
+ * What breaks if this regresses: producers stack waits without bound, or
+ * -- as when each wait was a nested main loop -- the first producer's
+ * answer waits on the last producer's run (ticket #98).
  */
 static void
 test_feeds_push_waiters_are_bounded(
 	Fixture		*fixture,
 	gconstpointer	 user_data
 ){
-	PushWaitNest nest;
+	VentureFeedsService *service = service_of(fixture);
+	g_autoptr(GCancellable) cancel = g_cancellable_new();
+	PushWaitTally held;
+	PushWaitTally third;
+	gint64 started;
+	guint i;
 
 	(void)user_data;
 
-	memset(&nest, 0, sizeof(nest));
-	nest.fixture = fixture;
-	g_idle_add(push_wait_nest, &nest);
+	memset(&held, 0, sizeof(held));
+	memset(&third, 0, sizeof(third));
 
-	while (!nest.third_answered || (0 != venture_feeds_service_count_push_waiters(service_of(fixture))))
+	for (i = 0; i < VENTURE_FEEDS_PUSH_WAITERS; i++)
+	{
+		g_autofree gchar *id = g_strdup_printf("never-%u", i);
+
+		venture_feeds_service_wait_push_async(service, id, 30, cancel, push_wait_tally, &held);
+	}
+
+	g_assert_cmpuint(venture_feeds_service_count_push_waiters(service), ==,
+	                 VENTURE_FEEDS_PUSH_WAITERS);
+
+	started = g_get_monotonic_time();
+	venture_feeds_service_wait_push_async(service, "never-third", 30, NULL, push_wait_tally, &third);
+
+	while (0 == third.answered)
 		g_main_context_iteration(NULL, TRUE);
 
-	g_assert_cmpuint(nest.waiters_seen, ==, VENTURE_FEEDS_PUSH_WAITERS);
-	g_assert_cmpint(nest.third_took, <, G_USEC_PER_SEC / 2);
+	g_assert_false(third.written);
+	g_assert_cmpint(third.answered_at - started, <, G_USEC_PER_SEC / 2);
+	g_assert_cmpuint(held.answered, ==, 0);
+	g_assert_cmpuint(venture_feeds_service_count_push_waiters(service), ==,
+	                 VENTURE_FEEDS_PUSH_WAITERS);
+
+	/* Cancelled, each held wait is answered "not written". */
+	g_cancellable_cancel(cancel);
+
+	while (held.answered < VENTURE_FEEDS_PUSH_WAITERS)
+		g_main_context_iteration(NULL, TRUE);
+
+	g_assert_false(held.written);
+	g_assert_cmpuint(venture_feeds_service_count_push_waiters(service), ==, 0);
+}
+
+/*
+ * A wait on a push whose run is not written in time answers "not
+ * written" when its own timeout is up -- not sooner, not later -- and
+ * every wait is answered when the service stops.
+ *
+ * What breaks if this regresses: ?wait=1 answers 202 at once instead of
+ * waiting, hangs past its two minutes, or a request yielded on a wait
+ * whose service went away is never resumed (ticket #98).
+ */
+static void
+test_feeds_push_wait_times_out_and_stops(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	VentureFeedsService *service = service_of(fixture);
+	PushWaitTally timed;
+	PushWaitTally stopped;
+	gint64 started;
+	gint64 took;
+
+	(void)user_data;
+
+	memset(&timed, 0, sizeof(timed));
+	memset(&stopped, 0, sizeof(stopped));
+
+	started = g_get_monotonic_time();
+	venture_feeds_service_wait_push_async(service, "never-written", 1, NULL, push_wait_tally, &timed);
+
+	while (0 == timed.answered)
+		g_main_context_iteration(NULL, TRUE);
+
+	took = timed.answered_at - started;
+	g_assert_false(timed.written);
+	g_assert_cmpint(took, >=, G_USEC_PER_SEC * 9 / 10);
+	g_assert_cmpint(took, <, 5 * G_USEC_PER_SEC);
+
+	/* The service stopping answers a wait at once, long before its time. */
+	venture_feeds_service_wait_push_async(service, "never-either", 60, NULL, push_wait_tally,
+	                                      &stopped);
+	g_assert_cmpuint(venture_feeds_service_count_push_waiters(service), ==, 1);
+	started = g_get_monotonic_time();
+	venture_feeds_service_shutdown(service);
+
+	while (0 == stopped.answered)
+		g_main_context_iteration(NULL, TRUE);
+
+	g_assert_false(stopped.written);
+	g_assert_cmpint(stopped.answered_at - started, <, G_USEC_PER_SEC);
+	g_assert_cmpuint(venture_feeds_service_count_push_waiters(service), ==, 0);
 }
 
 /*
@@ -3840,6 +4075,8 @@ main(
 	           test_feeds_pushes_in_flight_are_bounded, fixture_tear_down);
 	g_test_add("/feeds/push-waiters-are-bounded", Fixture, NULL, fixture_set_up,
 	           test_feeds_push_waiters_are_bounded, fixture_tear_down);
+	g_test_add("/feeds/push-wait-times-out-and-stops", Fixture, NULL, fixture_set_up,
+	           test_feeds_push_wait_times_out_and_stops, fixture_tear_down);
 	g_test_add("/feeds/file-jsonl-carries-accounts", Fixture, NULL, fixture_set_up,
 	           test_feeds_file_jsonl_carries_accounts, fixture_tear_down);
 	g_test_add("/feeds/jsonl-carries-logins", Fixture, NULL, fixture_set_up,
@@ -3889,6 +4126,10 @@ main(
 	           test_feeds_track_known_instrument_records, fixture_tear_down);
 	g_test_add("/feeds/test-action-is-bounded", Fixture, NULL, fixture_set_up,
 	           test_feeds_test_action_is_bounded, fixture_tear_down);
+	g_test_add("/feeds/fiber-test-yields", Fixture, NULL, fixture_set_up,
+	           test_feeds_test_action_yields_on_a_fiber, fixture_tear_down);
+	g_test_add("/feeds/fiber-test-times-out", Fixture, NULL, fixture_set_up,
+	           test_feeds_test_action_times_out_on_a_fiber, fixture_tear_down);
 	g_test_add("/feeds/window-is-written-not-dropped", Fixture, NULL, fixture_set_up,
 	           test_feeds_window_is_written_not_dropped, fixture_tear_down);
 	g_test_add("/feeds/window-is-written-on-stop", Fixture, NULL, fixture_set_up,

@@ -25,7 +25,7 @@ unposted(VentureContext *context, VentureDateRange *period, JsonObject *options,
 		if (when == NULL) when = g_date_time_ref(venture_entity_get_created_at(source));
 		if (period != NULL && (g_date_time_compare(when, venture_date_range_get_start(period)) < 0 ||
 			g_date_time_compare(when, venture_date_range_get_end(period)) >= 0)) continue;
-		date = g_date_time_format_iso8601(when);
+		date = venture_json_format_instant(when);
 		venture_report_result_begin_row(result);
 		venture_report_result_set_text(result, "type", venture_entity_get_entity_name(source));
 		venture_report_result_set_text(result, "id", id);

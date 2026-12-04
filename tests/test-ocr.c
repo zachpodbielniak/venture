@@ -3,6 +3,7 @@
 #include <libsoup/soup.h>
 #include "venture-test-util.h"
 #include "venture-test-accounting.h"
+#include "venture-test-held.h"
 #include <glib/gstdio.h>
 #if defined(VENTURE_HAVE_POPPLER) && defined(VENTURE_HAVE_OCR_RASTER)
 #include <cairo.h>
@@ -442,6 +443,73 @@ static void test_action_forms(Fixture *f, gconstpointer data)
 	venture_web_server_stop(server);
 }
 
+/* --- An OCR step taking its time holds nobody else (ticket #98) --------- */
+
+typedef struct { gchar *started; gchar *release; } HeldEngine;
+static void held_engine_release(gpointer data)
+{
+	HeldEngine *engine = data;
+	g_assert_true(g_file_set_contents(engine->release, "", 0, NULL));
+}
+/*
+ * Breaks if an OCR step answered by the action route waits on the engine
+ * in place: while the engine holds a scanned page, a record GET by another
+ * client must be answered within a second, and the step still stores the
+ * page's text. The engine run once blocked the main thread on a private
+ * context for up to the OCR deadline.
+ */
+static void test_held_step(Fixture *f, gconstpointer data)
+{
+	g_autofree gchar *path = g_build_filename(f->directory, "attachments", "scanned.pdf", NULL);
+	g_autoptr(VentureEntity) document = VENTURE_ENTITY(venture_document_new()), job = NULL, done = NULL;
+	g_autoptr(VentureWebServer) server = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *script = NULL, *step = NULL, *read_path = NULL, *text = NULL;
+	cairo_surface_t *surface = cairo_pdf_surface_create(path, 200, 100);
+	cairo_t *cr = cairo_create(surface);
+	VentureTestHeld held;
+	HeldEngine engine;
+	SoupMessage *answer;
+	(void)data;
+	memset(&held, 0, sizeof held);
+	memset(&engine, 0, sizeof engine);
+	engine.started = g_build_filename(f->directory, "engine-started", NULL);
+	engine.release = g_build_filename(f->directory, "engine-release", NULL);
+	script = g_strdup_printf(": > '%s'\ni=0; while [ ! -e '%s' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done\n"
+		"printf 'Held page text\\n'\n", engine.started, engine.release);
+	set_engine_script(f, script);
+	/* One page with no text layer: the engine is asked for it. */
+	cairo_set_source_rgb(cr, 0, 0, 0); cairo_rectangle(cr, 10, 10, 20, 20); cairo_fill(cr); cairo_show_page(cr);
+	cairo_destroy(cr); cairo_surface_destroy(surface);
+	g_object_set(document, "organization-id", (gint64)1, "title", "Scanned PDF", "path", path, "mime-type", "application/pdf", NULL);
+	{
+		g_autofree gchar *root = g_path_get_dirname(path);
+		g_assert_true(venture_document_service_save_attachment(venture_document_service_get(f->database), document, root, NULL, &error));
+		g_assert_no_error(error);
+	}
+	job = venture_ocr_service_queue(f->service, document, NULL, FALSE, NULL, &error);
+	g_assert_no_error(error); g_assert_nonnull(job);
+	g_object_set(f->config, "server-bind-address", "127.0.0.1", "server-port", (gint64)0, "security-require-auth", FALSE, NULL);
+	server = venture_web_server_new(f->context, &error); g_assert_no_error(error);
+	g_assert_true(venture_web_server_start(server, &error)); g_assert_no_error(error);
+	step = g_strdup_printf("/api/v1/ocr_job/%" G_GINT64_FORMAT "/actions/step", venture_entity_get_id(job));
+	read_path = g_strdup_printf("/api/v1/document/%" G_GINT64_FORMAT, venture_entity_get_id(document));
+	held.base_url = venture_web_server_get_base_url(server);
+	held.read_path = read_path;
+	held.release = held_engine_release;
+	held.release_data = &engine;
+	venture_test_held_watch_file(&held, engine.started);
+	answer = venture_test_held_run(&held, "POST", step, "application/json", "{}", "OCR step");
+	text = venture_test_held_text(&held);
+	g_test_message("answer: %s", text);
+	g_assert_cmpuint(soup_message_get_status(answer), ==, 200);
+	done = venture_database_get(f->database, VENTURE_TYPE_OCR_JOB, venture_entity_get_id(job), &error);
+	g_assert_no_error(error);
+	assert_state(done, "succeeded");
+	venture_test_held_clear(&held);
+	venture_web_server_stop(server);
+	g_free(engine.started); g_free(engine.release);
+}
 #endif
 
 static void test_missing_engine(void)
@@ -471,6 +539,7 @@ main(int argc, char **argv)
 	g_test_add("/ocr/stale-review", Fixture, NULL, setup, test_stale_review, teardown);
 	g_test_add("/ocr/action-forms", Fixture, NULL, setup, test_action_forms, teardown);
 	g_test_add("/ocr/real-engine", Fixture, NULL, setup, test_real_engine, teardown);
+	g_test_add("/ocr/held/step", Fixture, NULL, setup, test_held_step, teardown);
 
 #endif
 	return g_test_run();

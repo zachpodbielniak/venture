@@ -19,9 +19,9 @@
  *   - every mutation produces an audit record naming who caused it
  *   - a set of ledger lines that does not balance is refused as a unit
  *
- * Access is serialised with a mutex. SQLite admits one writer at a time
- * regardless, and for a single-operator system the simplicity is worth far
- * more than the concurrency a pool would buy.
+ * Access to the primary connection is the writer turn: one holder at a
+ * time, re-entered by the stack that already holds it. SQLite admits one
+ * writer regardless, and the same rule is kept for Postgres.
  */
 
 #ifndef VENTURE_DATABASE_H
@@ -126,8 +126,11 @@ venture_database_get_backend(VentureDatabase *self);
  * @self: a #VentureDatabase
  *
  * Retrieves the underlying connection, for the rare operation this API does
- * not cover. Callers must hold the database lock while using it; prefer
- * venture_database_execute() and venture_database_query(), which do.
+ * not cover. The calling stack must already hold the writer turn
+ * (venture_database_lock_scope() or venture_database_run_on_writer()); a
+ * call without it is a programming error. Prefer
+ * venture_database_execute() and venture_database_query(), which take the
+ * turn themselves.
  *
  * Returns: (transfer none): the connection
  */
@@ -652,7 +655,9 @@ venture_database_get_streamed_row_count(
  * venture_database_has_transaction:
  * @self: database
  *
- * Returns: whether a transaction is open; external effects require no transaction
+ * Returns: whether the calling stack has a transaction open. Another
+ * stack's transaction is not visible here. External effects require no
+ * transaction on the stack that would publish them.
  */
 gboolean venture_database_has_transaction(VentureDatabase *self);
 
@@ -675,19 +680,71 @@ struct _VentureMailOutbox *venture_database_get_mail_outbox(VentureDatabase *sel
  * Returns: whether the transaction began
  */
 gboolean venture_database_begin_serializable(VentureDatabase *self, GError **error);
+typedef struct _VentureDatabaseTurn VentureDatabaseTurn;
+
+/**
+ * venture_database_turn_free:
+ * @turn: (nullable): a level from venture_database_lock_scope()
+ *
+ * Releases one level of the writer turn. g_autoptr calls this. A %NULL
+ * @turn is a no-op, which is what a failed acquire looks like.
+ */
+void venture_database_turn_free(VentureDatabaseTurn *turn);
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(VentureDatabaseTurn, venture_database_turn_free)
+
+/**
+ * VentureDatabaseWriterFunc:
+ * @database: the database
+ * @connection: the primary connection; the turn is held for this call
+ * @user_data: (nullable): the pointer passed to venture_database_run_on_writer()
+ * @error: (out) (optional): return location for a #GError
+ *
+ * A raw use of the primary connection. It runs on the calling stack.
+ *
+ * Returns: %TRUE on success
+ */
+typedef gboolean (*VentureDatabaseWriterFunc)(
+	VentureDatabase	 *database,
+	OrmConnection	 *connection,
+	gpointer	  user_data,
+	GError		**error
+);
+
+/**
+ * venture_database_run_on_writer: (skip)
+ * @self: a #VentureDatabase
+ * @func: (scope call): called while this stack holds one level of the turn
+ * @user_data: (nullable): passed to @func
+ * @error: (out) (optional): failure from @func
+ *
+ * Takes one level of the writer turn, calls @func with the primary
+ * connection, and releases that level when @func returns. A transaction
+ * @func begins stays open: that level belongs to the begin. The turn
+ * blocks the caller. It does not yield.
+ *
+ * Returns: whatever @func returned, or %FALSE when the turn is held by
+ * another fiber on this thread
+ */
+gboolean
+venture_database_run_on_writer(
+	VentureDatabase			 *self,
+	VentureDatabaseWriterFunc	  func,
+	gpointer			  user_data,
+	GError				**error
+);
+
 /**
  * venture_database_lock_scope: (skip)
  * @self: database
  *
- * Native C scope: #GRecMutexLocker has no introspectable boxed type, and its
- * cleanup must release the recursive lock on the originating thread.
+ * Takes one level of the writer turn for a native C scope. Release it with
+ * venture_database_turn_free(), which is what g_autoptr does. The same
+ * stack may take another level. Another fiber on this thread is refused.
  *
- * Serializes preflight state with transaction ownership. Nested callers on
- * the owning thread may take another level of the recursive lock.
- *
- * Returns: (transfer full): release with g_rec_mutex_locker_free()
+ * Returns: (transfer full) (nullable): the level, or %NULL when this stack
+ * cannot take the turn
  */
-GRecMutexLocker *venture_database_lock_scope(VentureDatabase *self);
+VentureDatabaseTurn *venture_database_lock_scope(VentureDatabase *self);
 G_END_DECLS
 
 #endif /* VENTURE_DATABASE_H */

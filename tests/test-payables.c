@@ -999,7 +999,11 @@ test_disabled_migration(void)
 	g_assert_no_error(error);
 	g_assert_true(venture_database_migrate(db, registry, &error));
 	g_assert_no_error(error);
-	inspector = orm_inspector_new(venture_database_get_connection(db), &error);
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(db);
+		g_assert_nonnull(writer_turn);
+		inspector = orm_inspector_new(venture_database_get_connection(db), &error);
+	}
 	g_assert_no_error(error);
 	g_assert_false(orm_inspector_has_table(inspector, "vendor_bills", NULL, &error));
 	g_assert_no_error(error);
@@ -1026,7 +1030,11 @@ test_disabled_migration(void)
 	g_assert_nonnull(stored);
 	g_object_get(stored, "name", &name, NULL);
 	g_assert_cmpstr(name, ==, "Legacy supplier");
-	inspector = orm_inspector_new(venture_database_get_connection(db), &error);
+	{
+		g_autoptr(VentureDatabaseTurn) writer_turn = venture_database_lock_scope(db);
+		g_assert_nonnull(writer_turn);
+		inspector = orm_inspector_new(venture_database_get_connection(db), &error);
+	}
 	g_assert_no_error(error);
 	g_assert_true(orm_inspector_has_table(inspector, "vendor_bills", NULL, &error));
 	g_assert_no_error(error);
@@ -1560,6 +1568,289 @@ test_midnight_boundary(Fixture *f, gconstpointer unused)
 	}
 }
 
+/* Where Fedora's libfaketime package puts the preload library. */
+#define FAKETIME_LIBRARY "/usr/lib64/libfaketime.so.1"
+
+/* One payment through the REST API; the HTTP status, the body in @out. */
+static guint
+api_pay(VentureWebServer *server, VentureEntity *b, const gchar *date, gchar **out)
+{
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *body = NULL;
+
+	path = g_strdup_printf("/api/v1/vendor_bill/%" G_GINT64_FORMAT "/pay", venture_entity_get_id(b));
+	body = g_strdup_printf("{\"date\":\"%s\",\"amount\":\"10 USD\"}", date);
+	return http_request(server, "POST", path, "application/json", body, out);
+}
+
+/*
+ * VENTURE #80: a client that stamps a payment with the current instant sends
+ * a time at exactly midnight UTC when it does so in the first second of the
+ * UTC day D. West of UTC the business day is still D - 1, and every spelling
+ * of that instant was read as the calendar date D -- tomorrow -- and refused
+ * as dated in the future.
+ *
+ * An instant spelled as one (a fraction, an offset) is now accepted, stored
+ * as the instant and read back as one. "DT00:00:00Z" itself is how VENTURE
+ * writes the calendar date D, so it stays that date and is refused, with a
+ * message that says what to send instead.
+ *
+ * Nothing in VENTURE replaces the clock, so the test reruns itself under
+ * libfaketime with the clock started at 00:00:00Z today; the monotonic clock
+ * is left alone so the main loop's timeouts still mean what they say. Every
+ * request goes through the REST API as a client would send it.
+ */
+static void
+test_midnight_instant_api(Fixture *f, gconstpointer unused)
+{
+	static const gchar *const spellings[] = { "T00:00:00.000Z", "T00:00:00+00:00" };
+	g_autoptr(GDateTime) now = NULL;
+	g_autoptr(GDateTime) yesterday = NULL;
+	g_autoptr(GTimeZone) new_york = NULL;
+	g_autoptr(VentureEntity) b = NULL;
+	g_autoptr(VentureWebServer) server = NULL;
+	g_autoptr(VentureQuery) query = NULL;
+	g_autoptr(GPtrArray) payments = NULL;
+	g_autofree gchar *today = NULL;
+	g_autofree gchar *new_york_yesterday = NULL;
+	g_autofree gchar *state_dir = NULL;
+	g_autofree gchar *approve_path = NULL;
+	g_autofree gchar *canonical = NULL;
+	g_autofree gchar *out = NULL;
+	guint code;
+	gsize i;
+
+	(void)unused;
+	if (!g_test_subprocess())
+	{
+		g_auto(GStrv) envp = NULL;
+		g_autofree gchar *start = NULL;
+
+		if (!g_file_test(FAKETIME_LIBRARY, G_FILE_TEST_EXISTS))
+		{
+			g_test_skip("libfaketime is not installed (" FAKETIME_LIBRARY ")");
+			return;
+		}
+		now = venture_time_now();
+		start = g_date_time_format(now, "@%Y-%m-%d 00:00:00");
+		envp = g_get_environ();
+		envp = g_environ_setenv(envp, "LD_PRELOAD", FAKETIME_LIBRARY, TRUE);
+		envp = g_environ_setenv(envp, "FAKETIME", start, TRUE);
+		envp = g_environ_setenv(envp, "TZ", "UTC", TRUE);
+		envp = g_environ_setenv(envp, "FAKETIME_DONT_FAKE_MONOTONIC", "1", TRUE);
+		g_test_trap_subprocess_with_envp(NULL, (const gchar * const *)envp, 0,
+			G_TEST_SUBPROCESS_INHERIT_STDOUT | G_TEST_SUBPROCESS_INHERIT_STDERR);
+		g_test_trap_assert_passed();
+		return;
+	}
+
+	/* In the child: the clock must really be in the first seconds of the
+	 * UTC day, or the test proves nothing. */
+	now = venture_time_now();
+	g_assert_cmpint(g_date_time_get_hour(now), ==, 0);
+	g_assert_cmpint(g_date_time_get_minute(now), ==, 0);
+	g_assert_cmpint(g_date_time_get_second(now), <, 30);
+	today = g_date_time_format(now, "%Y-%m-%d");
+	yesterday = g_date_time_add_days(now, -1);
+	new_york_yesterday = g_date_time_format(yesterday, "%Y-%m-%d");
+	new_york = g_time_zone_new_identifier("America/New_York");
+	g_assert_nonnull(new_york);
+
+	g_object_set(f->config, "locale-timezone", "America/New_York", NULL);
+	b = bill(f, "MIDNIGHT-API");
+	server = start_server(f, &state_dir);
+	/* Approved on the business day, which in New York is still yesterday. */
+	approve_path = g_strdup_printf("/api/v1/vendor_bill/%" G_GINT64_FORMAT "/approve", venture_entity_get_id(b));
+	g_assert_cmpuint(http_request(server, "POST", approve_path, "application/json", "{}", NULL), ==, 201);
+
+	/* The instant at midnight UTC, spelled as an instant: accepted. */
+	for (i = 0; i < G_N_ELEMENTS(spellings); i++)
+	{
+		g_autofree gchar *date = g_strconcat(today, spellings[i], NULL);
+
+		g_clear_pointer(&out, g_free);
+		code = api_pay(server, b, date, &out);
+		if (code != 201)
+			g_test_message("pay %s answered %u: %s", date, code, out);
+		g_assert_cmpuint(code, ==, 201);
+		/* The API answers with the instant spelled the way it was stored. */
+		g_assert_nonnull(strstr(out, "T00:00:00.000000Z"));
+	}
+
+	/* VENTURE's own spelling of the calendar date: still that date, still
+	 * tomorrow in New York, and the refusal says what to send instead. */
+	canonical = g_strconcat(today, "T00:00:00Z", NULL);
+	g_clear_pointer(&out, g_free);
+	code = api_pay(server, b, canonical, &out);
+	g_test_message("pay %s answered %u: %s", canonical, code, out);
+	g_assert_cmpuint(code, ==, 422);
+	g_assert_nonnull(strstr(out, "A financial event cannot be dated in the future"));
+	g_assert_nonnull(strstr(out, "is a calendar date after today's business date"));
+	{
+		g_autofree gchar *hint = g_strconcat(today, "T00:00:00.000Z", NULL);
+
+		g_assert_nonnull(strstr(out, hint));
+	}
+
+	/* Both payments were stored as the instant they were, and read back
+	 * as one: New York's day for them is yesterday, not today's UTC date. */
+	query = venture_query_new(VENTURE_TYPE_BILL_PAYMENT);
+	venture_query_set_organization(query, f->org);
+	payments = venture_database_find(f->db, query, NULL);
+	g_assert_nonnull(payments);
+	g_assert_cmpuint(payments->len, ==, G_N_ELEMENTS(spellings));
+	for (i = 0; i < payments->len; i++)
+	{
+		g_autoptr(GDateTime) paid_at = NULL;
+		g_autoptr(GDateTime) midnight = NULL;
+		g_autofree gchar *day = NULL;
+		g_autofree gchar *stored = NULL;
+
+		g_object_get(g_ptr_array_index(payments, i), "date", &paid_at, NULL);
+		midnight = venture_time_from_string(canonical, NULL);
+		g_assert_true(venture_time_equal(paid_at, midnight));
+		g_assert_false(venture_time_is_calendar_date(paid_at));
+		stored = venture_time_to_string(paid_at);
+		g_assert_true(g_str_has_suffix(stored, "T00:00:00.000000Z"));
+		day = venture_time_to_date_string(paid_at, new_york);
+		g_assert_cmpstr(day, ==, new_york_yesterday);
+	}
+	/* The server's state directory, as test_surfaces() leaves nothing
+	 * behind for test-litter to find. */
+	venture_web_server_stop(server);
+	venture_test_remove_tree(state_dir);
+}
+
+/* Read @text and say whether it came back a calendar date. */
+static gboolean
+spelled_as_date(const gchar *text)
+{
+	g_autoptr(GDateTime) when = NULL;
+	g_autoptr(GError) error = NULL;
+
+	when = venture_time_from_string(text, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(when);
+	return venture_time_is_calendar_date(when);
+}
+
+/*
+ * VENTURE #80, without a clock: which spellings are calendar dates and which
+ * are instants at midnight UTC, and that the difference survives every way a
+ * value travels -- text, storage (save and reload), and the JSON an archive
+ * restore or a federation peer reads back.
+ */
+static void
+test_date_spellings(Fixture *f, gconstpointer unused)
+{
+	static const gchar *const dates[] = {
+		"2026-01-20", "2026/01/20", "2026-01-20T00:00:00Z"
+	};
+	static const gchar *const instants[] = {
+		"2026-01-20T00:00:00.000Z", "2026-01-20T00:00:00.000000Z", "2026-01-20T00:00:00+00:00",
+		"2026-01-19T19:00:00-05:00", "2026-01-20T00:00:00", "2026-01-20T00:00",
+		"2026-01-20 00:00:00", "2026-01-20 00:00", "1768867200", "1768867200000"
+	};
+	g_autoptr(GDateTime) instant = NULL;
+	g_autoptr(GDateTime) date = NULL;
+	g_autoptr(GTimeZone) new_york = g_time_zone_new_identifier("America/New_York");
+	g_autoptr(VentureEntity) b = NULL;
+	g_autofree gchar *instant_text = NULL;
+	g_autofree gchar *date_text = NULL;
+	gint64 ids[2];
+	gsize i;
+
+	(void)unused;
+	/* Text. */
+	for (i = 0; i < G_N_ELEMENTS(dates); i++)
+	{
+		g_test_message("date spelling %s", dates[i]);
+		g_assert_true(spelled_as_date(dates[i]));
+	}
+	for (i = 0; i < G_N_ELEMENTS(instants); i++)
+	{
+		g_test_message("instant spelling %s", instants[i]);
+		g_assert_false(spelled_as_date(instants[i]));
+	}
+	g_assert_true(spelled_as_date("today"));
+	g_assert_false(spelled_as_date("2026-01-20T10:00:00Z"));
+
+	instant = venture_time_from_string("2026-01-20T00:00:00.000Z", NULL);
+	date = venture_time_from_string("2026-01-20", NULL);
+	g_assert_true(venture_time_equal(instant, date));
+	instant_text = venture_time_to_string(instant);
+	date_text = venture_time_to_string(date);
+	/* A calendar date keeps the spelling it always had. */
+	g_assert_cmpstr(date_text, ==, "2026-01-20T00:00:00Z");
+	g_assert_cmpstr(instant_text, ==, "2026-01-20T00:00:00.000000Z");
+	g_assert_false(spelled_as_date(instant_text));
+	g_assert_true(spelled_as_date(date_text));
+	{
+		g_autofree gchar *instant_day = venture_time_to_date_string(instant, new_york);
+		g_autofree gchar *date_day = venture_time_to_date_string(date, new_york);
+
+		g_assert_cmpstr(instant_day, ==, "2026-01-19");
+		g_assert_cmpstr(date_day, ==, "2026-01-20");
+	}
+	/* Untagging the instant by hand makes it the legacy, ambiguous value
+	 * again, which is still read as the date; tagging a date makes it the
+	 * instant. */
+	{
+		g_autoptr(GDateTime) untagged = g_date_time_to_utc(instant);
+		g_autoptr(GDateTime) tagged = venture_time_as_instant(date);
+		g_autoptr(GDateTime) later = g_date_time_add_days(instant, 1);
+		g_autoptr(GDateTime) noon = venture_time_from_string("2026-01-20T12:00:00Z", NULL);
+		g_autoptr(GDateTime) noon_tagged = venture_time_as_instant(noon);
+
+		g_assert_true(venture_time_is_calendar_date(untagged));
+		g_assert_false(venture_time_is_calendar_date(tagged));
+		g_assert_false(venture_time_is_calendar_date(later));
+		g_assert_true(noon_tagged == noon);
+	}
+
+	/* Storage: one payment of each, saved and reloaded. */
+	b = bill(f, "SPELLINGS");
+	approve(f, b);
+	for (i = 0; i < 2; i++)
+	{
+		g_autoptr(VentureEntity) p = payment(f, b, "10 USD", (0 == i) ? "2026-01-20T00:00:00.000Z" : "2026-01-20");
+
+		save(f, p);
+		ids[i] = venture_entity_get_id(p);
+	}
+	for (i = 0; i < 2; i++)
+	{
+		g_autoptr(VentureEntity) stored = NULL;
+		g_autoptr(VentureEntity) restored = NULL;
+		g_autoptr(GDateTime) when = NULL;
+		g_autoptr(GDateTime) restored_when = NULL;
+		g_autoptr(JsonNode) json = NULL;
+		g_autoptr(GError) error = NULL;
+		g_autofree gchar *stored_text = NULL;
+		JsonObject *object;
+
+		stored = venture_database_get(f->db, VENTURE_TYPE_BILL_PAYMENT, ids[i], &error);
+		g_assert_no_error(error);
+		g_assert_nonnull(stored);
+		g_object_get(stored, "date", &when, NULL);
+		g_assert_cmpint(venture_time_is_calendar_date(when), ==, (1 == i));
+		stored_text = venture_time_to_string(when);
+		g_assert_cmpstr(stored_text, ==, (0 == i) ? "2026-01-20T00:00:00.000000Z" : "2026-01-20T00:00:00Z");
+
+		/* The JSON every API answer, archive and federation peer sees, read
+		 * back the way an archive restore and a federation patch read it. */
+		json = venture_serializable_to_json(VENTURE_SERIALIZABLE(stored), FALSE);
+		object = json_node_get_object(json);
+		g_assert_cmpstr(json_object_get_string_member(object, "date"), ==, stored_text);
+		restored = record(f, "bill_payment");
+		g_assert_true(venture_serializable_from_json(VENTURE_SERIALIZABLE(restored), json, &error));
+		g_assert_no_error(error);
+		g_object_get(restored, "date", &restored_when, NULL);
+		g_assert_true(venture_time_equal(restored_when, when));
+		g_assert_cmpint(venture_time_is_calendar_date(restored_when), ==, (1 == i));
+	}
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1593,5 +1884,7 @@ main(int argc, char **argv)
 	g_test_add("/payables/organization-uniqueness", Fixture, NULL, setup, test_organization_uniqueness, teardown);
 	g_test_add("/payables/business-zone-date", Fixture, NULL, setup, test_business_zone_date, teardown);
 	g_test_add("/payables/midnight-boundary", Fixture, NULL, setup, test_midnight_boundary, teardown);
+	g_test_add("/payables/midnight-instant-api", Fixture, NULL, setup, test_midnight_instant_api, teardown);
+	g_test_add("/payables/date-spellings", Fixture, NULL, setup, test_date_spellings, teardown);
 	return g_test_run();
 }

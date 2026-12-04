@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 #include "venture.h"
+#include "db/venture-database-context-private.h"
 #include "ledger/venture-ledger-private.h"
 
 #include <vk-kernels.h>
@@ -512,7 +513,7 @@ venture_ledger_check_write(VentureDatabase *db, VentureEntity *entity,
 			return TRUE;
 		if (G_TYPE_INVALID == venture_entity_registry_lookup(venture_entity_registry_get_default(), "journal_line"))
 		{
-			g_autoptr(OrmInspector) inspector = orm_inspector_new(venture_database_get_connection(db), error);
+			g_autoptr(OrmInspector) inspector = venture_database_writer_inspector(db, error);
 			g_autoptr(VentureJournalLine) prototype = venture_journal_line_new();
 			if (NULL == inspector)
 				return FALSE;

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "db/venture-database-context-private.h"
 #include <string.h>
 static gboolean
 refuse(GError **error, const gchar *message)
@@ -15,9 +16,9 @@ venture_accounting_approval_check_write(VentureDatabase *database, VentureEntity
 	(void)removal;
 	if (record == NULL || database == NULL || !VENTURE_IS_ACCOUNTING_APPROVAL(record))
 		return TRUE;
-	if (g_object_get_data(G_OBJECT(database), "venture-accounting-approval-permit") == record)
+	if (venture_database_permit_get(database, VENTURE_DB_PERMIT_ACCOUNTING_APPROVAL) == record)
 	{
-		g_object_set_data(G_OBJECT(database), "venture-accounting-approval-permit", NULL);
+		venture_database_permit_set(database, VENTURE_DB_PERMIT_ACCOUNTING_APPROVAL, NULL);
 		return TRUE;
 	}
 	return refuse(error, "accounting approvals are durable service records");
@@ -27,9 +28,9 @@ static gboolean
 save_approval(VentureDatabase *database, VentureEntity *record, const VentureActor *actor, GError **error)
 {
 	gboolean ok;
-	g_object_set_data(G_OBJECT(database), "venture-accounting-approval-permit", record);
+	venture_database_permit_set(database, VENTURE_DB_PERMIT_ACCOUNTING_APPROVAL, record);
 	ok = venture_database_save(database, record, actor, error);
-	g_object_set_data(G_OBJECT(database), "venture-accounting-approval-permit", NULL);
+	venture_database_permit_set(database, VENTURE_DB_PERMIT_ACCOUNTING_APPROVAL, NULL);
 	return ok;
 }
 
@@ -110,7 +111,7 @@ venture_accounting_approval_allow(VentureDatabase *database, const gchar *action
 	*approval = NULL;
 	if (database == NULL || entity == NULL)
 		return TRUE;
-	if (g_object_get_data(G_OBJECT(database), "venture-accounting-operation") != NULL)
+	if (venture_database_permit_get(database, VENTURE_DB_PERMIT_ACCOUNTING_OPERATION) != NULL)
 	{
 		g_autoptr(VentureAccountingOperation) nested = venture_accounting_operation_begin(database,
 			action, entity, details, NULL, venture_entity_get_organization_id(entity), actor, error);
@@ -298,26 +299,46 @@ venture_accounting_operation_is_financial(VentureEntity *record)
 void
 venture_accounting_operation_suspend(VentureDatabase *database)
 {
-	guint count = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(database), "venture-accounting-suspended"));
-	g_object_set_data(G_OBJECT(database), "venture-accounting-suspended", GUINT_TO_POINTER(count + 1));
+	guint count = GPOINTER_TO_UINT(venture_database_permit_get(database, VENTURE_DB_PERMIT_ACCOUNTING_SUSPENDED));
+	venture_database_permit_set(database, VENTURE_DB_PERMIT_ACCOUNTING_SUSPENDED, GUINT_TO_POINTER(count + 1));
 }
 
 void
 venture_accounting_operation_resume(VentureDatabase *database)
 {
-	guint count = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(database), "venture-accounting-suspended"));
+	guint count = GPOINTER_TO_UINT(venture_database_permit_get(database, VENTURE_DB_PERMIT_ACCOUNTING_SUSPENDED));
 	g_return_if_fail(count > 0);
-	g_object_set_data(G_OBJECT(database), "venture-accounting-suspended", GUINT_TO_POINTER(count - 1));
+	venture_database_permit_set(database, VENTURE_DB_PERMIT_ACCOUNTING_SUSPENDED, GUINT_TO_POINTER(count - 1));
 }
 
-VentureAccountingOperation *
-venture_accounting_operation_begin(VentureDatabase *database, const gchar *operation,
-	VentureEntity *subject, GPtrArray *details, GVariant *arguments, gint64 organization,
-	const VentureActor *actor, GError **error)
+typedef struct
 {
+	const gchar *operation;
+	VentureEntity *subject;
+	GPtrArray *details;
+	GVariant *arguments;
+	gint64 organization;
+	const VentureActor *actor;
+	VentureAccountingOperation *result;
+} AccountingBegin;
+
+/* One turn level for the whole begin. A transaction this opens keeps its
+ * own level after the callback returns; the autoptr rollback on a failed
+ * begin still runs before that level is released. */
+static gboolean
+operation_begin_on_writer(VentureDatabase *database, OrmConnection *connection,
+	gpointer user_data, GError **error)
+{
+	AccountingBegin *call = user_data;
+	const gchar *operation = call->operation;
+	VentureEntity *subject = call->subject;
+	GPtrArray *details = call->details;
+	GVariant *arguments = call->arguments;
+	gint64 organization = call->organization;
+	const VentureActor *actor = call->actor;
 	g_autoptr(VentureAccountingOperation) scope = g_new0(VentureAccountingOperation, 1);
-	g_autoptr(GRecMutexLocker) lock = database != NULL ? venture_database_lock_scope(database) : NULL;
 	g_autoptr(GVariant) owned_arguments = arguments != NULL ? g_variant_ref_sink(arguments) : NULL;
+	(void)connection;
 	g_autofree gchar *identity = NULL;
 	g_autoptr(GString) material = NULL;
 	g_autofree gchar *digest = NULL;
@@ -328,19 +349,17 @@ venture_accounting_operation_begin(VentureDatabase *database, const gchar *opera
 	const gchar *action;
 	guint i;
 
-	if (database == NULL)
-		return g_steal_pointer(&scope);
 	scope->database = g_object_ref(database);
 	scope->organization = organization;
 	scope->thread = g_thread_self();
 	identity = operation_identity(database, actor);
-	parent = g_object_get_data(G_OBJECT(database), "venture-accounting-operation");
+	parent = venture_database_permit_get(database, VENTURE_DB_PERMIT_ACCOUNTING_OPERATION);
 	if (parent != NULL)
 	{
-		if (!orm_connection_in_transaction(venture_database_get_connection(database)))
+		if (!venture_database_writer_in_transaction(database))
 		{
 			refuse(error, "The accounting transaction was already rolled back");
-			return NULL;
+			return FALSE;
 		}
 		/* An unprotected outer command is not consent for a protected child
 		 * in another organization (or after a policy change within the command).
@@ -349,50 +368,53 @@ venture_accounting_operation_begin(VentureDatabase *database, const gchar *opera
 		{
 			if (!rule_enabled(database, organization, "post", &post, error) ||
 				!rule_enabled(database, organization, "pay", &pay, error))
-				return NULL;
+				return FALSE;
 			if (post || pay)
 			{
 				refuse(error, "A protected child requires whole-operation approval before the enclosing transaction");
-				return NULL;
+				return FALSE;
 			}
 		}
 		if (parent->enforced && (parent->approval == NULL ||
-			g_object_get_data(G_OBJECT(database), "venture-accounting-suspended") != NULL ||
+			venture_database_permit_get(database, VENTURE_DB_PERMIT_ACCOUNTING_SUSPENDED) != NULL ||
 			parent->thread != scope->thread ||
 			(parent->organization != 0 && parent->organization != organization) ||
 			(identity != NULL && g_strcmp0(identity, parent->identity) != 0)))
 		{
 			refuse(error, "An accounting approval cannot authorize another actor, organization or event subscriber");
-			return NULL;
+			return FALSE;
 		}
-		return g_steal_pointer(&scope);
+		call->result = g_steal_pointer(&scope); return TRUE;
 	}
 	/* Trusted unattended services retain their existing policy. An active
 	 * authenticated principal never becomes trusted by dropping its actor. */
 	if (identity == NULL)
-		return g_steal_pointer(&scope);
+	{
+		call->result = g_steal_pointer(&scope);
+		return TRUE;
+	}
 	/* Read policy inside the same serializable transaction as execution.
 	 * Even the no-rule case is a policy decision: a concurrent rule update
 	 * must not produce a mixed snapshot of authorization and business data. */
 	if (!venture_database_has_transaction(database))
 	{
 		if (!venture_database_begin_serializable(database, error))
-			return NULL;
+			return FALSE;
 		scope->owner = TRUE;
 	}
 	if (!rule_enabled(database, organization, "post", &post, error) ||
 		!rule_enabled(database, organization, "pay", &pay, error))
-		return NULL;
+		return FALSE;
 	if (!post && !pay)
 	{
 		if (scope->owner)
-			g_object_set_data(G_OBJECT(database), "venture-accounting-operation", scope);
-		return g_steal_pointer(&scope);
+			venture_database_permit_set(database, VENTURE_DB_PERMIT_ACCOUNTING_OPERATION, scope);
+		call->result = g_steal_pointer(&scope); return TRUE;
 	}
 	if (!scope->owner)
 	{
 		refuse(error, "Accounting approval must begin before the enclosing business transaction");
-		return NULL;
+		return FALSE;
 	}
 	scope->enforced = TRUE;
 	scope->identity = g_steal_pointer(&identity);
@@ -419,7 +441,7 @@ venture_accounting_operation_begin(VentureDatabase *database, const gchar *opera
 		g_string_append_printf(material, ":args:%s", text);
 	}
 	if (!append_operation_snapshot(database, organization, material, error))
-		return NULL;
+		return FALSE;
 	digest = g_compute_checksum_for_string(G_CHECKSUM_SHA256, material->str, -1);
 	query = venture_query_new(VENTURE_TYPE_ACCOUNTING_APPROVAL);
 	venture_query_set_organization(query, organization);
@@ -428,7 +450,7 @@ venture_accounting_operation_begin(VentureDatabase *database, const gchar *opera
 	venture_query_add_filter_string(query, "proposal-digest", VENTURE_FILTER_OP_EQ, digest, NULL);
 	rows = venture_database_find(database, query, error);
 	if (rows == NULL)
-		return NULL;
+		return FALSE;
 	for (i = 0; i < rows->len; i++)
 	{
 		VentureEntity *row = g_ptr_array_index(rows, i);
@@ -448,11 +470,11 @@ venture_accounting_operation_begin(VentureDatabase *database, const gchar *opera
 		if (g_strcmp0(proposer, scope->identity) == 0)
 		{
 			refuse(error, "The whole business operation requires a second account");
-			return NULL;
+			return FALSE;
 		}
 		scope->approval = g_object_ref(row);
-		g_object_set_data(G_OBJECT(database), "venture-accounting-operation", scope);
-		return g_steal_pointer(&scope);
+		venture_database_permit_set(database, VENTURE_DB_PERMIT_ACCOUNTING_OPERATION, scope);
+		call->result = g_steal_pointer(&scope); return TRUE;
 	}
 	{
 		g_autoptr(VentureAccountingApproval) pending = venture_accounting_approval_new();
@@ -461,18 +483,39 @@ venture_accounting_operation_begin(VentureDatabase *database, const gchar *opera
 			"record-type", subject != NULL ? venture_entity_get_entity_name(subject) : operation,
 			"record-id", subject != NULL ? venture_entity_get_id(subject) : (gint64)0,
 			"proposer", scope->identity, "state", "pending", "proposal-digest", digest, NULL);
-		g_object_set_data(G_OBJECT(database), "venture-accounting-operation", scope);
+		venture_database_permit_set(database, VENTURE_DB_PERMIT_ACCOUNTING_OPERATION, scope);
 		if (!save_approval(database, VENTURE_ENTITY(pending), actor, error))
-			return NULL;
+			return FALSE;
 		/* No command has run: this transaction contains only the proposal.
 		 * Publishing it here cannot accidentally commit any business writes. */
-		g_object_set_data(G_OBJECT(database), "venture-accounting-operation", NULL);
+		venture_database_permit_set(database, VENTURE_DB_PERMIT_ACCOUNTING_OPERATION, NULL);
 		scope->finished = TRUE;
 		if (!venture_database_commit(database, error))
-			return NULL;
+			return FALSE;
 	}
 	refuse(error, "The whole business operation requires a second account; repeat the exact command to approve");
-	return NULL;
+	return FALSE;
+}
+
+VentureAccountingOperation *
+venture_accounting_operation_begin(VentureDatabase *database, const gchar *operation,
+	VentureEntity *subject, GPtrArray *details, GVariant *arguments, gint64 organization,
+	const VentureActor *actor, GError **error)
+{
+	AccountingBegin call;
+
+	if (database == NULL)
+		return g_new0(VentureAccountingOperation, 1);
+	call.operation = operation;
+	call.subject = subject;
+	call.details = details;
+	call.arguments = arguments;
+	call.organization = organization;
+	call.actor = actor;
+	call.result = NULL;
+	if (!venture_database_run_on_writer(database, operation_begin_on_writer, &call, error))
+		return NULL;
+	return call.result;
 }
 
 gboolean
@@ -490,7 +533,7 @@ venture_accounting_operation_finish(VentureAccountingOperation *operation, GErro
 	}
 	/* Save using the stable account identity, not the approving token label.
 	 * The same transaction contains both consumption and the financial writes. */
-	if (!orm_connection_in_transaction(venture_database_get_connection(operation->database)))
+	if (!venture_database_writer_in_transaction(operation->database))
 		return refuse(error, "The accounting transaction was already rolled back");
 	if (operation->approval != NULL)
 	{
@@ -507,7 +550,7 @@ venture_accounting_operation_finish(VentureAccountingOperation *operation, GErro
 		if (!save_approval(operation->database, operation->approval, &audit_actor, error))
 			return FALSE;
 	}
-	g_object_set_data(G_OBJECT(operation->database), "venture-accounting-operation", NULL);
+	venture_database_permit_set(operation->database, VENTURE_DB_PERMIT_ACCOUNTING_OPERATION, NULL);
 	operation->finished = TRUE;
 	return venture_database_commit(operation->database, error);
 }
@@ -519,7 +562,7 @@ venture_accounting_operation_free(VentureAccountingOperation *operation)
 		return;
 	if (operation->owner && !operation->finished)
 	{
-		g_object_set_data(G_OBJECT(operation->database), "venture-accounting-operation", NULL);
+		venture_database_permit_set(operation->database, VENTURE_DB_PERMIT_ACCOUNTING_OPERATION, NULL);
 		venture_database_rollback(operation->database);
 	}
 	g_clear_object(&operation->approval);
@@ -529,33 +572,76 @@ venture_accounting_operation_free(VentureAccountingOperation *operation)
 	g_free(operation);
 }
 
+static gboolean
+is_approved_on_writer(VentureDatabase *database, OrmConnection *connection,
+	gpointer user_data, GError **error)
+{
+	gboolean *approved = user_data;
+	VentureAccountingOperation *operation;
+
+	(void)connection;
+	(void)error;
+	operation = venture_database_permit_get(database, VENTURE_DB_PERMIT_ACCOUNTING_OPERATION);
+	*approved = operation != NULL && operation->enforced && operation->approval != NULL;
+	return TRUE;
+}
+
 gboolean
 venture_accounting_operation_is_approved(VentureDatabase *database)
 {
-	g_autoptr(GRecMutexLocker) lock = database != NULL ? venture_database_lock_scope(database) : NULL;
-	VentureAccountingOperation *operation;
+	gboolean approved = FALSE;
+
 	if (database == NULL)
 		return FALSE;
-	operation = g_object_get_data(G_OBJECT(database), "venture-accounting-operation");
-	return operation != NULL && operation->enforced && operation->approval != NULL;
+	if (!venture_database_run_on_writer(database, is_approved_on_writer, &approved, NULL))
+		return FALSE;
+	return approved;
+}
+
+typedef struct
+{
+	VentureEntity *record;
+	const VentureActor *actor;
+	gboolean ok;
+} AccountingGuard;
+
+static gboolean
+guard_write_on_writer(VentureDatabase *database, OrmConnection *connection,
+	gpointer user_data, GError **error)
+{
+	AccountingGuard *call = user_data;
+	g_autoptr(VentureAccountingOperation) nested = NULL;
+	VentureAccountingOperation *parent;
+
+	(void)connection;
+	parent = venture_database_permit_get(database, VENTURE_DB_PERMIT_ACCOUNTING_OPERATION);
+	if (venture_database_has_transaction(database) &&
+		!venture_database_writer_in_transaction(database))
+	{
+		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_DATABASE, "The transaction was already rolled back");
+		return FALSE;
+	}
+	if (parent == NULL || !parent->enforced || snapshot_excluded(venture_entity_get_entity_name(call->record)))
+	{
+		call->ok = TRUE;
+		return TRUE;
+	}
+	nested = venture_accounting_operation_begin(database, "record.derived", call->record, NULL, NULL,
+		venture_entity_get_organization_id(call->record), call->actor, error);
+	call->ok = nested != NULL;
+	return call->ok;
 }
 
 gboolean
 venture_accounting_operation_guard_write(VentureDatabase *database, VentureEntity *record,
 	const VentureActor *actor, GError **error)
 {
-	g_autoptr(GRecMutexLocker) lock = venture_database_lock_scope(database);
-	g_autoptr(VentureAccountingOperation) nested = NULL;
-	VentureAccountingOperation *parent = g_object_get_data(G_OBJECT(database), "venture-accounting-operation");
-	if (venture_database_has_transaction(database) &&
-		!orm_connection_in_transaction(venture_database_get_connection(database)))
-	{
-		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_DATABASE, "The transaction was already rolled back");
+	AccountingGuard call;
+
+	call.record = record;
+	call.actor = actor;
+	call.ok = FALSE;
+	if (!venture_database_run_on_writer(database, guard_write_on_writer, &call, error))
 		return FALSE;
-	}
-	if (parent == NULL || !parent->enforced || snapshot_excluded(venture_entity_get_entity_name(record)))
-		return TRUE;
-	nested = venture_accounting_operation_begin(database, "record.derived", record, NULL, NULL,
-		venture_entity_get_organization_id(record), actor, error);
-	return nested != NULL;
+	return call.ok;
 }

@@ -131,7 +131,7 @@ are refused before discovery or signing. The service revalidates authority after
 network waits. Standalone opt-in federation and its signed discovery protocol
 retain their existing behavior.
 
-When enabled, the reconnect scheduler attempts one existing local copy every =sync_interval= seconds, rotating through the copies on the main context. It does not use a database worker thread. Set the interval to zero for manual synchronization. An unavailable peer is retried on the next rotation. Automatic sync does not discover or import newly granted records; pull the collection again to import those. Every local editor on this installation can collaborate on its local copies; trust is between servers, not a remote user-to-local user account mapping.
+When enabled, the reconnect scheduler attempts one existing local copy every =sync_interval= seconds, rotating through the copies on the main context. Each attempt runs on a fiber of its own, so waiting on a peer never holds the server, and a tick that finds the last attempt still waiting skips its turn. It does not use a database worker thread. The federation API and the pull and sync buttons answer from a fiber too: each exchange with a peer (15 s bound, 1 MiB answer) yields instead of running a nested main loop (ticket #98). Set the interval to zero for manual synchronization. An unavailable peer is retried on the next rotation. Automatic sync does not discover or import newly granted records; pull the collection again to import those. Every local editor on this installation can collaborate on its local copies; trust is between servers, not a remote user-to-local user account mapping.
 
 ** Merge rules
 

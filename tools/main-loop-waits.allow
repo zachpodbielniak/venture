@@ -1,0 +1,63 @@
+# main-loop-waits.allow - Where src/ may run a main loop in place
+#
+# Copyright (C) 2026 Zach Podbielniak
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# Read by tools/check-main-loop-waits.sh, which `make test` runs: every call
+# of g_main_context_iteration() or g_main_loop_run() under src/ must be in a
+# function named here, and every line here must still match a call.
+#
+# One function per line, tab-separated: path, function, reason. A request
+# handler that has to wait does not belong here: it answers from a fiber
+# (venture_web_answer_later()) and waits with venture_fiber_wait_begin().
+#
+# Ticket #98 part 1 converted every request handler's wait; what is left on
+# the main thread is below, each with its reason. A new wait in src/ either
+# answers from a fiber or comes here with the reason it cannot.
+
+# --- The process's own loop ------------------------------------------------
+src/main.c	main	the server's outermost main loop: every other wait is measured against it
+
+# --- The one wait a request may make, on a plain stack ---------------------
+src/core/venture-fiber.c	venture_fiber_wait_end	plain-stack branch of the fiber wait: iterates a private context that dispatches only the awaited call and its own timers, never the default context (a fiber yields instead); for tests, command-line tools and support-scope requests
+
+# --- Opening a database ----------------------------------------------------
+src/db/venture-database.c	venture_database_start_worker	once per database, when it is opened: iterates a private context until orm-glib's connection worker has started (orm-glib has no call that only starts it), dispatching nothing but that one no-op job; never the default context, and bounded by a thread start (VENTURE #98 step 2)
+
+# --- Loops of threads that are not the main thread ------------------------
+src/feeds/venture-series-worker.c	worker_thread	the feeds worker thread runs its own context's loop and drains it on the way out; never the main thread
+src/forge/venture-work-service.c	venture_work_service_thread	the forge agent thread runs its own context's loop; never the main thread
+src/feeds/venture-data-source-provider.c	venture_feed_request_http_send	synchronous fetch for providers, on a private context; providers run on the series worker or a GTask fetch thread (func_provider_thread, feed_exec_thread), never the main thread
+src/stripe/venture-stripe-http.inc	http_send	private context; a fiber's Stripe call runs it on a pooled thread (attempt_yielding); only a plain-stack caller (CLI, tests, support scope, open transaction) runs it on the main thread, which then blocks without nesting
+
+# --- Known violation, ticketed (VENTURE ticket #119) ------------------------
+# Not an exception: a wait on the main thread that #98 says should not be
+# there, kept as an interim because removing it would silently break rules
+# that pipe an exec handler's answer on ({pipe->count}). It goes when
+# podomation can let a handler answer later and resume the pipe from the
+# main loop (VENTURE ticket #119). No route calls it directly; a rule fired by
+# a save (an entity event) runs it inside that save's request.
+src/plugin/venture-exec.c	venture_exec_run	KNOWN VIOLATION (VENTURE ticket #119): an exec plugin's automation handler (venture_plugin_manager_run_exec) blocks the main thread on its private context for up to the manifest timeout, because podomation runs handlers synchronously; it nests nothing. Feeds run the same call on a GTask thread, which blocks nobody
+
+# Known violations with no line of their own: each waits through the
+# plain-stack branch of venture_fiber_wait_end() (listed above), blocking
+# the main thread on a private context that nests nothing, because its
+# caller is not on a fiber. Each is ticketed in VENTURE:
+#
+# VENTURE ticket #120: a trusted identity provider's access token presented
+#   as a bearer is verified inside venture_auth_authenticate(), which the
+#   request pipeline runs before any route -- and so before any fiber.
+#   Bound: 5 s per request (verify_bounded(), JWKS fetch included; the
+#   library caches keys, so it is a first request or a key rotation that
+#   waits). Path: src/web/venture-auth.c:602 ->
+#   venture_tenant_service_identity_principal() ->
+#   src/oidc/venture-oidc-verifier.c verify_bounded(). Hosted mode only.
+#
+# VENTURE ticket #121: an OCR step staged for approval and approved through
+#   POST /api/v1/confirmations/:id/approve (or the chat confirm route) runs
+#   on that route's plain stack, not through the action route's fiber.
+#   Bound: the OCR deadline, 30 s at most (ocr.timeout).
+#
+# VENTURE ticket #122: identifying the OCR engine (tesseract --version) when
+#   the configuration is applied -- at start, or on a reload a request may
+#   cause. Bound: 2 s (venture_ocr_local_new()).

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Included beside the existing calendar helpers: one cadence implementation. */
+#include "db/venture-database-context-private.h"
 static GPtrArray *
 household_rows(VentureDatabase *db, GType type, gint64 org, GError **error)
 {
@@ -255,7 +256,7 @@ venture_money_calendar_remind(VentureContext *context, gint64 org, GDateTime *no
 	guint i;
 	gint sent = 0;
 	if (!venture_context_module_enabled(context, "money_calendar") || !venture_context_module_enabled(context, "recurring")) return 0;
-	if (g_object_get_data(G_OBJECT(db), "household-reminder-writing") != NULL) return 0;
+	if (venture_database_permit_get(db, VENTURE_DB_PERMIT_HOUSEHOLD_REMINDER) != NULL) return 0;
 	/* All due dates come from the same source as the page, report and feed. */
 	if (!recurring_expand(NULL, context, org, range, clock, events, error)) return -1;
 	for (i = 0; i < events->len; i++)
@@ -284,7 +285,7 @@ venture_money_calendar_remind(VentureContext *context, gint64 org, GDateTime *no
 		body = g_strdup_printf("Due %s: %s. This reminder does not record a payment.", due, amount);
 		internal = venture_access_policy_enter(venture_database_get_access_policy(db), NULL);
 		if (!venture_database_begin(db, error)) return -1;
-		g_object_set_data(G_OBJECT(db), "household-reminder-writing", s);
+		venture_database_permit_set(db, VENTURE_DB_PERMIT_HOUSEHOLD_REMINDER, s);
 		g_object_set(s, "reminder-date", venture_money_calendar_event_get_date(e), NULL);
 		if (!venture_notify_send(context, user, VENTURE_NOTIFICATION_KIND_REMINDER,
 			venture_money_calendar_event_get_title(e), body, "recurring_schedule", id,
@@ -292,10 +293,10 @@ venture_money_calendar_remind(VentureContext *context, gint64 org, GDateTime *no
 			!venture_database_save(db, s, NULL, error) || !venture_database_commit(db, error))
 		{
 			venture_database_rollback(db);
-			g_object_set_data(G_OBJECT(db), "household-reminder-writing", NULL);
+			venture_database_permit_set(db, VENTURE_DB_PERMIT_HOUSEHOLD_REMINDER, NULL);
 			return -1;
 		}
-		g_object_set_data(G_OBJECT(db), "household-reminder-writing", NULL);
+		venture_database_permit_set(db, VENTURE_DB_PERMIT_HOUSEHOLD_REMINDER, NULL);
 		sent++;
 	}
 	return sent;

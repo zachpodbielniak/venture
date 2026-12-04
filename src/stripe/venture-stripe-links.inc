@@ -402,6 +402,7 @@ venture_stripe_service_pay_link(VentureStripeService *self,
 	 * first, then reads the link as the first one left it, and is not
 	 * refused as a changed capability (stripe_party_hold()). */
 	g_object_get(link, "invoice-id", &invoice_id, NULL);
+	/* Lock order: business (src/billing/ lightsite_hold()), then customer; this is the customer. */
 	hold = stripe_invoice_hold(self, invoice_id);
 	if (hold)
 	{

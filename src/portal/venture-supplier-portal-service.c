@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "db/venture-database-context-private.h"
 #include <sys/random.h>
 #include <errno.h>
 #include <string.h>
@@ -17,7 +18,7 @@ venture_supplier_portal_check_write(VentureDatabase *database, VentureEntity *re
 	(void)removal;
 	if (record == NULL || database == NULL || !VENTURE_IS_SUPPLIER_PORTAL_ACCESS(record))
 		return TRUE;
-	if (g_object_get_data(G_OBJECT(database), "venture-supplier-portal-writing") == record)
+	if (venture_database_permit_get(database, VENTURE_DB_PERMIT_SUPPLIER_PORTAL_WRITING) == record)
 		return TRUE;
 	return refuse(error, "supplier portal access is owned by VenturePortalService");
 }
@@ -26,9 +27,9 @@ static gboolean
 save_owned(VentureDatabase *database, VentureEntity *record, const VentureActor *actor, GError **error)
 {
 	gboolean ok;
-	g_object_set_data(G_OBJECT(database), "venture-supplier-portal-writing", record);
+	venture_database_permit_set(database, VENTURE_DB_PERMIT_SUPPLIER_PORTAL_WRITING, record);
 	ok = venture_database_save(database, record, actor, error);
-	g_object_set_data(G_OBJECT(database), "venture-supplier-portal-writing", NULL);
+	venture_database_permit_set(database, VENTURE_DB_PERMIT_SUPPLIER_PORTAL_WRITING, NULL);
 	return ok;
 }
 

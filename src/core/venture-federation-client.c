@@ -1,14 +1,17 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "core/venture-fiber-private.h"
 #include <libsoup/soup.h>
 #include <openssl/rand.h>
 #include <string.h>
 
 #define FED_HTTP_LIMIT (1024 * 1024)
 
+/* One exchange. Its task is answered once, when the body is read whole or
+ * the exchange fails; the 15 s bound cancels it, which ends it too. */
 typedef struct
 {
-	GMainLoop *loop;
+	GTask *task;
 	GCancellable *cancel;
 	GInputStream *stream;
 	GByteArray *bytes;
@@ -16,6 +19,20 @@ typedef struct
 } FedTransfer;
 
 static void fed_read_done(GObject *source, GAsyncResult *result, gpointer data);
+
+/* The response stream goes before the task is answered: dropping it ends
+ * the message, which libsoup does on the context the exchange ran on --
+ * on a plain stack the wait's private one, gone once the wait ends. */
+static void
+fed_finish(FedTransfer *transfer)
+{
+	GTask *task = g_steal_pointer(&transfer->task);
+
+	g_clear_object(&transfer->stream);
+
+	g_task_return_boolean(task, TRUE);
+	g_object_unref(task);
+}
 
 /* Bounded streaming, including responses without Content-Length. The total
  * deadline below also bounds a peer sending one byte just before each timeout. */
@@ -36,7 +53,7 @@ fed_read_done(GObject *source, GAsyncResult *result, gpointer data)
 	bytes = g_input_stream_read_bytes_finish(G_INPUT_STREAM(source), result, &transfer->error);
 	if (!bytes)
 	{
-		g_main_loop_quit(transfer->loop);
+		fed_finish(transfer);
 		return;
 	}
 	buffer = g_bytes_get_data(bytes, &length);
@@ -45,7 +62,7 @@ fed_read_done(GObject *source, GAsyncResult *result, gpointer data)
 	else
 		g_byte_array_append(transfer->bytes, buffer, (guint)length);
 	if (!length || transfer->error)
-		g_main_loop_quit(transfer->loop);
+		fed_finish(transfer);
 	else
 		fed_read_next(transfer);
 }
@@ -56,7 +73,7 @@ fed_sent(GObject *source, GAsyncResult *result, gpointer data)
 	FedTransfer *transfer = data;
 	transfer->stream = soup_session_send_finish(SOUP_SESSION(source), result, &transfer->error);
 	if (!transfer->stream)
-		g_main_loop_quit(transfer->loop);
+		fed_finish(transfer);
 	else
 		fed_read_next(transfer);
 }
@@ -68,24 +85,45 @@ fed_timeout(gpointer data)
 	return G_SOURCE_CONTINUE;
 }
 
+/*
+ * One request to a peer, its answer read whole (at most 1 MiB) and checked
+ * against the peer's pin. Waited for the fiber's way
+ * (venture_fiber_wait_begin()): the federation page and the API answer from
+ * a fiber, which yields here; the reconnect timer runs its sync on a fiber
+ * of its own; a plain stack -- a test, the command line -- blocks on a
+ * private context that dispatches only this exchange. It once ran a nested
+ * GMainLoop on the default context for up to 15 s (ticket #98).
+ */
 static JsonNode *
-fed_http(SoupSession *session, SoupMessage *message, const gchar *pin, const gchar *binding, GError **error)
+fed_http(VentureDatabase *database, SoupSession *session, SoupMessage *message, const gchar *pin,
+	const gchar *binding, GError **error)
 {
 	FedTransfer transfer;
 	g_autoptr(JsonParser) parser = NULL;
-	guint timer;
+	g_autoptr(GMainContext) waited_on = NULL;
+	g_autoptr(GAsyncResult) result = NULL;
+	VentureFiberWait *wait;
+	GSource *timer;
 	JsonNode *answer = NULL;
 
-	transfer.loop = g_main_loop_new(NULL, FALSE);
+	/* Begun first, so the task, the session's I/O and the bound all belong
+	 * to the context the wait runs. */
+	wait = venture_fiber_wait_begin(database);
+	transfer.task = g_task_new(NULL, NULL, venture_fiber_wait_ready, wait);
 	transfer.cancel = g_cancellable_new();
 	transfer.stream = NULL;
 	transfer.bytes = g_byte_array_new();
 	transfer.error = NULL;
 	soup_message_add_flags(message, SOUP_MESSAGE_NO_REDIRECT);
-	timer = g_timeout_add_seconds(15, fed_timeout, transfer.cancel);
+	waited_on = g_main_context_ref_thread_default();
+	timer = g_timeout_source_new(15U * 1000U);
+	g_source_set_callback(timer, fed_timeout, transfer.cancel, NULL);
+	g_source_set_static_name(timer, "venture-federation-bound");
+	g_source_attach(timer, waited_on);
 	soup_session_send_async(session, message, G_PRIORITY_DEFAULT, transfer.cancel, fed_sent, &transfer);
-	g_main_loop_run(transfer.loop);
-	g_source_remove(timer);
+	result = venture_fiber_wait_end(wait);
+	g_source_destroy(timer);
+	g_source_unref(timer);
 	if (transfer.error)
 		g_propagate_error(error, transfer.error);
 	else if (soup_message_get_status(message) != 200)
@@ -107,10 +145,8 @@ fed_http(SoupSession *session, SoupMessage *message, const gchar *pin, const gch
 			answer = json_node_copy(json_parser_get_root(parser));
 	}
 finished:
-	g_clear_object(&transfer.stream);
 	g_object_unref(transfer.cancel);
 	g_byte_array_unref(transfer.bytes);
-	g_main_loop_unref(transfer.loop);
 	return answer;
 }
 
@@ -146,7 +182,7 @@ venture_federation_request(VentureContext *context, gint64 peer_id,
 	if (!peer)
 		return NULL;
 	/* Retained platform bindings do not authorize hosted background work.
-	 * Check before discovery, and repeat after each nested network wait. */
+	 * Check before discovery, and repeat after each network wait. */
 	if (!venture_tenant_service_check_resource(venture_tenant_service_get(database), G_OBJECT(peer), TRUE, error))
 		return NULL;
 	g_object_get(peer, "origin", &origin, "public-key", &pin, "active", &active, NULL);
@@ -174,15 +210,14 @@ venture_federation_request(VentureContext *context, gint64 peer_id,
 	discovery = soup_message_new("GET", url);
 	if (!discovery || g_strcmp0(g_uri_get_scheme(soup_message_get_uri(discovery)), "https"))
 		goto refused;
-	identity = fed_http(session, discovery, pin, nonce, error);
+	identity = fed_http(database, session, discovery, pin, nonce, error);
 	if (!identity)
 		return NULL;
 	remote = json_node_get_object(identity);
 	if (g_strcmp0(venture_json_object_get_string(remote, "origin", ""), origin) ||
 		g_strcmp0(venture_json_object_get_string(remote, "public_key", ""), pin))
 		goto refused;
-	/* The nested loop may have processed an owner revoking or rotating this
-	 * peer. Do not send a request under an obsolete authorization decision. */
+	/* The wait may have let an owner revoke or rotate this peer meanwhile. Do not send a request under an obsolete authorization decision. */
 	current = venture_database_get(database, VENTURE_TYPE_FEDERATION_PEER, peer_id, NULL);
 	if (!current || venture_entity_is_deleted(current) ||
 		venture_entity_get_version(current) != venture_entity_get_version(peer))
@@ -198,7 +233,7 @@ venture_federation_request(VentureContext *context, gint64 peer_id,
 	soup_message_set_request_body_from_bytes(request, "application/json", body);
 	soup_message_headers_replace(soup_message_get_request_headers(request), "X-Venture-Federation-Signature", signature);
 	digest = g_compute_checksum_for_bytes(G_CHECKSUM_SHA256, body);
-	answer = fed_http(session, request, pin, digest, error);
+	answer = fed_http(database, session, request, pin, digest, error);
 	g_clear_object(&current);
 	current = venture_database_get(database, VENTURE_TYPE_FEDERATION_PEER, peer_id, NULL);
 	if (answer && (!current || venture_entity_is_deleted(current) ||

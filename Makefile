@@ -304,7 +304,7 @@ PUBLIC_HDRS := \
 	$(filter-out %-print-style.h,$(wildcard src/quotes/*.h)) \
 	$(wildcard src/config/*.h) \
 	$(filter-out %-private.h,$(wildcard src/core/*.h)) \
-	$(wildcard src/db/*.h) \
+	$(filter-out %-private.h,$(wildcard src/db/*.h)) \
 	$(wildcard src/report/*.h) \
 	$(wildcard src/ai/*.h) \
 	$(wildcard src/automation/*.h) \
@@ -636,6 +636,8 @@ test: $(TEST_RESULTS)
 	bash tests/demo-clock.sh || exit 1; \
 	bash tests/demo-market.sh || exit 1; \
 	bash tests/demo-accounts.sh || exit 1; \
+	bash tests/check-iso8601-allow.sh --self-test || exit 1; \
+	bash tests/check-iso8601-allow.sh || exit 1; \
 	rmdir "$$TMPDIR" 2>/dev/null || true; \
 	echo "All $$total test binaries passed"
 
@@ -693,6 +695,15 @@ kernels-native-check: $(OUTDIR)/$(LIB_CORE_STATIC) $(OUTDIR)/$(LIB_STATIC)
 
 test: kernels-check
 test: gir-check
+test: main-loop-check
+
+# No request handler waits in place (ticket #98): every main loop run under
+# src/ is in tools/main-loop-waits.allow with its reason, and the check
+# proves on itself that a new one, or a stale entry, fails.
+.PHONY: main-loop-check
+main-loop-check:
+	$(Q)bash $(TOOLSDIR)/check-main-loop-waits.sh --self-test
+	$(Q)bash $(TOOLSDIR)/check-main-loop-waits.sh
 
 # The GIR is not part of `all` unless BUILD_GIR=1, which is why a warning
 # in a doc comment used to rot until somebody built introspection by hand.
@@ -873,6 +884,7 @@ help:
 	@echo "Test targets:"
 	@echo "  test              Build and run the whole GTest suite, and gir-check"
 	@echo "  gir-check         Build the GIR; SKIP without gobject-introspection-devel"
+	@echo "  main-loop-check   Fail on a main loop run in place outside tools/main-loop-waits.allow"
 	@echo "  test-one T=name   Run one test binary verbosely"
 	@echo "  test-valgrind     Run the suite under valgrind"
 	@echo ""

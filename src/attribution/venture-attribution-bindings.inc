@@ -1,3 +1,4 @@
+#include "db/venture-database-context-private.h"
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 static void copy_touch_snapshot(VentureEntity *target, VentureEntity *source, gboolean first)
 {
@@ -44,7 +45,7 @@ static gboolean validate_conversion(VentureDatabase *database, VentureEntity *ro
 	if (state != VENTURE_LEAD_CONVERTED || old == VENTURE_LEAD_CONVERTED) return TRUE;
 	/* A disabled optional module may never have created its tables. Existing
 	 * bindings still finish inside the canonical conversion transaction. */
-	inspector = orm_inspector_new(venture_database_get_connection(database), &local);
+	inspector = venture_database_writer_inspector(database, &local);
 	if (!inspector) {
 		if (local) g_propagate_error(error, g_steal_pointer(&local));
 		else refuse(error, "Attribution schema inspection unavailable");

@@ -120,8 +120,11 @@ retry and does not automatically print when payments are recorded.
 Only configuration chooses destinations; no request can supply a host or
 port. The sender disables proxies and uses asynchronous GIO with one
 cancellable deadline covering DNS, connection, writes and status replies.
-Its synchronous adapter iterates the calling main context and is reentrant;
-never call it while holding a database transaction. Database access stays on
+Its synchronous adapter waits the fiber's way (ticket #98): the printing
+routes answer from a fiber, which yields while the printer answers, so
+the server goes on serving; a plain stack blocks on a private context that
+dispatches only the exchange. Never call it while holding a database
+transaction. Database access stays on
 the main thread. Transport errors returned over HTTP omit network addresses.
 
 Printing follows PDF downloads: no record write, staged confirmation or

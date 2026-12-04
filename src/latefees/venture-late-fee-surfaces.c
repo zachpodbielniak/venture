@@ -561,7 +561,7 @@ add_entry(VentureLateFeeTimelineAdd add, GPtrArray *events, GDateTime *at, gint6
 	const gchar *body, const gchar *status)
 {
 	g_autoptr(JsonBuilder) b = json_builder_new();
-	g_autofree gchar *iso = at != NULL ? g_date_time_format_iso8601(at) : NULL;
+	g_autofree gchar *iso = at != NULL ? venture_json_format_instant(at) : NULL;
 	json_builder_begin_object(b);
 	json_builder_set_member_name(b, "kind");
 	json_builder_add_string_value(b, "late_fee");

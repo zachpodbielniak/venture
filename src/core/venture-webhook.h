@@ -141,8 +141,13 @@ venture_webhook_set_token(
  * Sends a `webhook.test` delivery (for a push, a test notification) and
  * waits for the answer, so pressing
  * Test says whether the far end is there rather than promising to find
- * out. Recorded like any other delivery. Blocking, because it is an
- * explicit request by a person who is waiting for the answer.
+ * out. Recorded like any other delivery.
+ *
+ * Called from a fiber (a route answered with venture_web_answer_later()),
+ * the fiber yields while the far end answers and the main loop goes on
+ * serving everybody. Anywhere else it blocks the caller, on a private
+ * main context that runs nothing but this send -- never in a nested run
+ * of the default one. Main thread only.
  *
  * Returns: (transfer full) (nullable): the delivery, or %NULL on error
  */

@@ -2,7 +2,7 @@
 /* Included by the web server; all entry points select config names only. */
 /* Expose configured names to viewers; reserve network probes and test pages for administrators. */
 static HtmxResponse *
-venture_web_printers(
+venture_web_printers_perform(
 	HtmxRequest	*request,
 	GHashTable	*params,
 	gpointer	user_data
@@ -110,9 +110,29 @@ venture_web_printers(
 	return venture_web_json_response(node, 200);
 }
 
+/*
+ * GET /api/v1/printers, /api/v1/printers/:name/status and POST
+ * /api/v1/printers/:name/test. A status or a test page talks to the
+ * printer, which may take its whole timeout: those answer from a fiber
+ * (venture_web_answer_later()), whose exchange yields while the printer
+ * answers. The list answers here.
+ */
+static HtmxResponse *
+venture_web_printers(
+	HtmxRequest	*request,
+	GHashTable	*params,
+	gpointer	user_data
+){
+	if (NULL != g_hash_table_lookup(params, "name") && venture_web_waits_later(user_data))
+	{
+		return venture_web_answer_later(user_data, request, params, venture_web_printers_perform);
+	}
+	return venture_web_printers_perform(request, params, user_data);
+}
+
 /* Apply the record read boundary and accept only configured printer names. */
 static HtmxResponse *
-venture_web_print_record(
+venture_web_print_record_perform(
 	HtmxRequest	*request,
 	GHashTable	*params,
 	gpointer	user_data
@@ -246,6 +266,23 @@ invalid:
 	g_set_error_literal(&error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,
 						"Expected a JSON object with only an optional printer name");
 	return venture_web_error_response(error);
+}
+
+/*
+ * POST /print/:type/:id and /api/v1/print/:type/:id: a record sent to a
+ * printer, answered from a fiber as the printer test is.
+ */
+static HtmxResponse *
+venture_web_print_record(
+	HtmxRequest	*request,
+	GHashTable	*params,
+	gpointer	user_data
+){
+	if (venture_web_waits_later(user_data))
+	{
+		return venture_web_answer_later(user_data, request, params, venture_web_print_record_perform);
+	}
+	return venture_web_print_record_perform(request, params, user_data);
 }
 
 /* Use the shared form classes so both looks expose the same default printer selector. */
