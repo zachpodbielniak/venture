@@ -4,6 +4,7 @@
 #include "venture-test-util.h"
 #include "venture-test-accounting.h"
 #include "venture-test-held.h"
+#include "venture-test-fiber.h"
 #include <glib/gstdio.h>
 #if defined(VENTURE_HAVE_POPPLER) && defined(VENTURE_HAVE_OCR_RASTER)
 #include <cairo.h>
@@ -510,6 +511,103 @@ static void test_held_step(Fixture *f, gconstpointer data)
 	venture_web_server_stop(server);
 	g_free(engine.started); g_free(engine.release);
 }
+typedef struct
+{
+	VentureConfirmationStore	*store;
+	const gchar			*id;
+	gboolean			 decided;
+	gboolean			 ok;
+	GError				*error;
+} StepApproval;
+static void step_approval_run(gpointer data)
+{
+	StepApproval *approval = data;
+	approval->ok = venture_confirmation_store_approve_as(approval->store, approval->id,
+		"reviewer", VENTURE_USER_ROLE_OWNER, &approval->error);
+}
+static void step_approval_done(gpointer data) { ((StepApproval *)data)->decided = TRUE; }
+/*
+ * Breaks if approving a staged OCR step does not claim the change before
+ * the engine runs. The step waits on the engine, and on a request fiber
+ * that wait yields (VENTURE #98): a rejection sent meanwhile was accepted
+ * -- the refusal audited, the card dropped and freed under the approval
+ * still using it -- and the page was written anyway. A second approval
+ * meanwhile dropped the card too. Both must be refused while the first
+ * approval holds it, and the step must run once.
+ */
+static void test_held_step_approval(Fixture *f, gconstpointer data)
+{
+	g_autofree gchar *path = g_build_filename(f->directory, "attachments", "approved.pdf", NULL);
+	g_autoptr(VentureEntity) document = VENTURE_ENTITY(venture_document_new()), job = NULL, done = NULL;
+	g_autoptr(GHashTable) params = g_hash_table_new(g_str_hash, g_str_equal);
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *script = NULL, *id = NULL;
+	cairo_surface_t *surface = cairo_pdf_surface_create(path, 200, 100);
+	cairo_t *cr = cairo_create(surface);
+	VentureConfirmationStore *store = venture_context_get_confirmations(f->context);
+	VentureConfirmation *confirmation;
+	VentureFiber *fiber;
+	StepApproval first;
+	HeldEngine engine;
+	gint64 attempts, deadline;
+	(void)data;
+	memset(&engine, 0, sizeof engine);
+	engine.started = g_build_filename(f->directory, "engine-started", NULL);
+	engine.release = g_build_filename(f->directory, "engine-release", NULL);
+	script = g_strdup_printf(": > '%s'\ni=0; while [ ! -e '%s' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done\n"
+		"printf 'Approved page text\\n'\n", engine.started, engine.release);
+	set_engine_script(f, script);
+	cairo_set_source_rgb(cr, 0, 0, 0); cairo_rectangle(cr, 10, 10, 20, 20); cairo_fill(cr); cairo_show_page(cr);
+	cairo_destroy(cr); cairo_surface_destroy(surface);
+	g_object_set(document, "organization-id", (gint64)1, "title", "Approved PDF", "path", path, "mime-type", "application/pdf", NULL);
+	{
+		g_autofree gchar *root = g_path_get_dirname(path);
+		g_assert_true(venture_document_service_save_attachment(venture_document_service_get(f->database), document, root, NULL, &error));
+		g_assert_no_error(error);
+	}
+	job = venture_ocr_service_queue(f->service, document, NULL, FALSE, NULL, &error);
+	g_assert_no_error(error); g_assert_nonnull(job);
+	confirmation = venture_confirmation_store_stage_action(store,
+		venture_action_registry_lookup(venture_database_get_action_registry(f->database), "ocr_job", "step"),
+		job, params, NULL, VENTURE_USER_ROLE_EDITOR, "test", &error);
+	g_assert_no_error(error); g_assert_nonnull(confirmation);
+	id = g_strdup(venture_confirmation_get_id(confirmation));
+
+	/* The first approval runs on a fiber, as the approval route does, and
+	 * waits on the engine. */
+	memset(&first, 0, sizeof first);
+	first.store = store; first.id = id;
+	venture_fiber_init();
+	fiber = venture_fiber_new(step_approval_run, step_approval_done, NULL, &first);
+	g_assert_nonnull(fiber);
+	venture_fiber_wake(fiber);
+	deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+	while (!g_file_test(engine.started, G_FILE_TEST_EXISTS) && !first.decided && g_get_monotonic_time() < deadline)
+		if (!g_main_context_iteration(NULL, FALSE)) g_usleep(10000);
+	g_assert_false(first.decided);
+	g_assert_true(g_file_test(engine.started, G_FILE_TEST_EXISTS));
+
+	/* A rejection while the engine runs. */
+	g_assert_false(venture_confirmation_store_reject(store, id, "other", &error));
+	g_test_message("reject while held: %s", error != NULL ? error->message : "(accepted)");
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT); g_clear_error(&error);
+	/* And a second approval. */
+	g_assert_false(venture_confirmation_store_approve_as(store, id, "other", VENTURE_USER_ROLE_OWNER, &error));
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT); g_clear_error(&error);
+	g_assert_nonnull(venture_confirmation_store_find(store, id));
+
+	/* The engine answers; the first approval writes the page, once. */
+	held_engine_release(&engine);
+	while (!first.decided) g_main_context_iteration(NULL, TRUE);
+	g_assert_no_error(first.error); g_assert_true(first.ok);
+	g_assert_null(venture_confirmation_store_find(store, id));
+	done = venture_database_get(f->database, VENTURE_TYPE_OCR_JOB, venture_entity_get_id(job), &error);
+	g_assert_no_error(error);
+	assert_state(done, "succeeded");
+	g_object_get(done, "attempts", &attempts, NULL);
+	g_assert_cmpint(attempts, ==, 1);
+	g_free(engine.started); g_free(engine.release);
+}
 #endif
 
 static void test_missing_engine(void)
@@ -540,6 +638,7 @@ main(int argc, char **argv)
 	g_test_add("/ocr/action-forms", Fixture, NULL, setup, test_action_forms, teardown);
 	g_test_add("/ocr/real-engine", Fixture, NULL, setup, test_real_engine, teardown);
 	g_test_add("/ocr/held/step", Fixture, NULL, setup, test_held_step, teardown);
+	g_test_add("/ocr/held/step-approval", Fixture, NULL, setup, test_held_step_approval, teardown);
 
 #endif
 	return g_test_run();

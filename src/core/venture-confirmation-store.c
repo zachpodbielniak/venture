@@ -77,6 +77,19 @@ struct _VentureConfirmation
 	gint64 compose_organization;
 
 	/*
+	 * Set while an approval is applying this change (VENTURE #98). The
+	 * action behind it can wait on a provider -- an OCR engine, a
+	 * payment processor -- and since every request answers on a fiber,
+	 * that wait yields to the main loop. Another request then runs before
+	 * the first approval has finished. The flag is the claim: it is set
+	 * before the change is applied, on the main thread and without a
+	 * yield in between, so a second approval, a rejection, a sweep or a
+	 * restage that runs during the wait sees it and leaves the card to
+	 * the approval that holds it.
+	 */
+	gboolean applying;
+
+	/*
 	 * The repository the store that made this belongs to, so the JSON can
 	 * say whose token asked. Weak: the database owns the store and the
 	 * store owns this, and a strong reference back would be a cycle.
@@ -445,6 +458,11 @@ venture_confirmation_store_sweep(VentureConfirmationStore *self)
 
 		confirmation = value;
 
+		/* A card being applied is decided already: it is removed by
+		 * the approval that holds it, not by the clock. */
+		if (confirmation->applying)
+			continue;
+
 		if ((NULL != confirmation->expires_at) &&
 		    (g_date_time_compare(now, confirmation->expires_at) >= 0))
 		{
@@ -660,6 +678,11 @@ venture_confirmation_store_stage_full(
 		VentureConfirmation *existing;
 
 		existing = value;
+
+		/* A card being applied cannot take a newer attempt: the
+		 * approval holding it is already writing what it staged. */
+		if (existing->applying)
+			continue;
 
 		if ((existing->action != action) ||
 		    ((VENTURE_IS_QUOTE_ACTION(staged) || VENTURE_IS_QUOTE_ACTION(existing->staged)) &&
@@ -1020,9 +1043,16 @@ venture_confirmation_describe_drift(
 	return g_strdup_printf("%s changed since this was staged", names->str);
 }
 
-gboolean
-venture_confirmation_store_approve_as(
+/*
+ * Applies @confirmation, which the caller has claimed
+ * (venture_confirmation_store_approve_as()). Removes it from the queue
+ * when it is decided either way; the caller's reference keeps it alive
+ * until the caller lets go of the claim.
+ */
+static gboolean
+venture_confirmation_store_apply(
 	VentureConfirmationStore	 *self,
+	VentureConfirmation		 *confirmation,
 	const gchar			 *confirmation_id,
 	const gchar			 *approver,
 	VentureUserRole role,
@@ -1030,27 +1060,8 @@ venture_confirmation_store_approve_as(
 ){
 	g_autoptr(GError) local_error = NULL;
 	g_autoptr(VentureEntity) made = NULL;
-	VentureConfirmation *confirmation;
 	VentureActor actor;
 	gboolean ok;
-
-	g_return_val_if_fail(VENTURE_IS_CONFIRMATION_STORE(self), FALSE);
-	g_return_val_if_fail(NULL != confirmation_id, FALSE);
-
-	venture_confirmation_store_sweep(self);
-
-	confirmation = venture_confirmation_store_find(self, confirmation_id);
-
-	if (NULL == confirmation)
-	{
-		/* An expired one has been swept, so "no such change" covers
-		 * both cases; saying which would need a tombstone whose only
-		 * consumer is this message. */
-		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND,
-		            "There is no change waiting with id %s. It may have "
-		            "expired, or already been decided.", confirmation_id);
-		return FALSE;
-	}
 
 	/*
 	 * The actor says all three things the trail has to distinguish: who
@@ -1248,6 +1259,69 @@ venture_confirmation_store_approve_as(
 	return FALSE;
 }
 
+/*
+ * Approves and applies a staged change, claimed first (see the
+ * #VentureConfirmation applying field and venture-action.h).
+ */
+gboolean
+venture_confirmation_store_approve_as(
+	VentureConfirmationStore	 *self,
+	const gchar			 *confirmation_id,
+	const gchar			 *approver,
+	VentureUserRole role,
+	GError				**error
+){
+	g_autoptr(VentureConfirmation) claimed = NULL;
+	VentureConfirmation *confirmation;
+	gboolean ok;
+
+	g_return_val_if_fail(VENTURE_IS_CONFIRMATION_STORE(self), FALSE);
+	g_return_val_if_fail(NULL != confirmation_id, FALSE);
+
+	venture_confirmation_store_sweep(self);
+
+	confirmation = venture_confirmation_store_find(self, confirmation_id);
+
+	if (NULL == confirmation)
+	{
+		/* An expired one has been swept, so "no such change" covers
+		 * both cases; saying which would need a tombstone whose only
+		 * consumer is this message. */
+		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND,
+		            "There is no change waiting with id %s. It may have "
+		            "expired, or already been decided.", confirmation_id);
+		return FALSE;
+	}
+
+	if (confirmation->applying)
+	{
+		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT,
+		            "%s is already being applied by another approval. "
+		            "It is decided once that one finishes.",
+		            confirmation->summary);
+		return FALSE;
+	}
+
+	/*
+	 * The claim, taken before anything below can yield. The fibers share
+	 * one thread and switch only where a call yields, so nothing runs
+	 * between the check above and this. The reference keeps the card --
+	 * and the actor strings borrowed from it -- alive while the action
+	 * waits, even after the card has left the queue.
+	 */
+	claimed = g_object_ref(confirmation);
+	claimed->applying = TRUE;
+
+	ok = venture_confirmation_store_apply(self, claimed, confirmation_id,
+	                                      approver, role, error);
+
+	/* A change left approvable (a validation failure, a missing
+	 * reference) can be approved again once its cause is fixed. */
+	claimed->applying = FALSE;
+
+	return ok;
+}
+
 gboolean
 venture_confirmation_store_reject_with_reason(
 	VentureConfirmationStore	 *self,
@@ -1271,6 +1345,17 @@ venture_confirmation_store_reject_with_reason(
 		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND,
 		            "There is no change waiting with id %s. It may have "
 		            "expired, or already been decided.", confirmation_id);
+		return FALSE;
+	}
+
+	/* An approval is applying it (see venture_confirmation_store_approve_as()):
+	 * rejecting now would record a refusal of a change that is being
+	 * written, and the change would land anyway. */
+	if (confirmation->applying)
+	{
+		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT,
+		            "%s is being applied by an approval and can no longer "
+		            "be rejected.", confirmation->summary);
 		return FALSE;
 	}
 

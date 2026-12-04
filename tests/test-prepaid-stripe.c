@@ -19,6 +19,84 @@ static void prepay_due(Fixture *f, gboolean second)
 	}
 }
 
+/* The first prepay call, made on a fiber as the Stripe timer and the
+ * hosted routes make it. */
+typedef struct
+{
+	VentureStripeService	*provider;
+	gint64			 subscription;
+	const gchar		*path;
+	GError			*error;
+	JsonNode		*answer;
+	gboolean		 done;
+} PrepayCall;
+
+static void
+prepay_call_run(gpointer data)
+{
+	PrepayCall *call = data;
+
+	call->answer = venture_stripe_service_prepay(call->provider, call->subscription, call->path,
+		NULL, FALSE, NULL, &call->error);
+}
+
+static void
+prepay_call_done(gpointer data)
+{
+	((PrepayCall *)data)->done = TRUE;
+}
+
+/*
+ * The subscription ended while the first prepay call waited for its
+ * customer (VENTURE #98). The test's stack holds the customer -- as a
+ * hosted operation or a Stripe record action on it does, suspended at
+ * Stripe -- so the call, on a fiber, has judged the subscription live,
+ * claimed the group and queued inside stripe_customer(). The subscription
+ * is cancelled meanwhile. Once the hold is let go the call must not open a
+ * Setup for it; a later call finds it ended and cancels the group.
+ */
+static void
+prepaid_cancelled_while_waiting(Fixture *f, VentureStripeService *provider, PrepaidTransport *fixture,
+	gint64 subscription)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GDateTime) now = venture_time_now();
+	g_autoptr(VentureEntity) cancel = record_new(f, "billing_request");
+	g_autoptr(JsonNode) later = NULL;
+	g_autoptr(GPtrArray) invoices = NULL;
+	g_autofree gchar *key = g_strdup_printf("venture-stripe-party:%" G_GINT64_FORMAT ":company:%" G_GINT64_FORMAT,
+		f->organization_id, f->customer_id);
+	VentureFiberHold *holder;
+	PrepayCall call = { NULL, 0, "single", NULL, NULL, FALSE };
+
+	call.provider = provider;
+	call.subscription = subscription;
+	venture_fiber_init();
+	holder = venture_fiber_hold(key, f->database);
+	g_assert_nonnull(holder);
+	venture_fiber_wake(venture_fiber_new(prepay_call_run, prepay_call_done, NULL, &call));
+	g_assert_false(call.done);
+	g_assert_cmpuint(venture_fiber_hold_waiting(key), ==, 1);
+	g_object_set(cancel, "action", "cancel", "subscription-id", subscription, "at", now, NULL); save(f, cancel);
+	venture_fiber_release(holder);
+	while (!call.done)
+		g_main_context_iteration(NULL, TRUE);
+	g_test_message("prepay after a cancel while it waited for the customer: %s; Setup sessions %u",
+		call.error ? call.error->message : "answered", fixture->sessions);
+	g_assert_cmpuint(fixture->sessions, ==, 0);
+	g_assert_null(call.answer);
+	g_assert_nonnull(call.error);
+	g_clear_error(&call.error);
+	/* Its next attempt, the lease let go, cancels the group and opens nothing. */
+	later = venture_stripe_service_prepay(provider, subscription, "single", NULL, FALSE, NULL, &error);
+	g_assert_no_error(error); g_assert_nonnull(later);
+	g_assert_cmpstr(json_object_get_string_member(json_node_get_object(later), "state"), ==, "cancelled");
+	g_assert_cmpuint(fixture->sessions, ==, 0);
+	g_assert_cmpuint(fixture->intents, ==, 0);
+	invoices = rows(f, "invoice"); g_assert_cmpuint(invoices->len, ==, 0);
+	g_assert_cmpuint(venture_fiber_hold_waiting(key), ==, 0);
+}
+
 static void prepaid_setup(Fixture *f, gconstpointer data)
 {
 	g_autoptr(GError) error = NULL;
@@ -37,7 +115,7 @@ static void prepaid_setup(Fixture *f, gconstpointer data)
 	const gchar *scenario = data ? data : "installments";
 	const gchar *path = g_str_has_prefix(scenario, "installments") ? "installments" :
 		g_str_has_prefix(scenario, "split") || !strcmp(scenario, "wrong-capture") ? "split" :
-		!strcmp(scenario, "lost-confirmation") || !strcmp(scenario, "setup-expired") || !strcmp(scenario, "cancelled") || g_str_has_prefix(scenario, "wrong-") ? "single" : scenario;
+		!strcmp(scenario, "lost-confirmation") || !strcmp(scenario, "setup-expired") || !strcmp(scenario, "cancelled") || !strcmp(scenario, "cancelled-while-waiting") || g_str_has_prefix(scenario, "wrong-") ? "single" : scenario;
 	g_autoptr(JsonNode) published = NULL, replay = NULL;
 	g_autoptr(JsonArray) shares = NULL;
 	g_autoptr(VentureMoney) balance = NULL;
@@ -74,6 +152,10 @@ static void prepaid_setup(Fixture *f, gconstpointer data)
 		"plan-price-id", venture_entity_get_id(price), "defer-days", (gint64)14,
 		"external-id", "prepaid:example", "at", now, NULL); save(f, instruction);
 	g_object_get(instruction, "subscription-id", &subscription, NULL);
+	if (!strcmp(scenario, "cancelled-while-waiting")) {
+		prepaid_cancelled_while_waiting(f, provider, fixture, subscription);
+		return;
+	}
 	first = venture_stripe_service_prepay(provider, subscription, path, shares, FALSE, NULL, &error);
 	g_assert_no_error(error); g_assert_nonnull(first);
 	fixture->expire_setup = !strcmp(scenario, "setup-expired");
@@ -215,6 +297,7 @@ int main(int argc, char **argv)
 {
 	g_test_init(&argc, &argv, NULL);
 	g_test_add("/prepaid/cancelled", Fixture, "cancelled", set_up, prepaid_setup, tear_down);
+	g_test_add("/prepaid/cancelled-while-waiting", Fixture, "cancelled-while-waiting", set_up, prepaid_setup, tear_down);
 	g_test_add("/prepaid/installments-cancel", Fixture, "installments-cancel", set_up, prepaid_setup, tear_down);
 	g_test_add("/prepaid/setup-without-charge", Fixture, NULL, set_up, prepaid_setup, tear_down);
 	g_test_add("/prepaid/setup-expired", Fixture, "setup-expired", set_up, prepaid_setup, tear_down);

@@ -180,6 +180,15 @@ struct _VentureWebServer
 	 * runs a nested loop. Main thread. */
 	guint metrics_in_flight;
 
+	/* Every route the router knows, as venture_web_route_add() wrapped
+	 * it (VentureWebRoute). Freed after the router. */
+	GPtrArray	*routes;
+
+	/* Request fibers alive now, and server.max_request_fibers: past it a
+	 * request is answered 503 (venture-web-later.inc). Main thread. */
+	guint		 request_fibers;
+	guint		 max_request_fibers;
+
 	/* venture_stall_watch_start() was called for this server. stop() and
 	 * finalize() both drop it, and only the first drop counts. */
 	gboolean	 stall_watching;
@@ -222,6 +231,11 @@ static void venture_web_connector_append_actions(VentureWebServer *self, GString
  * The server is reachable from route callbacks through the user_data pointer
  * htmx-glib passes along, so no global is needed.
  */
+
+static void venture_web_route_free(gpointer data);
+static void venture_web_later_pipeline(VentureWebServer *self, HtmxContext *context);
+static void venture_web_route_add(VentureWebServer *self, HtmxMethod method, const gchar *pattern,
+	HtmxRouteCallback callback, gpointer user_data);
 
 #include "venture-web-hosted-private.h"
 
@@ -275,6 +289,7 @@ venture_web_server_finalize(GObject *object)
 	g_clear_object(&self->auth);
 	g_clear_object(&self->quote_limiter);
 	g_clear_object(&self->server);
+	g_clear_pointer(&self->routes, g_ptr_array_unref);
 	g_clear_object(&self->classified_routes);
 	g_clear_pointer(&self->base_url, g_free);
 	g_clear_pointer(&self->reveals, g_hash_table_unref);
@@ -310,6 +325,8 @@ venture_web_server_init(VentureWebServer *self)
 	self->chat_turns = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
 		(GDestroyNotify)venture_web_chat_turn_free);
 	self->get_patterns = g_ptr_array_new_with_free_func(g_free);
+	self->routes = g_ptr_array_new_with_free_func(venture_web_route_free);
+	self->max_request_fibers = 256;
 	self->plugin_nav = g_array_new(TRUE, TRUE, sizeof(VentureWebNavLink));
 	self->nav_strings = g_ptr_array_new_with_free_func(g_free);
 	self->extending = FALSE;
@@ -4362,9 +4379,12 @@ venture_web_api_list(
 	if (NULL == query)
 		return venture_web_error_response(error);
 
-	/* Not from a fiber: its answer is the route's, not a placeholder of
-	 * a placeholder. The page is bounded and the filter already ran. */
-	if (self->parallel_reads && (NULL == venture_fiber_current()))
+	/* To a read worker. Every route runs on a fiber, and the request is
+	 * answered when the worker's placeholder is (venture_web_later_done()
+	 * chains the two). The page is bounded and the filter already ran.
+	 * A person's ?q= query stays here, as it always has: its filter ran
+	 * on a query worker, and the page is built beside it. */
+	if (self->parallel_reads && !venture_web_has_lql(request))
 	{
 		VentureWebRead *job = g_new0(VentureWebRead, 1);
 
@@ -5788,9 +5808,12 @@ venture_web_error_for_browser(VentureWebServer *self, HtmxContext *context)
 /* --- The 404 -------------------------------------------------------------- */
 
 /*
- * The terminal not-found handler, as middleware: the router has no
- * unmatched-route hook, so this calls the rest of the pipeline and takes
- * over only when nothing else produced a response.
+ * VENTURE's request pipeline, on the request's own fiber
+ * (venture_web_later_pipeline()): the hosted preflight and its support
+ * scope, workspace admission, the organization-access scope and MFA gate,
+ * then @route (the router), then the hosted lifecycle check -- and the
+ * terminal not-found handler: the router has no unmatched-route hook, so
+ * this takes over only when nothing else produced a response.
  *
  * API paths get the same JSON error shape as every other API failure;
  * browser paths get a page in the normal chrome, because a bare-text 404
@@ -5799,25 +5822,22 @@ venture_web_error_for_browser(VentureWebServer *self, HtmxContext *context)
  * whether a path exists is not information for people without a session.
  */
 static void
-venture_web_not_found_middleware(
+venture_web_pipeline_run(
+	VentureWebServer	*self,
 	HtmxContext		*context,
-	HtmxMiddlewareNext	 next,
-	gpointer		 next_data,
-	gpointer		 user_data
+	HtmxMiddlewareNext	 route,
+	gpointer		 route_data
 ){
 	g_autoptr(VentureAccessScope) boundary = NULL;
 	g_autoptr(VentureTenantSupportScope) support_scope = NULL;
-	VentureWebServer *self;
 	HtmxRequest *request;
 	const gchar *path;
 	gboolean admitted;
 
-	self = user_data;
-
 	boundary = venture_access_policy_enter(venture_database_get_access_policy(venture_context_get_database(self->context)), NULL);
 	if (!venture_web_hosted_preflight(self, context, &support_scope)) return;
 	if (!venture_web_hosted_admit(self, context, &admitted)) return;
-	venture_orgaccess_web_dispatch(self->auth, self->context, context, next, next_data);
+	venture_orgaccess_web_dispatch(self->auth, self->context, context, route, route_data);
 	if (admitted) self->workspace_http_active--;
 	if (!venture_web_hosted_finish(self, context)) return;
 
@@ -5875,6 +5895,25 @@ venture_web_not_found_middleware(
 			venture_web_page(self, request, NULL, "Not found",
 			                 body->str), 404));
 	}
+}
+
+/*
+ * The outermost of VENTURE's middleware, inside the metrics and the stall
+ * watchdog's: answers with a placeholder here, in the dispatch, and runs
+ * the pipeline above on a fiber of its own a moment later
+ * (venture-web-later.inc). htmx-glib's router is not reached from the
+ * dispatch at all; the fiber calls it at the end of the pipeline.
+ */
+static void
+venture_web_not_found_middleware(
+	HtmxContext		*context,
+	HtmxMiddlewareNext	 next,
+	gpointer		 next_data,
+	gpointer		 user_data
+){
+	(void)next;
+	(void)next_data;
+	venture_web_later_pipeline(user_data, context);
 }
 
 /* --- Automations ----------------------------------------------------------- */
@@ -19670,11 +19709,9 @@ venture_web_metrics_middleware(
 	next(context, next_data);
 
 	response = htmx_context_get_response(context);
-	/* This is the answer: a route answered from a fiber runs only if it
-	 * is still that route's placeholder. */
-	venture_web_later_settle(htmx_context_get_request(context), response);
 
-	/* Answered later by a read worker: count it when it is answered. */
+	/* Answered later, from the request's fiber: count it when it is
+	 * answered. */
 	if (NULL != response && htmx_response_is_deferred(response))
 	{
 		VentureWebMetricsLater *later = g_new0(VentureWebMetricsLater, 1);
@@ -23567,7 +23604,10 @@ venture_web_ui_chat_stream(
 		turn->model_text, turn->images,
 		(const gchar *const *)turn->image_types->pdata,
 		stream->principal, venture_web_chat_stream_event, stream, NULL,
-		venture_web_chat_stream_done, stream);
+		venture_fiber_ready,
+		/* The answer is stored from a fiber of its own (VENTURE #98 step 4c). */
+		venture_fiber_ready_new(venture_context_get_database(stream->self->context),
+		                        venture_web_chat_stream_done, stream));
 
 	return htmx_response_new_streaming();
 }
@@ -37632,6 +37672,12 @@ venture_web_server_new(
 	             NULL);
 
 	self->port = (guint16)port;
+	{
+		gint64 fibers = 256;
+
+		g_object_get(venture_context_get_config(context), "server-max-request-fibers", &fibers, NULL);
+		self->max_request_fibers = (guint)CLAMP(fibers, 1, 65536);
+	}
 	self->base_url = g_strdup_printf("http://%s:%" G_GINT64_FORMAT,
 	                                 bind_address, port);
 
@@ -37849,11 +37895,11 @@ venture_web_server_new(
 	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/forges/:id/verify", VENTURE_DATA_CLASS_PLATFORM, VENTURE_HOSTED_ROUTE_NONE, venture_web_ui_forge_verify, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/forges/:id/settings", VENTURE_DATA_CLASS_PLATFORM, VENTURE_HOSTED_ROUTE_NONE, venture_web_forge_settings, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/forges/:id/settings", VENTURE_DATA_CLASS_PLATFORM, VENTURE_HOSTED_ROUTE_NONE, venture_web_forge_settings, self);
-	htmx_router_post(router, "/forges/:id/token", venture_web_ui_forge_token,
+	venture_web_route_add(self, HTMX_METHOD_POST, "/forges/:id/token", venture_web_ui_forge_token,
 	                 self);
-	htmx_router_post(router, "/forges/:id/secret", venture_web_ui_forge_secret,
+	venture_web_route_add(self, HTMX_METHOD_POST, "/forges/:id/secret", venture_web_ui_forge_secret,
 	                 self);
-	htmx_router_post(router, "/forges/:id/verify", venture_web_ui_forge_verify,
+	venture_web_route_add(self, HTMX_METHOD_POST, "/forges/:id/verify", venture_web_ui_forge_verify,
 	                 self);
 
 	/*
@@ -38100,11 +38146,11 @@ venture_web_server_new(
 	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/forge/:id/webhook-secret", VENTURE_DATA_CLASS_PLATFORM, VENTURE_HOSTED_ROUTE_NONE, venture_web_api_forge_secret, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/forge/:id/verify", VENTURE_DATA_CLASS_PLATFORM, VENTURE_HOSTED_ROUTE_NONE, venture_web_api_forge_verify, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/forge/:id/settings", VENTURE_DATA_CLASS_PLATFORM, VENTURE_HOSTED_ROUTE_NONE, venture_web_api_forge_settings, self);
-	htmx_router_post(router, "/api/v1/forge/:id/token",
+	venture_web_route_add(self, HTMX_METHOD_POST, "/api/v1/forge/:id/token",
 	                 venture_web_api_forge_token, self);
-	htmx_router_post(router, "/api/v1/forge/:id/webhook-secret",
+	venture_web_route_add(self, HTMX_METHOD_POST, "/api/v1/forge/:id/webhook-secret",
 	                 venture_web_api_forge_secret, self);
-	htmx_router_post(router, "/api/v1/forge/:id/verify",
+	venture_web_route_add(self, HTMX_METHOD_POST, "/api/v1/forge/:id/verify",
 	                 venture_web_api_forge_verify, self);
 
 	/* Before the generic record routes, so "restore" is not read as an
@@ -38166,47 +38212,47 @@ venture_web_server_new(
 	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/mail/preview/:kind/:id", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_mail_preview, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/mail/preview/:kind/:id/test", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_mail_preview_test, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/api/v1/mail/preview/:kind/:id", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_api_mail_preview, self);
-	htmx_router_post(router, "/api/v1/reconciliation/suggest", venture_web_api_reconciliation_suggest, self);
-	htmx_router_post(router, "/invoices/:id/send", venture_web_mail_invoice_ui, self);
-	htmx_router_post(router, "/invoices/:id/resend", venture_web_mail_invoice_resend_ui, self);
-	htmx_router_post(router, "/api/v1/mail/:action", venture_web_mail_action, self);
-	htmx_router_post(router, "/api/v1/mail_messages/:id/retry", venture_web_mail_action, self);
-	htmx_router_post(router, "/api/v1/mail/sync", venture_web_mail_sync, self);
-	htmx_router_post(router, "/api/v1/mail_unmatched_senders/:id/create_contact", venture_web_mail_unmatched_contact, self);
-	htmx_router_post(router, "/api/v1/mail_unmatched_senders/:id/dismiss", venture_web_mail_unmatched_dismiss, self);
-	htmx_router_post(router, "/api/v1/mail_accounts/:id/sync", venture_web_mail_account_sync, self);
-	htmx_router_post(router, "/api/v1/mail_accounts/:id/connector", venture_web_mail_account_connector, self);
-	htmx_router_post(router, "/mail_unmatched_senders/:id/create_contact", venture_web_mail_unmatched_contact_ui, self);
-	htmx_router_post(router, "/mail_unmatched_senders/:id/dismiss", venture_web_mail_unmatched_dismiss_ui, self);
-	htmx_router_post(router, "/mail_accounts/:id/sync", venture_web_mail_account_sync_ui, self);
-	htmx_router_post(router, "/api/v1/invoices/:id/send", venture_web_mail_invoice, self);
-	htmx_router_post(router, "/api/v1/invoices/:id/resend", venture_web_mail_invoice_resend, self);
-	htmx_router_post(router, "/api/v1/deals/:id/move", venture_web_deal_move, self);
-	htmx_router_post(router, "/deals/:id/move", venture_web_deal_move_ui, self);
-	htmx_router_get(router, "/deals", venture_web_deals_board, self);
-	htmx_router_get(router, "/deals/board.js", venture_web_deals_board_script, self);
-	htmx_router_post(router, "/api/v1/lead_score_proposals/:id/:action", venture_web_lead_ai_score_decide, self);
-	htmx_router_post(router, "/lead_score_proposals/:id/:action", venture_web_lead_ai_score_decide, self);
-	htmx_router_post(router, "/api/v1/interactions/:id/reply", venture_web_mail_reply, self);
-	htmx_router_post(router, "/interactions/:id/reply", venture_web_mail_reply, self);
-	htmx_router_get(router, "/mail_accounts/:id/oauth/start", venture_web_mail_oauth_start, self);
-	htmx_router_get(router, "/mail/oauth/callback", venture_web_mail_oauth_callback, self);
-	htmx_router_post(router, "/mail_oauth_providers/:id/client", venture_web_mail_oauth_client, self);
-	htmx_router_post(router, "/api/v1/sequence/:id/enroll", venture_web_sequence_enroll, self);
-	htmx_router_post(router, "/api/v1/sequence_enrollment/:id/:action", venture_web_sequence_action, self);
-	htmx_router_post(router, "/ui/sequence_enrollment/:id/:action", venture_web_sequence_action, self);
-	htmx_router_post(router, "/api/v1/sequences/run", venture_web_sequence_run, self);
-	htmx_router_get(router, "/api/v1/headline", venture_web_api_headline, self);
-	htmx_router_post(router, "/api/v1/customers/health/sweep", venture_web_api_customer_health_sweep, self);
-	htmx_router_post(router, "/api/v1/calendar/sync", venture_web_calendar_sync, self);
-	htmx_router_get(router, "/book/:slug/manage/:capability", venture_web_booking_manage, self);
-	htmx_router_post(router, "/book/:slug/manage/:capability", venture_web_booking_manage, self);
-	htmx_router_get(router, "/book/:slug", venture_web_booking_page, self);
-	htmx_router_post(router, "/book/:slug", venture_web_booking_page, self);
-	htmx_router_post(router, "/api/v1/deals/:id/quote", venture_web_deal_quote, self);
-	htmx_router_post(router, "/deals/:id/quote", venture_web_deal_quote, self);
-	htmx_router_get(router, "/t/o/:token", venture_web_sequence_open, self);
-	htmx_router_get(router, "/t/c/:token/:n", venture_web_sequence_click, self);
+	venture_web_route_add(self, HTMX_METHOD_POST, "/api/v1/reconciliation/suggest", venture_web_api_reconciliation_suggest, self);
+	venture_web_route_add(self, HTMX_METHOD_POST, "/invoices/:id/send", venture_web_mail_invoice_ui, self);
+	venture_web_route_add(self, HTMX_METHOD_POST, "/invoices/:id/resend", venture_web_mail_invoice_resend_ui, self);
+	venture_web_route_add(self, HTMX_METHOD_POST, "/api/v1/mail/:action", venture_web_mail_action, self);
+	venture_web_route_add(self, HTMX_METHOD_POST, "/api/v1/mail_messages/:id/retry", venture_web_mail_action, self);
+	venture_web_route_add(self, HTMX_METHOD_POST, "/api/v1/mail/sync", venture_web_mail_sync, self);
+	venture_web_route_add(self, HTMX_METHOD_POST, "/api/v1/mail_unmatched_senders/:id/create_contact", venture_web_mail_unmatched_contact, self);
+	venture_web_route_add(self, HTMX_METHOD_POST, "/api/v1/mail_unmatched_senders/:id/dismiss", venture_web_mail_unmatched_dismiss, self);
+	venture_web_route_add(self, HTMX_METHOD_POST, "/api/v1/mail_accounts/:id/sync", venture_web_mail_account_sync, self);
+	venture_web_route_add(self, HTMX_METHOD_POST, "/api/v1/mail_accounts/:id/connector", venture_web_mail_account_connector, self);
+	venture_web_route_add(self, HTMX_METHOD_POST, "/mail_unmatched_senders/:id/create_contact", venture_web_mail_unmatched_contact_ui, self);
+	venture_web_route_add(self, HTMX_METHOD_POST, "/mail_unmatched_senders/:id/dismiss", venture_web_mail_unmatched_dismiss_ui, self);
+	venture_web_route_add(self, HTMX_METHOD_POST, "/mail_accounts/:id/sync", venture_web_mail_account_sync_ui, self);
+	venture_web_route_add(self, HTMX_METHOD_POST, "/api/v1/invoices/:id/send", venture_web_mail_invoice, self);
+	venture_web_route_add(self, HTMX_METHOD_POST, "/api/v1/invoices/:id/resend", venture_web_mail_invoice_resend, self);
+	venture_web_route_add(self, HTMX_METHOD_POST, "/api/v1/deals/:id/move", venture_web_deal_move, self);
+	venture_web_route_add(self, HTMX_METHOD_POST, "/deals/:id/move", venture_web_deal_move_ui, self);
+	venture_web_route_add(self, HTMX_METHOD_GET, "/deals", venture_web_deals_board, self);
+	venture_web_route_add(self, HTMX_METHOD_GET, "/deals/board.js", venture_web_deals_board_script, self);
+	venture_web_route_add(self, HTMX_METHOD_POST, "/api/v1/lead_score_proposals/:id/:action", venture_web_lead_ai_score_decide, self);
+	venture_web_route_add(self, HTMX_METHOD_POST, "/lead_score_proposals/:id/:action", venture_web_lead_ai_score_decide, self);
+	venture_web_route_add(self, HTMX_METHOD_POST, "/api/v1/interactions/:id/reply", venture_web_mail_reply, self);
+	venture_web_route_add(self, HTMX_METHOD_POST, "/interactions/:id/reply", venture_web_mail_reply, self);
+	venture_web_route_add(self, HTMX_METHOD_GET, "/mail_accounts/:id/oauth/start", venture_web_mail_oauth_start, self);
+	venture_web_route_add(self, HTMX_METHOD_GET, "/mail/oauth/callback", venture_web_mail_oauth_callback, self);
+	venture_web_route_add(self, HTMX_METHOD_POST, "/mail_oauth_providers/:id/client", venture_web_mail_oauth_client, self);
+	venture_web_route_add(self, HTMX_METHOD_POST, "/api/v1/sequence/:id/enroll", venture_web_sequence_enroll, self);
+	venture_web_route_add(self, HTMX_METHOD_POST, "/api/v1/sequence_enrollment/:id/:action", venture_web_sequence_action, self);
+	venture_web_route_add(self, HTMX_METHOD_POST, "/ui/sequence_enrollment/:id/:action", venture_web_sequence_action, self);
+	venture_web_route_add(self, HTMX_METHOD_POST, "/api/v1/sequences/run", venture_web_sequence_run, self);
+	venture_web_route_add(self, HTMX_METHOD_GET, "/api/v1/headline", venture_web_api_headline, self);
+	venture_web_route_add(self, HTMX_METHOD_POST, "/api/v1/customers/health/sweep", venture_web_api_customer_health_sweep, self);
+	venture_web_route_add(self, HTMX_METHOD_POST, "/api/v1/calendar/sync", venture_web_calendar_sync, self);
+	venture_web_route_add(self, HTMX_METHOD_GET, "/book/:slug/manage/:capability", venture_web_booking_manage, self);
+	venture_web_route_add(self, HTMX_METHOD_POST, "/book/:slug/manage/:capability", venture_web_booking_manage, self);
+	venture_web_route_add(self, HTMX_METHOD_GET, "/book/:slug", venture_web_booking_page, self);
+	venture_web_route_add(self, HTMX_METHOD_POST, "/book/:slug", venture_web_booking_page, self);
+	venture_web_route_add(self, HTMX_METHOD_POST, "/api/v1/deals/:id/quote", venture_web_deal_quote, self);
+	venture_web_route_add(self, HTMX_METHOD_POST, "/deals/:id/quote", venture_web_deal_quote, self);
+	venture_web_route_add(self, HTMX_METHOD_GET, "/t/o/:token", venture_web_sequence_open, self);
+	venture_web_route_add(self, HTMX_METHOD_GET, "/t/c/:token/:n", venture_web_sequence_click, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/sequences/u/:token", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_sequence_unsubscribe, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/sequences/u/:token", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_sequence_unsubscribe, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/marketing/u/:token", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_marketing_unsubscribe, self);

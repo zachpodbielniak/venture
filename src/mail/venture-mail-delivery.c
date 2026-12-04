@@ -4,6 +4,7 @@
  * mail_deliver rule never runs there. This timer runs due sequence steps
  * first, which queues the mail, then delivers the outbox. */
 #include <venture.h>
+#include "core/venture-fiber-private.h"
 
 #define MAIL_DELIVERY_SECONDS (5)
 #define MAIL_DELIVERY_BATCH (100)
@@ -182,29 +183,30 @@ venture_mail_delivery_sweep(VentureContext *context, GError **error)
 
 /* Like the other timers, it runs only outside an authenticated request or
  * transaction, so it never borrows a caller's authority. Where an engine is
- * attached, its rules own delivery and this stays out of the way. */
-static gboolean
-mail_delivery_tick(gpointer data)
+ * attached, its rules own delivery and this stays out of the way. It runs
+ * on a fiber of its own (VENTURE #98 step 4b): see mail_delivery_tick(). */
+static void
+mail_delivery_run(gpointer data)
 {
-	g_autoptr(VentureContext) context = g_object_ref(data);
+	VentureContext *context = data;
 	VentureDatabase *database = venture_context_get_database(context);
 	VentureTenantService *tenant = venture_tenant_service_get(database);
 	g_autoptr(GError) error = NULL;
 	if (!venture_tenant_service_is_enabled(tenant) || venture_context_get_automation(context) ||
 		venture_database_has_transaction(database) || venture_access_policy_get_actor(venture_database_get_access_policy(database)))
-		return G_SOURCE_CONTINUE;
+		return;
 	if (!venture_tenant_service_check_operation(tenant, TRUE, &error))
-		return G_SOURCE_CONTINUE;
+		return;
 	if (venture_mail_delivery_sweep(context, &error) < 0)
 		g_warning("Mail delivery did not run: %s", error->message);
-	return G_SOURCE_CONTINUE;
+	return;
 }
 
 /* Hosted workspaces do not run automation rules. Visit one due Lightsite
  * mailbox on each short tick; its shared inbox can serve many businesses,
  * but the sync service admits only that business's delivery alias. */
-static gboolean
-booking_reply_sync_tick(gpointer data)
+static void
+booking_reply_sync_run(gpointer data)
 {
 	VentureContext *context = data;
 	VentureDatabase *database = venture_context_get_database(context);
@@ -216,8 +218,8 @@ booking_reply_sync_tick(gpointer data)
 	guint i;
 	if (!venture_tenant_service_is_enabled(tenant) || venture_context_get_automation(context) ||
 		!venture_context_module_enabled(context, "mail_sync") || venture_database_has_transaction(database) ||
-		venture_access_policy_get_actor(venture_database_get_access_policy(database))) return G_SOURCE_CONTINUE;
-	if (!venture_tenant_service_check_operation(tenant, TRUE, &error)) return G_SOURCE_CONTINUE;
+		venture_access_policy_get_actor(venture_database_get_access_policy(database))) return;
+	if (!venture_tenant_service_check_operation(tenant, TRUE, &error)) return;
 	query = venture_query_new(VENTURE_TYPE_MAIL_ACCOUNT);
 	venture_query_add_filter_string(query, "active", VENTURE_FILTER_OP_EQ, "true", NULL);
 	venture_query_add_filter_string(query, "reply-alias-prefix", VENTURE_FILTER_OP_NE, "", NULL);
@@ -227,7 +229,7 @@ booking_reply_sync_tick(gpointer data)
 	accounts = venture_database_find(database, query, &error);
 	if (!accounts) {
 		g_warning("Booking reply mailbox sweep could not list accounts: %s", error ? error->message : "unknown error");
-		return G_SOURCE_CONTINUE;
+		return;
 	}
 	now = g_date_time_new_now_utc();
 	for (i = 0; i < accounts->len; i++) {
@@ -245,6 +247,29 @@ booking_reply_sync_tick(gpointer data)
 				venture_entity_get_id(account), error ? error->message : "unknown error");
 		break;
 	}
+	return;
+}
+
+/* The timers: each hands its work to a fiber (VENTURE #98 step 4b) that
+ * holds a reference to the context, and skips a tick while the last run of
+ * the same timer is still alive. */
+static gboolean
+mail_delivery_tick(gpointer data)
+{
+	VentureContext *context = data;
+
+	venture_fiber_tick_fire(g_object_get_data(G_OBJECT(context), "mail-delivery-tick"),
+		venture_context_get_database(context), g_object_ref(context), g_object_unref);
+	return G_SOURCE_CONTINUE;
+}
+
+static gboolean
+booking_reply_sync_tick(gpointer data)
+{
+	VentureContext *context = data;
+
+	venture_fiber_tick_fire(g_object_get_data(G_OBJECT(context), "mail-reply-sync-tick"),
+		venture_context_get_database(context), g_object_ref(context), g_object_unref);
 	return G_SOURCE_CONTINUE;
 }
 
@@ -261,9 +286,17 @@ venture_mail_delivery_start(VentureContext *context)
 	guint source;
 	g_return_if_fail(VENTURE_IS_CONTEXT(context));
 	if (g_object_get_data(G_OBJECT(context), "mail-delivery-source")) return;
+	g_object_set_data_full(G_OBJECT(context), "mail-delivery-tick",
+		venture_fiber_tick_new("mail delivery", mail_delivery_run),
+		(GDestroyNotify)venture_fiber_tick_unref);
+	g_object_set_data_full(G_OBJECT(context), "mail-reply-sync-tick",
+		venture_fiber_tick_new("booking reply sync", booking_reply_sync_run),
+		(GDestroyNotify)venture_fiber_tick_unref);
 	source = g_timeout_add_seconds(MAIL_DELIVERY_SECONDS, mail_delivery_tick, context);
+	g_source_set_name_by_id(source, "venture-mail-delivery");
 	g_object_set_data_full(G_OBJECT(context), "mail-delivery-source", GUINT_TO_POINTER(source), mail_delivery_source_free);
 	source = g_timeout_add_seconds(BOOKING_REPLY_SYNC_SECONDS, booking_reply_sync_tick, context);
+	g_source_set_name_by_id(source, "venture-booking-reply-sync");
 	g_object_set_data_full(G_OBJECT(context), "mail-reply-sync-source", GUINT_TO_POINTER(source), mail_delivery_source_free);
 }
 

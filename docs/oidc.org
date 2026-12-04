@@ -117,9 +117,10 @@ audiences require it. This follows [[https://openid.net/specs/openid-connect-cor
 
 A finish may perform a token request followed by verification, each with its own
 five-second deadline. Sign-in, linking, the callback and the hosted sign-in
-routes answer from a fiber, which yields while the provider answers; a plain
-stack (a provider bearer token checked as a request is authenticated) waits
-on a private context that runs only that exchange (ticket #98). The
+routes answer from a fiber, which yields while the provider answers, and so
+does a provider bearer token checked as a request is authenticated; a plain
+stack (a test) waits on a private context that runs only that exchange
+(ticket #98). The
 library's worker sees only JWT/network data; all VENTURE database access and
 identity writes stay on the calling main thread. Cancellation is drained before
 returning. No background worker touches the repository or its automation loop.

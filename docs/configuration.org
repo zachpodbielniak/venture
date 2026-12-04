@@ -527,6 +527,7 @@ do not alter the transport budget of existing connections.
 | =max_connections= | 128 | 1..4096 accepted connections on this workspace listener |
 | =request_timeout= | 60 | 1..3600 seconds; absolute receive deadline and keep-alive idle deadline |
 | =read_workers= | 4 | 0..64 threads answering =GET /api/v1/:type= and =GET /api/v1/:type/:id= in parallel, each on a read-only connection of its own (0 answers every request on the main thread; hosted installs and an in-memory SQLite database always do). See [[file:architecture.org::*Concurrency][Concurrency]] |
+| =max_request_fibers= | 256 | 1..65536. Requests answered at once: every request runs on a fiber of its own, an 8 MiB stack mapped and committed only as it is used. Past the cap a request is answered =503= with =Retry-After: 1= instead of mapping another. =VENTURE_SERVER_MAX_REQUEST_FIBERS=. See [[file:architecture.org::*Concurrency][Concurrency]] |
 | =stall_warn_ms= | 1000 | 250..600000. Milliseconds the 250 ms main-loop heartbeat may be late before that lateness is one stall, logged once at detection and once when the loop runs again. =VENTURE_SERVER_STALL_WARN_MS=. See [[file:architecture.org::*Main-loop stalls][Main-loop stalls]] |
 
 Invalid limits fail before the server executable opens its database or creates a

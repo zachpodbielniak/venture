@@ -1239,6 +1239,12 @@ struct _VentureFeedsService
 	guint			 refresh_source;
 	gboolean		 shut_down;
 
+	/* The work the three sources above start, each on a fiber of its
+	 * own, one at a time (VENTURE #98 step 4b/4c). */
+	VentureFiberTick	*refresh_tick;
+	VentureFiberTick	*drain_tick;
+	VentureFiberTick	*backups_tick;
+
 	/* Store copies: queued to the worker and not yet answered (run id ->
 	 * store uuid), and answers waiting for a moment with no transaction. */
 	gulong			 backup_handler;
@@ -1273,6 +1279,9 @@ static void feeds_service_backup_finished(VentureSeriesWorker *worker, gint64 ta
                                           const gchar *destination, const gchar *sha256,
                                           guint64 size, const gchar *failure, gpointer user_data);
 static void feeds_backup_answer_free(gpointer data);
+static void feeds_service_refresh_run(gpointer data);
+static void feeds_service_drain_run(gpointer data);
+static void feeds_service_backups_run(gpointer data);
 
 static void feeds_service_write_run(VentureFeedsService *self, VentureFeedRun *run);
 
@@ -1392,6 +1401,9 @@ venture_feeds_service_finalize(GObject *object)
 	g_queue_clear(&self->push_order);
 	g_clear_pointer(&self->pushes, g_hash_table_unref);
 	g_clear_pointer(&self->push_waiters, g_ptr_array_unref);
+	g_clear_pointer(&self->refresh_tick, venture_fiber_tick_unref);
+	g_clear_pointer(&self->drain_tick, venture_fiber_tick_unref);
+	g_clear_pointer(&self->backups_tick, venture_fiber_tick_unref);
 
 	G_OBJECT_CLASS(venture_feeds_service_parent_class)->finalize(object);
 }
@@ -1413,6 +1425,9 @@ venture_feeds_service_init(VentureFeedsService *self)
 	g_queue_init(&self->push_order);
 	self->pushes_in_flight = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	self->push_waiters = g_ptr_array_new();
+	self->refresh_tick = venture_fiber_tick_new("feeds refresh", feeds_service_refresh_run);
+	self->drain_tick = venture_fiber_tick_new("feeds run drain", feeds_service_drain_run);
+	self->backups_tick = venture_fiber_tick_new("feeds backups drain", feeds_service_backups_run);
 }
 
 /*
@@ -1574,13 +1589,31 @@ venture_feeds_service_refresh(VentureFeedsService *self)
 	}
 }
 
+/* On the refresh's fiber, which holds a reference to the service. A
+ * service shut down meanwhile has no context to read. */
+static void
+feeds_service_refresh_run(gpointer data)
+{
+	VentureFeedsService *self = data;
+
+	if (!self->shut_down)
+		venture_feeds_service_refresh(self);
+}
+
+static gboolean feeds_service_refresh_idle(gpointer data);
+
+/* Reads the sources on a fiber (VENTURE #98 step 4b). A refresh asked for
+ * while the last one is still running is not lost: it is asked again a
+ * moment later, when that one has read what it read. */
 static gboolean
 feeds_service_refresh_idle(gpointer data)
 {
 	VentureFeedsService *self = data;
 
 	self->refresh_source = 0;
-	venture_feeds_service_refresh(self);
+	if (!venture_fiber_tick_fire(self->refresh_tick, venture_context_get_database(self->context),
+	                             g_object_ref(self), g_object_unref))
+		self->refresh_source = g_timeout_add(FEEDS_RETRY_MS, feeds_service_refresh_idle, self);
 
 	return G_SOURCE_REMOVE;
 }
@@ -1594,6 +1627,7 @@ feeds_service_queue_refresh(VentureFeedsService *self)
 		return;
 
 	self->refresh_source = g_idle_add(feeds_service_refresh_idle, self);
+	g_source_set_name_by_id(self->refresh_source, "venture-feeds-refresh");
 }
 
 static VentureFeedsService *feeds_service_slot(VentureContext *context);
@@ -1942,7 +1976,10 @@ static void
 feeds_service_arm_drain(VentureFeedsService *self)
 {
 	if ((0 == self->waiting_source) && !g_queue_is_empty(&self->waiting))
+	{
 		self->waiting_source = g_timeout_add(FEEDS_RETRY_MS, feeds_service_drain, self);
+		g_source_set_name_by_id(self->waiting_source, "venture-feeds-drain");
+	}
 }
 
 /*
@@ -1951,14 +1988,15 @@ feeds_service_arm_drain(VentureFeedsService *self)
  * joining somebody else's transaction would be rolled back with it and
  * never told.
  */
-static gboolean
-feeds_service_drain(gpointer data)
+/* On the drain's fiber, which holds a reference to the service: writes
+ * every run waiting, including one that arrives while it runs, then arms
+ * a retry for what a transaction held back. */
+static void
+feeds_service_drain_run(gpointer data)
 {
 	VentureFeedsService *self = data;
 
-	self->waiting_source = 0;
-
-	while (!g_queue_is_empty(&self->waiting))
+	while (!self->shut_down && !g_queue_is_empty(&self->waiting))
 	{
 		VentureFeedRun *run;
 
@@ -1970,7 +2008,20 @@ feeds_service_drain(gpointer data)
 		venture_feed_run_unref(run);
 	}
 
-	feeds_service_arm_drain(self);
+	if (!self->shut_down)
+		feeds_service_arm_drain(self);
+}
+
+/* Starts a drain on a fiber (VENTURE #98 step 4c). One alive already
+ * writes what is waiting and arms the next itself. */
+static gboolean
+feeds_service_drain(gpointer data)
+{
+	VentureFeedsService *self = data;
+
+	self->waiting_source = 0;
+	venture_fiber_tick_fire(self->drain_tick, venture_context_get_database(self->context),
+	                        g_object_ref(self), g_object_unref);
 
 	return G_SOURCE_REMOVE;
 }
@@ -3032,19 +3083,21 @@ static void
 feeds_service_backups_arm(VentureFeedsService *self)
 {
 	if ((0 == self->backups_source) && !g_queue_is_empty(&self->backups_waiting))
+	{
 		self->backups_source = g_timeout_add(FEEDS_RETRY_MS, feeds_service_backups_drain, self);
+		g_source_set_name_by_id(self->backups_source, "venture-feeds-backups");
+	}
 }
 
 /* The same rule as a feed run: never written inside somebody else's
  * transaction, which could roll the answer back without telling anyone. */
-static gboolean
-feeds_service_backups_drain(gpointer data)
+/* On the backups drain's fiber, which holds a reference to the service. */
+static void
+feeds_service_backups_run(gpointer data)
 {
 	VentureFeedsService *self = data;
 
-	self->backups_source = 0;
-
-	while (!g_queue_is_empty(&self->backups_waiting))
+	while (!self->shut_down && !g_queue_is_empty(&self->backups_waiting))
 	{
 		FeedBackupAnswer *answer;
 
@@ -3056,7 +3109,19 @@ feeds_service_backups_drain(gpointer data)
 		feeds_backup_answer_free(answer);
 	}
 
-	feeds_service_backups_arm(self);
+	if (!self->shut_down)
+		feeds_service_backups_arm(self);
+}
+
+/* Starts the backups drain on a fiber (VENTURE #98 step 4c). */
+static gboolean
+feeds_service_backups_drain(gpointer data)
+{
+	VentureFeedsService *self = data;
+
+	self->backups_source = 0;
+	venture_fiber_tick_fire(self->backups_tick, venture_context_get_database(self->context),
+	                        g_object_ref(self), g_object_unref);
 
 	return G_SOURCE_REMOVE;
 }

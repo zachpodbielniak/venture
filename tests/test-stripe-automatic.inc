@@ -13,6 +13,102 @@ automatic_fixture_event(VentureStripeService *service, FakeTransport *transport,
 	return venture_stripe_service_handle_webhook(service, raw, signature, error);
 }
 
+/* The collection sweep, made on a fiber as the Stripe timer makes it
+ * (stripe_collection_tick() runs it with venture_fiber_tick_fire()). */
+typedef struct
+{
+	VentureStripeService	*service;
+	GDateTime		*now;
+	GError			*error;
+	gint			 processed;
+	gboolean		 done;
+} AutomaticSweep;
+
+static void
+automatic_sweep_run(gpointer data)
+{
+	AutomaticSweep *sweep = data;
+
+	sweep->processed = venture_stripe_service_collect_due(sweep->service, sweep->now, 10, NULL, &sweep->error);
+}
+
+static void
+automatic_sweep_done(gpointer data)
+{
+	((AutomaticSweep *)data)->done = TRUE;
+}
+
+/*
+ * The sweep on a fiber, waiting for the customer's hold (VENTURE #98). The
+ * test's own stack takes the customer's hold first, standing in for any
+ * holder suspended at Stripe -- a revoke_authorization, cancel_collection,
+ * collect or retry_collection action, a hosted publish -- and the sweep,
+ * started on a fiber, queues behind it with its copy of the permission
+ * already read. In "fiber-sweep-revoked" the permission is revoked while the
+ * sweep waits, as a payment_method.detached webhook or the revoke action
+ * does; once the hold is let go the sweep must not collect against the
+ * consent that was withdrawn. "fiber-sweep-waits" changes nothing while it
+ * waits, and the sweep then collects: the wait itself loses nothing.
+ */
+static void
+automatic_fiber_sweep(Fixture *f, VentureStripeService *service, FakeTransport *transport,
+	gint64 authorization_id, gboolean revoke)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GDateTime) now = venture_time_now();
+	g_autoptr(GPtrArray) before = NULL, after = NULL;
+	g_autofree gchar *key = g_strdup_printf("venture-stripe-party:%" G_GINT64_FORMAT ":company:%" G_GINT64_FORMAT,
+		f->organization_id, f->customer_id);
+	VentureFiberHold *holder;
+	AutomaticSweep sweep;
+	guint calls = transport->payment_calls;
+
+	venture_fiber_init();
+	before = rows(f, "stripe_checkout");
+	sweep.service = service;
+	sweep.now = now;
+	sweep.error = NULL;
+	sweep.processed = -2;
+	sweep.done = FALSE;
+	/* The holder: taken before the sweep reads anything. */
+	holder = venture_fiber_hold(key, f->database);
+	g_assert_nonnull(holder);
+	venture_fiber_wake(venture_fiber_new(automatic_sweep_run, automatic_sweep_done, NULL, &sweep));
+	/* The sweep has read the permission, moved its next check on and is now
+	 * queued for the customer: proven by the queue, not by time. */
+	g_assert_false(sweep.done);
+	g_assert_cmpuint(venture_fiber_hold_waiting(key), ==, 1);
+	g_assert_cmpuint(transport->payment_calls, ==, calls);
+	if (revoke)
+	{
+		g_assert_true(venture_stripe_service_revoke_authorization(service, authorization_id, NULL, &error));
+		g_assert_no_error(error);
+	}
+	venture_fiber_release(holder);
+	while (!sweep.done)
+		g_main_context_iteration(NULL, TRUE);
+	g_assert_no_error(sweep.error);
+	after = rows(f, "stripe_checkout");
+	g_test_message("fiber sweep after %s: examined %d, payment requests %u -> %u, checkouts %u -> %u",
+		revoke ? "a revoke while it waited" : "an unchanged wait", sweep.processed,
+		calls, transport->payment_calls, before->len, after->len);
+	if (revoke)
+	{
+		/* Nothing asked of Stripe, nothing reserved, nothing counted. */
+		g_assert_cmpint(sweep.processed, ==, 0);
+		g_assert_cmpuint(transport->payment_calls, ==, calls);
+		g_assert_cmpuint(after->len, ==, before->len);
+	}
+	else
+	{
+		g_assert_cmpint(sweep.processed, ==, 1);
+		g_assert_cmpuint(transport->payment_calls, ==, calls + 1);
+		g_assert_cmpuint(after->len, ==, before->len + 1);
+	}
+	g_assert_cmpuint(venture_fiber_hold_waiting(key), ==, 0);
+	g_assert_false(venture_fiber_hold_busy(key));
+}
+
 /* A saved payment-method ID is not authority to charge. Permission must come
  * from hosted setup and stay bound to the subscription's frozen terms. */
 static void
@@ -246,6 +342,12 @@ test_automatic_authorization(Fixture *f, gconstpointer data)
 			stored = venture_database_get(f->database, VENTURE_TYPE_STRIPE_AUTHORIZATION,
 				venture_entity_get_id(VENTURE_ENTITY(authorization)), &error);
 			g_assert_cmpint(venture_entity_get_version(stored), ==, version);
+		}
+		if (data && g_str_has_prefix(data, "fiber-sweep-"))
+		{
+			automatic_fiber_sweep(f, service, (FakeTransport *)transport, venture_entity_get_id(stored),
+				!g_strcmp0(data, "fiber-sweep-revoked"));
+			return;
 		}
 		if (data && !g_strcmp0(data, "cancel-before-charge"))
 		{

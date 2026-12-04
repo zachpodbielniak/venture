@@ -56,6 +56,17 @@
  * a frame with a large local array steps clean over it. */
 #define VENTURE_FIBER_GUARD_SIZE (64u * 1024u)
 
+/*
+ * Stacks kept for the next fiber instead of unmapped. Every request runs
+ * on a fiber of its own (VENTURE #98 step 4a), and a fresh mapping costs
+ * three system calls and a page fault for every stack page the request
+ * touches again: about 7% of a small page's throughput, measured. A kept
+ * stack keeps its guard and the pages it has touched, so at most this
+ * many stacks' worth of touched pages stay resident. Not under
+ * AddressSanitizer, whose stack poisoning a reused stack would carry over.
+ */
+#define VENTURE_FIBER_POOL_MAX (32u)
+
 struct _VentureFiber
 {
 	ucontext_t		 context;
@@ -83,6 +94,8 @@ static VentureFiber		*fiber_starting;
 static guint			 fiber_live;		/* main thread only */
 static VentureFiberStackHook	 stack_hook;
 static gpointer			 stack_hook_data;
+static guchar			*fiber_pool[VENTURE_FIBER_POOL_MAX];	/* main thread only */
+static guint			 fiber_pool_len;
 
 /* --- Sanitizer bookkeeping ----------------------------------------------- */
 
@@ -164,7 +177,12 @@ fiber_free(VentureFiber *self)
 	/* The switch back already restored the outer stack. Drop this
 	 * fiber's database context before the stack is unmapped. */
 	venture_database_fiber_disposed(self);
-	munmap(self->mapping, self->mapping_size);
+#ifndef VENTURE_FIBER_ASAN
+	if (fiber_pool_len < VENTURE_FIBER_POOL_MAX)
+		fiber_pool[fiber_pool_len++] = self->mapping;
+	else
+#endif
+		munmap(self->mapping, self->mapping_size);
 	g_free(self);
 	fiber_live--;
 }
@@ -184,6 +202,17 @@ venture_fiber_new(
 
 	self = g_new0(VentureFiber, 1);
 	self->mapping_size = VENTURE_FIBER_GUARD_SIZE + VENTURE_FIBER_STACK_SIZE;
+	/* A kept stack is already mapped and guarded. */
+	if (fiber_pool_len > 0)
+	{
+		self->mapping = fiber_pool[--fiber_pool_len];
+		self->func = func;
+		self->done_func = done;
+		self->swap = swap;
+		self->data = data;
+		fiber_live++;
+		return self;
+	}
 	self->mapping = mmap(NULL, self->mapping_size, PROT_READ | PROT_WRITE,
 	                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1, 0);
 	if (MAP_FAILED == self->mapping)
@@ -878,11 +907,35 @@ spawn_done(gpointer data)
 	spawn_free(data);
 }
 
+/* How long a spawned fiber waits before it looks at a held turn again. */
+#define VENTURE_FIBER_SPAWN_RETRY_MS (10u)
+
 static gboolean
 spawn_start(gpointer data)
 {
 	VentureFiberSpawn *spawn = data;
 	VentureFiber *fiber = spawn->fiber;
+
+	/*
+	 * Somebody holds the writer turn across a return to the loop: a
+	 * nested main loop inside a transaction is dispatching this, or a
+	 * yielded fiber has a scope open. Its first statement would meet a
+	 * turn it cannot have (another stack on this thread), so it is not
+	 * started yet; it looks again shortly, as the query waker does. Work
+	 * on a plain stack used to skip a tick for the same reason
+	 * (venture_database_has_transaction() in every timer).
+	 */
+	if (venture_database_turn_is_held(spawn->database))
+	{
+		GSource *again = g_timeout_source_new(VENTURE_FIBER_SPAWN_RETRY_MS);
+
+		g_source_set_priority(again, G_PRIORITY_DEFAULT);
+		g_source_set_callback(again, spawn_start, spawn, NULL);
+		g_source_set_static_name(again, "venture-fiber-spawn");
+		g_source_attach(again, g_main_context_default());
+		g_source_unref(again);
+		return G_SOURCE_REMOVE;
+	}
 
 	/* The fiber may finish, and free @spawn, before this returns. */
 	spawn->fiber = NULL;
@@ -947,4 +1000,505 @@ venture_fiber_spawn(
 	g_source_attach(source, g_main_context_default());
 	g_source_unref(source);
 	return TRUE;
+}
+
+/*
+ * Background work (VENTURE #98, conversion step 4b/4c).
+ *
+ * Every main-loop entry point that can reach the database runs on a fiber:
+ * requests (the pipeline), timers, and the completions of asynchronous
+ * calls that end in a write. Statements still block in this step; what
+ * changes is that each piece of background work is a stack of its own,
+ * with its own database context and reader state, so the next step can
+ * make every statement yield without touching these entry points again.
+ *
+ * Three shapes, each a thin layer over venture_fiber_spawn():
+ *
+ * - A tick (VentureFiberTick): a timer's work. One fiber at a time; a tick
+ *   that finds the last one still alive is skipped, never queued, so a
+ *   slow run never piles up runs behind it.
+ * - A serial queue (VentureFiberSerial): completions that must be applied
+ *   in the order they arrived (a coding run's progress updates). One fiber
+ *   drains them; work pushed while it is alive joins its queue.
+ * - A ready callback (venture_fiber_ready()): an asynchronous call's
+ *   callback, run on a fiber of its own.
+ *
+ * All three defer to a fiber only from the default main context's own
+ * dispatch (venture_fiber_defer()). A callback dispatched by a plain
+ * stack's private wait context runs where it is, as before: that stack is
+ * blocked iterating its own context, and a fiber started from the default
+ * context would never run while it waits -- the wait would never end.
+ */
+
+/*
+ * Whether background work may be handed to a fiber here: on the fibers'
+ * thread, not already on a fiber's stack (work there is a fiber's work
+ * already), and dispatched from the default main context rather than a
+ * private context somebody is blocked on.
+ *
+ * A process that never started the web server (a command-line tool's
+ * loop, most test binaries) has not named the fibers' thread yet. The
+ * thread dispatching the default main context is that thread by
+ * definition, so the first such dispatch names it here; without this the
+ * work ran on the dispatch's plain stack, which is what strict mode
+ * reports.
+ */
+static gboolean
+fiber_may_defer(void)
+{
+	GMainContext *context;
+	gboolean is_default;
+
+	if (NULL == fiber_owner() && g_main_depth() > 0
+	    && g_main_context_is_owner(g_main_context_default()))
+		venture_fiber_init();
+	if (NULL == fiber_owner() || g_thread_self() != fiber_owner())
+		return FALSE;
+	if (NULL != fiber_current)
+		return FALSE;
+	context = g_main_context_ref_thread_default();
+	is_default = (context == g_main_context_default());
+	g_main_context_unref(context);
+	return is_default;
+}
+
+/**
+ * venture_fiber_defer:
+ * @database: the database the work uses
+ * @func: the work
+ * @data: for @func
+ * @destroy: (nullable): frees @data once @func has returned
+ *
+ * Runs @func on a fiber of its own (venture_fiber_spawn()) when called from
+ * the default main context's dispatch on a plain stack; anywhere else --
+ * already on a fiber, inside a plain stack's private wait context, on
+ * another thread, or where fibers were never set up -- @func runs here and
+ * now.
+ *
+ * Returns: %TRUE when @func was handed to a fiber, %FALSE when it already
+ *   ran on the caller's stack
+ */
+gboolean
+venture_fiber_defer(
+	VentureDatabase		*database,
+	VentureFiberFunc	 func,
+	gpointer		 data,
+	GDestroyNotify		 destroy
+){
+	g_return_val_if_fail(VENTURE_IS_DATABASE(database), FALSE);
+	g_return_val_if_fail(NULL != func, FALSE);
+
+	if (!fiber_may_defer())
+	{
+		func(data);
+		if (NULL != destroy)
+			destroy(data);
+		return FALSE;
+	}
+	return venture_fiber_spawn(database, func, data, destroy);
+}
+
+/* --- Ticks ---------------------------------------------------------------- */
+
+struct _VentureFiberTick
+{
+	gint			 refs;
+	gchar			*name;
+	VentureFiberFunc	 func;
+	gboolean		 running;	/* a fiber of this tick is alive */
+	guint			 started;
+	guint			 skipped;
+};
+
+typedef struct
+{
+	VentureFiberTick	*tick;		/* (owned) */
+	gpointer		 data;
+	GDestroyNotify		 destroy;
+} TickRun;
+
+/**
+ * venture_fiber_tick_new:
+ * @name: what the timer is, for logs
+ * @func: the timer's work, given the data each venture_fiber_tick_fire()
+ *   passes
+ *
+ * Returns: (transfer full): a tick, owned by whatever owns the timer; a
+ *   fiber still running keeps its own reference
+ */
+VentureFiberTick *
+venture_fiber_tick_new(
+	const gchar		*name,
+	VentureFiberFunc	 func
+){
+	VentureFiberTick *tick;
+
+	g_return_val_if_fail(NULL != func, NULL);
+
+	tick = g_new0(VentureFiberTick, 1);
+	tick->refs = 1;
+	tick->name = g_strdup((NULL != name) ? name : "tick");
+	tick->func = func;
+	return tick;
+}
+
+/**
+ * venture_fiber_tick_ref:
+ * @tick: a tick
+ *
+ * Returns: (transfer full): @tick
+ */
+VentureFiberTick *
+venture_fiber_tick_ref(VentureFiberTick *tick)
+{
+	g_return_val_if_fail(NULL != tick, NULL);
+
+	tick->refs++;
+	return tick;
+}
+
+/**
+ * venture_fiber_tick_unref:
+ * @tick: (transfer full): a tick
+ */
+void
+venture_fiber_tick_unref(VentureFiberTick *tick)
+{
+	if (NULL == tick)
+		return;
+	if (--tick->refs > 0)
+		return;
+	g_free(tick->name);
+	g_free(tick);
+}
+
+static void
+tick_run(gpointer data)
+{
+	TickRun *run = data;
+
+	run->tick->func(run->data);
+}
+
+/* After the work, on the fiber's done (or here and now, when it ran in
+ * place): the next tick may start a run again. */
+static void
+tick_run_free(gpointer data)
+{
+	TickRun *run = data;
+
+	run->tick->running = FALSE;
+	if (NULL != run->destroy)
+		run->destroy(run->data);
+	venture_fiber_tick_unref(run->tick);
+	g_free(run);
+}
+
+/**
+ * venture_fiber_tick_fire:
+ * @tick: the timer's tick
+ * @database: the database the work uses
+ * @data: (transfer full): for the tick's function, typically a reference
+ *   to the timer's owner, so the owner outlives a run that outlives the
+ *   timer
+ * @destroy: (nullable): frees @data, always (also when the tick is skipped)
+ *
+ * Call from the timer's source function. Starts the work on a fiber
+ * (venture_fiber_defer()) unless the last run is still alive, in which
+ * case this tick is skipped.
+ *
+ * Returns: %TRUE when the work was started (or ran in place), %FALSE when
+ *   the tick was skipped
+ */
+gboolean
+venture_fiber_tick_fire(
+	VentureFiberTick	*tick,
+	VentureDatabase		*database,
+	gpointer		 data,
+	GDestroyNotify		 destroy
+){
+	TickRun *run;
+
+	g_return_val_if_fail(NULL != tick, FALSE);
+	g_return_val_if_fail(VENTURE_IS_DATABASE(database), FALSE);
+
+	if (tick->running)
+	{
+		tick->skipped++;
+		g_debug("%s: skipped, the last run is still going", tick->name);
+		if (NULL != destroy)
+			destroy(data);
+		return FALSE;
+	}
+
+	run = g_new0(TickRun, 1);
+	run->tick = venture_fiber_tick_ref(tick);
+	run->data = data;
+	run->destroy = destroy;
+	tick->running = TRUE;
+	tick->started++;
+	venture_fiber_defer(database, tick_run, run, tick_run_free);
+	return TRUE;
+}
+
+/**
+ * venture_fiber_tick_is_running:
+ * @tick: a tick
+ *
+ * Returns: %TRUE while a run of @tick is alive (started or waiting to)
+ */
+gboolean
+venture_fiber_tick_is_running(VentureFiberTick *tick)
+{
+	g_return_val_if_fail(NULL != tick, FALSE);
+
+	return tick->running;
+}
+
+/**
+ * venture_fiber_tick_get_started:
+ * @tick: a tick
+ *
+ * Returns: how many runs @tick has started
+ */
+guint
+venture_fiber_tick_get_started(VentureFiberTick *tick)
+{
+	g_return_val_if_fail(NULL != tick, 0);
+
+	return tick->started;
+}
+
+/**
+ * venture_fiber_tick_get_skipped:
+ * @tick: a tick
+ *
+ * Returns: how many ticks were skipped because a run was alive
+ */
+guint
+venture_fiber_tick_get_skipped(VentureFiberTick *tick)
+{
+	g_return_val_if_fail(NULL != tick, 0);
+
+	return tick->skipped;
+}
+
+/* --- Serial queues -------------------------------------------------------- */
+
+struct _VentureFiberSerial
+{
+	gint			 refs;
+	gchar			*name;
+	GQueue			 items;		/* SerialItem, oldest first */
+	gboolean		 running;	/* a drain is alive */
+};
+
+typedef struct
+{
+	VentureFiberFunc	 func;
+	gpointer		 data;
+	GDestroyNotify		 destroy;
+} SerialItem;
+
+static void
+serial_item_free(SerialItem *item)
+{
+	if (NULL != item->destroy)
+		item->destroy(item->data);
+	g_free(item);
+}
+
+/**
+ * venture_fiber_serial_new:
+ * @name: what the queue is, for logs
+ *
+ * Returns: (transfer full): an empty queue
+ */
+VentureFiberSerial *
+venture_fiber_serial_new(const gchar *name)
+{
+	VentureFiberSerial *serial = g_new0(VentureFiberSerial, 1);
+
+	serial->refs = 1;
+	serial->name = g_strdup((NULL != name) ? name : "serial");
+	g_queue_init(&serial->items);
+	return serial;
+}
+
+/**
+ * venture_fiber_serial_ref:
+ * @serial: a queue
+ *
+ * Returns: (transfer full): @serial
+ */
+VentureFiberSerial *
+venture_fiber_serial_ref(VentureFiberSerial *serial)
+{
+	g_return_val_if_fail(NULL != serial, NULL);
+
+	serial->refs++;
+	return serial;
+}
+
+/**
+ * venture_fiber_serial_unref:
+ * @serial: (transfer full): a queue
+ *
+ * Work still queued when the last reference goes is dropped unrun: its
+ * destroy functions are called.
+ */
+void
+venture_fiber_serial_unref(VentureFiberSerial *serial)
+{
+	if (NULL == serial)
+		return;
+	if (--serial->refs > 0)
+		return;
+	g_queue_clear_full(&serial->items, (GDestroyNotify)serial_item_free);
+	g_free(serial->name);
+	g_free(serial);
+}
+
+/* The drain: everything queued, in order, including what is pushed while
+ * it runs. Nothing runs between its last pop and serial_drain_free(), so
+ * work pushed later finds it finished and starts a drain of its own. */
+static void
+serial_drain(gpointer data)
+{
+	VentureFiberSerial *serial = data;
+	SerialItem *item;
+
+	while (NULL != (item = g_queue_pop_head(&serial->items)))
+	{
+		item->func(item->data);
+		serial_item_free(item);
+	}
+}
+
+static void
+serial_drain_free(gpointer data)
+{
+	VentureFiberSerial *serial = data;
+
+	serial->running = FALSE;
+	venture_fiber_serial_unref(serial);
+}
+
+/**
+ * venture_fiber_serial_push:
+ * @serial: a queue
+ * @database: the database the work uses
+ * @func: the work
+ * @data: (transfer full): for @func
+ * @destroy: (nullable): frees @data after @func, or when it is dropped
+ *
+ * Queues @func behind everything pushed before it and starts a drain
+ * (venture_fiber_defer()) unless one is alive.
+ */
+void
+venture_fiber_serial_push(
+	VentureFiberSerial	*serial,
+	VentureDatabase		*database,
+	VentureFiberFunc	 func,
+	gpointer		 data,
+	GDestroyNotify		 destroy
+){
+	SerialItem *item;
+
+	g_return_if_fail(NULL != serial);
+	g_return_if_fail(VENTURE_IS_DATABASE(database));
+	g_return_if_fail(NULL != func);
+
+	item = g_new0(SerialItem, 1);
+	item->func = func;
+	item->data = data;
+	item->destroy = destroy;
+	g_queue_push_tail(&serial->items, item);
+	if (serial->running)
+		return;
+	serial->running = TRUE;
+	venture_fiber_defer(database, serial_drain, venture_fiber_serial_ref(serial),
+	                    serial_drain_free);
+}
+
+/* --- Ready callbacks ------------------------------------------------------ */
+
+typedef struct
+{
+	VentureDatabase		*database;	/* (owned) */
+	GAsyncReadyCallback	 callback;
+	gpointer		 data;
+	GObject			*source;	/* (owned) (nullable) */
+	GAsyncResult		*result;	/* (owned) */
+} FiberReady;
+
+static void
+ready_free(gpointer data)
+{
+	FiberReady *ready = data;
+
+	g_clear_object(&ready->database);
+	g_clear_object(&ready->source);
+	g_clear_object(&ready->result);
+	g_free(ready);
+}
+
+static void
+ready_run(gpointer data)
+{
+	FiberReady *ready = data;
+
+	ready->callback(ready->source, ready->result, ready->data);
+}
+
+/**
+ * venture_fiber_ready_new:
+ * @database: the database @callback writes to
+ * @callback: the call's real callback
+ * @data: for @callback
+ *
+ * Returns: (transfer full): the user data to give the asynchronous call
+ *   together with venture_fiber_ready() as its callback
+ */
+gpointer
+venture_fiber_ready_new(
+	VentureDatabase		*database,
+	GAsyncReadyCallback	 callback,
+	gpointer		 data
+){
+	FiberReady *ready;
+
+	g_return_val_if_fail(VENTURE_IS_DATABASE(database), NULL);
+	g_return_val_if_fail(NULL != callback, NULL);
+
+	ready = g_new0(FiberReady, 1);
+	ready->database = g_object_ref(database);
+	ready->callback = callback;
+	ready->data = data;
+	return ready;
+}
+
+/**
+ * venture_fiber_ready:
+ * @source: (nullable): the call's source object
+ * @result: the call's result
+ * @ready: (transfer full): what venture_fiber_ready_new() returned
+ *
+ * A #GAsyncReadyCallback that runs the real callback on a fiber of its own
+ * (venture_fiber_defer()), with @source and @result kept alive until it
+ * has run.
+ */
+void
+venture_fiber_ready(
+	GObject		*source,
+	GAsyncResult	*result,
+	gpointer	 ready
+){
+	FiberReady *self = ready;
+
+	g_return_if_fail(NULL != self);
+
+	self->source = (NULL != source) ? g_object_ref(source) : NULL;
+	self->result = g_object_ref(result);
+	venture_fiber_defer(self->database, ready_run, self, ready_free);
 }

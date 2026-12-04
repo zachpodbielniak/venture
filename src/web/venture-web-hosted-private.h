@@ -23,7 +23,7 @@ venture_web_server_add_classified_route(VentureWebServer *self, HtmxMethod metho
 	g_return_if_fail(classification > VENTURE_DATA_CLASS_UNKNOWN && classification <= VENTURE_DATA_CLASS_TENANT_ADMIN);
 	g_return_if_fail((flags & VENTURE_HOSTED_ROUTE_CAPABILITY_ORIGIN) == 0 ||
 		(classification == VENTURE_DATA_CLASS_TENANT && flags == VENTURE_HOSTED_ROUTE_CAPABILITY_ORIGIN));
-	htmx_router_add_route(htmx_server_get_router(self->server), method, pattern, callback, user_data);
+	venture_web_route_add(self, method, pattern, callback, user_data);
 	htmx_router_add_route(self->classified_routes, method, pattern, venture_web_classification_response,
 		GUINT_TO_POINTER((guint)classification | ((guint)flags << 8)));
 	/* What a plugin's sidebar row may point at; see get_patterns. */

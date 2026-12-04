@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include <venture.h>
+#include "venture-test-fiber.h"
 
 /* Every surface must share the database's registry, rather than maintaining
  * its own declarations or a process-global action catalogue. */
@@ -96,6 +97,155 @@ test_dispatch(void)
 	g_clear_error(&error);
 	g_signal_handler_disconnect(registry, handler);
 	g_assert_null(venture_confirmation_store_find(store, confirmation_id));
+}
+
+/* --- A staged action that waits is applied once (VENTURE #98) ---------- */
+
+typedef struct
+{
+	guint		 calls;
+	GPtrArray	*waiting;	/* GTask: each invocation's provider call */
+} SlowReview;
+
+/* Stands in for an action that calls a provider: it yields its fiber until
+ * the test answers the call, as an OCR step or a Stripe action does. */
+static VentureEntity *
+slow_invoke(VentureAction *action, VentureEntity *entity, GHashTable *params,
+	const VentureActor *actor, GError **error)
+{
+	SlowReview *slow = venture_action_get_data(action);
+	VentureFiberWait *wait;
+	g_autoptr(GAsyncResult) result = NULL;
+	GTask *task;
+
+	(void)params; (void)actor;
+	slow->calls++;
+	wait = venture_fiber_wait_begin(NULL);
+	task = g_task_new(NULL, NULL, venture_fiber_wait_ready, wait);
+	g_ptr_array_add(slow->waiting, task);
+	result = venture_fiber_wait_end(wait);
+	if (!g_task_propagate_boolean(G_TASK(result), error))
+		return NULL;
+	return g_object_ref(entity);
+}
+
+typedef struct
+{
+	VentureConfirmationStore	*store;
+	const gchar			*id;
+	gboolean			 decided;
+	gboolean			 ok;
+	GError				*error;
+} Approval;
+
+static void
+approval_run(gpointer data)
+{
+	Approval *approval = data;
+
+	approval->ok = venture_confirmation_store_approve_as(approval->store,
+		approval->id, "reviewer", VENTURE_USER_ROLE_OWNER, &approval->error);
+}
+
+static void
+approval_done(gpointer data)
+{
+	((Approval *)data)->decided = TRUE;
+}
+
+/* Starts an approval on a fiber of its own, as a request would run it. */
+static void
+approval_start(Approval *approval)
+{
+	VentureFiber *fiber;
+
+	venture_fiber_init();
+	fiber = venture_fiber_new(approval_run, approval_done, NULL, approval);
+	g_assert_nonnull(fiber);
+	venture_fiber_wake(fiber);
+}
+
+/*
+ * Breaks if an approval does not claim its change before the action
+ * waits. Since every request answers on a fiber, the wait yields, and a
+ * second approval of the same id -- another request, the API -- ran while
+ * the first one waited: it found the change still pending and applied it
+ * again. The second approval must be refused and the action run once.
+ */
+static void
+test_waiting_action_applied_once(void)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureDatabase) database = venture_database_new("sqlite://:memory:", &error);
+	g_autoptr(VentureAction) action = g_object_new(VENTURE_TYPE_ACTION,
+		"type-name", "organization", "name", "slow_review", "label", "Slow review",
+		"description", "Review that asks a provider", "stageable", TRUE,
+		"service-transaction", TRUE, "roles", VENTURE_USER_ROLE_EDITOR, NULL);
+	g_autoptr(VentureEntity) entity = NULL;
+	g_autoptr(GHashTable) params = g_hash_table_new(g_str_hash, g_str_equal);
+	g_autoptr(VentureConfirmationStore) store = NULL;
+	g_autoptr(GPtrArray) waiting = g_ptr_array_new_with_free_func(g_object_unref);
+	g_autofree gchar *id = NULL;
+	VentureConfirmation *confirmation;
+	SlowReview slow;
+	Approval first;
+	Approval second;
+	guint i;
+
+	g_assert_no_error(error);
+	g_assert_true(venture_database_migrate(database, venture_entity_registry_get_default(), &error));
+	g_assert_no_error(error);
+	slow.calls = 0;
+	slow.waiting = waiting;
+	g_assert_true(venture_action_registry_register(venture_database_get_action_registry(database),
+		action, allow, slow_invoke, &slow, NULL, &error));
+	g_assert_no_error(error);
+	entity = venture_database_get(database, VENTURE_TYPE_ORGANIZATION, 1, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(entity);
+	store = venture_confirmation_store_new(database, 3600, 10);
+	confirmation = venture_confirmation_store_stage_action(store, action, entity, params, NULL,
+		VENTURE_USER_ROLE_OWNER, "test", &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(confirmation);
+	id = g_strdup(venture_confirmation_get_id(confirmation));
+
+	/* The first approval reaches the provider and waits there. */
+	memset(&first, 0, sizeof first);
+	first.store = store;
+	first.id = id;
+	approval_start(&first);
+	while (0 == slow.calls && !first.decided)
+		g_main_context_iteration(NULL, TRUE);
+	g_assert_false(first.decided);
+	g_assert_cmpuint(slow.calls, ==, 1);
+
+	/* A second approval of the same change while the first one waits. */
+	memset(&second, 0, sizeof second);
+	second.store = store;
+	second.id = id;
+	approval_start(&second);
+	while (!second.decided && slow.calls < 2)
+		g_main_context_iteration(NULL, TRUE);
+	g_test_message("second approval: decided %d, action calls %u", second.decided, slow.calls);
+	g_assert_cmpuint(slow.calls, ==, 1);
+	g_assert_true(second.decided);
+	g_assert_false(second.ok);
+	g_assert_error(second.error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT);
+	g_clear_error(&second.error);
+	g_assert_nonnull(venture_confirmation_store_find(store, id));
+
+	/* The provider answers; the first approval applies it, once. */
+	for (i = 0; i < waiting->len; i++)
+		g_task_return_boolean(g_ptr_array_index(waiting, i), TRUE);
+	while (!first.decided)
+		g_main_context_iteration(NULL, TRUE);
+	g_assert_no_error(first.error);
+	g_assert_true(first.ok);
+	g_assert_cmpuint(slow.calls, ==, 1);
+	g_assert_null(venture_confirmation_store_find(store, id));
+	g_assert_false(venture_confirmation_store_approve_as(store, id, "reviewer", VENTURE_USER_ROLE_OWNER, &error));
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND);
 }
 
 static void
@@ -258,6 +408,7 @@ main(int argc, char **argv)
 	g_test_add_func("/actions/parameter-contract", test_parameter_contract);
 	g_test_add_func("/actions/parameter-registration", test_parameter_registration);
 	g_test_add_func("/actions/confirmation-snapshot", test_confirmation_snapshot);
+	g_test_add_func("/actions/waiting-action-applied-once", test_waiting_action_applied_once);
 	g_test_add_func("/actions/batch-posting-boundary", test_batch_posting_boundary);
 	return g_test_run();
 }

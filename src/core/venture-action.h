@@ -148,6 +148,14 @@ VentureConfirmation *venture_confirmation_store_stage_action(VentureConfirmation
  * @approver: authenticated approver name
  * @role: authenticated approver role, supplied by the transport
  * @error: (out) (optional): refusal
+ *
+ * The change is claimed before anything is applied. Until this returns,
+ * a second approval of the same id and a rejection of it are refused
+ * with %VENTURE_ERROR_CONFLICT, and the expiry sweep and a restage of
+ * the same change leave it alone. Applying can wait on a provider (an
+ * OCR engine, a payment processor), and on a request fiber that wait
+ * lets other requests run (VENTURE #98).
+ *
  * Returns: TRUE when approved; action eligibility is checked again
  */
 gboolean venture_confirmation_store_approve_as(VentureConfirmationStore *self,

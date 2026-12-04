@@ -246,16 +246,25 @@ assert_route_unblocked(VentureWebServer *server, FakeTransport *transport, const
 		expected, "/api/v1/health");
 }
 
-/* A route answered from a fiber whose placeholder the pipeline replaced:
- * the route below suspends the workspace before answering, so the hosted
- * lifecycle check after it refuses the request. */
+/* A route whose answer the pipeline refuses: the route below suspends the
+ * workspace before answering, so the hosted lifecycle check after it
+ * refuses the request. Every request runs on its own fiber (VENTURE #98
+ * step 4a), so venture_web_answer_later() runs the work inline, inside
+ * the route, while the workspace is still active -- there is no work left
+ * to start after the refusal. */
 static guint later_refused_runs;
+static gboolean later_refused_active;
 
 static HtmxResponse *
 later_refused_work(HtmxRequest *request, GHashTable *params, gpointer data)
 {
-	(void)request; (void)params; (void)data;
+	VentureWebServer *server = data;
+	VentureTenantService *tenant = venture_tenant_service_get(
+		venture_context_get_database(venture_web_server_get_context(server)));
+
+	(void)request; (void)params;
 	later_refused_runs++;
+	later_refused_active = venture_tenant_service_check_operation(tenant, FALSE, NULL);
 	return htmx_response_new_with_content("done");
 }
 
@@ -278,8 +287,8 @@ no_fibers_beyond(gpointer data)
 	return venture_fiber_count() <= GPOINTER_TO_UINT(data);
 }
 
-/* Its work is never done: the client has its refusal, and the work would
- * ask Stripe for an answer nobody is waiting for. */
+/* The client has its refusal, and the work ran once, inside the route,
+ * before the workspace was suspended -- never after the refusal. */
 static void
 test_later_refused(Fixture *f, gconstpointer data)
 {
@@ -301,6 +310,7 @@ test_later_refused(Fixture *f, gconstpointer data)
 	venture_web_server_add_classified_route(server, HTMX_METHOD_GET, "/test/later-refused",
 		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, later_refused_route, server);
 	later_refused_runs = 0;
+	later_refused_active = FALSE;
 	call.host = "venture.example";
 	slow_call_start(&call, server, "/test/later-refused");
 	slow_call_finish(&call);
@@ -309,7 +319,8 @@ test_later_refused(Fixture *f, gconstpointer data)
 	run_until(no_fibers_beyond, GUINT_TO_POINTER(fibers));
 	g_test_message("refused after the route: %u; the route's work ran %u times", call.status, later_refused_runs);
 	g_assert_cmpuint(call.status, ==, 403);
-	g_assert_cmpuint(later_refused_runs, ==, 0);
+	g_assert_cmpuint(later_refused_runs, ==, 1);
+	g_assert_true(later_refused_active);
 	slow_call_clear(&call);
 	venture_web_server_stop(server);
 	venture_test_remove_tree(state_dir);

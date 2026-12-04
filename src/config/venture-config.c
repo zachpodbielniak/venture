@@ -120,6 +120,8 @@ static const VentureConfigSetting venture_config_settings[] = {
 	        "Threads answering record reads in parallel; 0 answers every request on the main thread"),
 	VC_INT ("server-stall-warn-ms", "server", "stall_warn_ms", 1000,
 	        "Milliseconds the main-loop heartbeat may be late before one stall is logged, 250..600000"),
+	VC_INT ("server-max-request-fibers", "server", "max_request_fibers", 256,
+	        "Requests answered at once, each on a fiber of its own; past it the server answers 503 with Retry-After: 1, 1..65536"),
 
 	VC_BOOL("mcp-enabled", "mcp", "enabled", TRUE,
 	        "Answer the Model Context Protocol at POST /mcp for callers holding an API token"),

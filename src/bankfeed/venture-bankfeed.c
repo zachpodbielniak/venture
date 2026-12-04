@@ -1006,8 +1006,10 @@ venture_bankfeed_service_sync_async(VentureBankFeedService *self, gint64 connect
 		return;
 	}
 	g_task_set_task_data(task, job, bankfeed_sync_job_free);
+	/* The rows are imported from a fiber of its own (VENTURE #98 step 4c). */
 	venture_bank_feed_fetch_async(job->feed, job->account, job->from, job->to,
-		job->currency, cancellable, bankfeed_body_ready, task);
+		job->currency, cancellable, venture_fiber_ready,
+		venture_fiber_ready_new(self->database, bankfeed_body_ready, task));
 }
 
 gint
@@ -1089,7 +1091,8 @@ bankfeed_due_step(GTask *task)
 	}
 	venture_bankfeed_service_sync_async(self,
 		venture_entity_get_id(g_ptr_array_index(job->rows, job->next++)), job->from, job->to,
-		job->has_actor ? &job->actor : NULL, g_task_get_cancellable(task), bankfeed_due_synced, task);
+		job->has_actor ? &job->actor : NULL, g_task_get_cancellable(task), venture_fiber_ready,
+		venture_fiber_ready_new(self->database, bankfeed_due_synced, task));
 }
 
 /*

@@ -1,6 +1,7 @@
 #include <venture.h>
 #include <libsoup/soup.h>
 #include "venture-test-util.h"
+#include "venture-test-fiber.h"
 
 VENTURE_DECLARE_ENTITY(VentureMatchFixture, venture_match_fixture, MATCH_FIXTURE)
 static const VentureFieldDecl fixture_fields[] = {
@@ -463,6 +464,44 @@ test_http(gconstpointer data)
 	venture_test_remove_tree(state);
 }
 
+/*
+ * The assistant's answer, asked on a fiber (venture-test-fiber.h) as a
+ * request handler asks it. ai-glib's tool executor runs a main loop of its
+ * own and calls each tool from that loop's dispatch, so on the test's plain
+ * stack every tool's database call is a main-loop dispatch outside a fiber
+ * (ticket #98, make strict-check).
+ */
+typedef struct
+{
+	VentureAiService		*ai;
+	const gchar			*question;
+	VentureAuthPrincipal		*principal;
+	GError				**error;
+	gchar				*answer;
+} AnswerCall;
+
+static void
+answer_on_fiber(gpointer data)
+{
+	AnswerCall *call = data;
+
+	call->answer = venture_ai_service_answer(call->ai, call->question, call->principal, call->error);
+}
+
+static gchar *
+fiber_answer(VentureAiService *ai, const gchar *question, VentureAuthPrincipal *principal, GError **error)
+{
+	AnswerCall call;
+
+	call.ai = ai;
+	call.question = question;
+	call.principal = principal;
+	call.error = error;
+	call.answer = NULL;
+	venture_test_on_fiber(answer_on_fiber, &call);
+	return call.answer;
+}
+
 static void
 test_assistant_stages(gconstpointer data)
 {
@@ -496,7 +535,7 @@ test_assistant_stages(gconstpointer data)
 	provider->tool_input = g_strdup_printf("{\"type\":\"%s\",\"id\":%" G_GINT64_FORMAT ",\"matcher\":\"exact\"}", venture_entity_get_entity_name(transaction), venture_entity_get_id(transaction));
 	ai = venture_ai_service_new_with_provider(context, AI_PROVIDER(provider), &error);
 	g_assert_no_error(error);
-	answer = venture_ai_service_answer(ai, "Suggest the matching record", &principal, &error);
+	answer = fiber_answer(ai, "Suggest the matching record", &principal, &error);
 	g_assert_no_error(error);
 	g_assert_nonnull(answer);
 	g_assert_cmpuint(provider->calls, ==, 2);

@@ -7,6 +7,7 @@
 #include <libsoup/soup.h>
 #include "venture-test-held.h"
 #include "core/venture-fiber-private.h"
+#include "venture-test-fiber.h"
 
 typedef struct
 {
@@ -883,18 +884,45 @@ test_legacy_client_refusal(Fixture *f, gconstpointer data)
 	g_assert_cmpuint(count_type(f, VENTURE_TYPE_COMMERCE_IMPORT_LINK), ==, 0);
 }
 
+/*
+ * The import, made on a fiber (venture-test-fiber.h) as a server makes it.
+ * The async-probe connector iterates the main loop while its transport
+ * answers, and the transport's completion is dispatched from there; on the
+ * test's plain stack its database read is a main-loop dispatch outside a
+ * fiber (ticket #98, make strict-check).
+ */
+typedef struct
+{
+	VentureCommerceService	*service;
+	GError			**error;
+	gint			 imported;
+} ImportCall;
+
+static void
+import_on_fiber(gpointer data)
+{
+	ImportCall *call = data;
+
+	call->imported = venture_commerce_service_import(call->service, "fake", NULL, NULL, NULL, call->error);
+}
+
 static void test_factory_async_transport(Fixture *f, gconstpointer data)
 {
 	g_autoptr(GError) error = NULL;
 	g_autoptr(VentureCommerceService) service = NULL;
 	FakeConnector *factory = g_object_new(fake_connector_get_type(), NULL);
 	FakeTransport *transport = g_object_new(fake_transport_get_type(), NULL);
+	ImportCall call;
 	gint imported;
 	(void)data;
 	factory->async_probe = TRUE;
 	service = venture_commerce_service_new(f->db, f->org, VENTURE_BANK_FEED_TRANSPORT(transport), &error);
 	venture_commerce_connector_registry_add_factory(venture_commerce_service_get_registry(service), VENTURE_COMMERCE_CONNECTOR_FACTORY(factory));
-	imported = venture_commerce_service_import(service, "fake", NULL, NULL, NULL, &error);
+	call.service = service;
+	call.error = &error;
+	call.imported = -1;
+	venture_test_on_fiber(import_on_fiber, &call);
+	imported = call.imported;
 	g_assert_no_error(error);
 	g_assert_cmpint(imported, ==, 0);
 	g_assert_cmpuint(transport->calls, ==, 1);

@@ -600,6 +600,20 @@ venture_stripe_service_prepay(VentureStripeService *self, gint64 subscription_id
 		if (!customer) goto finish;
 		g_object_set(group, "customer-id", customer, NULL);
 		if (!prepay_save(self, group, journal, actor, error)) goto finish;
+		/* stripe_customer() holds the customer, and on a fiber -- the
+		 * Stripe timer's (stripe_prepayment_tick()), or a hosted route's --
+		 * that hold waits for whoever has it. The subscription was judged
+		 * above, before the wait; ended meanwhile, it must not get a Setup
+		 * either. The lease is let go below (finish:), and the next
+		 * attempt finds it ended and cancels the group (VENTURE #98). */
+		sub = owned_get(self, VENTURE_TYPE_CUSTOMER_SUBSCRIPTION, subscription_id, error);
+		if (!sub) goto finish;
+		g_object_get(sub, "status", &subscription_state, NULL);
+		g_clear_object(&sub);
+		if (subscription_state >= 4 && !stripe_number(group, "invoice-id")) {
+			refuse(error, "The subscription ended while its Stripe customer was being created; prepayment stopped");
+			goto finish;
+		}
 	}
 	currency = g_ascii_strdown(venture_money_get_currency(total), -1);
 	if (!strcmp(state, "compensating")) {

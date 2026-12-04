@@ -800,8 +800,9 @@ test_stale_edit(Fixture *fixture, gconstpointer data)
 	assert_home(fixture, "Shared business", venture_entity_get_version(fixture->record));
 }
 
-/* The idle runs inside the client's nested main loop, after pull has read
- * its local version. A later local edit must never be overwritten by pull. */
+/* The idle runs while the sync's fiber waits on the peer, after pull has
+ * read its local version. A later local edit must never be overwritten by
+ * pull. */
 typedef struct
 {
 	Fixture *fixture;
@@ -809,12 +810,23 @@ typedef struct
 	gboolean fired;
 } MergeRace;
 
-static gboolean
-local_edit_during_request(gpointer data)
+/* The local edit itself, made on a fiber of its own as a request handler
+ * would make it (ticket #98). Database calls do not yield, so the fiber
+ * runs to its end before venture_test_on_fiber() first iterates: the edit
+ * is committed before the idle returns, exactly as it was on the plain
+ * stack, and the sync's fiber cannot slip in between. */
+static void
+local_edit_on_fiber(gpointer data)
 {
 	MergeRace *race = data;
 	g_autoptr(VentureEntity) edited = edit(race->fixture, race->replica, "{\"name\":\"Concurrent local\"}");
 	race->fired = TRUE;
+}
+
+static gboolean
+local_edit_during_request(gpointer data)
+{
+	venture_test_on_fiber(local_edit_on_fiber, data);
 	return G_SOURCE_REMOVE;
 }
 

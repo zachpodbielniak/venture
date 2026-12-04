@@ -719,11 +719,13 @@ typedef gboolean (*VentureDatabaseWriterFunc)(
  *
  * Takes one level of the writer turn, calls @func with the primary
  * connection, and releases that level when @func returns. A transaction
- * @func begins stays open: that level belongs to the begin. The turn
- * blocks the caller. It does not yield.
+ * @func begins stays open: that level belongs to the begin. Another
+ * thread holding the turn blocks the caller; a fiber that finds it held
+ * by another fiber on its thread waits for it, yielding, in the order it
+ * asked.
  *
- * Returns: whatever @func returned, or %FALSE when the turn is held by
- * another fiber on this thread
+ * Returns: whatever @func returned, or %FALSE when a plain stack finds the
+ * turn held by a fiber on its thread
  */
 gboolean
 venture_database_run_on_writer(
@@ -739,7 +741,8 @@ venture_database_run_on_writer(
  *
  * Takes one level of the writer turn for a native C scope. Release it with
  * venture_database_turn_free(), which is what g_autoptr does. The same
- * stack may take another level. Another fiber on this thread is refused.
+ * stack may take another level. A fiber waits, yielding, while another
+ * fiber on its thread holds the turn; a plain stack is refused.
  *
  * Returns: (transfer full) (nullable): the level, or %NULL when this stack
  * cannot take the turn

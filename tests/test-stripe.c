@@ -1570,6 +1570,8 @@ main(int argc, char **argv)
 	g_test_add("/stripe/automatic-action", Fixture, "action", set_up, test_automatic_authorization, tear_down);
 	g_test_add("/stripe/automatic-reconcile", Fixture, "reconcile", set_up, test_automatic_authorization, tear_down);
 	g_test_add("/stripe/automatic-sweep", Fixture, "sweep", set_up, test_automatic_authorization, tear_down);
+	g_test_add("/stripe/automatic-sweep-fiber-revoked", Fixture, "fiber-sweep-revoked", set_up, test_automatic_authorization, tear_down);
+	g_test_add("/stripe/automatic-sweep-fiber-waits", Fixture, "fiber-sweep-waits", set_up, test_automatic_authorization, tear_down);
 	g_test_add("/stripe/automatic-renewal-collection", Fixture, "renewal-collection", set_up, test_automatic_authorization, tear_down);
 	g_test_add("/stripe/final-usage-collection", Fixture, "final-usage-collection", set_up, test_automatic_authorization, tear_down);
 	g_test_add("/stripe/automatic-expiry-collision", Fixture, "expiry-collision", set_up, test_automatic_authorization, tear_down);
@@ -1643,6 +1645,7 @@ main(int argc, char **argv)
 	g_test_add("/stripe/hosted-action-setup-race", Fixture, "action-setup", set_up, test_hosted_action_race, tear_down);
 	g_test_add("/stripe/hosted-publish-collect-race", Fixture, "publish-collect", set_up, test_hosted_action_race, tear_down);
 	g_test_add("/stripe/hosted-publish-sweep-race", Fixture, "publish-sweep", set_up, test_hosted_action_race, tear_down);
+	g_test_add("/stripe/hosted-publish-sweep-fiber-race", Fixture, "publish-sweep-fiber", set_up, test_hosted_action_race, tear_down);
 	g_test_add("/stripe/hosted-setup-verify-race", Fixture, NULL, set_up, test_hosted_verify_race, tear_down);
 	g_test_add("/stripe/hosted-setup-timer-race", Fixture, NULL, set_up, test_hosted_setup_timer_race, tear_down);
 	g_test_add("/stripe/fiber/retry-after", Fixture, NULL, set_up, test_fiber_retry_after, tear_down);

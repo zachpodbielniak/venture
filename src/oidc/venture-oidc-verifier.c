@@ -12,13 +12,14 @@ static gboolean verify_deadline(gpointer data) { g_cancellable_cancel(data); ret
  * The library worker owns JWT/HTTP data only; its answer comes back to the
  * context the wait runs, bounded by 5 s.
  *
- * Waited for the fiber's way (venture_fiber_wait_begin()): on a fiber --
- * sign-in's callback -- it yields while the keys are fetched and the token
- * checked, so the server goes on serving. A plain stack (a provider bearer
- * token checked as a request is authenticated, a test) blocks on a private
- * context that runs only this verification, so no Venture database or
- * automation callback ever runs inside it (ticket #98). Never called with a
- * transaction open.
+ * Waited for the fiber's way (venture_fiber_wait_begin()): on a fiber it
+ * yields while the keys are fetched and the token checked, so the server
+ * goes on serving. Every request runs its whole pipeline on a fiber of its
+ * own since VENTURE #98 step 4a, so that is sign-in's callback and a
+ * provider bearer token checked as a request is authenticated alike. A
+ * plain stack (a test) blocks on a private context that runs only this
+ * verification, so no Venture database or automation callback ever runs
+ * inside it (ticket #98). Never called with a transaction open.
  */
 static OidcPrincipal *verify_bounded(GObject *verifier, const gchar *issuer, const gchar *token, GError **error)
 {

@@ -56,8 +56,11 @@ static gboolean venture_pod_module_handle_bankfeed(VentureAutomationCall *self, 
 	job = g_new0(VenturePodBankfeedSync, 1);
 	job->context = g_object_ref(self->context);
 	job->organization = org;
-	venture_bankfeed_service_sync_due_async(service, org, NULL, NULL,
-		venture_pod_module_bankfeed_synced, job);
+	/* Its outcome is raised from a fiber of its own (VENTURE #98 step 4c):
+	 * rules on bankfeed_synced may write. */
+	venture_bankfeed_service_sync_due_async(service, org, NULL, NULL, venture_fiber_ready,
+		venture_fiber_ready_new(venture_context_get_database(self->context),
+		                        venture_pod_module_bankfeed_synced, job));
 	if (result) *result = g_variant_ref_sink(g_variant_new_parsed("{'queued': <true>}"));
 	return TRUE;
 }

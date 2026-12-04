@@ -328,6 +328,18 @@ gboolean venture_http_limits_validate(VentureConfig *config, GError **error)
 			return FALSE;
 		}
 	}
+	{
+		gint64 fibers;
+
+		/* Each request fiber maps an 8 MiB stack, committed lazily. */
+		g_object_get(config, "server-max-request-fibers", &fibers, NULL);
+		if (fibers < 1 || fibers > 65536)
+		{
+			g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_CONFIG,
+				"server.max_request_fibers must be 1..65536, not %" G_GINT64_FORMAT, fibers);
+			return FALSE;
+		}
+	}
 	return TRUE;
 }
 void venture_http_limits_install(SoupServer *server, VentureConfig *config, VentureHttpBodyLimit body_limit, gpointer data)
