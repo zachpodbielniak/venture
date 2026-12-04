@@ -134,16 +134,49 @@ venture_stripe_service_collect_due(VentureStripeService *self, GDateTime *now,
 		 * once. Taken with no transaction open, and let go after each. */
 		/* Lock order: business (src/billing/ lightsite_hold()), then customer; this is the customer. */
 		hold = stripe_party_hold(self, stripe_number(current, "company-id"), 0);
-		/* The timer runs this sweep on a plain stack, which cannot wait for
-		 * the hold. It runs to its end while the fiber that holds it -- a
-		 * hosted publish, a collect action -- is suspended mid-call, so
-		 * going on would send that fiber's collection keys while they are
-		 * in flight (VENTURE #78). Left for later instead: the check was
-		 * already moved a minute on above, and is not counted. */
+		/* A plain stack -- a caller of this function that is not on a
+		 * fiber -- cannot wait for the hold. It runs to its end while the
+		 * fiber that holds it -- a hosted publish, a collect action -- is
+		 * suspended mid-call, so going on would send that fiber's
+		 * collection keys while they are in flight (VENTURE #78). Left for
+		 * later instead: the check was already moved a minute on above,
+		 * and is not counted. */
 		if (!hold && stripe_party_busy(self, stripe_number(current, "company-id"), 0))
 		{
 			g_clear_object(&current);
 			continue;
+		}
+		/* On a fiber -- the Stripe timer runs this sweep on one
+		 * (stripe_collection_tick() in venture-stripe-schedule.c), and so
+		 * does the collect_due record action -- the hold WAITS for its
+		 * holder instead: a revoke, a cancel, a collect or retry action, or
+		 * a hosted publish, suspended at Stripe. Whatever the holder did
+		 * to this permission happened after @current was read, and the
+		 * consent check below (stripe_terms()) judges the object it is
+		 * given. So read the permission again and ask again what the query
+		 * and the check above asked: still enabled, still active, and its
+		 * next check still the one this sweep just committed -- another
+		 * sweep that moved it has already examined it. One that no longer
+		 * qualifies is left, uncounted, as the busy case above is. Read
+		 * whenever a hold was taken: only a hold can have waited (VENTURE
+		 * #98). */
+		if (hold)
+		{
+			g_autoptr(GDateTime) moved = NULL;
+			g_autofree gchar *status = NULL, *moved_text = NULL, *next_text = NULL;
+			g_clear_object(&current);
+			current = owned_get(self, VENTURE_TYPE_STRIPE_AUTHORIZATION,
+				venture_entity_get_id(g_ptr_array_index(rows, i)), error);
+			if (!current) return -1;
+			g_object_get(current, "status", &status, "next-check-at", &moved, NULL);
+			moved_text = moved ? venture_time_to_string(moved) : NULL;
+			next_text = venture_time_to_string(next);
+			if (!stripe_flag(current, "enabled") || g_strcmp0(status, "active") || g_strcmp0(moved_text, next_text))
+			{
+				g_clear_pointer(&hold, venture_fiber_release);
+				g_clear_object(&current);
+				continue;
+			}
 		}
 		ok = stripe_collect_authorization(self, current, now, actor, &item_error);
 		g_clear_pointer(&hold, venture_fiber_release);

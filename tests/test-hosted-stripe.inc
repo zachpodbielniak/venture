@@ -747,12 +747,16 @@ hosted_only_invoice(Fixture *f)
  *                  invoice's collection (venture-collection-<uuid>-create),
  *                  then a collect action on that invoice: the same key, the
  *                  same 409.
- * publish-sweep:   the same publish, then the collection sweep as the timer
- *                  runs it (stripe_collection_tick() in
- *                  venture-stripe-schedule.c): on a plain stack, which never
- *                  waits. It found the customer's hold taken, went on
- *                  unguarded and sent the same key. Now it leaves that
- *                  customer for its next check.
+ * publish-sweep:   the same publish, then the collection sweep from a plain
+ *                  stack, which never waits (a caller not on a fiber; the
+ *                  timer ran it so before VENTURE #98 step 4b). It found the
+ *                  customer's hold taken, went on unguarded and sent the
+ *                  same key. Now it leaves that customer for its next check.
+ * publish-sweep-fiber: the same publish, then the sweep on a fiber, as
+ *                  stripe_collection_tick() now runs it: it waits for the
+ *                  customer's hold, reads the permission again once the
+ *                  publish is done (#98), finds the publish's collection
+ *                  and sends nothing more.
  *
  * Every wait here is on something that happened -- a held call, a queued
  * fiber, an answer -- never on time.
@@ -773,7 +777,10 @@ test_hosted_action_race(Fixture *f, gconstpointer data)
 	FakeTransport *fake = (FakeTransport *)transport;
 	gboolean card = g_str_has_prefix(mode, "setup-") || g_str_has_prefix(mode, "action-");
 	gboolean action_first = g_str_has_prefix(mode, "action-");
-	gboolean sweep = !g_strcmp0(mode, "publish-sweep");
+	gboolean sweep = g_str_has_prefix(mode, "publish-sweep");
+	gboolean sweep_fiber = !g_strcmp0(mode, "publish-sweep-fiber");
+	AutomaticSweep fiber_sweep = { NULL, NULL, NULL, -2, FALSE };
+	g_autoptr(GDateTime) sweep_now = NULL;
 	SlowCall hosted = { 0 }, action = { 0 };
 	SlowCall *first, *second;
 	RaceWait wait;
@@ -814,8 +821,18 @@ test_hosted_action_race(Fixture *f, gconstpointer data)
 	fake_hold(fake, 1);
 	slow_call_start(first, server, action_first ? action_path : hosted_path);
 	fake_wait_held(fake, 1);
-	if (sweep) {
-		/* The timer's stack: no fiber, no actor, no transaction. */
+	if (sweep_fiber) {
+		/* The timer's way since #98 step 4b: a fiber of its own, no actor,
+		 * no transaction. It queues for the customer the publish holds. */
+		sweep_now = venture_time_now();
+		fiber_sweep.service = provider;
+		fiber_sweep.now = sweep_now;
+		venture_fiber_init();
+		venture_fiber_wake(venture_fiber_new(automatic_sweep_run, automatic_sweep_done, NULL, &fiber_sweep));
+		g_assert_false(fiber_sweep.done);
+		g_assert_cmpuint(venture_fiber_hold_waiting(key), ==, 1);
+	} else if (sweep) {
+		/* A plain stack: no fiber, no actor, no transaction. */
 		g_autoptr(VentureAccessScope) internal = venture_access_policy_enter(venture_database_get_access_policy(f->database), NULL);
 		g_autoptr(GDateTime) now = venture_time_now();
 		g_assert_null(venture_fiber_current());
@@ -838,6 +855,14 @@ test_hosted_action_race(Fixture *f, gconstpointer data)
 	fake_release_all(fake);
 	slow_call_finish(first);
 	if (!sweep) slow_call_finish(second);
+	if (sweep_fiber) {
+		while (!fiber_sweep.done)
+			g_main_context_iteration(NULL, TRUE);
+		g_assert_no_error(fiber_sweep.error);
+		processed = fiber_sweep.processed;
+		g_test_message("collection sweep on a fiber behind a held publish: %d examined, keys refused %d",
+			processed, g_atomic_int_get(&fake->keys_refused) - refused);
+	}
 	fake->hold_method = fake->hold_url = NULL;
 	g_test_message("%s: hosted %u, action %u%s; keys refused while in flight %d", mode, hosted.status, action.status,
 		queued ? " (the second waited for the customer's hold)" : "", g_atomic_int_get(&fake->keys_refused) - refused);
@@ -848,7 +873,12 @@ test_hosted_action_race(Fixture *f, gconstpointer data)
 	g_assert_cmpuint(hosted.status, ==, 200);
 	g_assert_true(json_parser_load_from_data(parser, hosted.reply, -1, &error)); g_assert_no_error(error);
 	answer = json_node_get_object(json_parser_get_root(parser));
-	if (sweep) {
+	if (sweep_fiber) {
+		/* It waited, then examined the permission once and found the
+		 * publish's collection: the payment count below says it sent
+		 * nothing of its own. */
+		g_assert_cmpint(processed, ==, 1);
+	} else if (sweep) {
 		/* The sweep left the customer for later, and examined nothing. */
 		g_assert_cmpint(processed, ==, 0);
 	} else {

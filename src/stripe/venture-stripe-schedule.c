@@ -84,10 +84,14 @@ stripe_deferred_event_tick(VentureContext *context, GDateTime *now)
 	return TRUE;
 }
 
-/* Timers run only outside an authenticated request/transaction. They never
- * inherit another caller's authority while synchronous HTTP pumps the loop.
- * The work runs on a fiber of its own (VENTURE #98 step 4b), which starts
- * with no actor and no tenant scope, and holds a reference to @data. */
+/* Timers run only outside an authenticated request/transaction. The work
+ * runs on a fiber of its own (VENTURE #98 step 4b), which starts with no
+ * actor and no tenant scope, and holds a reference to @data. While it waits
+ * -- on Stripe, or for a customer's hold another fiber has -- it is
+ * suspended and other fibers run, each with its own actor and scope, so it
+ * never inherits another caller's authority; but what it read before the
+ * wait may have changed by the time it resumes (see
+ * venture_stripe_service_collect_due()). */
 static void
 stripe_collection_run(gpointer data)
 {
