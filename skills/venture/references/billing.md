@@ -91,12 +91,23 @@ records a `dunning_event`; rerunning sends nothing twice.
 
 ```bash
 venturectl dunning sweep as_of=2026-10-01 organization_id=1 limit=200 dry_run=true
+venturectl dunning sweep as_of=2026-10-01 organization_id=1 scan=200
+venturectl dunning sweep as_of=2026-10-01 organization_id=1 scan=200 cursor='invoice:40'
 venturectl --stage dunning sweep as_of=2026-10-01 organization_id=1
 venturectl mail deliver --limit 50                       # then deliver the outbox
 ```
 
-- Arguments are `key=value`, not flags; `organization_id`, `limit` and
-  `dry_run` are sent typed. A token or user that is not a global owner/admin
+- Arguments are `key=value`, not flags; `organization_id`, `limit`, `scan`
+  and `dry_run` are sent typed. `scan` (1–1000) is how many open invoices
+  and pending late fees one call reads, quiet ones included; `limit` is
+  still how many invoices it acts on (default 100, cap 1000). A call with
+  `scan` or `cursor` adds `scanned` and `cursor` to the answer:
+  `invoice:<id>`, then `settled:<id>`, then `null` when the pass is done.
+  Pass that `cursor` back with the same `scan`. A cursor the sweep did not
+  answer is refused and nothing is read. Omitting both is the whole pass,
+  and the answer has no `scanned` or `cursor` -- that is what the schedule
+  still runs. A cursor with `scan` omitted or 0 reads the invoice remainder
+  with no bound. A token or user that is not a global owner/admin
   must pass `organization_id=N` and needs owner, admin or finance there
   (reminders are financial): without it 422 `organization_id: ... runs in
   one organization`, another organization 404, an organization editor 403.
@@ -105,7 +116,8 @@ venturectl mail deliver --limit 50                       # then deliver the outb
 - The answer is an unsaved policy whose `last_sweep` is a JSON string:
   `queued`, `escalated`, `suppressed`, `failed`, `failed_invoice_ids`,
   `warnings`, and with `dry_run=true` a `plan` (invoice, step, offset,
-  outcome, reason, recipient, subject) with nothing written. A failing
+  outcome, reason, recipient, subject) with nothing written. A paged call
+  also has `scanned` and `cursor`. A failing
   invoice is recorded and skipped -- read `failed_invoice_ids`. `as_of`
   more than a day ahead is refused except for a dry run.
 - The escalating final step creates a `collect: <invoice>` activity owned
@@ -146,7 +158,7 @@ many documents all-or-nothing. A non-admin must name the organization.
 
 ## Stripe (module `stripe`, opt-in)
 
-- **Connect with Stripe**: an owner or admin connects the business without pasting keys. `stripe.connect.*` holds the platform keys; all empty is off. `environment` is `test` or `live`, and the secret (`sk_` or restricted `rk_`) and publishable key must be that mode. A business connected in the other mode is 409 on connect and status until it is disconnected. `POST /api/v1/organizations/ID/stripe/connect` with exactly `return_url`, `refresh_url`, `success_url` and `cancel_url` (HTTPS) makes one Standard-style account (or reuses it) and returns an onboarding `url`. `GET` the same path answers `state` (`not_connected`, `needs_more`, `ready`) and `mode` (`connect` or `keys`). A missing business is 404. A pasted-keys connection is 409 until it is disconnected. `POST /webhooks/stripe/connect` verifies the platform secret on the raw body, then routes by the event's account. Charges use the platform key plus `Stripe-Account` (`docs/stripe.org`).
+- **Connect with Stripe**: an owner or admin connects the business without pasting keys. `stripe.connect.*` holds the platform keys; all empty is off. `environment` is `test` or `live`, and the secret (`sk_` or restricted `rk_`) and publishable key must be that mode. A business connected in the other mode is 409 on connect and status until it is disconnected. `POST /api/v1/organizations/ID/stripe/connect` with exactly `return_url`, `refresh_url`, `success_url` and `cancel_url` (HTTPS), and an optional `prefill` object (`business_url`, `mcc`, `product_description`, `support_phone`), makes one Standard-style account (or reuses it) and returns an onboarding `url`. Omitted prefill fields come from the organization (HTTPS website, phone); a malformed caller field is 422 before any Stripe call, and a record field Stripe would refuse is left out. Prefill is sent only when the account is first created. `GET` the same path answers `state` (`not_connected`, `needs_more`, `ready`) and `mode` (`connect`, `keys`, or null). With the Stripe module off, GET is still 200 `{"state":"not_connected","mode":null}` for an owner or admin, and POST is 404. A missing business is 404. A pasted-keys connection is 409 until it is disconnected. `POST /webhooks/stripe/connect` verifies the platform secret on the raw body, then routes by the event's account. Charges use the platform key plus `Stripe-Account` (`docs/stripe.org`).
 - **Statement name**: on the connection's settings page, *Save statement
   name* stores `statement_descriptor_suffix` without reentering credentials
   (`docs/stripe.org`). ASCII letters, digits and spaces, at least one letter,

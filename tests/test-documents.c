@@ -680,6 +680,401 @@ test_http_compose_quote_link(Fixture *f, gconstpointer data)
 	venture_test_remove_tree(dir);
 }
 
+/* A server that needs a login, with an owner signed in: the approver. */
+static VentureWebServer *
+staging_server(Fixture *f, gchar **dir, gchar **owner)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureUser) user = venture_user_new();
+	VentureWebServer *server;
+
+	*dir = g_dir_make_tmp("venture-documents-stage-XXXXXX", NULL);
+	g_object_set(user, "username", "approver", "role", VENTURE_USER_ROLE_OWNER, "active", TRUE, NULL);
+	g_assert_true(venture_user_set_password(user, "correct-horse-battery", 100000, &error));
+	save(f, VENTURE_ENTITY(user));
+	g_object_set(f->config, "state-dir", *dir, "server-bind-address", "127.0.0.1",
+		"server-port", (gint64)0, "security-require-auth", TRUE, NULL);
+	server = venture_web_server_new(f->context, &error);
+	g_assert_no_error(error);
+	g_assert_true(venture_web_server_start(server, &error));
+	g_assert_cmpuint(http_request_full(server, "POST", "/login",
+		"username=approver&password=correct-horse-battery", NULL, owner, NULL), ==, 302);
+	g_assert_nonnull(*owner);
+	return server;
+}
+
+static JsonObject *
+reply_object(const gchar *reply)
+{
+	g_autoptr(JsonParser) parser = json_parser_new();
+	g_autoptr(GError) error = NULL;
+	g_assert_nonnull(reply);
+	g_assert_true(json_parser_load_from_data(parser, reply, -1, &error));
+	g_assert_no_error(error);
+	return json_object_ref(json_node_get_object(json_parser_get_root(parser)));
+}
+
+/* The id of the confirmation a 202 reply carries. */
+static gchar *
+staged_id(const gchar *reply)
+{
+	g_autoptr(JsonObject) object = reply_object(reply);
+	g_assert_cmpstr(json_object_get_string_member(object, "status"), ==, "awaiting_approval");
+	return g_strdup(json_object_get_string_member(
+		json_object_get_object_member(object, "confirmation"), "id"));
+}
+
+/* Approves @id and answers the reply's record: its type and id. */
+static gint64
+approve_record(VentureWebServer *server, const gchar *cookie, const gchar *id, const gchar *type)
+{
+	g_autofree gchar *path = g_strdup_printf("/api/v1/confirmations/%s/approve", id);
+	g_autofree gchar *reply = NULL;
+	g_autoptr(JsonObject) object = NULL;
+	JsonObject *record;
+	guint status = http_request_full(server, "POST", path, "{}", cookie, NULL, &reply);
+	if (status != 200)
+		g_test_message("Approval: %s", reply);
+	g_assert_cmpuint(status, ==, 200);
+	object = reply_object(reply);
+	g_assert_cmpstr(json_object_get_string_member(object, "state"), ==, "approved");
+	g_assert_true(json_object_has_member(object, "record"));
+	record = json_object_get_object_member(object, "record");
+	g_assert_cmpstr(json_object_get_string_member(record, "type"), ==, type);
+	g_assert_cmpint(json_object_get_int_member(record, "id"), >, 0);
+	return json_object_get_int_member(record, "id");
+}
+
+/*
+ * A staged invoice whose body says send is sent when it is approved, as
+ * the same body sent without ?stage=1 is: staging holds the write back,
+ * it does not change what the write is.
+ */
+static void
+test_http_staged_invoice_sends(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureWebServer) server = NULL;
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_INVOICE);
+	g_autoptr(GPtrArray) invoices = NULL;
+	g_autofree gchar *dir = NULL, *owner = NULL, *body = NULL, *reply = NULL, *id = NULL, *path = NULL;
+	g_autofree gchar *direct = NULL;
+	gint status;
+	guint i;
+	(void)data;
+	server = staging_server(f, &dir, &owner);
+	body = g_strdup_printf("{\"number\":\"INV-STAGED\",\"company_id\":%" G_GINT64_FORMAT ",\"shipping_amount\":\"50 USD\",\"send\":true}", f->company);
+	g_assert_cmpuint(http_request_full(server, "POST", "/api/v1/invoice?stage=1", body, owner, NULL, &reply), ==, 202);
+	g_assert_cmpuint(count_documents(f, VENTURE_TYPE_INVOICE), ==, 0);
+	id = staged_id(reply);
+	g_clear_pointer(&reply, g_free);
+	path = g_strdup_printf("/api/v1/confirmations/%s/approve", id);
+	{
+		guint code = http_request_full(server, "POST", path, "{}", owner, NULL, &reply);
+		if (code != 200)
+			g_test_message("Approval: %s", reply);
+		g_assert_cmpuint(code, ==, 200);
+	}
+	/* And the direct write it stands in for. */
+	direct = g_strdup_printf("{\"number\":\"INV-DIRECT\",\"company_id\":%" G_GINT64_FORMAT ",\"shipping_amount\":\"50 USD\",\"send\":true}", f->company);
+	g_assert_cmpuint(http_request_full(server, "POST", "/api/v1/invoice", direct, owner, NULL, NULL), ==, 201);
+	invoices = venture_database_find(f->db, query, NULL);
+	g_assert_cmpuint(invoices->len, ==, 2);
+	for (i = 0; i < invoices->len; i++)
+	{
+		g_object_get(g_ptr_array_index(invoices, i), "status", &status, NULL);
+		g_assert_cmpint(status, ==, VENTURE_INVOICE_STATUS_SENT);
+	}
+	/* A send that is refused leaves no draft behind it. */
+	g_clear_pointer(&direct, g_free);
+	direct = g_strdup_printf("{\"number\":\"INV-EMPTY\",\"company_id\":%" G_GINT64_FORMAT ",\"send\":true}", f->company);
+	g_assert_cmpuint(http_request_full(server, "POST", "/api/v1/invoice", direct, owner, NULL, NULL), ==, 422);
+	g_assert_cmpuint(count_documents(f, VENTURE_TYPE_INVOICE), ==, 2);
+	venture_web_server_stop(server);
+	venture_test_remove_tree(dir);
+}
+
+/* The approve reply names the record approval made, for any staged write. */
+static void
+test_http_approve_names_record(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureWebServer) server = NULL;
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_COMPANY);
+	g_autoptr(VentureEntity) made = NULL;
+	g_autofree gchar *dir = NULL, *owner = NULL, *reply = NULL, *id = NULL, *body = NULL;
+	gint64 record;
+	(void)data;
+	server = staging_server(f, &dir, &owner);
+	g_assert_cmpuint(http_request_full(server, "POST", "/api/v1/company?stage=1",
+		"{\"name\":\"Staged customer\"}", owner, NULL, &reply), ==, 202);
+	id = staged_id(reply);
+	record = approve_record(server, owner, id, "company");
+	venture_query_add_filter_string(query, "name", VENTURE_FILTER_OP_EQ, "Staged customer", NULL);
+	made = venture_database_find_one(f->db, query, NULL);
+	g_assert_nonnull(made);
+	g_assert_cmpint(venture_entity_get_id(made), ==, record);
+	/* An invoice made by approval is named the same way. */
+	g_clear_pointer(&reply, g_free);
+	g_clear_pointer(&id, g_free);
+	body = g_strdup_printf("{\"number\":\"INV-NAMED\",\"company_id\":%" G_GINT64_FORMAT "}", f->company);
+	g_assert_cmpuint(http_request_full(server, "POST", "/api/v1/invoice?stage=1", body, owner, NULL, &reply), ==, 202);
+	id = staged_id(reply);
+	g_clear_object(&made);
+	record = approve_record(server, owner, id, "invoice");
+	made = venture_database_get(f->db, VENTURE_TYPE_INVOICE, record, NULL);
+	g_assert_nonnull(made);
+	venture_web_server_stop(server);
+	venture_test_remove_tree(dir);
+}
+
+/*
+ * The composer is a write like any other: ?stage=1 proposes it, and a
+ * caller whose writes need approval cannot compose around that. Approval
+ * composes exactly what was staged, header, lines and send.
+ */
+static void
+test_http_compose_stages(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureWebServer) server = NULL;
+	g_autoptr(JsonObject) spec = invoice_spec(f, TRUE);
+	g_autoptr(JsonNode) node = json_node_new(JSON_NODE_OBJECT);
+	g_autoptr(VentureEntity) invoice = NULL;
+	g_autoptr(VentureUser) viewer = venture_user_new();
+	g_autoptr(VentureEntity) member = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *dir = NULL, *owner = NULL, *reply = NULL, *id = NULL, *json = NULL;
+	g_autofree gchar *proposer = NULL, *quote = NULL;
+	gint64 record;
+	gint status;
+	(void)data;
+	server = staging_server(f, &dir, &owner);
+	json_node_take_object(node, json_object_ref(spec));
+	json = venture_json_to_string(node, FALSE);
+	g_assert_cmpuint(http_request_full(server, "POST", "/api/v1/invoices/compose?stage=1", json, owner, NULL, &reply), ==, 202);
+	g_assert_cmpuint(count_documents(f, VENTURE_TYPE_INVOICE), ==, 0);
+	g_assert_cmpuint(count_documents(f, VENTURE_TYPE_INVOICE_LINE), ==, 0);
+	id = staged_id(reply);
+	record = approve_record(server, owner, id, "invoice");
+	g_assert_cmpuint(count_documents(f, VENTURE_TYPE_INVOICE), ==, 1);
+	g_assert_cmpuint(count_documents(f, VENTURE_TYPE_INVOICE_LINE), ==, 1);
+	invoice = venture_database_get(f->db, VENTURE_TYPE_INVOICE, record, NULL);
+	g_assert_nonnull(invoice);
+	g_object_get(invoice, "status", &status, NULL);
+	g_assert_cmpint(status, ==, VENTURE_INVOICE_STATUS_SENT);
+	/* A quote stages the same way. */
+	g_clear_pointer(&reply, g_free);
+	quote = g_strdup_printf("{\"company_id\":%" G_GINT64_FORMAT ",\"currency\":\"USD\","
+		"\"lines\":[{\"description\":\"Repair\",\"quantity\":1,\"unit_price\":\"125 USD\"}]}", f->company);
+	g_assert_cmpuint(http_request_full(server, "POST", "/api/v1/quotes/compose?stage=1", quote, owner, NULL, &reply), ==, 202);
+	g_assert_cmpuint(count_documents(f, VENTURE_TYPE_QUOTE), ==, 0);
+	/* A member whose writes are proposed is staged without asking. */
+	g_object_set(viewer, "username", "proposer", "role", VENTURE_USER_ROLE_EDITOR, "active", TRUE, NULL);
+	g_assert_true(venture_user_set_password(viewer, "correct-horse-battery", 100000, &error));
+	save(f, VENTURE_ENTITY(viewer));
+	member = g_object_new(VENTURE_TYPE_ORGANIZATION_MEMBERSHIP, "user-id", venture_entity_get_id(VENTURE_ENTITY(viewer)),
+		"organization-id", f->org, "role", VENTURE_ORGANIZATION_ROLE_VIEWER, "active", TRUE, NULL);
+	save(f, member);
+	g_assert_cmpuint(http_request_full(server, "POST", "/login",
+		"username=proposer&password=correct-horse-battery", NULL, &proposer, NULL), ==, 302);
+	g_clear_pointer(&reply, g_free);
+	g_assert_cmpuint(http_request_full(server, "POST", "/api/v1/invoices/compose", json, proposer, NULL, &reply), ==, 202);
+	g_assert_cmpuint(count_documents(f, VENTURE_TYPE_INVOICE), ==, 1);
+	venture_web_server_stop(server);
+	venture_test_remove_tree(dir);
+}
+
+static guint
+pending_count(Fixture *f)
+{
+	g_autoptr(GPtrArray) pending = venture_confirmation_store_list_pending(venture_context_get_confirmations(f->context));
+	return pending->len;
+}
+
+/*
+ * A send that cannot happen is not staged, and a send refused at approval
+ * leaves its card as it was: still pending, still a create with no record
+ * id, so approving it again does not update a row that was rolled back.
+ */
+static void
+test_http_staged_send_refusals(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureWebServer) server = NULL;
+	g_autoptr(VentureAccountingApprovalRule) rule = venture_accounting_approval_rule_new();
+	g_autofree gchar *dir = NULL, *owner = NULL, *body = NULL, *reply = NULL, *id = NULL, *path = NULL;
+	guint round;
+	(void)data;
+	server = staging_server(f, &dir, &owner);
+	body = g_strdup_printf("{\"number\":\"INV-NOTHING\",\"company_id\":%" G_GINT64_FORMAT ",\"send\":true}", f->company);
+	g_assert_cmpuint(http_request_full(server, "POST", "/api/v1/invoice?stage=1", body, owner, NULL, &reply), ==, 422);
+	g_assert_nonnull(strstr(reply, "no amount"));
+	g_assert_cmpuint(pending_count(f), ==, 0);
+	/* Sendable when staged; refused when approved, after the save has
+	 * given the invoice an id: under a second-actor rule the issue's
+	 * accounting approval cannot begin inside the save's transaction. */
+	g_clear_pointer(&body, g_free);
+	g_clear_pointer(&reply, g_free);
+	body = g_strdup_printf("{\"number\":\"INV-HELD\",\"company_id\":%" G_GINT64_FORMAT ",\"shipping_amount\":\"50 USD\",\"send\":true}", f->company);
+	g_assert_cmpuint(http_request_full(server, "POST", "/api/v1/invoice?stage=1", body, owner, NULL, &reply), ==, 202);
+	id = staged_id(reply);
+	g_object_set(rule, "organization-id", f->org, "action", "post", "require-second-actor", TRUE, NULL);
+	save(f, VENTURE_ENTITY(rule));
+	path = g_strdup_printf("/api/v1/confirmations/%s/approve", id);
+	for (round = 0; round < 2; round++)
+	{
+		VentureConfirmation *card;
+		g_autoptr(JsonNode) json = NULL;
+		guint status;
+		g_clear_pointer(&reply, g_free);
+		status = http_request_full(server, "POST", path, "{}", owner, NULL, &reply);
+		g_test_message("Approval %u: %u %s", round, status, reply);
+		g_assert_cmpuint(status, >=, 400);
+		g_assert_cmpuint(count_documents(f, VENTURE_TYPE_INVOICE), ==, 0);
+		g_assert_cmpuint(pending_count(f), ==, 1);
+		card = venture_confirmation_store_find(venture_context_get_confirmations(f->context), id);
+		g_assert_nonnull(card);
+		json = venture_confirmation_to_json(card);
+		g_assert_false(json_object_has_member(json_node_get_object(json), "record_id"));
+		g_assert_cmpstr(json_object_get_string_member(json_node_get_object(json), "state"), ==, "pending");
+	}
+	venture_web_server_stop(server);
+	venture_test_remove_tree(dir);
+}
+
+/* A staged composition is refused when the direct one would be, and
+ * leaves no card that could never be approved. */
+static void
+test_http_compose_stage_validates(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureWebServer) server = NULL;
+	g_autofree gchar *dir = NULL, *owner = NULL;
+	const gchar *const lines[] = {
+		"[{\"quantity\":1,\"unit_price\":\"10 USD\"}]",
+		"[{\"description\":\"Work\",\"quantity\":1}]",
+		"[{\"description\":\"Work\",\"quantity\":1,\"unit_price\":\"invalid\"}]",
+		"[]"
+	};
+	const gchar *const routes[] = { "/api/v1/invoices/compose", "/api/v1/quotes/compose" };
+	guint i, r;
+	(void)data;
+	server = staging_server(f, &dir, &owner);
+	for (r = 0; r < G_N_ELEMENTS(routes); r++)
+		for (i = 0; i < G_N_ELEMENTS(lines); i++)
+		{
+			g_autofree gchar *body = g_strdup_printf("{\"company_id\":%" G_GINT64_FORMAT ",\"send\":true,\"lines\":%s}",
+				f->company, lines[i]);
+			g_autofree gchar *staged = g_strconcat(routes[r], "?stage=1", NULL);
+			g_autofree gchar *direct_reply = NULL, *staged_reply = NULL;
+			guint direct = http_request_full(server, "POST", routes[r], body, owner, NULL, &direct_reply);
+			guint held = http_request_full(server, "POST", staged, body, owner, NULL, &staged_reply);
+			g_test_message("%s %s: direct %u, staged %u %s", routes[r], lines[i], direct, held, staged_reply);
+			g_assert_cmpuint(direct, >=, 400);
+			g_assert_cmpuint(direct, <, 500);
+			g_assert_cmpuint(held, ==, direct);
+			g_assert_cmpuint(pending_count(f), ==, 0);
+		}
+	g_assert_cmpuint(count_documents(f, VENTURE_TYPE_INVOICE), ==, 0);
+	g_assert_cmpuint(count_documents(f, VENTURE_TYPE_QUOTE), ==, 0);
+	venture_web_server_stop(server);
+	venture_test_remove_tree(dir);
+}
+
+/*
+ * A staged quote whose body says send is sent when it is approved, as an
+ * invoice is: composed with "send": true, or sent by the quote's own send
+ * action. Either way the approve reply names the quote, not the action
+ * record that carried the send. A plain create cannot send a quote.
+ */
+static void
+test_http_staged_quote_sends(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureWebServer) server = NULL;
+	g_autoptr(VentureEntity) quote = NULL;
+	g_autofree gchar *dir = NULL, *owner = NULL, *reply = NULL, *id = NULL, *body = NULL, *path = NULL;
+	gint64 record, draft;
+	gint state = 0;
+	(void)data;
+	server = staging_server(f, &dir, &owner);
+	/* A plain quote create carries no lines, so its send could only be
+	 * refused: it is, staged or not, instead of saving a silent draft. */
+	body = g_strdup_printf("{\"number\":\"Q-BARE\",\"company_id\":%" G_GINT64_FORMAT ",\"currency\":\"USD\",\"send\":true}", f->company);
+	g_assert_cmpuint(http_request_full(server, "POST", "/api/v1/quote", body, owner, NULL, NULL), ==, 422);
+	g_assert_cmpuint(http_request_full(server, "POST", "/api/v1/quote?stage=1", body, owner, NULL, NULL), ==, 422);
+	g_assert_cmpuint(count_documents(f, VENTURE_TYPE_QUOTE), ==, 0);
+	g_clear_pointer(&body, g_free);
+	body = g_strdup_printf("{\"company_id\":%" G_GINT64_FORMAT ",\"currency\":\"USD\",\"send\":true,"
+		"\"lines\":[{\"description\":\"Repair\",\"quantity\":1,\"unit_price\":\"125 USD\"}]}", f->company);
+	g_assert_cmpuint(http_request_full(server, "POST", "/api/v1/quotes/compose?stage=1", body, owner, NULL, &reply), ==, 202);
+	g_assert_cmpuint(count_documents(f, VENTURE_TYPE_QUOTE), ==, 0);
+	id = staged_id(reply);
+	record = approve_record(server, owner, id, "quote");
+	quote = venture_database_get(f->db, VENTURE_TYPE_QUOTE, record, NULL);
+	g_assert_nonnull(quote);
+	g_object_get(quote, "status", &state, NULL);
+	g_assert_cmpint(state, ==, VENTURE_QUOTE_SENT);
+	/* A draft sent by its send action, staged. */
+	g_clear_pointer(&body, g_free);
+	g_clear_pointer(&reply, g_free);
+	g_clear_pointer(&id, g_free);
+	g_clear_object(&quote);
+	body = g_strdup_printf("{\"company_id\":%" G_GINT64_FORMAT ",\"currency\":\"USD\","
+		"\"lines\":[{\"description\":\"Survey\",\"quantity\":1,\"unit_price\":\"80 USD\"}]}", f->company);
+	g_assert_cmpuint(http_request_full(server, "POST", "/api/v1/quotes/compose", body, owner, NULL, &reply), ==, 200);
+	{
+		g_autoptr(JsonObject) made = reply_object(reply);
+		draft = json_object_get_int_member(made, "id");
+	}
+	g_clear_pointer(&reply, g_free);
+	path = g_strdup_printf("/api/v1/quotes/%" G_GINT64_FORMAT "/send?stage=1", draft);
+	g_assert_cmpuint(http_request_full(server, "POST", path, "{}", owner, NULL, &reply), ==, 202);
+	quote = venture_database_get(f->db, VENTURE_TYPE_QUOTE, draft, NULL);
+	g_object_get(quote, "status", &state, NULL);
+	g_assert_cmpint(state, ==, VENTURE_QUOTE_DRAFT);
+	id = staged_id(reply);
+	g_assert_cmpint(approve_record(server, owner, id, "quote"), ==, draft);
+	g_clear_object(&quote);
+	quote = venture_database_get(f->db, VENTURE_TYPE_QUOTE, draft, NULL);
+	g_object_get(quote, "status", &state, NULL);
+	g_assert_cmpint(state, ==, VENTURE_QUOTE_SENT);
+	venture_web_server_stop(server);
+	venture_test_remove_tree(dir);
+}
+
+/*
+ * A staged revise of a sent quote answers, on approval, with the revision
+ * it made: a new quote whose parent is the one revised, not the original.
+ */
+static void
+test_http_staged_quote_revise(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureWebServer) server = NULL;
+	g_autoptr(VentureEntity) revision = NULL;
+	g_autofree gchar *dir = NULL, *owner = NULL, *reply = NULL, *id = NULL, *body = NULL, *path = NULL;
+	gint64 sent, made, parent = 0;
+	(void)data;
+	server = staging_server(f, &dir, &owner);
+	body = g_strdup_printf("{\"company_id\":%" G_GINT64_FORMAT ",\"currency\":\"USD\",\"send\":true,"
+		"\"lines\":[{\"description\":\"Repair\",\"quantity\":1,\"unit_price\":\"125 USD\"}]}", f->company);
+	g_assert_cmpuint(http_request_full(server, "POST", "/api/v1/quotes/compose", body, owner, NULL, &reply), ==, 200);
+	{
+		g_autoptr(JsonObject) composed = reply_object(reply);
+		sent = json_object_get_int_member(composed, "id");
+	}
+	g_assert_cmpint(sent, >, 0);
+	g_clear_pointer(&reply, g_free);
+	path = g_strdup_printf("/api/v1/quotes/%" G_GINT64_FORMAT "/revise?stage=1", sent);
+	g_assert_cmpuint(http_request_full(server, "POST", path, "{}", owner, NULL, &reply), ==, 202);
+	g_assert_cmpuint(count_documents(f, VENTURE_TYPE_QUOTE), ==, 1);
+	id = staged_id(reply);
+	made = approve_record(server, owner, id, "quote");
+	g_assert_cmpint(made, !=, sent);
+	g_assert_cmpuint(count_documents(f, VENTURE_TYPE_QUOTE), ==, 2);
+	revision = venture_database_get(f->db, VENTURE_TYPE_QUOTE, made, NULL);
+	g_assert_nonnull(revision);
+	g_object_get(revision, "parent-id", &parent, NULL);
+	g_assert_cmpint(parent, ==, sent);
+	venture_web_server_stop(server);
+	venture_test_remove_tree(dir);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -696,5 +1091,12 @@ main(int argc, char **argv)
 	g_test_add("/documents/http-compose-organization", Fixture, NULL, setup, test_http_compose_organization, teardown);
 	g_test_add("/documents/http-compose-quote-link", Fixture, "https://quotes.example.test", setup, test_http_compose_quote_link, teardown);
 	g_test_add("/documents/http-compose-quote-link-no-base", Fixture, NULL, setup, test_http_compose_quote_link, teardown);
+	g_test_add("/documents/http-staged-invoice-sends", Fixture, NULL, setup, test_http_staged_invoice_sends, teardown);
+	g_test_add("/documents/http-approve-names-record", Fixture, NULL, setup, test_http_approve_names_record, teardown);
+	g_test_add("/documents/http-compose-stages", Fixture, NULL, setup, test_http_compose_stages, teardown);
+	g_test_add("/documents/http-staged-send-refusals", Fixture, NULL, setup, test_http_staged_send_refusals, teardown);
+	g_test_add("/documents/http-compose-stage-validates", Fixture, NULL, setup, test_http_compose_stage_validates, teardown);
+	g_test_add("/documents/http-staged-quote-sends", Fixture, NULL, setup, test_http_staged_quote_sends, teardown);
+	g_test_add("/documents/http-staged-quote-revise", Fixture, NULL, setup, test_http_staged_quote_revise, teardown);
 	return g_test_run();
 }

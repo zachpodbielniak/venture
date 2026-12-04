@@ -1438,23 +1438,74 @@ earliest_offset(VentureDunningService *self, Sweep *sweep, gboolean *any, gint64
 	return TRUE;
 }
 
+/* Open invoices in id order after invoice @after; at most @cap of them,
+ * or all when @cap is 0. */
 static GPtrArray *
-open_invoices(VentureDunningService *self, gint64 org, gint status, const gchar *due_before, GError **error)
+open_invoices(VentureDunningService *self, gint64 org, gint status, const gchar *due_before, gint64 after, guint cap,
+	GError **error)
 {
 	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_INVOICE);
 	venture_query_set_organization(query, org);
 	venture_query_add_filter_int(query, "status", VENTURE_FILTER_OP_EQ, status, NULL);
 	if (due_before != NULL && !venture_query_add_filter_string(query, "due-at", VENTURE_FILTER_OP_LT, due_before, error))
 		return NULL;
+	if (after > 0 && !venture_query_add_filter_int(query, "id", VENTURE_FILTER_OP_GT, after, error))
+		return NULL;
 	venture_query_add_order(query, "id", VENTURE_SORT_ASCENDING, NULL);
-	venture_query_set_limit(query, 0);
+	venture_query_set_limit(query, cap);
 	return venture_database_find(self->database, query, error);
+}
+
+static gint
+by_id(gconstpointer a, gconstpointer b)
+{
+	gint64 x = venture_entity_get_id(*(VentureEntity *const *)a), y = venture_entity_get_id(*(VentureEntity *const *)b);
+	return x < y ? -1 : x > y;
+}
+
+/* Where a paged sweep resumes: in the invoices after an id, or in the
+ * late-fee stage after a fee id. "" or NULL starts a pass. */
+typedef enum { STAGE_INVOICES, STAGE_SETTLED } Stage;
+
+static gboolean
+parse_cursor(const gchar *cursor, Stage *stage, gint64 *after, GError **error)
+{
+	const gchar *rest = NULL;
+	gchar *end = NULL;
+	*stage = STAGE_INVOICES;
+	*after = 0;
+	if (venture_string_is_empty(cursor))
+		return TRUE;
+	if (g_str_has_prefix(cursor, "invoice:"))
+		rest = cursor + strlen("invoice:");
+	else if (g_str_has_prefix(cursor, "settled:"))
+	{
+		*stage = STAGE_SETTLED;
+		rest = cursor + strlen("settled:");
+	}
+	if (rest != NULL && *rest != '\0')
+		*after = g_ascii_strtoll(rest, &end, 10);
+	if (rest == NULL || end == NULL || end == rest || *end != '\0' || *after < 0)
+		return refuse(error, "cursor is not one a sweep answered");
+	return TRUE;
 }
 
 JsonNode *
 venture_dunning_service_sweep_detailed(VentureDunningService *self, gint64 organization_id, GDateTime *as_of,
 	guint limit, gboolean dry_run, const VentureActor *actor, GError **error)
 {
+	return venture_dunning_service_sweep_page(self, organization_id, as_of, limit, 0, NULL, dry_run, actor, error);
+}
+
+JsonNode *
+venture_dunning_service_sweep_page(VentureDunningService *self, gint64 organization_id, GDateTime *as_of,
+	guint limit, guint scan, const gchar *cursor, gboolean dry_run, const VentureActor *actor, GError **error)
+{
+	g_autofree gchar *resume = NULL;
+	gboolean paged = scan > 0 || !venture_string_is_empty(cursor);
+	Stage stage = STAGE_INVOICES;
+	gint64 after = 0;
+	guint scanned = 0;
 	g_auto(Sweep) sweep;
 	g_autoptr(GPtrArray) sent = NULL;
 	g_autoptr(GPtrArray) partial = NULL;
@@ -1477,9 +1528,12 @@ venture_dunning_service_sweep_detailed(VentureDunningService *self, gint64 organ
 		return NULL;
 	if (venture_database_has_transaction(self->database))
 		return refuse(error, "The sweep owns one transaction per invoice; call it outside a transaction") ? NULL : NULL;
+	if (!parse_cursor(cursor, &stage, &after, error))
+		return NULL;
 	if (limit == 0)
 		limit = 100;
 	limit = MIN(limit, 1000);
+	scan = MIN(scan, 1000);
 	sweep.org = organization_id;
 	sweep.dry_run = dry_run;
 	sweep.now = venture_time_now();
@@ -1511,16 +1565,16 @@ venture_dunning_service_sweep_detailed(VentureDunningService *self, gint64 organ
 		earliest = any ? MIN(earliest, 1) : 1;
 		any = TRUE;
 	}
-	if (any)
+	if (any && stage == STAGE_INVOICES && !paged)
 	{
 		/* Only invoices due on or before (as_of - earliest offset) can have a
 		 * step due; the rest of the ledger is never read. */
 		g_autoptr(GDateTime) cutoff = day_after(sweep.as_of, 1 - earliest);
 		due_before = venture_time_to_string(cutoff);
-		sent = open_invoices(self, organization_id, VENTURE_INVOICE_STATUS_SENT, due_before, error);
+		sent = open_invoices(self, organization_id, VENTURE_INVOICE_STATUS_SENT, due_before, 0, 0, error);
 		if (sent == NULL)
 			return NULL;
-		partial = open_invoices(self, organization_id, VENTURE_INVOICE_STATUS_PARTIALLY_PAID, due_before, error);
+		partial = open_invoices(self, organization_id, VENTURE_INVOICE_STATUS_PARTIALLY_PAID, due_before, 0, 0, error);
 		if (partial == NULL)
 			return NULL;
 		sets[0] = sent;
@@ -1539,15 +1593,89 @@ venture_dunning_service_sweep_detailed(VentureDunningService *self, gint64 organ
 			}
 		}
 	}
-	if (sweep.late_fees && !venture_late_fee_service_sweep_settled(venture_late_fee_service_get(self->database), organization_id,
-		sweep.as_of, dry_run, sweep.plan, &sweep.late, actor, error))
+	else if (any && stage == STAGE_INVOICES)
+	{
+		/* A page: open invoices in id order after the cursor, every one read
+		 * counting against @scan, quiet or not. A quiet invoice costs a dozen
+		 * reads with late fees on, so an unbounded scan of a large book held
+		 * a one-thread Venture for seconds. The next page
+		 * starts after the last invoice read. */
+		g_autoptr(GDateTime) cutoff = day_after(sweep.as_of, 1 - earliest);
+		g_autoptr(GPtrArray) page = g_ptr_array_new_with_free_func(g_object_unref);
+		guint cap = scan > 0 ? scan : 0, j;
+		gboolean more;
+		due_before = venture_time_to_string(cutoff);
+		sent = open_invoices(self, organization_id, VENTURE_INVOICE_STATUS_SENT, due_before, after, cap, error);
+		if (sent == NULL)
+			return NULL;
+		partial = open_invoices(self, organization_id, VENTURE_INVOICE_STATUS_PARTIALLY_PAID, due_before, after, cap, error);
+		if (partial == NULL)
+			return NULL;
+		for (j = 0; j < sent->len; j++)
+			g_ptr_array_add(page, g_object_ref(g_ptr_array_index(sent, j)));
+		for (j = 0; j < partial->len; j++)
+			g_ptr_array_add(page, g_object_ref(g_ptr_array_index(partial, j)));
+		g_ptr_array_sort(page, by_id);
+		/* Either read stopping at its cap may have left invoices behind it. */
+		more = cap > 0 && (sent->len == cap || partial->len == cap);
+		for (j = 0; j < page->len && sweep.invoices < limit && (cap == 0 || scanned < cap); j++)
+		{
+			gboolean touched = FALSE;
+			VentureEntity *invoice = g_ptr_array_index(page, j);
+			sweep_invoice(self, &sweep, invoice, actor, &touched);
+			scanned++;
+			after = venture_entity_get_id(invoice);
+			if (touched)
+				sweep.invoices++;
+		}
+		if (j < page->len || more)
+			resume = g_strdup_printf("invoice:%" G_GINT64_FORMAT, after);
+		else
+		{
+			stage = STAGE_SETTLED;
+			after = 0;
+		}
+	}
+	else if (stage == STAGE_INVOICES)
+		stage = STAGE_SETTLED;
+	if (sweep.late_fees && !paged && !venture_late_fee_service_sweep_settled(venture_late_fee_service_get(self->database),
+		organization_id, sweep.as_of, dry_run, sweep.plan, &sweep.late, actor, error))
 		return NULL;
+	if (paged && resume == NULL && stage == STAGE_SETTLED && sweep.late_fees)
+	{
+		/* What the page has left of its budget goes to the fees still
+		 * pending on invoices the sweep no longer visits; with none left,
+		 * the next page starts there. */
+		guint left = scan > 0 ? (scanned < scan ? scan - scanned : 0) : 1000;
+		gint64 next = 0;
+		guint read = 0;
+		if (left == 0)
+			resume = g_strdup_printf("settled:%" G_GINT64_FORMAT, after);
+		else if (!venture_late_fee_service_sweep_settled_page(venture_late_fee_service_get(self->database), organization_id,
+			sweep.as_of, after, left, &next, &read, dry_run, sweep.plan, &sweep.late, actor, error))
+			return NULL;
+		else
+		{
+			scanned += read;
+			if (next > 0)
+				resume = g_strdup_printf("settled:%" G_GINT64_FORMAT, next);
+		}
+	}
 	as_of_text = venture_time_to_string(sweep.as_of);
 	answer = json_object_new();
 	json_object_set_int_member(answer, "organization_id", organization_id);
 	json_object_set_string_member(answer, "as_of", as_of_text);
 	json_object_set_boolean_member(answer, "dry_run", dry_run);
 	json_object_set_int_member(answer, "invoices", sweep.invoices);
+	if (paged)
+	{
+		/* Only a paged call says where to go on, so a whole pass answers as it did. */
+		json_object_set_int_member(answer, "scanned", scanned);
+		if (resume != NULL)
+			json_object_set_string_member(answer, "cursor", resume);
+		else
+			json_object_set_null_member(answer, "cursor");
+	}
 	json_object_set_int_member(answer, "queued", sweep.queued);
 	json_object_set_int_member(answer, "escalated", sweep.escalated);
 	json_object_set_int_member(answer, "suppressed", sweep.suppressed);
@@ -2312,6 +2440,8 @@ sweep_invoke(VentureAction *action, VentureEntity *entity, GHashTable *params, c
 	 * that is the one swept; a caller never reaches a different one. */
 	gint64 org = entity != NULL ? venture_entity_get_organization_id(entity) : 0;
 	gint64 limit = param_id(params, "limit");
+	gint64 scan = param_id(params, "scan");
+	const gchar *cursor = param_string(params, "cursor");
 	if (!venture_string_is_empty(as_of_text))
 	{
 		as_of = venture_time_from_string(as_of_text, error);
@@ -2322,8 +2452,8 @@ sweep_invoke(VentureAction *action, VentureEntity *entity, GHashTable *params, c
 		org = param_id(params, "organization_id");
 	if (org <= 0)
 		org = default_organization(self);
-	answer = venture_dunning_service_sweep_detailed(self, org, as_of, (guint)CLAMP(limit, 0, 1000),
-		param_bool(params, "dry_run"), actor, error);
+	answer = venture_dunning_service_sweep_page(self, org, as_of, (guint)CLAMP(limit, 0, 1000), (guint)CLAMP(scan, 0, 1000),
+		cursor, param_bool(params, "dry_run"), actor, error);
 	if (answer == NULL)
 		return NULL;
 	/* The answer rides on an unsaved policy, which is what a type-level
@@ -2402,6 +2532,8 @@ venture_dunning_actions_register(VentureDatabase *database)
 	g_ptr_array_add(parameters, venture_field_spec_new("as_of", "As of", VENTURE_FIELD_KIND_DATETIME));
 	g_ptr_array_add(parameters, venture_field_spec_new("organization_id", "Organization", VENTURE_FIELD_KIND_INTEGER));
 	g_ptr_array_add(parameters, venture_field_spec_new("limit", "Limit", VENTURE_FIELD_KIND_INTEGER));
+	g_ptr_array_add(parameters, venture_field_spec_new("scan", "Invoices read per call", VENTURE_FIELD_KIND_INTEGER));
+	g_ptr_array_add(parameters, venture_field_spec_new("cursor", "Resume after", VENTURE_FIELD_KIND_STRING));
 	g_ptr_array_add(parameters, venture_field_spec_new("dry_run", "Dry run", VENTURE_FIELD_KIND_BOOLEAN));
 	register_action(registry, "dunning_policy", "sweep", "Send due reminders",
 		"Enqueue every reminder step that fell due, once; dry_run returns the plan without writing",
@@ -2955,7 +3087,7 @@ worklist(VentureContext *context, VentureDateRange *period, JsonObject *options,
 	guint i, j;
 	for (i = 0; i < G_N_ELEMENTS(statuses); i++)
 	{
-		g_autoptr(GPtrArray) invoices = open_invoices(self, org, statuses[i], NULL, error);
+		g_autoptr(GPtrArray) invoices = open_invoices(self, org, statuses[i], NULL, 0, 0, error);
 		if (invoices == NULL)
 			return NULL;
 		for (j = 0; j < invoices->len; j++)

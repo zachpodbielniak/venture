@@ -94,7 +94,7 @@ venture_web_sequence_direct(HtmxRequest *request, GError **error)
 	if (stage)
 	{
 		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_UNSUPPORTED,
-			"Only sequence enrollment can be staged; this action was not performed");
+			"A sequence run cannot be staged; it was not performed");
 		return FALSE;
 	}
 	return TRUE;
@@ -112,13 +112,14 @@ venture_web_sequence_action(HtmxRequest *request, GHashTable *params, gpointer d
 	VentureActor actor;
 	gint64 id = g_ascii_strtoll(g_hash_table_lookup(params, "id"), NULL, 10);
 	gboolean ui = g_str_has_prefix(htmx_request_get_path(request), "/ui/");
+	gboolean stage;
 	gate = ui ? venture_web_ui_require_session(self, request) : venture_web_api_require(self, request, VENTURE_USER_ROLE_EDITOR);
 	if (gate != NULL)
 		return gate;
 	gate = venture_web_require_module_api(self, "sequences");
 	if (gate != NULL)
 		return gate;
-	if (!venture_web_sequence_direct(request, &error))
+	if (!venture_confirmation_parse_stage_flag(htmx_request_get_query_param(request, "stage"), &stage, &error))
 		return venture_web_error_response(error);
 	principal = venture_auth_authenticate(self->auth, request);
 	if (!venture_web_hosted_auth_require(self, request, principal, VENTURE_USER_ROLE_EDITOR, &error))
@@ -130,7 +131,28 @@ venture_web_sequence_action(HtmxRequest *request, GHashTable *params, gpointer d
 			g_set_error_literal(&error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND, "Sequence record does not exist");
 		return venture_web_error_response(error);
 	}
+	/* A transition is an update, and ?stage=1 is what stages it. The
+	 * policy check stays for the same reason it stays on the generic
+	 * update path: if a policy ever proposes updates, they stage here
+	 * too. Today no role proposes an update (viewer writes are proposed
+	 * only for records not yet persisted, and an enrollment always is),
+	 * so this call only refuses a caller who may not write it. */
+	if (principal != NULL &&
+		venture_access_policy_requires_approval(venture_database_get_access_policy(venture_context_get_database(self->context)),
+			principal, "write", enrollment, &error))
+		stage = TRUE;
+	if (error != NULL)
+		return venture_web_error_response(error);
 	venture_auth_to_actor(principal, &actor);
+	if (stage)
+	{
+		VentureConfirmation *confirmation = venture_confirmation_store_stage_sequence_transition(
+			venture_context_get_confirmations(self->context), enrollment, g_hash_table_lookup(params, "action"),
+			"Manual operator action", &actor, "rest-api", &error);
+		if (confirmation == NULL)
+			return venture_web_error_response(error);
+		return venture_web_staged_response(confirmation);
+	}
 	if (!venture_sequence_service_transition(venture_sequence_service_get(venture_context_get_database(self->context)),
 		venture_entity_get_organization_id(enrollment), id, g_hash_table_lookup(params, "action"),
 		"Manual operator action", &actor, &error))

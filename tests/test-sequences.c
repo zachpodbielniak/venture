@@ -475,7 +475,8 @@ http(SoupSession *session, const gchar *base, const gchar *method,
 	if (body != NULL)
 	{
 		g_autoptr(GBytes) bytes = g_bytes_new(body, strlen(body));
-		soup_message_set_request_body_from_bytes(message, "application/json", bytes);
+		soup_message_set_request_body_from_bytes(message,
+			g_str_has_prefix(body, "username=") ? "application/x-www-form-urlencoded" : "application/json", bytes);
 	}
 	soup_message_set_flags(message, SOUP_MESSAGE_NO_REDIRECT);
 	soup_session_send_and_read_async(session, message, G_PRIORITY_DEFAULT, NULL, http_done, &result);
@@ -878,6 +879,141 @@ test_deleted_reference(Fixture *f, gconstpointer data)
 	g_assert_cmpstr(reason, ==, data != NULL ? "sequence_deleted" : "contact_deleted");
 }
 
+/* A session holding @username's login cookie, for a server that needs one.
+ * A @member role other than -1 makes them that member of organization 1. */
+static SoupSession *
+login(Fixture *f, const gchar *base, const gchar *username, VentureUserRole role, gint member)
+{
+	g_autoptr(VentureUser) user = venture_user_new();
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *form = g_strdup_printf("username=%s&password=correct-horse-battery", username);
+	g_autofree gchar *reply = NULL;
+	SoupSession *session = soup_session_new();
+	soup_session_add_feature_by_type(session, SOUP_TYPE_COOKIE_JAR);
+	g_object_set(user, "username", username, "role", role, "active", TRUE, NULL);
+	g_assert_true(venture_user_set_password(user, "correct-horse-battery", 100000, &error));
+	save(f, VENTURE_ENTITY(user));
+	if (member >= 0)
+	{
+		g_autoptr(VentureEntity) membership = g_object_new(VENTURE_TYPE_ORGANIZATION_MEMBERSHIP,
+			"user-id", venture_entity_get_id(VENTURE_ENTITY(user)), "organization-id", (gint64)1,
+			"role", member, "active", TRUE, NULL);
+		save(f, membership);
+	}
+	g_assert_cmpuint(http(session, base, "POST", "/login", form, &reply), ==, 302);
+	return session;
+}
+
+static gint
+enrollment_status(Fixture *f, gint64 id)
+{
+	g_autoptr(VentureEntity) stored = venture_database_get(f->db, VENTURE_TYPE_SEQUENCE_ENROLLMENT, id, NULL);
+	gint status;
+	g_assert_nonnull(stored);
+	g_object_get(stored, "status", &status, NULL);
+	return status;
+}
+
+/* The id of the card a 202 reply carries. */
+static gchar *
+card(const gchar *reply)
+{
+	g_autoptr(JsonParser) parser = json_parser_new();
+	JsonObject *object;
+	g_assert_true(json_parser_load_from_data(parser, reply, -1, NULL));
+	object = json_node_get_object(json_parser_get_root(parser));
+	g_assert_cmpstr(json_object_get_string_member(object, "status"), ==, "awaiting_approval");
+	return g_strdup(json_object_get_string_member(json_object_get_object_member(object, "confirmation"), "id"));
+}
+
+/* Approves @id and checks the reply names the enrollment. */
+static void
+approve_names(SoupSession *session, const gchar *base, const gchar *id, gint64 enrollment_id)
+{
+	g_autoptr(JsonParser) parser = json_parser_new();
+	g_autofree gchar *path = g_strdup_printf("/api/v1/confirmations/%s/approve", id);
+	g_autofree gchar *reply = NULL;
+	JsonObject *object, *record;
+	guint status = http(session, base, "POST", path, "{}", &reply);
+	if (status != 200)
+		g_test_message("Approval: %s", reply);
+	g_assert_cmpuint(status, ==, 200);
+	g_assert_true(json_parser_load_from_data(parser, reply, -1, NULL));
+	object = json_node_get_object(json_parser_get_root(parser));
+	g_assert_cmpstr(json_object_get_string_member(object, "state"), ==, "approved");
+	g_assert_true(json_object_has_member(object, "record"));
+	record = json_object_get_object_member(object, "record");
+	g_assert_cmpstr(json_object_get_string_member(record, "type"), ==, "sequence_enrollment");
+	g_assert_cmpint(json_object_get_int_member(record, "id"), ==, enrollment_id);
+}
+
+/*
+ * Pausing and exiting an enrollment are writes like any other: ?stage=1
+ * queues a card and nothing changes until it is approved, the approve
+ * reply names the enrollment, and a caller who may not make the change
+ * directly does not make it through this route.
+ */
+static void
+test_staged_transitions(Fixture *f, gconstpointer unused)
+{
+	g_autoptr(VentureWebServer) server = NULL;
+	g_autoptr(SoupSession) owner = NULL;
+	g_autoptr(SoupSession) proposer = NULL;
+	g_autoptr(VentureEntity) row = enrollment(f);
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *state = g_dir_make_tmp("venture-sequence-stage-XXXXXX", NULL);
+	g_autofree gchar *base = NULL, *path = NULL, *reply = NULL, *id = NULL;
+	GPtrArray *pending = NULL;
+	guint before;
+	gint64 enrolled;
+	(void)unused;
+	save(f, row);
+	enrolled = venture_entity_get_id(row);
+	g_object_set(f->config, "state-dir", state, "server-bind-address", "127.0.0.1",
+		"server-port", (gint64)0, "security-require-auth", TRUE, NULL);
+	server = venture_web_server_new(f->context, &error);
+	g_assert_no_error(error);
+	g_assert_true(venture_web_server_start(server, &error));
+	base = g_strdup_printf("http://127.0.0.1:%u", venture_web_server_get_port(server));
+	owner = login(f, base, "approver", VENTURE_USER_ROLE_OWNER, -1);
+	path = g_strdup_printf("/api/v1/sequence_enrollment/%" G_GINT64_FORMAT "/pause?stage=1", enrolled);
+	g_assert_cmpuint(http(owner, base, "POST", path, "{}", &reply), ==, 202);
+	g_assert_cmpint(enrollment_status(f, enrolled), ==, 0);
+	id = card(reply);
+	approve_names(owner, base, id, enrolled);
+	g_assert_cmpint(enrollment_status(f, enrolled), ==, 1);
+	/* A member who may not change it directly cannot exit it either. */
+	g_clear_pointer(&reply, g_free);
+	g_clear_pointer(&path, g_free);
+	proposer = login(f, base, "proposer", VENTURE_USER_ROLE_EDITOR, VENTURE_ORGANIZATION_ROLE_VIEWER);
+	path = g_strdup_printf("/api/v1/sequence_enrollment/%" G_GINT64_FORMAT "/exit", enrolled);
+	g_assert_cmpuint(http(proposer, base, "POST", path, "{}", &reply), >=, 400);
+	g_assert_cmpint(enrollment_status(f, enrolled), ==, 1);
+	/* The owner's staged exit acts only on approval. */
+	g_clear_pointer(&reply, g_free);
+	g_clear_pointer(&path, g_free);
+	g_clear_pointer(&id, g_free);
+	path = g_strdup_printf("/api/v1/sequence_enrollment/%" G_GINT64_FORMAT "/exit?stage=1", enrolled);
+	g_assert_cmpuint(http(owner, base, "POST", path, "{}", &reply), ==, 202);
+	g_assert_cmpint(enrollment_status(f, enrolled), ==, 1);
+	id = card(reply);
+	approve_names(owner, base, id, enrolled);
+	g_assert_cmpint(enrollment_status(f, enrolled), ==, 3);
+	/* One it could not make is refused, not queued. */
+	g_clear_pointer(&reply, g_free);
+	g_clear_pointer(&path, g_free);
+	path = g_strdup_printf("/api/v1/sequence_enrollment/%" G_GINT64_FORMAT "/resume?stage=1", enrolled);
+	pending = venture_confirmation_store_list_pending(venture_context_get_confirmations(f->context));
+	before = pending->len;
+	g_clear_pointer(&pending, g_ptr_array_unref);
+	g_assert_cmpuint(http(owner, base, "POST", path, "{}", &reply), ==, 409);
+	pending = venture_confirmation_store_list_pending(venture_context_get_confirmations(f->context));
+	g_assert_cmpuint(pending->len, ==, before);
+	g_clear_pointer(&pending, g_ptr_array_unref);
+	venture_web_server_stop(server);
+	venture_test_remove_tree(state);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -905,6 +1041,7 @@ main(int argc, char **argv)
 	g_test_add("/sequences/derived_refusal", Fixture, NULL, setup, test_derived_refusal, teardown);
 	g_test_add("/sequences/meeting_goal", Fixture, NULL, setup, test_meeting_goal, teardown);
 	g_test_add("/sequences/staged", Fixture, NULL, setup, test_staged, teardown);
+	g_test_add("/sequences/staged-transitions", Fixture, NULL, setup, test_staged_transitions, teardown);
 	g_test_add("/sequences/call_task", Fixture, GINT_TO_POINTER(1), setup, test_tasks, teardown);
 	g_test_add("/sequences/sms_task", Fixture, GINT_TO_POINTER(2), setup, test_tasks, teardown);
 	g_test_add_func("/sequences/module_upgrade", test_module_upgrade);

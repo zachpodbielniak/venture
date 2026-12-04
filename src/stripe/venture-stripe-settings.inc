@@ -10,8 +10,10 @@ settings_string(JsonObject *object, const gchar *name)
 		? json_node_get_string(node) : NULL;
 }
 
+/* An owner or admin of a live @organization_id, and with @module the
+ * Stripe module on. */
 static gboolean
-settings_manage(VentureDatabase *database, gint64 organization_id, GError **error)
+settings_administer(VentureDatabase *database, gint64 organization_id, gboolean module, GError **error)
 {
 	static const gint roles[] = { VENTURE_ORGANIZATION_ROLE_OWNER, VENTURE_ORGANIZATION_ROLE_ADMIN };
 	VentureAccessPolicy *policy = venture_database_get_access_policy(database);
@@ -26,7 +28,7 @@ settings_manage(VentureDatabase *database, gint64 organization_id, GError **erro
 			"Organization integration administration is required");
 		return FALSE;
 	}
-	if (venture_entity_registry_lookup(venture_entity_registry_get_default(), "stripe_checkout") == G_TYPE_INVALID)
+	if (module && venture_entity_registry_lookup(venture_entity_registry_get_default(), "stripe_checkout") == G_TYPE_INVALID)
 		return refuse(error, "Stripe module is disabled");
 	organization = venture_database_get(database, VENTURE_TYPE_ORGANIZATION, organization_id, error);
 	/* venture_database_get() answers a missing row with NULL and no error.
@@ -39,6 +41,12 @@ settings_manage(VentureDatabase *database, gint64 organization_id, GError **erro
 	}
 	if (venture_entity_is_deleted(organization)) return refuse(error, "Organization is unavailable");
 	return TRUE;
+}
+
+static gboolean
+settings_manage(VentureDatabase *database, gint64 organization_id, GError **error)
+{
+	return settings_administer(database, organization_id, TRUE, error);
 }
 
 static gboolean

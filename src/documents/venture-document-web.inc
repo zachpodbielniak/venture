@@ -869,6 +869,7 @@ venture_document_web_compose(HtmxRequest *request, GHashTable *params, gpointer 
 	gboolean transaction = FALSE;
 	gboolean quote = strstr(htmx_request_get_path(request), "quote") != NULL;
 	gboolean api = g_str_has_prefix(htmx_request_get_path(request), "/api/");
+	gboolean stage = FALSE;
 	gint64 organization = 0;
 	(void)params;
 	if (htmx_request_get_method(request) == HTMX_METHOD_GET)
@@ -922,6 +923,31 @@ venture_document_web_compose(HtmxRequest *request, GHashTable *params, gpointer 
 		goto failed;
 	if (!venture_web_request_organization(self, request, spec, &organization, &error))
 		goto failed;
+	/* Composing is a write like the generic ones: ?stage=1 proposes it,
+	 * and a caller whose writes need approval is staged without asking,
+	 * rather than composing around the queue. */
+	if (!venture_confirmation_parse_stage_flag(htmx_request_get_query_param(request, "stage"), &stage, &error))
+		goto failed;
+	{
+		g_autoptr(VentureEntity) document = g_object_new(quote ? VENTURE_TYPE_QUOTE : VENTURE_TYPE_INVOICE, NULL);
+		VentureConfirmation *confirmation;
+
+		venture_entity_set_organization_id(document, organization);
+		if (principal != NULL &&
+			venture_access_policy_requires_approval(venture_database_get_access_policy(database),
+				principal, "write", document, &error))
+			stage = TRUE;
+		if (error != NULL)
+			goto failed;
+		if (stage)
+		{
+			confirmation = venture_confirmation_store_stage_compose(venture_context_get_confirmations(self->context),
+				document, organization, spec, &actor, "rest-api", &error);
+			if (confirmation == NULL)
+				goto failed;
+			return venture_web_staged_response(confirmation);
+		}
+	}
 	if (quote)
 		result = venture_document_service_compose_quote(venture_document_service_get(venture_context_get_database(self->context)),
 			organization, spec, &actor, &error);

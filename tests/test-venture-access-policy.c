@@ -238,10 +238,57 @@ test_cost_is_flat(Fixture *f, gconstpointer data)
 		g_assert_cmpuint(large[i], ==, small[i]);
 }
 
+/* The rows one signed-in GET of @path reads from the database, after a
+ * warm-up. A list read streams one cursor, so its statement count stays the
+ * same however many rows that cursor walks; this counts the rows. */
+static guint64
+rows_read(Fixture *f, const gchar *path)
+{
+	guint64 before;
+	g_assert_cmpuint(exchange(f, "GET", path, NULL, NULL), ==, 200);
+	before = venture_database_get_streamed_row_count(f->db);
+	g_assert_cmpuint(exchange(f, "GET", path, NULL, NULL), ==, 200);
+	return venture_database_get_streamed_row_count(f->db) - before;
+}
+
+static const gchar *const lists[] = {
+	"/api/v1/organization?order=id&limit=1", "/api/v1/organization",
+};
+
+/* Lightsite's Home reads the owner's business with
+ * GET /api/v1/organization?order=id&limit=1. A hosted install judges a
+ * list row by row, and every other business's rows were read and built only
+ * to be passed over: with 1,278 businesses on staging that one-row read
+ * built every business twice (the page, then its total) and took 430 ms.
+ * Twenty other businesses must add no row to what this owner's lists read. */
+static void
+test_rows_are_local(Fixture *f, gconstpointer data)
+{
+	guint64 alone[G_N_ELEMENTS(lists)];
+	guint64 shared[G_N_ELEMENTS(lists)];
+	guint i;
+	(void)data;
+	for (i = 0; i < G_N_ELEMENTS(lists); i++)
+		alone[i] = rows_read(f, lists[i]);
+	for (i = 0; i < 20; i++) {
+		g_autofree gchar *name = g_strdup_printf("Other business %u", i);
+		g_autofree gchar *username = g_strdup_printf("other%u", i);
+		business(f, name, username, 5);
+	}
+	for (i = 0; i < G_N_ELEMENTS(lists); i++) {
+		shared[i] = rows_read(f, lists[i]);
+		g_test_message("%s: %" G_GUINT64_FORMAT " rows alone, %" G_GUINT64_FORMAT " beside 20 businesses",
+			lists[i], alone[i], shared[i]);
+	}
+	for (i = 0; i < G_N_ELEMENTS(lists); i++)
+		g_assert_cmpuint(shared[i], ==, alone[i]);
+}
+
 int
 main(int argc, char **argv)
 {
 	g_test_init(&argc, &argv, NULL);
+	g_test_add("/access-policy/list-rows-are-local", Fixture, NULL, setup, test_rows_are_local, teardown);
 	g_test_add("/access-policy/page-cost-is-local", Fixture, NULL, setup, test_cost_is_local, teardown);
 	g_test_add("/access-policy/page-cost-is-flat", Fixture, NULL, setup, test_cost_is_flat, teardown);
 	return g_test_run();

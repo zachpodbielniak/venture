@@ -4647,6 +4647,7 @@ venture_web_api_write(
 	g_autoptr(GError) error = NULL;
 	g_autofree gchar *before_reply_alias = NULL, *after_reply_alias = NULL;
 	VentureActor actor;
+	gboolean send;
 
 	if (!created && VENTURE_IS_MAIL_ACCOUNT(record))
 		g_object_get(record, "reply-alias-prefix", &before_reply_alias, NULL);
@@ -4745,6 +4746,37 @@ venture_web_api_write(
 	if (venture_access_policy_requires_approval(venture_database_get_access_policy(venture_context_get_database(self->context)), principal, "write", record, &error)) stage = TRUE;
 	if (NULL != error) return venture_web_error_response(error);
 
+	/* "send": true on a new invoice is not a field but an instruction:
+	 * save it and send it, as the composer's send does. Staged or not,
+	 * it is the same write. */
+	send = created && VENTURE_IS_INVOICE(record) && JSON_NODE_HOLDS_OBJECT(body) &&
+		venture_json_object_get_bool(json_node_get_object(body), "send", FALSE);
+
+	/* A quote is sent with its lines, which this write cannot carry, so
+	 * its send could only be refused: say so rather than save a draft. */
+	if (created && VENTURE_IS_QUOTE(record) && JSON_NODE_HOLDS_OBJECT(body) &&
+	    venture_json_object_get_bool(json_node_get_object(body), "send", FALSE))
+	{
+		venture_set_error_validation(&error, "send",
+			"A quote is sent with its lines: compose it with POST /api/v1/quotes/compose "
+			"and \"send\": true, or send a saved draft with POST /api/v1/quotes/:id/send");
+		return venture_web_error_response(error);
+	}
+
+	venture_auth_to_actor(principal, &actor);
+
+	if (stage && send)
+	{
+		VentureConfirmation *confirmation;
+
+		confirmation = venture_confirmation_store_stage_send(
+			venture_context_get_confirmations(self->context), record,
+			&actor, "rest-api", &error);
+		if (NULL == confirmation)
+			return venture_web_error_response(error);
+		return venture_web_staged_response(confirmation);
+	}
+
 	if (stage)
 	{
 		return venture_web_api_stage(self, record, original, principal,
@@ -4752,10 +4784,12 @@ venture_web_api_write(
 			        : VENTURE_AUDIT_ACTION_UPDATE);
 	}
 
-	venture_auth_to_actor(principal, &actor);
-
-	if (!venture_database_save(venture_context_get_database(self->context),
-	                           record, &actor, &error))
+	if (!(send
+	      ? venture_settlement_service_save_and_send(
+	            venture_settlement_service_get(venture_context_get_database(self->context)),
+	            VENTURE_INVOICE(record), &actor, &error)
+	      : venture_database_save(venture_context_get_database(self->context),
+	                              record, &actor, &error)))
 		return venture_web_error_response(error);
 
 	node = venture_serializable_to_json(VENTURE_SERIALIZABLE(record), FALSE);
@@ -25574,6 +25608,8 @@ venture_web_api_decide(
 	const gchar *id;
 	gboolean ok;
 	g_autoptr(JsonNode) body = NULL;
+	g_autoptr(VentureConfirmation) decided = NULL;
+	VentureEntity *made;
 	const gchar *reason;
 
 	self = user_data;
@@ -25623,6 +25659,11 @@ venture_web_api_decide(
 	reason = htmx_request_get_form_value(request, "reason");
 	if (body != NULL && JSON_NODE_HOLDS_OBJECT(body))
 		reason = venture_json_object_get_string(json_node_get_object(body), "reason", "");
+	/* Held across the decision, which drops it from the queue, so the
+	 * reply can name the record approval wrote. */
+	decided = venture_confirmation_store_find(store, id);
+	if (NULL != decided)
+		g_object_ref(decided);
 	ok = approve
 		? venture_confirmation_store_approve_as(store, id,
 			principal->name, principal->role, &error)
@@ -25646,6 +25687,17 @@ venture_web_api_decide(
 	json_builder_add_string_value(builder, id);
 	json_builder_set_member_name(builder, "state");
 	json_builder_add_string_value(builder, approve ? "approved" : "rejected");
+	made = (approve && NULL != decided) ? venture_confirmation_get_result(decided) : NULL;
+	if (NULL != made && venture_entity_get_id(made) > 0)
+	{
+		json_builder_set_member_name(builder, "record");
+		json_builder_begin_object(builder);
+		json_builder_set_member_name(builder, "type");
+		json_builder_add_string_value(builder, venture_entity_get_entity_name(made));
+		json_builder_set_member_name(builder, "id");
+		json_builder_add_int_value(builder, venture_entity_get_id(made));
+		json_builder_end_object(builder);
+	}
 	json_builder_end_object(builder);
 	node = json_builder_get_root(builder);
 

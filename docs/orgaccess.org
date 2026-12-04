@@ -47,9 +47,13 @@ ten statements per business on every page. So a query for an ordinary
 business record, by a reader who is neither an administrator nor a
 workspace administrator, first reads that reader's active memberships once
 and passes over rows outside them: those are refused by the membership rule
-anyway. Records that can be allowed another way (personal, reference and
-workspace records, comments, audit entries, users, inbox rows) are still
-judged row by row. Within one query the answers that cannot change between
+anyway. The row-by-row walk adds that set as =organization_id IN (...)=
+(the organization's own =id=) before it opens the cursor. No memberships
+is an empty list and a count of zero, with no query. A membership of
+organization zero keeps the full walk, because that reader may see unfiled
+rows the =IN= cannot name. Records that can be allowed another way
+(personal, reference and workspace records, comments, audit entries, users,
+inbox rows) are still judged row by row. Within one query the answers that cannot change between
 its rows -- the reader's workspace standing, their membership per
 organization, the workspace's consent per record type -- are asked once.
 =tests/test-venture-access-policy.c= holds every owner page to the same

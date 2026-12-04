@@ -264,6 +264,9 @@ get_id(VentureEntity *record, const gchar *field)
 	return id;
 }
 
+/* Shared by the transition and the check a staged send makes first. */
+#define NO_AMOUNT "The invoice has no amount"
+
 static gboolean
 accumulate(VentureMoney **total, const VentureMoney *amount, gboolean subtract, GError **error)
 {
@@ -1516,7 +1519,7 @@ invoice_parts(VentureSettlementService *self, VentureEntity *invoice, GDateTime 
 			return FALSE;
 	}
 	if (*total == NULL)
-		return refuse(error, VENTURE_ERROR_VALIDATION, "The invoice has no amount");
+		return refuse(error, VENTURE_ERROR_VALIDATION, NO_AMOUNT);
 	if (*net == NULL)
 		*net = venture_money_new_zero(venture_money_get_currency(*total));
 	if (*tax == NULL)
@@ -1971,6 +1974,56 @@ venture_settlement_service_transition(VentureSettlementService *self,
 	if (!ok)
 		venture_entity_copy_properties_from(VENTURE_ENTITY(invoice), original, FALSE);
 	return ok;
+}
+
+gboolean
+venture_settlement_service_save_and_send(VentureSettlementService *self,
+	VentureInvoice *invoice, const VentureActor *actor, GError **error)
+{
+	g_autoptr(GDateTime) issued = NULL;
+	g_autoptr(VentureEntity) before = NULL;
+
+	g_return_val_if_fail(VENTURE_IS_SETTLEMENT_SERVICE(self), FALSE);
+	g_return_val_if_fail(VENTURE_IS_INVOICE(invoice), FALSE);
+	/* The save gives @invoice an id and a version that a refused send
+	 * rolls back out of the database but not out of the object; put the
+	 * object back as it was, so a caller holding it (a staged change
+	 * waiting for approval) can try again without updating a row that
+	 * does not exist. */
+	before = snapshot(VENTURE_ENTITY(invoice));
+	g_object_get(invoice, "issued-at", &issued, NULL);
+	if (issued == NULL)
+	{
+		issued = venture_settlement_service_today(self);
+		g_object_set(invoice, "issued-at", issued, NULL);
+	}
+	if (!venture_database_begin(self->database, error))
+		return FALSE;
+	if (!venture_database_save(self->database, VENTURE_ENTITY(invoice), actor, error) ||
+		!venture_settlement_service_transition(self, invoice, "sent", issued, actor, error) ||
+		!venture_database_commit(self->database, error))
+	{
+		venture_database_rollback(self->database);
+		venture_entity_copy_properties_from(VENTURE_ENTITY(invoice), before, FALSE);
+		return FALSE;
+	}
+	return TRUE;
+}
+
+gboolean
+venture_settlement_service_check_new_send(VentureSettlementService *self,
+	VentureInvoice *invoice, GError **error)
+{
+	g_autoptr(VentureMoney) ship = NULL;
+
+	g_return_val_if_fail(VENTURE_IS_SETTLEMENT_SERVICE(self), FALSE);
+	g_return_val_if_fail(VENTURE_IS_INVOICE(invoice), FALSE);
+	/* An invoice not yet saved has no lines, so what sending would total
+	 * is its shipping alone. */
+	g_object_get(invoice, "shipping-amount", &ship, NULL);
+	if (ship == NULL || venture_money_is_zero(ship))
+		return refuse(error, VENTURE_ERROR_VALIDATION, NO_AMOUNT);
+	return TRUE;
 }
 
 static VentureEntity *

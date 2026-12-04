@@ -47,6 +47,11 @@ struct _VentureConfirmation
 	gboolean activity_completion;
 	gint64 deal_stage_id;
 	gchar *deal_move_note;
+	/* A staged sequence enrollment transition (pause, resume, exit or
+	 * goal) and its reason: approval makes it through the sequence
+	 * service, as the direct call does. */
+	gchar *sequence_action;
+	gchar *sequence_reason;
 	gchar *record_action;
 	GHashTable *parameters;
 
@@ -56,6 +61,20 @@ struct _VentureConfirmation
 	 * that the id it was handed is one that already existed.
 	 */
 	gboolean restaged;
+
+	/* A staged invoice create whose body said "send": approval saves
+	 * and sends it, as the direct write would have. */
+	gboolean send;
+
+	/* The record approval wrote, once it has: what the approve reply
+	 * names, so a caller learns the id of the record it asked for. */
+	VentureEntity *result;
+
+	/* A staged composition: the document type ("invoice" or "quote") and
+	 * its organization. The composer's JSON is the diff, and approval
+	 * hands it to the composer a direct call would have reached. */
+	gchar *compose;
+	gint64 compose_organization;
 
 	/*
 	 * Set while an approval is applying this change (VENTURE #98). The
@@ -97,8 +116,12 @@ venture_confirmation_finalize(GObject *object)
 	g_clear_pointer(&self->expires_at, g_date_time_unref);
 	g_clear_object(&self->staged);
 	g_clear_object(&self->original);
+	g_clear_object(&self->result);
 	g_free(self->deal_move_note);
+	g_free(self->sequence_action);
+	g_free(self->sequence_reason);
 	g_free(self->record_action);
+	g_free(self->compose);
 	g_clear_pointer(&self->parameters, g_hash_table_unref);
 	g_weak_ref_clear(&self->database);
 
@@ -152,6 +175,14 @@ venture_confirmation_get_entity_type(VentureConfirmation *self)
 		return G_TYPE_INVALID;
 
 	return G_OBJECT_TYPE(self->staged);
+}
+
+VentureEntity *
+venture_confirmation_get_result(VentureConfirmation *self)
+{
+	g_return_val_if_fail(VENTURE_IS_CONFIRMATION(self), NULL);
+
+	return self->result;
 }
 
 JsonNode *
@@ -529,14 +560,15 @@ venture_confirmation_summarise(
 	                       venture_entity_get_entity_name(record), label);
 }
 
-VentureConfirmation *
-venture_confirmation_store_stage(
+static VentureConfirmation *
+venture_confirmation_store_stage_full(
 	VentureConfirmationStore	 *self,
 	VentureAuditAction		  action,
 	VentureEntity			 *staged,
 	VentureEntity			 *original,
 	const VentureActor		 *origin,
 	const gchar			 *via,
+	gboolean			  send,
 	GError				**error
 ){
 	g_autoptr(JsonNode) diff = NULL;
@@ -569,6 +601,10 @@ venture_confirmation_store_stage(
 	case VENTURE_AUDIT_ACTION_CREATE:
 		diff = venture_serializable_to_json(VENTURE_SERIALIZABLE(staged),
 		                                    FALSE);
+		/* The approver reads that it will be sent, and a retry with
+		 * and one without are two different changes. */
+		if (send)
+			json_object_set_boolean_member(json_node_get_object(diff), "send", TRUE);
 		break;
 
 	case VENTURE_AUDIT_ACTION_DELETE:
@@ -678,6 +714,9 @@ venture_confirmation_store_stage(
 		 * more of the fields, not fewer -- but keep the one card.
 		 */
 		existing->restaged = TRUE;
+		/* What approval runs is the newest attempt's; a transition
+		 * says so again after this returns. */
+		g_clear_pointer(&existing->sequence_action, g_free);
 		g_set_object(&existing->staged, staged);
 		g_set_object(&existing->original, original);
 		g_free(existing->via);
@@ -710,6 +749,7 @@ venture_confirmation_store_stage(
 	confirmation->id = venture_generate_token(8);
 	confirmation->summary = g_steal_pointer(&summary);
 	confirmation->action = action;
+	confirmation->send = send;
 	confirmation->diff = (NULL != diff) ? json_node_ref(diff) : NULL;
 	confirmation->staged = g_object_ref(staged);
 	confirmation->original = (NULL != original) ? g_object_ref(original) : NULL;
@@ -738,6 +778,151 @@ venture_confirmation_store_stage(
 		g_object_unref(confirmation);
 		return NULL;
 	}
+
+	g_hash_table_insert(self->pending, g_strdup(confirmation->id),
+	                    confirmation);
+
+	return confirmation;
+}
+
+VentureConfirmation *
+venture_confirmation_store_stage(
+	VentureConfirmationStore	 *self,
+	VentureAuditAction		  action,
+	VentureEntity			 *staged,
+	VentureEntity			 *original,
+	const VentureActor		 *origin,
+	const gchar			 *via,
+	GError				**error
+){
+	return venture_confirmation_store_stage_full(self, action, staged,
+		original, origin, via, FALSE, error);
+}
+
+VentureConfirmation *
+venture_confirmation_store_stage_send(
+	VentureConfirmationStore	 *self,
+	VentureEntity			 *invoice,
+	const VentureActor		 *origin,
+	const gchar			 *via,
+	GError				**error
+){
+	g_return_val_if_fail(VENTURE_IS_INVOICE(invoice), NULL);
+	g_return_val_if_fail(!venture_entity_is_persisted(invoice), NULL);
+
+	/* Validated before staging, as every create is: a send that could
+	 * only be refused is not put to anybody. */
+	if (!venture_settlement_service_check_new_send(venture_settlement_service_get(self->database),
+	                                               VENTURE_INVOICE(invoice), error))
+		return NULL;
+
+	return venture_confirmation_store_stage_full(self,
+		VENTURE_AUDIT_ACTION_CREATE, invoice, NULL, origin, via, TRUE,
+		error);
+}
+
+VentureConfirmation *
+venture_confirmation_store_stage_compose(
+	VentureConfirmationStore	 *self,
+	VentureEntity			 *document,
+	gint64				  organization_id,
+	JsonObject			 *spec,
+	const VentureActor		 *origin,
+	const gchar			 *via,
+	GError				**error
+){
+	g_autoptr(JsonNode) node = json_node_new(JSON_NODE_OBJECT);
+	g_autoptr(JsonNode) diff = NULL;
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *fingerprint = NULL;
+	g_autoptr(GDateTime) now = NULL;
+	VentureConfirmation *confirmation;
+	VentureAccessPolicy *policy;
+	const gchar *type;
+	GHashTableIter iter;
+	gpointer value;
+
+	g_return_val_if_fail(VENTURE_IS_CONFIRMATION_STORE(self), NULL);
+	g_return_val_if_fail(VENTURE_IS_INVOICE(document) || VENTURE_IS_QUOTE(document), NULL);
+	g_return_val_if_fail(NULL != spec, NULL);
+
+	type = venture_entity_get_entity_name(document);
+	/* The composer's own checks, so a spec the direct call refuses is
+	 * refused now rather than waiting, unapprovable, for its TTL. */
+	if (!venture_document_service_validate_compose(venture_document_service_get(self->database),
+	                                               G_OBJECT_TYPE(document), organization_id, spec, error))
+		return NULL;
+	if (!venture_orgaccess_check_proposal(self->database, document,
+	                                      VENTURE_AUDIT_ACTION_CREATE, via, error))
+		return NULL;
+
+	/* The card owns a copy: the caller's object is the request's. */
+	json_node_set_object(node, spec);
+	text = venture_json_to_string(node, FALSE);
+	diff = venture_json_parse(text, error);
+	if (NULL == diff)
+		return NULL;
+	fingerprint = venture_confirmation_diff_fingerprint(diff);
+
+	venture_confirmation_store_sweep(self);
+
+	/* An identical retry is the card already waiting, as for a create. */
+	g_hash_table_iter_init(&iter, self->pending);
+	while (g_hash_table_iter_next(&iter, NULL, &value))
+	{
+		VentureConfirmation *existing = value;
+		g_autofree gchar *waiting = NULL;
+
+		if (0 != g_strcmp0(existing->compose, type) ||
+		    existing->compose_organization != organization_id ||
+		    0 != g_strcmp0(existing->origin, origin ? origin->name : NULL))
+			continue;
+		waiting = venture_confirmation_diff_fingerprint(existing->diff);
+		if (0 != g_strcmp0(waiting, fingerprint))
+			continue;
+		existing->restaged = TRUE;
+		return existing;
+	}
+
+	if ((self->limit > 0) &&
+	    ((gint64)g_hash_table_size(self->pending) >= self->limit))
+	{
+		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT,
+		            "There are already %" G_GINT64_FORMAT " changes waiting "
+		            "for a decision, which is the configured limit "
+		            "(ai.confirmation_limit). Approve or reject some before "
+		            "staging more.", self->limit);
+		return NULL;
+	}
+
+	confirmation = g_object_new(VENTURE_TYPE_CONFIRMATION, NULL);
+	g_weak_ref_set(&confirmation->database, self->database);
+	confirmation->id = venture_generate_token(8);
+	confirmation->summary = g_strdup_printf("%s %s",
+		venture_json_object_get_bool(spec, "send", FALSE) ? "Compose and send" : "Compose",
+		type);
+	confirmation->action = VENTURE_AUDIT_ACTION_CREATE;
+	confirmation->diff = g_steal_pointer(&diff);
+	confirmation->staged = g_object_ref(document);
+	confirmation->via = g_strdup(via);
+	confirmation->compose = g_strdup(type);
+	confirmation->compose_organization = organization_id;
+	policy = venture_database_get_access_policy(self->database);
+	if (NULL != venture_access_policy_get_actor(policy))
+	{
+		confirmation->proposer_user_id = venture_access_policy_get_actor(policy)->user_id;
+		confirmation->proposer_token_id = venture_access_policy_get_actor(policy)->token_id;
+	}
+	if (NULL != origin)
+	{
+		confirmation->origin_kind = origin->kind;
+		confirmation->origin = g_strdup(origin->name);
+		confirmation->prompt = g_strdup(origin->prompt);
+	}
+	now = venture_time_now();
+	confirmation->created_at = g_date_time_ref(now);
+	confirmation->expires_at = g_date_time_add_seconds(now,
+		(gdouble)self->ttl_seconds);
 
 	g_hash_table_insert(self->pending, g_strdup(confirmation->id),
 	                    confirmation);
@@ -874,6 +1059,7 @@ venture_confirmation_store_apply(
 	GError				**error
 ){
 	g_autoptr(GError) local_error = NULL;
+	g_autoptr(VentureEntity) made = NULL;
 	VentureActor actor;
 	gboolean ok;
 
@@ -899,11 +1085,17 @@ venture_confirmation_store_apply(
 		return FALSE;
 
 	if (confirmation->via != NULL && g_str_has_prefix(confirmation->via, "quote-discount:"))
+	{
 		ok = venture_quote_service_decide_discount(venture_database_get_quote_service(self->database),
 			confirmation->staged, confirmation->proposer_user_id, TRUE, NULL, &actor, &local_error);
+		made = g_object_ref(confirmation->staged);
+	}
 	else
 	if (NULL != confirmation->via && g_str_has_prefix(confirmation->via, "orgaccess:journal-post:"))
+	{
 		ok = venture_orgaccess_apply_post(self->database, confirmation->original, confirmation->via, &actor, role, &local_error);
+		made = g_object_ref(confirmation->original);
+	}
 	else
 	if (NULL != confirmation->record_action)
 	{
@@ -920,6 +1112,8 @@ venture_confirmation_store_apply(
 				type, venture_entity_get_id(current), confirmation->record_action,
 				confirmation->parameters, &actor, role, &local_error);
 		ok = NULL != result;
+		if (ok)
+			g_set_object(&confirmation->result, result);
 		/* An action proposal describes one attempt against a particular state. */
 		g_hash_table_remove(self->pending, confirmation_id);
 		if (!ok) g_propagate_error(error, g_steal_pointer(&local_error));
@@ -931,16 +1125,47 @@ venture_confirmation_store_apply(
 			venture_database_get_deal_service(self->database), VENTURE_DEAL(confirmation->original),
 			confirmation->deal_stage_id, confirmation->deal_move_note, &actor, &local_error);
 		ok = NULL != moved;
+		made = VENTURE_ENTITY(g_steal_pointer(&moved));
+	}
+	else if (NULL != confirmation->sequence_action)
+	{
+		ok = venture_sequence_service_transition(venture_sequence_service_get(self->database),
+			venture_entity_get_organization_id(confirmation->staged),
+			venture_entity_get_id(confirmation->staged), confirmation->sequence_action,
+			confirmation->sequence_reason, &actor, &local_error);
+		/* Committed: the reply names the enrollment as it now is, or as
+		 * staged if it cannot be read back. */
+		if (ok)
+		{
+			made = venture_database_get(self->database, VENTURE_TYPE_SEQUENCE_ENROLLMENT,
+				venture_entity_get_id(confirmation->staged), NULL);
+			if (NULL == made)
+				made = g_object_ref(confirmation->staged);
+		}
+	}
+	else if (NULL != confirmation->compose)
+	{
+		VentureDocumentService *documents = venture_document_service_get(self->database);
+		JsonObject *spec = json_node_get_object(confirmation->diff);
+
+		made = (0 == g_strcmp0(confirmation->compose, "quote"))
+			? venture_document_service_compose_quote(documents,
+				confirmation->compose_organization, spec, &actor, &local_error)
+			: venture_document_service_compose_invoice(documents,
+				confirmation->compose_organization, spec, &actor, &local_error);
+		ok = NULL != made;
 	}
 	else if (g_strcmp0(confirmation->via, "lead-convert") == 0)
 	{
 		ok = venture_lead_service_apply_staged(venture_database_get_lead_service(self->database),
 			confirmation->staged, &actor, &local_error);
+		made = g_object_ref(confirmation->staged);
 	}
 	else if (VENTURE_AUDIT_ACTION_DELETE == confirmation->action)
 	{
 		ok = venture_database_delete(self->database, confirmation->staged,
 		                             &actor, &local_error);
+		made = g_object_ref(confirmation->staged);
 	}
 	else if (confirmation->activity_completion)
 	{
@@ -950,6 +1175,7 @@ venture_confirmation_store_apply(
 		completed = venture_activity_service_complete(venture_database_get_activity_service(self->database),
 			confirmation->staged, outcome, &actor, &local_error);
 		ok = completed != NULL;
+		made = g_steal_pointer(&completed);
 	}
 	else
 	{
@@ -957,14 +1183,38 @@ venture_confirmation_store_apply(
 
 		if (setting)
 			venture_settings_write_begin();
-		ok = venture_database_save(self->database, confirmation->staged,
-		                           &actor, &local_error);
+		ok = confirmation->send
+			? venture_settlement_service_save_and_send(
+				venture_settlement_service_get(self->database),
+				VENTURE_INVOICE(confirmation->staged), &actor, &local_error)
+			: venture_database_save(self->database, confirmation->staged,
+			                        &actor, &local_error);
 		if (setting)
 			venture_settings_write_end();
+		made = g_object_ref(confirmation->staged);
+		/* A staged quote action (send, accept, revise...) answers with
+		 * the quote it acted on, or the revision it made: the action
+		 * row is the service's evidence, not the caller's record. */
+		if (ok && VENTURE_IS_QUOTE_ACTION(confirmation->staged))
+		{
+			gint64 quote_id = 0, result_id = 0;
+			VentureEntity *quote;
+
+			g_object_get(confirmation->staged, "quote-id", &quote_id,
+			             "result-quote-id", &result_id, NULL);
+			quote = venture_database_get(self->database, VENTURE_TYPE_QUOTE,
+			                             (0 != result_id) ? result_id : quote_id, NULL);
+			if (NULL != quote)
+			{
+				g_object_unref(made);
+				made = quote;
+			}
+		}
 	}
 
 	if (ok)
 	{
+		g_set_object(&confirmation->result, made);
 		confirmation->state = VENTURE_CONFIRMATION_STATE_APPROVED;
 		g_hash_table_remove(self->pending, confirmation_id);
 		return TRUE;
@@ -1231,6 +1481,50 @@ venture_confirmation_store_stage_deal_move(VentureConfirmationStore *self,
 		confirmation->deal_stage_id = stage_id;
 		g_free(confirmation->deal_move_note);
 		confirmation->deal_move_note = g_strdup(note);
+	}
+	return confirmation;
+}
+
+VentureConfirmation *
+venture_confirmation_store_stage_sequence_transition(VentureConfirmationStore *self,
+	VentureEntity *enrollment, const gchar *action, const gchar *reason,
+	const VentureActor *origin, const gchar *via, GError **error)
+{
+	g_autoptr(VentureEntity) staged = NULL;
+	VentureConfirmation *confirmation;
+	gint status, target;
+	g_return_val_if_fail(VENTURE_IS_SEQUENCE_ENROLLMENT(enrollment), NULL);
+	g_object_get(enrollment, "status", &status, NULL);
+	/* The transitions venture_sequence_service_transition() makes, from
+	 * the states it makes them from: one it would refuse is not staged. */
+	if (g_strcmp0(action, "pause") == 0)
+		target = 1;
+	else if (g_strcmp0(action, "resume") == 0)
+		target = 0;
+	else if (g_strcmp0(action, "exit") == 0 || g_strcmp0(action, "goal") == 0)
+		target = 3;
+	else
+		target = -1;
+	if (target < 0 || status > 1)
+	{
+		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT,
+			"This enrollment cannot perform that transition");
+		return NULL;
+	}
+	staged = g_object_new(VENTURE_TYPE_SEQUENCE_ENROLLMENT, NULL);
+	venture_entity_copy_properties_from(staged, enrollment, FALSE);
+	g_object_set(staged, "status", target, NULL);
+	if (target == 3)
+		g_object_set(staged, "exit-reason", venture_string_is_empty(reason) ? action : reason,
+			"next-run-at", NULL, NULL);
+	confirmation = venture_confirmation_store_stage(self, VENTURE_AUDIT_ACTION_UPDATE,
+		staged, enrollment, origin, via, error);
+	if (NULL != confirmation)
+	{
+		g_free(confirmation->sequence_action);
+		confirmation->sequence_action = g_strdup(action);
+		g_free(confirmation->sequence_reason);
+		confirmation->sequence_reason = g_strdup(reason);
 	}
 	return confirmation;
 }

@@ -59,7 +59,7 @@ take `organization_id=N` to work outside the default organization.
 | `deal move ID STAGE [NOTE]`, `deal quote ID` | pipeline transition; quote from deal lines | [crm.md](crm.md) |
 | `billing start\|change\|change-seats\|cancel\|pause\|resume\|mark-payment-failed\|recover\|collect\|usage ...`, `billing renew\|dunning [--as-of] [--dry-run]` | SaaS subscriptions | [billing.md](billing.md) |
 | `recurring run`, `collections run`, `batch invoice\|expense format=csv\|json payload=...` | schedules, reminders, batch entry | [billing.md](billing.md) |
-| `dunning sweep [as_of=] [organization_id=] [limit=] [dry_run=true]` | overdue reminders | [billing.md](billing.md) |
+| `dunning sweep [as_of=] [organization_id=] [limit=] [scan=] [cursor=] [dry_run=true]` | overdue reminders; `scan` pages a large book | [billing.md](billing.md) |
 | `customers health-sweep [as_of=] [organization_id=] [limit=]` | one check-in per red customer | [crm.md](crm.md) |
 | `commerce import [JSON]` | Shopify orders as invoices | [receivables.md](receivables.md) |
 | `sales-tax export period=P [jurisdiction=] [organization_id=] [as_of=]` | sales tax return CSV | [receivables.md](receivables.md) |

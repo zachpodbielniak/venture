@@ -231,6 +231,65 @@ test_connect_create(Fixture *f, gconstpointer data)
 	g_test_message("Connect: one v2 account (%s), two onboarding links", transport->create_key);
 }
 
+/* Prefill (#263): what the organization record already holds goes to
+ * Stripe with the new account, so its onboarding asks the owner less.
+ * The caller may add or override each field; a malformed one from the
+ * caller is refused before any call, one from the record is left out. */
+static void
+test_connect_prefill(Fixture *f, gconstpointer data)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GObject) object = g_object_new(fake_transport_get_type(), NULL);
+	FakeTransport *transport = (FakeTransport *)object;
+	g_autoptr(JsonNode) answer = NULL, second = NULL, refused = NULL;
+	g_autoptr(VentureEntity) organization = NULL, other_record = NULL;
+	gint64 other, third, customer, product;
+	VentureStripeConnectPrefill given = { "https://site.example.test/", "1711", "Home plumbing repairs", NULL };
+	VentureStripeConnectPrefill bad = { NULL, "17x1", NULL, NULL };
+	(void)data;
+	connect_platform(f);
+	organization = venture_database_get(f->database, VENTURE_TYPE_ORGANIZATION, f->organization_id, &error);
+	g_assert_no_error(error);
+	g_object_set(organization, "name", "Example Plumbing", "website", "plumbing.example.test",
+		"phone", "(614) 555-0100", NULL);
+	save(f, organization);
+	answer = connect_start(f, f->organization_id, transport, "https://app.example.test/pay/done", &error);
+	g_assert_no_error(error);
+	assert_connect_answer(answer, "needs_more", "connect");
+	g_assert_cmpstr(transport->create_body, ==, "{\"display_name\":\"Example Plumbing\","
+		"\"dashboard\":\"full\",\"identity\":{\"country\":\"us\"},"
+		"\"defaults\":{\"responsibilities\":{\"fees_collector\":\"stripe\",\"losses_collector\":\"stripe\"},"
+		"\"profile\":{\"business_url\":\"https://plumbing.example.test\"}},"
+		"\"configuration\":{\"merchant\":{\"support\":{\"phone\":\"+16145550100\"},"
+		"\"capabilities\":{\"card_payments\":{\"requested\":true}}}}}");
+	/* A record Stripe would refuse is left out; the caller's fields win. */
+	other = connect_second_business(f, "Other Plumbing", "other-plumbing", &customer, &product);
+	other_record = venture_database_get(f->database, VENTURE_TYPE_ORGANIZATION, other, &error);
+	g_assert_no_error(error);
+	g_object_set(other_record, "website", "http://plumbing.example.test", "phone", "555-0100", NULL);
+	save(f, other_record);
+	transport->connect_id = "acct_connectB";
+	second = venture_stripe_connect_start_prefill(f->database, other,
+		"https://app.example.test/r", "https://app.example.test/f", "https://app.example.test/s",
+		"https://app.example.test/c", &given, STRIPE_TRANSPORT(transport), NULL, &error);
+	g_assert_no_error(error); g_assert_nonnull(second);
+	g_assert_cmpstr(transport->create_body, ==, "{\"display_name\":\"Other Plumbing\","
+		"\"dashboard\":\"full\",\"identity\":{\"country\":\"us\"},"
+		"\"defaults\":{\"responsibilities\":{\"fees_collector\":\"stripe\",\"losses_collector\":\"stripe\"},"
+		"\"profile\":{\"business_url\":\"https://site.example.test/\",\"product_description\":\"Home plumbing repairs\"}},"
+		"\"configuration\":{\"merchant\":{\"mcc\":\"1711\","
+		"\"capabilities\":{\"card_payments\":{\"requested\":true}}}}}");
+	g_assert_cmpuint(transport->account_creates, ==, 2);
+	/* A malformed field from the caller: refused, nothing sent. */
+	third = connect_second_business(f, "Third Plumbing", "third-plumbing", &customer, &product);
+	refused = venture_stripe_connect_start_prefill(f->database, third,
+		"https://app.example.test/r", "https://app.example.test/f", "https://app.example.test/s",
+		"https://app.example.test/c", &bad, STRIPE_TRANSPORT(transport), NULL, &error);
+	g_assert_null(refused);
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
+	g_assert_cmpuint(transport->account_creates, ==, 2);
+}
+
 /* A business on pasted keys is refused, and nothing is sent or changed. */
 static void
 test_connect_refusals(Fixture *f, gconstpointer data)
@@ -249,9 +308,12 @@ test_connect_refusals(Fixture *f, gconstpointer data)
 		g_assert_null(answer); g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND);
 		g_assert_nonnull(strstr(error->message, "Stripe Connect is not configured"));
 		g_clear_error(&error);
+		/* The state is still a state: no processor is not_connected, not
+		 * the 404 a caller had to read as an error (Venture ticket #255). */
 		answer = venture_stripe_connect_status(f->database, f->organization_id, STRIPE_TRANSPORT(transport), NULL, &error);
-		g_assert_null(answer); g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND);
-		g_clear_error(&error);
+		g_assert_no_error(error);
+		assert_connect_answer(answer, "not_connected", NULL);
+		g_clear_pointer(&answer, json_node_unref);
 		g_assert_false(connect_event(f, transport, "{\"id\":\"evt_off\",\"type\":\"account.updated\",\"livemode\":false,\"account\":\"acct_connectA\",\"data\":{\"object\":{}}}", CONNECT_WEBHOOK, &error));
 		g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND);
 		g_assert_cmpuint(transport->calls, ==, 0);
@@ -319,6 +381,116 @@ test_connect_refusals(Fixture *f, gconstpointer data)
 		"http://app.example.test/setup", "https://app.example.test/setup", "https://app.example.test/done",
 		"https://app.example.test/cancel", STRIPE_TRANSPORT(transport), NULL, &error);
 	g_assert_null(answer); g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
+	g_assert_cmpuint(transport->calls, ==, 0);
+}
+
+/* Pasted keys with Connect off are ready: they need no platform key. */
+static void
+test_connect_off_keys(Fixture *f, gconstpointer data)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GObject) object = g_object_new(fake_transport_get_type(), NULL);
+	FakeTransport *transport = (FakeTransport *)object;
+	g_autoptr(JsonNode) keys = binding_settings("whsec_original");
+	g_autoptr(VentureIntegrationConnection) connection = NULL;
+	g_autoptr(JsonNode) answer = NULL;
+	g_autoptr(GBytes) key = g_bytes_new_static("01234567890123456789012345678901", 32);
+	guint calls;
+	(void)data;
+	g_assert_true(venture_integration_service_set_key(venture_integration_service_get(f->database), key, &error));
+	connection = venture_stripe_settings_configure(f->database, f->organization_id, keys, 0, 0,
+		STRIPE_TRANSPORT(transport), NULL, &error);
+	g_assert_no_error(error); g_assert_nonnull(connection);
+	calls = transport->calls;
+	answer = venture_stripe_connect_status(f->database, f->organization_id, STRIPE_TRANSPORT(transport), NULL, &error);
+	g_assert_no_error(error);
+	assert_connect_answer(answer, "ready", "keys");
+	g_assert_cmpuint(transport->calls, ==, calls);
+}
+
+/* The Stripe module off: not_connected to an owner or admin, a refusal to
+ * anybody else and for a business that is not there. Stripe is not asked. */
+static void
+test_connect_status_off(Fixture *f, gconstpointer data)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) answer = NULL;
+	g_autoptr(VentureUser) user = venture_user_new();
+	g_autoptr(VentureOrganizationMembership) membership = venture_organization_membership_new();
+	VentureAuthPrincipal principal;
+	(void)data;
+	answer = venture_stripe_connect_status_off(f->database, f->organization_id, &error);
+	g_assert_no_error(error);
+	assert_connect_answer(answer, "not_connected", NULL);
+	g_clear_pointer(&answer, json_node_unref);
+	answer = venture_stripe_connect_status_off(f->database, 9000000001, &error);
+	g_assert_null(answer); g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND);
+	g_clear_error(&error);
+	memset(&principal, 0, sizeof(principal));
+	g_object_set(user, "username", "connect-off-viewer", "role", VENTURE_USER_ROLE_EDITOR, "active", TRUE, NULL);
+	save(f, VENTURE_ENTITY(user));
+	venture_entity_set_organization_id(VENTURE_ENTITY(membership), f->organization_id);
+	g_object_set(membership, "user-id", venture_entity_get_id(VENTURE_ENTITY(user)),
+		"role", VENTURE_ORGANIZATION_ROLE_FINANCE, "active", TRUE, NULL);
+	save(f, VENTURE_ENTITY(membership));
+	principal.user_id = venture_entity_get_id(VENTURE_ENTITY(user));
+	principal.role = VENTURE_USER_ROLE_EDITOR; principal.name = (gchar *)"connect-off-viewer"; principal.authenticated = TRUE;
+	{
+		g_autoptr(VentureAccessScope) scope = venture_access_policy_enter(venture_database_get_access_policy(f->database), &principal);
+		answer = venture_stripe_connect_status_off(f->database, f->organization_id, &error);
+		g_assert_null(answer); g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_PERMISSION_DENIED);
+	}
+}
+
+/* The Stripe module off, through the route: GET answers not_connected to
+ * the owner and refuses a viewer, POST still says the module is disabled,
+ * and Stripe is not asked. The daemon reads this state before an invoice's
+ * pay link and for Money, so a 404 here stopped both (Venture ticket #255). */
+static void
+test_connect_status_off_http(Fixture *f, gconstpointer data)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GObject) object = g_object_new(fake_transport_get_type(), NULL);
+	FakeTransport *transport = (FakeTransport *)object;
+	g_autoptr(VentureStripeService) installed = NULL;
+	g_autoptr(VentureWebServer) server = NULL;
+	g_autoptr(VentureApiToken) token = NULL;
+	g_autofree gchar *state = NULL, *body = NULL, *secret = NULL;
+	g_autofree gchar *path = g_strdup_printf("/api/v1/organizations/%" G_GINT64_FORMAT "/stripe/connect", f->organization_id);
+	(void)data;
+	installed = venture_stripe_service_new(f->database, f->organization_id, STRIPE_TRANSPORT(transport), &error);
+	g_assert_no_error(error);
+	venture_context_set_stripe_service(f->context, installed);
+	venture_config_set_module_enabled(f->config, "stripe", FALSE);
+	server = start_server(f, &state);
+	g_assert_cmpuint(connect_http(server, "GET", path, NULL, NULL, &body), ==, 200);
+	{
+		g_autoptr(JsonNode) read = json_from_string(body, &error);
+		g_assert_no_error(error);
+		assert_connect_answer(read, "not_connected", NULL);
+	}
+	g_clear_pointer(&body, g_free);
+	g_assert_cmpuint(connect_http(server, "POST", path, NULL,
+		"{\"return_url\":\"https://app.example.test/r\",\"refresh_url\":\"https://app.example.test/f\","
+		"\"success_url\":\"https://app.example.test/s\",\"cancel_url\":\"https://app.example.test/c\"}", &body), ==, 404);
+	g_assert_nonnull(strstr(body, "Stripe module is disabled"));
+	g_clear_pointer(&body, g_free);
+	venture_web_server_stop(server);
+	g_clear_object(&server);
+	venture_test_remove_tree(state);
+	g_clear_pointer(&state, g_free);
+	/* A viewer of the business is refused, as with the module on. */
+	token = venture_api_token_new();
+	venture_entity_set_organization_id(VENTURE_ENTITY(token), f->organization_id);
+	g_object_set(token, "name", "connect-off-viewer", "role", VENTURE_USER_ROLE_VIEWER, "user-id", (gint64)0, NULL);
+	secret = venture_api_token_generate(token);
+	g_assert_nonnull(secret);
+	save(f, VENTURE_ENTITY(token));
+	server = start_server_auth(f, &state);
+	g_assert_cmpuint(http_request_bearer(server, "GET", path, NULL, NULL, NULL, secret), ==, 403);
+	venture_web_server_stop(server);
+	venture_test_remove_tree(state);
+	venture_config_set_module_enabled(f->config, "stripe", TRUE);
 	g_assert_cmpuint(transport->calls, ==, 0);
 }
 
@@ -467,6 +639,23 @@ test_connect_charges_and_webhooks(Fixture *f, gconstpointer data)
 		}
 		g_clear_pointer(&body, g_free);
 		g_assert_cmpuint(connect_http(server, "POST", path, NULL, "{\"return_url\":\"https://app.example.test/r\"}", &body), ==, 422);
+		g_clear_pointer(&body, g_free);
+		/* An optional prefill object of the four fields is taken; anything else in it is not. */
+		g_assert_cmpuint(connect_http(server, "POST", path, NULL,
+			"{\"return_url\":\"https://app.example.test/r\",\"refresh_url\":\"https://app.example.test/f\","
+			"\"success_url\":\"https://app.example.test/s\",\"cancel_url\":\"https://app.example.test/c\","
+			"\"prefill\":{\"business_url\":\"https://site.example.test/\",\"mcc\":\"1711\","
+			"\"product_description\":\"Home plumbing repairs\",\"support_phone\":\"+16145550100\"}}", &body), ==, 200);
+		g_clear_pointer(&body, g_free);
+		g_assert_cmpuint(connect_http(server, "POST", path, NULL,
+			"{\"return_url\":\"https://app.example.test/r\",\"refresh_url\":\"https://app.example.test/f\","
+			"\"success_url\":\"https://app.example.test/s\",\"cancel_url\":\"https://app.example.test/c\","
+			"\"prefill\":{\"ssn\":\"000000000\"}}", &body), ==, 422);
+		g_clear_pointer(&body, g_free);
+		g_assert_cmpuint(connect_http(server, "POST", path, NULL,
+			"{\"return_url\":\"https://app.example.test/r\",\"refresh_url\":\"https://app.example.test/f\","
+			"\"success_url\":\"https://app.example.test/s\",\"cancel_url\":\"https://app.example.test/c\","
+			"\"prefill\":{\"mcc\":\"17x1\"}}", &body), ==, 422);
 		g_clear_pointer(&body, g_free);
 		g_test_expect_message("Venture", G_LOG_LEVEL_MESSAGE,
 			"Stripe webhook refused with 400 for Connect: Stripe Connect webhook signature is invalid*");

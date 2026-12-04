@@ -1496,6 +1496,109 @@ test_percent_text(Fixture *f, gconstpointer unused)
 	schedule(f, "Ok 2", "[{\"day\":15,\"type\":\"percent_open\",\"percent\":\".125\"}]", 0, "5.", NULL);
 }
 
+/* One page of a sweep: a hosted Venture answers on one thread,
+ * and a whole pass reads every open invoice past its first step, quiet or
+ * not, about a dozen reads each with fees on, then every pending fee. A page
+ * reads at most @scan rows and says where to go on; the pages together do
+ * what one pass does, once. */
+static JsonNode *
+sweep_page(Fixture *f, gint day, guint limit, guint scan, const gchar *cursor, GError **error)
+{
+	g_autofree gchar *date = date_of_day(day);
+	g_autoptr(GDateTime) at = venture_time_from_string(date, NULL);
+	return venture_dunning_service_sweep_page(venture_dunning_service_get(f->db), f->org, at, limit, scan, cursor,
+		FALSE, NULL, error);
+}
+
+/* A whole paged pass: the pages it took, the invoices acted on. */
+static guint
+paged_pass(Fixture *f, gint day, guint limit, guint scan, gint64 *acted)
+{
+	g_autofree gchar *cursor = NULL;
+	guint pages = 0;
+	*acted = 0;
+	do
+	{
+		g_autoptr(GError) error = NULL;
+		g_autoptr(JsonNode) answer = sweep_page(f, day, limit, scan, cursor, &error);
+		JsonObject *object;
+		g_assert_no_error(error);
+		g_assert_nonnull(answer);
+		object = json_node_get_object(answer);
+		g_assert_cmpint(json_object_get_int_member(object, "scanned"), <=, scan);
+		*acted += json_object_get_int_member(object, "invoices");
+		g_free(cursor);
+		cursor = json_object_get_null_member(object, "cursor") ? NULL : g_strdup(json_object_get_string_member(object, "cursor"));
+		g_assert_cmpuint(++pages, <, 20);
+	} while (cursor != NULL);
+	return pages;
+}
+
+static void
+test_sweep_page(Fixture *f, gconstpointer unused)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GDateTime) paid = venture_time_from_string("2026-01-20", NULL);
+	g_autoptr(GPtrArray) events = NULL;
+	g_autoptr(JsonNode) whole = NULL;
+	gint64 ids[12], acted = 0;
+	guint i, pages, cancelled = 0, scheduled = 0;
+	(void)unused;
+	enable(f, schedule(f, "Residential", FLAT_15, 14, NULL, NULL), TRUE);
+	ids[0] = f->invoice;
+	for (i = 1; i < G_N_ELEMENTS(ids); i++)
+	{
+		g_autofree gchar *number = g_strdup_printf("INV-LF-P%u", i);
+		ids[i] = issue(f, number, "1000.00 USD", f->company);
+	}
+	/* Whole sweeps to day 9: each invoice had its first reminder, and its
+	 * fee is scheduled. Then four are paid. */
+	days(f, 1, 9);
+	for (i = 0; i < G_N_ELEMENTS(ids); i++)
+		g_assert_cmpuint(count_status(f, ids[i], "scheduled", NULL), ==, 1);
+	for (i = 0; i < 4; i++)
+	{
+		g_assert_true(venture_settlement_service_settle_invoice(venture_settlement_service_get(f->db), ids[i], paid, NULL, &error));
+		g_assert_no_error(error);
+	}
+	/* Day 10, five rows a page: the eight open invoices take two pages and
+	 * the twelve pending fees three more; the paid four's fees are
+	 * cancelled. No page reads more than five. */
+	pages = paged_pass(f, 10, 100, 5, &acted);
+	g_assert_cmpuint(pages, >=, 5);
+	for (i = 0; i < G_N_ELEMENTS(ids); i++)
+	{
+		cancelled += count_status(f, ids[i], "cancelled", NULL);
+		scheduled += count_status(f, ids[i], "scheduled", NULL);
+	}
+	g_assert_cmpuint(cancelled, ==, 4);
+	g_assert_cmpuint(scheduled, ==, 8);
+	/* Day 25 three invoices a page: the second reminder reaches all eight,
+	 * the cursor carrying what the limit left. */
+	pages = paged_pass(f, 25, 3, 5, &acted);
+	g_assert_cmpint(acted, ==, 8);
+	g_assert_cmpuint(pages, >=, 3);
+	events = rows(f, "dunning_event");
+	g_assert_cmpuint(events->len, ==, 12 + 8);
+	/* A second pass the same day finds nothing to do. */
+	paged_pass(f, 25, 3, 5, &acted);
+	g_assert_cmpint(acted, ==, 0);
+	g_clear_pointer(&events, g_ptr_array_unref);
+	events = rows(f, "dunning_event");
+	g_assert_cmpuint(events->len, ==, 12 + 8);
+	/* A cursor no sweep answered is refused, not read as a fresh pass. */
+	{
+		g_autoptr(JsonNode) refused = sweep_page(f, 25, 100, 5, "invoice:x", &error);
+		g_assert_null(refused);
+		g_assert_nonnull(error);
+		g_clear_error(&error);
+	}
+	/* A whole pass answers as it always did: no scanned, no cursor. */
+	whole = sweep(f, 26);
+	g_assert_false(json_object_has_member(json_node_get_object(whole), "cursor"));
+	g_assert_false(json_object_has_member(json_node_get_object(whole), "scanned"));
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1528,6 +1631,7 @@ main(int argc, char **argv)
 	ADD("/late-fees/post-rule-approve-and-waive", test_post_rule_approve_and_waive);
 	ADD("/late-fees/stage-approve-writes-nothing", test_stage_approve_writes_nothing);
 	ADD("/late-fees/percent-text", test_percent_text);
+	ADD("/late-fees/sweep-page", test_sweep_page);
 #undef ADD
 	return g_test_run();
 }

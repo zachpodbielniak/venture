@@ -94,6 +94,9 @@ struct _VentureDatabase
 	/* Statements sent, for venture_database_get_statement_count(). */
 	guint64			 statements;
 
+	/* Rows find_each() built, for venture_database_get_streamed_row_count(). */
+	guint64			 streamed_rows;
+
 	/*
 	 * Test hook: milliseconds every statement sleeps before it is sent
 	 * (venture_database_set_statement_delay()). Read without the lock,
@@ -3683,6 +3686,7 @@ venture_database_find_each(
 		g_autoptr(VentureEntity) entity = g_object_new(entity_type, NULL);
 
 		venture_schema_populate_entity(entity, orm_result_get_row(result));
+		__atomic_add_fetch(&self->streamed_rows, 1, __ATOMIC_RELAXED);
 		if (!func(entity, user_data))
 			break;
 	}
@@ -4683,4 +4687,13 @@ venture_database_get_statement_count(
 	g_return_val_if_fail(VENTURE_IS_DATABASE(self), 0);
 
 	return __atomic_load_n(&self->statements, __ATOMIC_RELAXED);
+}
+
+guint64
+venture_database_get_streamed_row_count(
+	VentureDatabase	 *self
+){
+	g_return_val_if_fail(VENTURE_IS_DATABASE(self), 0);
+
+	return __atomic_load_n(&self->streamed_rows, __ATOMIC_RELAXED);
 }

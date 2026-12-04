@@ -106,7 +106,28 @@ The handler's positional arguments are =as_of=, organization and limit; an
 empty string takes the default (now, the default organization, 100). A limit
 outside 1–1000 or an unparsable organization fails the handler rather than
 being guessed. The pipe result's =count= is reminders queued plus escalations
-and its =summary= is the sweep's JSON answer.
+and its =summary= is the sweep's JSON answer. The schedule stays one whole
+pass: it does not pass =scan= or =cursor=.
+
+** A page of a large book
+
+=sweep_page= is the same sweep with two more arguments, =scan= and =cursor=.
+=venturectl dunning sweep= and =POST /api/v1/dunning_policy/0/actions/sweep=
+take them as =scan= and =cursor=. Neither one, which is what the schedule
+and =sweep_detailed= send, is the whole pass above and the answer has no
+=scanned= or =cursor= members.
+
+=scan= is how many open invoices and pending late fees the call reads,
+quiet ones included, capped at 1000. =limit= is still how many invoices it
+acts on (0 means 100, also capped at 1000). A paged answer adds =scanned=
+and =cursor=: =invoice:<id>= while open invoices remain, then
+=settled:<id>= for late fees still pending on invoices the sweep no longer
+visits, and =null= when the pass is finished. Pass that string back as
+=cursor= with the same =scan=. A cursor the sweep did not answer is refused
+("cursor is not one a sweep answered") and nothing is read. Omitting
+=scan=, or sending 0, beside a cursor reads the invoice remainder with no
+bound and then at most 1000 settled fees; a caller that wants every page
+bounded passes =scan= each time.
 
 ** Which invoices, which steps
 
@@ -454,6 +475,7 @@ venturectl update company 7 dunning_opt_out=true
 venturectl update invoice 42 dunning_policy_id=2 owner=alice
 venturectl update invoice 43 dunning_paused_until=2026-02-01 dunning_pause_reason='promised by phone'
 venturectl dunning sweep as_of=2026-01-17 organization_id=1 limit=100 dry_run=true
+venturectl dunning sweep as_of=2026-01-17 organization_id=1 scan=200
 venturectl dunning sweep as_of=2026-01-17 organization_id=1 limit=100
 venturectl mail deliver --limit 100
 venturectl list dunning_event invoice_id=42
@@ -462,8 +484,8 @@ venturectl act dunning_policy 2 test_send invoice_id=42
 venturectl report dunning_worklist
 #+end_src
 
-=organization_id=, =limit= and =dry_run= are sent as JSON numbers and a
-boolean; as text the action refused them. With organization access on, a
+=organization_id=, =limit=, =scan= and =dry_run= are sent as JSON numbers and a
+boolean; as text the action refused them. =cursor= stays text. With organization access on, a
 member who is not a global owner or admin must pass =organization_id=, and
 only an owner, admin or finance member of that organization may sweep it:
 reminder policies are financial records. The sweep runs in exactly the

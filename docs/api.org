@@ -527,6 +527,55 @@ Rejecting discards the change and records the refusal in the audit trail —
 knowing what an agent proposed and was denied is as useful as knowing what it
 did.
 
+The approve reply names the record the approval wrote, so a caller that
+staged a create learns the id it would have had from a direct =201=:
+
+#+begin_src json
+{ "id": "a3f9c118", "state": "approved",
+  "record": { "type": "expense", "id": 42 } }
+#+end_src
+
+=record= is the record created, changed or deleted, the document a staged
+composition made (see below), or the record a staged action answered with.
+A staged quote action (=POST /api/v1/quotes/:id/send?stage=1= and the like)
+names the quote it acted on, or the new quote a revision made, not the
+=quote_action= row that carried it. A staged sequence enrollment pause,
+resume, exit or goal names the enrollment.
+It is absent when approval wrote no record with an id of its own, and on a
+reject.
+
+** Creating an invoice and sending it
+
+A new invoice's body may carry ="send": true=. It is not a field but an
+instruction: the invoice is saved and sent in one transaction, the
+transition to =sent= the composer's =send= makes, dated the invoice's
+=issued_at= or today. A send that is refused (an invoice with nothing on it
+has no amount to send) is a =422= and leaves no draft behind. With
+=?stage=1= the card's diff shows ="send": true=, and approving it saves and
+sends exactly as the direct write would. A send that could only be refused is refused when
+it is staged, with the same =422=, and no card is made. A send refused at
+approval leaves the card as it was, still pending and still a create. An invoice with lines is
+composed instead, and composing stages too. A quote is sent with its lines,
+which a plain create cannot carry, so =POST /api/v1/quote= with
+="send": true= is a =422=, staged or not, and nothing is saved: compose it
+with ="send": true=, or send a saved draft with =POST /api/v1/quotes/:id/send=.
+
+** Staging a composition
+
+=POST /api/v1/invoices/compose= and =/api/v1/quotes/compose= take
+=?stage=1= like the generic writes. The reply is the same =202=; the card's
+=summary= is =Compose invoice= or =Compose and send invoice=, its =type=
+the document's, and its =diff= the composer's JSON as sent. A spec the
+direct call would refuse (a line with no description, quantity or unit
+price, or an invoice date that does not parse) is refused with the same
+status when it is staged, and no card is made. Approving it
+runs the composer on that JSON, so header, lines and send happen together
+as they would have without staging, and the approve reply's =record= is the
+new invoice or quote. A caller whose writes are proposed rather than made
+(an organization viewer, or a token minted with that role) is staged on
+these routes without asking, as on the generic ones: the composer is never a
+way round the queue.
+
 ** How long a card waits, and how many
 
 A change waits =ai.confirmation_ttl= seconds (an hour by default) and is then
@@ -861,8 +910,12 @@ for the distinction between =failed=, =dead= and =uncertain=.
 =POST /api/v1/quotes/:id/send|accept|decline|revise= invokes
 =VentureQuoteService=. Acceptance takes ={"accepted_by":"Full Name"}=;
 decline takes ={"reason":"Explanation"}=. =?stage=1= queues an action and
-returns 202; direct success returns 200 with the action record, including
-=result_quote_id= for a revision. Generic quote status writes are refused.
+returns 202; approving it runs the action (a staged send sends the quote),
+and the approve reply's =record= is ={"type": "quote", "id": N}=, the new
+quote for a revision. Direct success returns 200 with the action record,
+including =result_quote_id= for a revision. Generic quote status writes are
+refused, and a plain create cannot send a quote (see "Creating an invoice
+and sending it").
 
 =GET /q/:token= renders the read-only public proposal and
 =POST /q/:token/accept= accepts a typed name without a session. Wrong tokens
@@ -928,7 +981,7 @@ These editor actions belong to =sequences=, which requires =crm=:
 | Method | Path | Body and result |
 |--------+------+-----------------|
 | POST | /api/v1/sequence/:id/enroll | Enrollment fields, including =contact_id=; returns the scheduled enrollment (201). =?stage=1= stages it (202). |
-| POST | /api/v1/sequence_enrollment/:id/pause | Pause future steps. |
+| POST | /api/v1/sequence_enrollment/:id/pause | Pause future steps. =?stage=1= stages it (202), as for =resume=, =exit= and =goal=; the approve reply names the enrollment. |
 | POST | /api/v1/sequence_enrollment/:id/resume | Resume a paused enrollment without discarding delivery history. |
 | POST | /api/v1/sequence_enrollment/:id/exit | Exit and cancel pending deliveries. |
 | POST | /api/v1/sequence_enrollment/:id/goal | Record an explicitly met goal and exit. |

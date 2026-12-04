@@ -305,10 +305,73 @@ connect_contact(VentureDatabase *database, gint64 organization_id, gchar **name,
 	if (*email && !**email) g_clear_pointer(email, g_free);
 }
 
+/* A merchant category code: four digits. */
+static gboolean
+connect_mcc(const gchar *mcc)
+{
+	guint i;
+	for (i = 0; mcc[i]; i++) if (!g_ascii_isdigit(mcc[i])) return FALSE;
+	return i == 4;
+}
+
+/* The caller's prefill is one Stripe takes, or why not. */
+static gboolean
+connect_prefill_valid(const VentureStripeConnectPrefill *given, const gchar *country, GError **error)
+{
+	g_autofree gchar *phone = NULL;
+	if (!given) return TRUE;
+	if (given->business_url && !connect_https(given->business_url))
+		return refuse(error, "Stripe prefill business_url must be an HTTPS address");
+	if (given->mcc && !connect_mcc(given->mcc))
+		return refuse(error, "Stripe prefill mcc must be four digits");
+	if (given->product_description && (!g_utf8_validate(given->product_description, -1, NULL) ||
+		!*given->product_description || g_utf8_strlen(given->product_description, -1) > 500))
+		return refuse(error, "Stripe prefill product_description must be 1 to 500 characters");
+	if (given->support_phone && !(phone = venture_phone_normalize(given->support_phone, country)))
+		return refuse(error, "Stripe prefill support_phone must be a phone number");
+	return TRUE;
+}
+
+/* The organization's website as Stripe takes it: HTTPS, with https://
+ * added to a bare host; NULL for any other scheme or none. */
+static gchar *
+connect_record_url(const gchar *website)
+{
+	g_autofree gchar *url = NULL;
+	if (!website || !*website) return NULL;
+	url = strstr(website, "://") ? g_strdup(website) : g_strconcat("https://", website, NULL);
+	return connect_https(url) ? g_steal_pointer(&url) : NULL;
+}
+
+/* The prefill of a new account: each of the caller's fields, else the
+ * organization record's when Stripe takes it. */
+static void
+connect_prefill(VentureDatabase *database, gint64 organization_id, const VentureStripeConnectPrefill *given,
+	StripeRequest *create)
+{
+	g_autoptr(VentureEntity) organization = venture_database_get(database, VENTURE_TYPE_ORGANIZATION, organization_id, NULL);
+	g_autofree gchar *website = NULL, *phone = NULL, *country = NULL;
+	if (organization) g_object_get(organization, "website", &website, "phone", &phone, "telephony-country", &country, NULL);
+	create->business_url = given && given->business_url ? g_strdup(given->business_url) : connect_record_url(website);
+	create->mcc = g_strdup(given ? given->mcc : NULL);
+	create->product_description = g_strdup(given ? given->product_description : NULL);
+	create->support_phone = venture_phone_normalize(given && given->support_phone ? given->support_phone : phone, country);
+}
+
 JsonNode *
 venture_stripe_connect_start(VentureDatabase *database, gint64 organization_id,
 	const gchar *return_url, const gchar *refresh_url, const gchar *success_url, const gchar *cancel_url,
 	StripeTransport *transport, const VentureActor *actor, GError **error)
+{
+	return venture_stripe_connect_start_prefill(database, organization_id, return_url, refresh_url,
+		success_url, cancel_url, NULL, transport, actor, error);
+}
+
+JsonNode *
+venture_stripe_connect_start_prefill(VentureDatabase *database, gint64 organization_id,
+	const gchar *return_url, const gchar *refresh_url, const gchar *success_url, const gchar *cancel_url,
+	const VentureStripeConnectPrefill *prefill, StripeTransport *transport, const VentureActor *actor,
+	GError **error)
 {
 	ConnectPlatform platform;
 	g_autoptr(StripeClient) client = NULL;
@@ -323,6 +386,12 @@ venture_stripe_connect_start(VentureDatabase *database, gint64 organization_id,
 	{
 		refuse(error, "Connect with Stripe needs HTTPS return_url, refresh_url, success_url and cancel_url");
 		return NULL;
+	}
+	{
+		g_autoptr(VentureEntity) organization = venture_database_get(database, VENTURE_TYPE_ORGANIZATION, organization_id, NULL);
+		g_autofree gchar *country = NULL;
+		if (organization) g_object_get(organization, "telephony-country", &country, NULL);
+		if (!connect_prefill_valid(prefill, country, error)) return NULL;
 	}
 	if (!connect_platform_load(database, &platform, error)) return NULL;
 	environment = g_strdup(platform.environment);
@@ -359,6 +428,7 @@ venture_stripe_connect_start(VentureDatabase *database, gint64 organization_id,
 		JsonObject *object;
 		if (!organization) return NULL;
 		connect_contact(database, organization_id, &create->name, &create->email);
+		connect_prefill(database, organization_id, prefill, create);
 		/* One business, one account, however often this is retried. */
 		g_free(create->idempotency_key);
 		create->idempotency_key = g_strdup_printf("venture-connect-account-%s", venture_entity_get_uuid(organization));
@@ -407,15 +477,17 @@ venture_stripe_connect_status(VentureDatabase *database, gint64 organization_id,
 	g_autofree gchar *environment = NULL;
 	const gchar *state;
 	if (!settings_manage(database, organization_id, error)) return NULL;
+	if (!connect_current(database, organization_id, &current, &settings, error)) return NULL;
+	/* No processor connected is a state, not a refusal: with Connect off
+	 * too, the business takes no card payments. */
+	if (!current) return connect_answer("not_connected", NULL, NULL);
+	/* Pasted keys that were verified and are enabled take payments. */
+	if (!connect_mode(settings)) return connect_answer("ready", "keys", NULL);
 	if (!connect_platform_load(database, &platform, error)) return NULL;
 	environment = g_strdup(platform.environment);
 	client = connect_client(database, &platform, transport, error);
 	connect_platform_clear(&platform);
 	if (!client) return NULL;
-	if (!connect_current(database, organization_id, &current, &settings, error)) return NULL;
-	if (!current) return connect_answer("not_connected", NULL, NULL);
-	/* Pasted keys that were verified and are enabled take payments. */
-	if (!connect_mode(settings)) return connect_answer("ready", "keys", NULL);
 	object = json_node_get_object(settings);
 	if (!connect_same_environment(environment, settings_string(object, "environment"), error)) return NULL;
 	read = stripe_request_new(STRIPE_CONNECT_ACCOUNT_RETRIEVE);
@@ -438,6 +510,13 @@ venture_stripe_connect_status(VentureDatabase *database, gint64 organization_id,
 		if (!connect_store(database, current, settings, actor, error)) return NULL;
 	}
 	return connect_answer(state, "connect", NULL);
+}
+
+JsonNode *
+venture_stripe_connect_status_off(VentureDatabase *database, gint64 organization_id, GError **error)
+{
+	if (!settings_administer(database, organization_id, FALSE, error)) return NULL;
+	return connect_answer("not_connected", NULL, NULL);
 }
 
 /* The enabled connect-mode Stripe connection for @account in @environment,

@@ -41,6 +41,23 @@ VentureEntity *venture_document_service_compose_invoice(VentureDocumentService *
 VentureEntity *venture_document_service_compose_quote(VentureDocumentService *self,
 	gint64 organization_id, JsonObject *spec, const VentureActor *actor, GError **error);
 /**
+ * venture_document_service_validate_compose:
+ * @self: the service
+ * @type: %VENTURE_TYPE_INVOICE or %VENTURE_TYPE_QUOTE
+ * @organization_id: target legal entity ID
+ * @spec: document specification as a JSON object
+ * @error: (out) (optional): the reason the composer would refuse @spec
+ *
+ * The checks the composer makes before it writes anything -- lines,
+ * quantities, unit prices and, on an invoice, its dates -- with nothing
+ * written. Staging a composition runs them so a spec the direct call
+ * refuses is refused when it is staged, not when it is approved.
+ *
+ * Returns: TRUE when the composer would accept @spec's lines and dates
+ */
+gboolean venture_document_service_validate_compose(VentureDocumentService *self, GType type,
+	gint64 organization_id, JsonObject *spec, GError **error);
+/**
  * venture_document_service_next_number:
  * @self: the service
  * @organization_id: target legal entity ID

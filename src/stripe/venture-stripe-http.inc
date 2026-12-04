@@ -3,7 +3,7 @@
  * venture-stripe-http.inc - The network send of VENTURE's Stripe transport
  *
  * Copied from stripe-glib, src/providers/stripe-soup.c (send_request() and
- * its callbacks), at commit c15395e49831574ff488f40d278af967e8d95241 of
+ * its callbacks), at commit 2626b9d491bdc40c14384af638e8517a3a69dd0b of
  * https://git.mcgoaty.com/ben/stripe-glib -- the commit VENTURE's
  * deps/stripe-glib is pinned to. The licence line above is that file's,
  * which carries no other notice. stripe-glib is AGPL-3.0-or-later, as

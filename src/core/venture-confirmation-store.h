@@ -98,6 +98,20 @@ GType
 venture_confirmation_get_entity_type(VentureConfirmation *self);
 
 /**
+ * venture_confirmation_get_result:
+ * @self: a #VentureConfirmation
+ *
+ * Retrieves the record approving @self wrote: the record created, changed
+ * or deleted, or the one a staged action answered with. Hold a reference
+ * to @self across the approval to read it, since an approved change leaves
+ * the queue.
+ *
+ * Returns: (transfer none) (nullable): the record, or %NULL before approval
+ */
+VentureEntity *
+venture_confirmation_get_result(VentureConfirmation *self);
+
+/**
  * venture_confirmation_to_json:
  * @self: a #VentureConfirmation
  *
@@ -195,6 +209,61 @@ venture_confirmation_store_stage(
 	VentureAuditAction		  action,
 	VentureEntity			 *staged,
 	VentureEntity			 *original,
+	const VentureActor		 *origin,
+	const gchar			 *via,
+	GError				**error
+);
+
+/**
+ * venture_confirmation_store_stage_send:
+ * @self: a #VentureConfirmationStore
+ * @invoice: a new invoice, built and not saved
+ * @origin: (nullable): who is proposing it
+ * @via: (nullable): which surface staged it
+ * @error: (out) (optional): the reason it could not be staged
+ *
+ * Stages the create of @invoice as venture_confirmation_store_stage()
+ * does, and says on the card that approving it also sends it: approval
+ * goes through venture_settlement_service_save_and_send(), the path the
+ * same write made without staging takes.
+ *
+ * Returns: (transfer none) (nullable): the staged change, or %NULL
+ */
+VentureConfirmation *
+venture_confirmation_store_stage_send(
+	VentureConfirmationStore	 *self,
+	VentureEntity			 *invoice,
+	const VentureActor		 *origin,
+	const gchar			 *via,
+	GError				**error
+);
+
+/**
+ * venture_confirmation_store_stage_compose:
+ * @self: a #VentureConfirmationStore
+ * @document: a new, unsaved invoice or quote in @organization_id, which
+ *   names the record type on the card
+ * @organization_id: the organization the document is composed in
+ * @spec: the composer's JSON: header, lines and whether to send
+ * @origin: (nullable): who is proposing it
+ * @via: (nullable): which surface staged it
+ * @error: (out) (optional): the reason it could not be staged
+ *
+ * Stages a call to the invoice or quote composer. The card's diff is a
+ * copy of @spec, and approving it composes exactly that through
+ * venture_document_service_compose_invoice() or
+ * venture_document_service_compose_quote(): header, lines and send in one
+ * transaction, as the direct call would. An identical retry returns the
+ * card already waiting.
+ *
+ * Returns: (transfer none) (nullable): the staged change, or %NULL
+ */
+VentureConfirmation *
+venture_confirmation_store_stage_compose(
+	VentureConfirmationStore	 *self,
+	VentureEntity			 *document,
+	gint64				  organization_id,
+	JsonObject			 *spec,
 	const VentureActor		 *origin,
 	const gchar			 *via,
 	GError				**error
@@ -338,6 +407,26 @@ VentureConfirmation *venture_confirmation_store_stage_activity_complete(
 VentureConfirmation *venture_confirmation_store_stage_deal_move(
 	VentureConfirmationStore *self, VentureDeal *deal, gint64 stage_id,
 	const gchar *note, const VentureActor *actor, const gchar *via, GError **error);
+
+/**
+ * venture_confirmation_store_stage_sequence_transition:
+ * @self: the confirmation queue
+ * @enrollment: persisted sequence enrollment
+ * @action: pause, resume, exit or goal
+ * @reason: (nullable): explanation, the exit reason of an exit
+ * @origin: (nullable): requester
+ * @via: entry point
+ * @error: (out) (optional): refusal
+ *
+ * Stages the transition as an update of @enrollment whose diff shows the
+ * status it would take. Approval makes it through
+ * venture_sequence_service_transition(), the path the direct call takes,
+ * and the approved card's result is the enrollment.
+ * Returns: (transfer none) (nullable): the pending proposal
+ */
+VentureConfirmation *venture_confirmation_store_stage_sequence_transition(
+	VentureConfirmationStore *self, VentureEntity *enrollment, const gchar *action,
+	const gchar *reason, const VentureActor *origin, const gchar *via, GError **error);
 
 /**
  * venture_confirmation_store_reject_with_reason:

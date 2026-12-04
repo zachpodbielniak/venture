@@ -132,8 +132,20 @@ the change is proposed instead of made: **202** with
 curl -s -X PATCH -H "$H" -H 'Content-Type: application/json' -d '{"notes":"x"}' "$B/api/v1/expense/18?stage=1"
 curl -s -H "$H" "$B/api/v1/confirmations"                    # what waits
 curl -s -X POST -H "$H" "$B/api/v1/confirmations/ID/approve"  # or /reject
+# approve adds "record": {"type":"expense","id":42} for the row it wrote
 ```
 
+- Approve's JSON adds `record` (`type` and `id`) for the row the approval
+  wrote: a create, a change, a delete, a staged composition, a staged quote
+  action (the quote, or the new quote a revision made), or a staged
+  sequence pause, resume, exit or goal (the enrollment). It is absent when
+  nothing with an id was written, and on reject.
+- `POST /api/v1/invoice` with `"send": true` saves and sends in one
+  transaction; a send that cannot happen is 422 and leaves no draft.
+  `?stage=1` proposes that send. A quote create with `"send": true` is
+  422: compose it, or send the saved draft. `POST /invoices/compose` and
+  `/quotes/compose` take `?stage=1`; a spec the composer would refuse
+  makes no card.
 - `?stage=y` (anything but a recognised value) is a 400, not "no". An older
   build without `staged_writes` in health *ignores* the parameter and
   applies the write -- check health first.
