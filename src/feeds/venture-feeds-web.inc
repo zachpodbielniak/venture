@@ -1371,9 +1371,11 @@ venture_feeds_web_push_perform(
 	/*
 	 * Yielded until the run is written or the wait is up: the service
 	 * answers the wait from wherever it writes the run. Only a fiber can
-	 * wait so; a plain stack (a request under a support scope stays on
-	 * its own dispatch) would have to block the main loop the run is
-	 * written from, so it is answered as unwaited, as past the bound.
+	 * wait so. Every request is on one since VENTURE #98 step 4a; a wait
+	 * that would not yield -- a plain stack (a test calling the route
+	 * directly) or a fiber with a transaction open -- would have to block
+	 * the main loop the run is written from, so it is answered as
+	 * unwaited, as past the bound.
 	 */
 	{
 		g_autoptr(VentureFeedsService) held = g_object_ref(service);
@@ -1430,10 +1432,12 @@ venture_feeds_web_push_perform(
 }
 
 /*
- * POST /api/v1/feeds/:id/push. With ?wait=1 it is answered from a fiber of
- * the main loop (venture_web_answer_later()), whose wait for the run
- * yields; anything else -- including a malformed wait, which the route
- * refuses -- answers on this dispatch, at once, as always.
+ * POST /api/v1/feeds/:id/push. Every request answers on a fiber of its own
+ * (VENTURE #98 step 4a), so both branches below run on this request's
+ * fiber: venture_web_answer_later() now calls its callback inline. With
+ * ?wait=1 the route's wait for the run yields that fiber; anything else --
+ * including a malformed wait, which the route refuses -- answers at once,
+ * as always.
  */
 static HtmxResponse *
 venture_feeds_web_push(

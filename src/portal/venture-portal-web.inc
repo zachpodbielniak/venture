@@ -288,8 +288,9 @@ venture_portal_web(HtmxRequest *request, GHashTable *params, gpointer user_data)
 		htmx_response_set_status(response, 404);
 		return response;
 	}
-	/* A token that names no access is refused above, in this dispatch;
-	 * only a live one starts the work that may wait on Stripe. */
+	/* A token that names no access is refused above, before anything
+	 * waits; only a live one starts the work that may wait on Stripe.
+	 * Both run on this request's fiber (VENTURE #98 step 4a). */
 	if (htmx_request_get_method(request) == HTMX_METHOD_POST)
 		return venture_web_answer_later(self, request, params, venture_portal_web_pay);
 	invoices = venture_portal_service_invoices(venture_portal_service_get(venture_context_get_database(self->context)),

@@ -347,23 +347,25 @@ venture_web_api_action_perform(HtmxRequest *request, GHashTable *path, gpointer 
 }
 
 /*
- * Whether the action @path names is answered from a fiber of the main loop
- * (venture_web_answer_later()) rather than on this dispatch's stack: one
- * declared waits-on-provider, which every Stripe action is. Its wait then
- * yields, so the loop goes on serving everybody, and the Stripe service's
- * party hold orders it against a Pay now click, the portal or a paid form
- * paying the same customer -- a plain stack never waits for that hold, and
- * so sent the idempotency key the fiber still had in flight (ticket #40).
+ * Whether the action @path names goes through venture_web_answer_later():
+ * one declared waits-on-provider, which every Stripe action is, and not
+ * under a support capability.
  *
- * Every other action stays where it was: its answer, transaction and
- * timing are exactly as before, and nothing of it ever yields.
+ * Since VENTURE #98 step 4a this no longer decides where the action runs.
+ * Every request runs its whole pipeline -- the hosted preflight and its
+ * support scope included -- on a fiber of its own, and
+ * venture_web_answer_later() calls its callback inline on that fiber, so
+ * both branches below answer on the request's fiber. An action's provider
+ * wait yields that fiber whichever branch it took, so the loop goes on
+ * serving everybody, and the Stripe service's party hold orders it against
+ * a Pay now click, the portal or a paid form paying the same customer
+ * (ticket #40). A support-scoped request runs under the support scope the
+ * preflight entered on its own fiber, which the fiber carries across its
+ * yields.
  *
- * The journal alias names no type and posts locally. An unknown action is
- * refused on this stack, as before. A request under a support capability
- * stays here too: its verified support scope is the pipeline's, for this
- * dispatch only, while a fiber runs under a plain tenant request scope
- * (see venture-web-later.inc) -- answering it later would run the
- * operator's action outside the grant that admitted it.
+ * An action that does not wait never yields, so its answer, transaction
+ * and timing are as before. The journal alias names no type and posts
+ * locally. An unknown action is refused before anything waits.
  */
 static gboolean
 venture_web_api_action_waits(VentureWebServer *self, GHashTable *path)
