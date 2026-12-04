@@ -14,8 +14,47 @@
 #include <string.h>
 #include "venture-test-util.h"
 #include "venture-test-accounting.h"
+#include "venture-test-fiber.h"
 
 static gchar *client_path;
+
+/*
+ * The assistant's answer, asked on a fiber (venture-test-fiber.h) as a
+ * request handler asks it. ai-glib's tool executor runs a main loop of its
+ * own and calls each tool from that loop's dispatch, so on the test's plain
+ * stack every tool's database call is a main-loop dispatch outside a fiber
+ * (ticket #98, make strict-check).
+ */
+typedef struct
+{
+	VentureAiService	*ai;
+	const gchar		*question;
+	VentureAuthPrincipal	*principal;
+	GError			**error;
+	gchar			*answer;
+} AnswerCall;
+
+static void
+answer_on_fiber(gpointer data)
+{
+	AnswerCall *call = data;
+
+	call->answer = venture_ai_service_answer(call->ai, call->question, call->principal, call->error);
+}
+
+static gchar *
+fiber_answer(VentureAiService *ai, const gchar *question, VentureAuthPrincipal *principal, GError **error)
+{
+	AnswerCall call;
+
+	call.ai = ai;
+	call.question = question;
+	call.principal = principal;
+	call.error = error;
+	call.answer = NULL;
+	venture_test_on_fiber(answer_on_fiber, &call);
+	return call.answer;
+}
 
 /* --- A canned AI provider that can call a tool ------------------------------ */
 
@@ -998,7 +1037,7 @@ test_channels(Fixture *f, gconstpointer data)
 			"\"value\":\"20:00-07:00\",\"organization_id\":%" G_GINT64_FORMAT "}", f->org));
 		g_queue_push_tail(f->provider->answers, g_strdup("I have staged quiet hours of 20:00 to 07:00; approve it to apply."));
 		since = last_audit_id(f);
-		reply = venture_ai_service_answer(f->ai, "Make the text quiet hours 8pm to 7am", &asking, &error);
+		reply = fiber_answer(f->ai, "Make the text quiet hours 8pm to 7am", &asking, &error);
 		g_assert_no_error(error);
 		g_assert_nonnull(reply);
 		/* Staged, not written. */
