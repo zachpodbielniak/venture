@@ -4675,8 +4675,10 @@ main(
 		{ NULL }
 	};
 
-	/* GOption converts argv from the locale charset: ASCII until this is set. */
-	setlocale(LC_ALL, "");
+	/* GOption converts argv from the locale charset (LC_CTYPE), which is
+	 * ASCII until this is set. Only LC_CTYPE: LC_NUMERIC must stay "C" so
+	 * printf("%.2f") and strtod() keep a decimal point in every locale. */
+	setlocale(LC_CTYPE, "");
 
 	options = g_option_context_new("<command> [arguments] - talk to a VENTURE server");
 	g_option_context_add_main_entries(options, entries, NULL);
