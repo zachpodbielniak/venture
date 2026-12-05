@@ -38,6 +38,7 @@ typedef struct
 	const gchar		*base_url;	/* "http://127.0.0.1:N" without a trailing slash, or with */
 	const gchar		*authorization;	/* (nullable): sent with both requests */
 	const gchar		*cookie;	/* (nullable): sent with both requests */
+	const gchar		*host;		/* (nullable): Host of both, for a hosted origin */
 	const gchar		*read_path;	/* the record GET */
 	GTlsDatabase		*tls_database;	/* (nullable): trust for an https server */
 	gboolean		 held_anonymous;	/* the held request goes without the credentials */
@@ -82,6 +83,8 @@ venture_test_held_headers(VentureTestHeld *held, SoupMessage *message)
 		soup_message_headers_replace(headers, "Authorization", held->authorization);
 	if (NULL != held->cookie)
 		soup_message_headers_replace(headers, "Cookie", held->cookie);
+	if (NULL != held->host)
+		soup_message_headers_replace(headers, "Host", held->host);
 }
 
 /* Once: the hold is let go, on the main thread. */
@@ -246,6 +249,8 @@ venture_test_held_run(VentureTestHeld *held, const gchar *method, const gchar *p
 		held->held = soup_message_new(method, url);
 		if (!held->held_anonymous)
 			venture_test_held_headers(held, held->held);
+		else if (NULL != held->host)
+			soup_message_headers_replace(soup_message_get_request_headers(held->held), "Host", held->host);
 		if (NULL != body)
 		{
 			g_autoptr(GBytes) bytes = g_bytes_new(body, strlen(body));

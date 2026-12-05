@@ -46,27 +46,9 @@ src/stripe/venture-stripe-http.inc	http_send	private context; a fiber's Stripe c
 # a save (an entity event) runs it inside that save's request.
 src/plugin/venture-exec.c	venture_exec_run	KNOWN VIOLATION (VENTURE ticket #119): an exec plugin's automation handler (venture_plugin_manager_run_exec) blocks the main thread on its private context for up to the manifest timeout, because podomation runs handlers synchronously; it nests nothing. Feeds run the same call on a GTask thread, which blocks nobody
 
-# Known violations with no line of their own: each waits through the
-# plain-stack branch of venture_fiber_wait_end() (listed above), blocking
-# the main thread on a private context that nests nothing, because its
-# caller is not on a fiber. Each is ticketed in VENTURE:
-#
-# VENTURE ticket #120 -- resolved by #98 step 4a, kept for the ticket: a
-#   trusted identity provider's access token presented as a bearer is
-#   verified inside venture_auth_authenticate() (src/web/venture-auth.c:602
-#   -> venture_tenant_service_identity_principal() ->
-#   src/oidc/venture-oidc-verifier.c verify_bounded()). That used to run
-#   before any route and so before any fiber. Every request now runs its
-#   whole pipeline on a fiber of its own (venture_web_pipeline_run(), from
-#   venture-web-later.inc), and every caller of venture_auth_authenticate()
-#   is a route or that pipeline, so the verification yields. Bound when it
-#   does not (a test on a plain stack): 5 s.
-#
-# VENTURE ticket #121 -- resolved by #98 step 4a, kept for the ticket: an
-#   OCR step staged for approval and approved through
-#   POST /api/v1/confirmations/:id/approve (or the chat confirm route) ran
-#   on that route's plain stack. Both routes now answer on the request's
-#   fiber, so the engine wait yields. Because it yields, the approval claims
-#   the change first (venture_confirmation_store_approve_as(): a second
-#   approval or a rejection during the wait is refused). Bound when it
-#   does not yield (a plain stack): the OCR deadline, 30 s at most.
+# Known violations with no line of their own -- waits through the
+# plain-stack branch of venture_fiber_wait_end() whose caller was not on a
+# fiber -- are none since VENTURE tickets #120, #121 and #122: a hosted
+# provider bearer is verified, and an approved OCR step runs, on the
+# request's fiber (step 4a); the OCR engine probe runs before capture's
+# transaction (#122). See docs/architecture.org, "Who waits how".

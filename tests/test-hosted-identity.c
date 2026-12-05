@@ -22,6 +22,7 @@
 #include <string.h>
 #include "venture-test-accounting.h"
 #include "venture-test-util.h"
+#include "venture-test-held.h"
 
 #define WORKSPACE "8f062b79-1d2b-4d7f-99e5-bd3bf588e05a"
 #define ORIGIN "https://example.test:8443"
@@ -42,6 +43,9 @@ typedef struct {
 	guint claim_defect;
 	GTlsDatabase *previous_trust;
 	EVP_PKEY *key;
+	/* Ticket #120: /jwks holds until released, and says so to this. */
+	VentureTestHeld *jwks_held;
+	gboolean jwks_released;
 } Provider;
 typedef struct {
 	Provider provider;
@@ -130,6 +134,13 @@ static void provider_handler(SoupServer *server, SoupServerMessage *message, con
 	g_autofree gchar *answer = NULL;
 	(void)server; (void)query;
 	g_mutex_lock(&p->mutex);
+	/* A key fetch that stalls: held on the provider's own thread, bounded
+	 * so a test that never lets go still ends. */
+	if (!strcmp(path, "/jwks") && NULL != p->jwks_held) {
+		gint64 end = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+		venture_test_held_reached(p->jwks_held);
+		while (!p->jwks_released && g_cond_wait_until(&p->ready, &p->mutex, end)) ;
+	}
 	if (p->browser && !strcmp(path, "/.well-known/openid-configuration"))
 		/* A public PKCE client does not authenticate itself at the token
 		 * endpoint. The provider advertises confidential client methods. */
@@ -395,6 +406,63 @@ static gchar *authority_of(Fixture *f, const gchar *bearer, gint64 organization)
 
 /* A new owner's sign-up links their identity: from then on their own token
  * reads their business, its people and its connections, and nobody else's. */
+static void jwks_release(gpointer data)
+{
+	Provider *p = data;
+	g_mutex_lock(&p->mutex); p->jwks_released = TRUE; g_cond_broadcast(&p->ready); g_mutex_unlock(&p->mutex);
+}
+/*
+ * Ticket #120. Breaks if a provider access token presented as a bearer is
+ * verified on a stack that cannot yield: the check runs as the request is
+ * authenticated, before any route, and once ran before any fiber, so a
+ * key fetch that stalled (a first request, a key rotation) held the main
+ * thread for up to its 5 s bound. Here the provider's /jwks holds; while
+ * it does, a record GET by another client must be answered within a
+ * second, and once let go the bearer request is still answered as its
+ * user.
+ */
+static void test_held_bearer_jwks(Fixture *f, gconstpointer data)
+{
+	g_autofree gchar *token = NULL, *bearer = NULL, *admin = NULL, *url = NULL, *read_path = NULL, *text = NULL;
+	g_autoptr(SoupMessage) message = NULL;
+	VentureTestHeld held;
+	g_autofree gchar *owner_secret = NULL;
+	Reply reply = { FALSE, NULL, NULL };
+	gint64 owner = 0, business;
+	(void)data;
+	business = sign_up(f, "held-jwks", "owner-held@example.test", "kc-subject-held", "Held Keys Co", &owner);
+	token = token_for(f, "kc-subject-held");
+	bearer = g_strconcat("Bearer ", token, NULL);
+	/* The reader is the same owner through a VENTURE token, which needs
+	 * no provider: what is measured is whether the server answers. */
+	owner_secret = mint(f->db, owner, VENTURE_USER_ROLE_OWNER);
+	admin = g_strconcat("Bearer ", owner_secret, NULL);
+	read_path = g_strdup_printf("/api/v1/organization/%" G_GINT64_FORMAT, business);
+	memset(&held, 0, sizeof held);
+	held.base_url = venture_web_server_get_base_url(f->server);
+	held.authorization = admin;	/* the record GET: another client, a VENTURE token */
+	held.host = AUTHORITY;
+	held.read_path = read_path;
+	held.release = jwks_release;
+	held.release_data = &f->provider;
+	g_mutex_lock(&f->provider.mutex); f->provider.jwks_held = &held; f->provider.jwks_released = FALSE; g_mutex_unlock(&f->provider.mutex);
+	/* The held request carries the provider's token, so it is sent here
+	 * rather than by the harness, which would send the reader's. */
+	url = g_strconcat(venture_web_server_get_base_url(f->server), "/api/v1/account-authority", NULL);
+	message = soup_message_new("GET", url);
+	soup_message_headers_replace(soup_message_get_request_headers(message), "Host", AUTHORITY);
+	soup_message_headers_replace(soup_message_get_request_headers(message), "Authorization", bearer);
+	soup_session_send_and_read_async(f->session, message, G_PRIORITY_DEFAULT, NULL, received, &reply);
+	(void)venture_test_held_run(&held, NULL, NULL, NULL, NULL, "provider bearer key fetch");
+	while (!reply.done) g_main_context_iteration(NULL, TRUE);
+	g_assert_no_error(reply.error);
+	text = g_strndup(g_bytes_get_data(reply.body, NULL), g_bytes_get_size(reply.body));
+	g_test_message("bearer request answered %u: %s", soup_message_get_status(message), text);
+	g_assert_cmpuint(soup_message_get_status(message), ==, 200);
+	g_bytes_unref(reply.body);
+	g_mutex_lock(&f->provider.mutex); f->provider.jwks_held = NULL; g_mutex_unlock(&f->provider.mutex);
+	venture_test_held_clear(&held);
+}
 static void test_signup_links(Fixture *f, gconstpointer data)
 {
 	g_autofree gchar *token = NULL, *other_token = NULL, *body = NULL, *path = NULL, *seen = NULL;
@@ -580,6 +648,7 @@ int main(int argc, char **argv)
 	g_test_init(&argc, &argv, NULL);
 	g_setenv("VENTURE_TEST_BROWSER_MFA", "synthetic-browser-fixture", TRUE);
 	g_test_add("/hosted-identity/signup-links", Fixture, NULL, setup, test_signup_links, teardown);
+	g_test_add("/hosted-identity/held/bearer-jwks", Fixture, NULL, setup, test_held_bearer_jwks, teardown);
 	g_test_add("/hosted-identity/refusals", Fixture, NULL, setup, test_refusals, teardown);
 	g_test_add("/hosted-identity/untrusted", Fixture, "untrusted", setup, test_untrusted, teardown);
 	g_test_add("/hosted-identity/self-link", Fixture, NULL, setup, test_self_link, teardown);
