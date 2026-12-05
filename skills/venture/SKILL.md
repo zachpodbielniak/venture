@@ -510,7 +510,7 @@ ids, notes) in words.
 | "Open / triage / answer a ticket" | `create ticket`, `ticket ID triage\|draft\|macro\|worklog` | [desk.md](references/desk.md) |
 | "Break an epic into stories / how far along is it?" | `create ticket issue_type=story parent_id=EPIC`, `report epic_progress milestone_id=N` | [desk.md](references/desk.md) |
 | "Plan work toward a goal / milestone" | `create milestone ... goal_id=N`, `update ticket ID goal_id=N`, `report goal_progress` | [desk.md](references/desk.md), [sessions-goals.md](references/sessions-goals.md) |
-| "Comment on a record / mention someone" | `comments add TYPE ID BODY` (`-` for stdin) | [desk.md](references/desk.md) |
+| "Comment on a record / mention someone" | `comments add TYPE ID BODY` (`-` for stdin); on a ticket this writes a `ticket_comment` the requester sees, `--internal` for a note | [desk.md](references/desk.md) |
 | "What have I been told?" | `inbox`, `watch TYPE ID` | [automation.md](references/automation.md) |
 | "Search the knowledge base" | `kb search QUERY` (meaning), `list kb_article search=` (words) | [desk.md](references/desk.md) |
 | "What should I do next (software)?" | `factory actions`; `release readiness ID` | [factory.md](references/factory.md) |

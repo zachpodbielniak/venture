@@ -3,8 +3,8 @@
 #+authors: Zach Podbielniak
 #+categories: projects docs
 #+created: [2026-10-04]
-#+updated: [2026-11-26]
-#+version: 0.7.0
+#+updated: [2026-12-05]
+#+version: 0.8.0
 
 * What this is
 
@@ -198,6 +198,25 @@ git log -1 --format=%B | venturectl comments add release 7 -   # the body from s
 #+end_src
 
 =create comment= is refused: the generic route takes no comment. Nothing here stages; a comment is not a change to the books.
+
+** On a ticket
+
+A ticket takes no =comment=: its conversation is =ticket_comment= records ([[file:tickets.org][Tickets]]). =add= and =list= know this; they are the exception to everything above.
+
+#+begin_src sh
+venturectl comments add ticket 7 'Fixed in the next release.'          # a comment: internal=false
+venturectl comments add ticket 7 'Asked billing first.' --internal     # a note: internal=true
+git log -1 --format=%B | venturectl comments add ticket 7 -            # the body from stdin
+venturectl --stage comments add ticket 7 'Refund is on its way.'       # held for approval
+venturectl comments list ticket 7                                      # oldest first, each with internal=
+#+end_src
+
+- =add= writes through =POST /api/v1/ticket_comment=, the route =create ticket_comment= uses, so it stages and is confirmed the same way. It reads the ticket first and sends the ticket's =organization_id= and the time (=occurred_at=), as the page's Comment button writes them.
+- *A comment that is not =--internal= is the one the requester sees.* On an external ticket with a support account and a requester address it is mailed to them, as from the page, and it stops the first-response clock.
+- =--internal= anywhere else is refused, with exit 2.
+- The body may not be empty, and is at most 64 KiB.
+- =list= prints every comment on the ticket that is filed in the ticket's organization. With =-f json|yaml|csv= (the default when piped) the answer is ={total, count, records}=, not the ={subject, count, comments}= of other types.
+- =reply=, =get=, =edit= and =delete= take a =comment= id only. A =ticket_comment= id is a different series: the same number may be an unrelated =comment=, which the verb would then act on. Use =venturectl get|update|delete ticket_comment ID=, and answer with another =comments add ticket=.
 
 * The demo
 

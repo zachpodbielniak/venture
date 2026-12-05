@@ -3494,18 +3494,281 @@ venture_cli_print_comment(
 }
 
 /*
+ * Whether the arguments are `comments add ticket ...`: the one comment
+ * verb that writes an ordinary record, so the one --stage and --internal
+ * mean something to.
+ */
+static gboolean
+venture_cli_comments_ticket_add(gchar **args)
+{
+	if ((0 != g_strcmp0(args[0], "comments")) &&
+	    (0 != g_strcmp0(args[0], "comment")))
+		return FALSE;
+
+	/* args[2] is at worst the terminating NULL once args[1] matched. */
+	return (0 == g_strcmp0(args[1], "add")) &&
+	       (0 == g_strcmp0(args[2], "ticket"));
+}
+
+/*
+ * Reads the ticket a thread belongs to: it must exist, and its
+ * organization is where its comments are filed and listed.
+ */
+static gboolean
+venture_cli_ticket_for_thread(
+	VentureCli	 *cli,
+	const gchar	 *id_text,
+	gint64		 *out_id,
+	gint64		 *out_organization_id,
+	GError		**error
+){
+	g_autoptr(JsonNode) ticket = NULL;
+	g_autofree gchar *path = NULL;
+
+	if (!g_ascii_string_to_signed(id_text, 10, 1, G_MAXINT64, out_id, NULL))
+	{
+		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,
+		            "\"%s\" is not a ticket id", id_text);
+		return FALSE;
+	}
+
+	path = g_strdup_printf("/api/v1/ticket/%" G_GINT64_FORMAT, *out_id);
+	ticket = venture_cli_request(cli, "GET", path, NULL, error);
+
+	if (NULL == ticket)
+		return FALSE;
+
+	if (!JSON_NODE_HOLDS_OBJECT(ticket))
+	{
+		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_SERIALIZATION,
+		                    "The server returned something that is not a ticket");
+		return FALSE;
+	}
+
+	*out_organization_id = venture_json_object_get_int(
+		json_node_get_object(ticket), "organization_id", 0);
+
+	return TRUE;
+}
+
+/*
+ * `comments add ticket ID BODY`: a ticket takes no generic comment, its
+ * conversation is ticket_comment records. This is the route `create
+ * ticket_comment` uses, so staging behaves as it does there. The ticket's
+ * organization and the time are sent because the page's Comment button
+ * writes them and the generic route would not: it files a record that
+ * names no organization in the default one.
+ */
+static gint
+venture_cli_ticket_comment_add(
+	VentureCli	 *cli,
+	const gchar	 *id_text,
+	const gchar	 *argument,
+	gboolean	  internal,
+	GError		**error
+){
+	g_autoptr(JsonBuilder) builder = NULL;
+	g_autoptr(JsonNode) body = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	g_autoptr(GDateTime) now = NULL;
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *when = NULL;
+	g_autofree gchar *path = NULL;
+	gint64 ticket_id = 0;
+	gint64 organization_id = 0;
+
+	text = venture_cli_comment_body(argument, error);
+
+	if (NULL == text)
+		return -1;
+
+	if (venture_string_is_empty(text))
+	{
+		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,
+		                    "A comment needs a body");
+		return -1;
+	}
+
+	/* The reader stops past 64 KiB, and nothing on the server would
+	 * refuse what is left of a ticket comment. */
+	if (strlen(text) > (64 * 1024))
+	{
+		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,
+		                    "A ticket comment from venturectl is at most 64 KiB");
+		return -1;
+	}
+
+	if (!venture_cli_ticket_for_thread(cli, id_text, &ticket_id,
+	                                   &organization_id, error))
+		return -1;
+
+	now = venture_time_now();
+	when = venture_time_to_string(now);
+
+	builder = json_builder_new();
+	json_builder_begin_object(builder);
+	json_builder_set_member_name(builder, "organization_id");
+	json_builder_add_int_value(builder, organization_id);
+	json_builder_set_member_name(builder, "ticket_id");
+	json_builder_add_int_value(builder, ticket_id);
+	json_builder_set_member_name(builder, "body");
+	json_builder_add_string_value(builder, text);
+	json_builder_set_member_name(builder, "internal");
+	json_builder_add_boolean_value(builder, internal);
+	json_builder_set_member_name(builder, "occurred_at");
+	json_builder_add_string_value(builder, when);
+	json_builder_end_object(builder);
+	body = json_builder_get_root(builder);
+
+	path = venture_cli_write_path(cli, "/api/v1/ticket_comment");
+	node = venture_cli_request(cli, "POST", path, body, error);
+
+	if (NULL == node)
+		return -1;
+
+	venture_cli_report_staged(cli, node);
+	venture_cli_output(cli, node);
+
+	return 0;
+}
+
+/*
+ * `comments list ticket ID`: the ticket's whole ticket_comment thread,
+ * oldest first, a page at a time. A table-format run reads as a
+ * transcript; the others get {total, count, records}.
+ */
+static gint
+venture_cli_ticket_comment_list(
+	VentureCli	 *cli,
+	const gchar	 *id_text,
+	GError		**error
+){
+	g_autoptr(JsonArray) records = NULL;
+	g_autoptr(JsonObject) result = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	gint64 ticket_id = 0;
+	gint64 organization_id = 0;
+	gint64 total = 0;
+	guint count;
+	guint i;
+
+	if (!venture_cli_ticket_for_thread(cli, id_text, &ticket_id,
+	                                   &organization_id, error))
+		return -1;
+
+	records = json_array_new();
+
+	do
+	{
+		g_autoptr(JsonNode) page = NULL;
+		g_autofree gchar *path = NULL;
+		JsonArray *rows;
+
+		path = g_strdup_printf("/api/v1/ticket_comment?ticket_id=%" G_GINT64_FORMAT
+		                       "&organization_id=%" G_GINT64_FORMAT
+		                       "&order=id&limit=200&offset=%u",
+		                       ticket_id, organization_id,
+		                       json_array_get_length(records));
+		page = venture_cli_request(cli, "GET", path, NULL, error);
+
+		if (NULL == page)
+			return -1;
+
+		total = venture_json_object_get_int(json_node_get_object(page), "total", 0);
+		rows = json_object_get_array_member(json_node_get_object(page), "records");
+		count = json_array_get_length(rows);
+
+		for (i = 0; i < count; i++)
+			json_array_add_element(records, json_array_dup_element(rows, i));
+	}
+	while ((0 != count) && ((gint64)json_array_get_length(records) < total));
+
+	count = json_array_get_length(records);
+
+	if (VENTURE_OUTPUT_FORMAT_TABLE != cli->format)
+	{
+		result = json_object_new();
+		json_object_set_int_member(result, "total", total);
+		json_object_set_int_member(result, "count", count);
+		json_object_set_array_member(result, "records", json_array_ref(records));
+		node = json_node_new(JSON_NODE_OBJECT);
+		json_node_set_object(node, result);
+		venture_cli_output(cli, node);
+		return 0;
+	}
+
+	if (0 == count)
+	{
+		g_print("Nothing said yet. `venturectl comments add ticket %s BODY` "
+		        "starts the conversation.\n", id_text);
+		return 0;
+	}
+
+	/* The ids are ticket_comment ids, a different series from the ids
+	 * `comments edit|delete` take, so each line says which it is. */
+	for (i = 0; i < count; i++)
+	{
+		JsonObject *comment = json_array_get_object_element(records, i);
+		g_auto(GStrv) lines = NULL;
+		gsize j;
+
+		g_print("%sticket_comment #%" G_GINT64_FORMAT "  %s  %s  internal=%s\n",
+		        (0 == i) ? "" : "\n",
+		        venture_json_object_get_int(comment, "id", 0),
+		        venture_json_object_get_string(comment, "author", "?"),
+		        venture_json_object_get_string(comment, "created_at", ""),
+		        venture_json_object_get_bool(comment, "internal", FALSE)
+			? "true" : "false");
+
+		lines = g_strsplit(venture_json_object_get_string(comment, "body", ""),
+		                   "\n", -1);
+
+		for (j = 0; NULL != lines[j]; j++)
+			g_print("    %s\n", lines[j]);
+	}
+
+	return 0;
+}
+
+/*
+ * `comments reply|get|edit|delete` take only an id, and a ticket_comment
+ * id is from another series, so say where one goes when nothing is found.
+ */
+static void
+venture_cli_comment_hint(
+	const gchar	 *verb,
+	GError		**error
+){
+	g_autofree gchar *message = NULL;
+
+	if ((NULL == error) ||
+	    !g_error_matches(*error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND))
+		return;
+
+	message = g_strdup((*error)->message);
+	g_clear_error(error);
+	g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND,
+	            "%s (comments %s takes a comment id; for a ticket's conversation "
+	            "use `venturectl get|update|delete ticket_comment ID`, or answer "
+	            "with `venturectl comments add ticket TICKET_ID BODY`)",
+	            message, verb);
+}
+
+/*
  * venturectl comments list TYPE ID | add TYPE ID BODY | reply ID BODY |
  * get ID | edit ID BODY | delete ID
  *
  * A comment is not a record you create with `create`: the server takes
  * its author from the token, places it on its record and tells the people
  * it names, and the generic routes refuse it. Nothing here stages: a
- * comment changes no business record.
+ * comment changes no business record. A ticket is the exception to all of
+ * that: list and add work on its ticket_comment records.
  */
 static gint
 venture_cli_command_comments(
 	VentureCli	 *cli,
 	gchar		**args,
+	gboolean	  internal,
 	GError		**error
 ){
 	g_autoptr(JsonNode) node = NULL;
@@ -3534,12 +3797,29 @@ venture_cli_command_comments(
 			"Bodies are markdown. @username tells somebody who may read the\n"
 			"record; #type/id links a record.\n"
 			"\n"
+			"A ticket's conversation is ticket_comment records:\n"
+			"  venturectl comments add ticket ID BODY  a comment, as the page's button writes\n"
+			"                                          it; --internal makes it a note\n"
+			"  venturectl comments list ticket ID      the conversation, with internal=\n"
+			"add takes --stage there. reply, get, edit and delete do NOT take a\n"
+			"ticket_comment id (the same number may be an unrelated comment): use\n"
+			"`venturectl get|update|delete ticket_comment ID`.\n"
+			"\n"
 			"Examples:\n"
+			"  venturectl comments add ticket 7 'Fixed in the next release.'\n"
+			"  venturectl comments add ticket 7 'Asked billing first.' --internal\n"
 			"  venturectl comments add invoice 12 'Sent a reminder, @bob -- see #payment/4'\n"
 			"  venturectl comments reply 31 'Paid this morning.'\n"
 			"  git log -1 --format=%%B | venturectl comments add release 3 -\n");
 		return 0;
 	}
+
+	if (venture_cli_comments_ticket_add(args) && (NULL != args[3]))
+		return venture_cli_ticket_comment_add(cli, args[3], args[4], internal, error);
+
+	if ((0 == g_strcmp0(verb, "list")) && (0 == g_strcmp0(args[2], "ticket")) &&
+	    (NULL != args[3]))
+		return venture_cli_ticket_comment_list(cli, args[3], error);
 
 	if ((0 == g_strcmp0(verb, "list")) && (NULL != args[2]) && (NULL != args[3]))
 	{
@@ -3618,7 +3898,10 @@ venture_cli_command_comments(
 			parent = venture_cli_request(cli, "GET", path, NULL, error);
 
 			if ((NULL == parent) || !JSON_NODE_HOLDS_OBJECT(parent))
+			{
+				venture_cli_comment_hint(verb, error);
 				return -1;
+			}
 
 			object = json_node_get_object(parent);
 			subject_type = venture_json_object_get_string(object, "subject_type", "");
@@ -3688,7 +3971,12 @@ venture_cli_command_comments(
 	}
 
 	if (NULL == node)
+	{
+		if (0 != g_strcmp0(verb, "add"))
+			venture_cli_comment_hint(verb, error);
+
 		return -1;
+	}
 
 	venture_cli_output(cli, node);
 
@@ -4607,6 +4895,7 @@ main(
 	gboolean apply_writes = FALSE;
 	gboolean apply_low_risk = FALSE;
 	gboolean stage = FALSE;
+	gboolean comment_internal = FALSE;
 	g_autofree gchar *reconciliation_matcher = NULL;
 	gint reconciliation_threshold = 80;
 	gboolean dry_run = FALSE;
@@ -4634,10 +4923,12 @@ main(
 		  "as low risk", NULL },
 		{ "apply-writes-low-risk", 0, G_OPTION_FLAG_HIDDEN, G_OPTION_ARG_NONE,
 		  &apply_low_risk, "mcp only: --apply-writes=low-risk", NULL },
+		{ "internal", 0, 0, G_OPTION_ARG_NONE, &comment_internal,
+		  "comments add ticket: an internal note, not shown to the requester", NULL },
 		{ "stage", 0, 0, G_OPTION_ARG_NONE, &stage,
 		  "create/update/delete/act/dunning sweep/dedupe/journal post/sequence enroll/"
 		  "lead convert/billing/arbitrage record|close|reopen|abandon|execute/"
-		  "accounts post|record-flips: propose the "
+		  "accounts post|record-flips/comments add ticket: propose the "
 		  "change for approval instead of making it", NULL },
 		{ "version", 'V', 0, G_OPTION_ARG_NONE, &show_version,
 		  "Print the version and exit", NULL },
@@ -4864,6 +5155,7 @@ main(
 		"  comments list TYPE ID        a record's discussion, threaded\n"
 		"  comments add TYPE ID BODY    say something on any record; -\n"
 		"                               reads the body from stdin\n"
+		"                               (on a ticket: --internal for a note)\n"
 		"  comments reply|edit ID BODY  answer a comment, change yours\n"
 		"  comments get|delete ID       one comment; delete yours\n"
 		"  inbox [--all]                what you have been told; unread\n"
@@ -5097,6 +5389,17 @@ main(
 		return venture_error_to_exit_code(VENTURE_ERROR_INVALID_ARGUMENT);
 	}
 
+	/* A note exists only on a ticket: anywhere else the flag would post
+	 * for everybody what was meant to be private. */
+	if (comment_internal && !venture_cli_comments_ticket_add(args))
+	{
+		g_printerr("venturectl: --internal belongs to comments add ticket ID BODY; "
+		           "no other record or command has internal notes\n");
+		g_free(cli.base_url);
+		g_free(cli.token);
+		return venture_error_to_exit_code(VENTURE_ERROR_INVALID_ARGUMENT);
+	}
+
 	/*
 	 * Only commands whose routes implement staging accept this flag. They go
 	 * through a route that reads `stage`; on anything else the parameter
@@ -5113,13 +5416,14 @@ main(
 	    (0 != g_strcmp0(args[0], "act")) &&
 	    (0 != g_strcmp0(args[0], "dunning")) &&
 	    (0 != g_strcmp0(args[0], "dedupe")) &&
+	    !venture_cli_comments_ticket_add(args) &&
 	    !((0 == g_strcmp0(args[0], "arbitrage")) && venture_cli_arbitrage_stages(args[1])) &&
 	    !((0 == g_strcmp0(args[0], "accounts")) && venture_cli_accounts_stages(args[1])) &&
 	    !((0 == g_strcmp0(args[0], "sequence")) && (0 == g_strcmp0(args[1], "enroll"))))
 	{
 		g_printerr("venturectl: --stage only means something to create, "
 		           "update, delete, act, dunning sweep, dedupe, journal post, sequence enroll, lead convert, billing "
-		           "arbitrage record|close|reopen|abandon|execute and accounts post|record-flips. "
+		           "arbitrage record|close|reopen|abandon|execute, accounts post|record-flips and comments add ticket. "
 		           "\"%s\" would ignore it.\n", args[0]);
 		g_free(cli.base_url);
 		g_free(cli.token);
@@ -5278,7 +5582,7 @@ main(
 		result = venture_cli_command_settings(&cli, args, &error);
 	else if ((0 == g_strcmp0(args[0], "comments")) ||
 	         (0 == g_strcmp0(args[0], "comment")))
-		result = venture_cli_command_comments(&cli, args, &error);
+		result = venture_cli_command_comments(&cli, args, comment_internal, &error);
 	else if (0 == g_strcmp0(args[0], "runs"))
 		result = venture_cli_command_runs(&cli, args, &error);
 	else if (0 == g_strcmp0(args[0], "budgets"))

@@ -159,7 +159,7 @@ venturectl --stage act journal 0 create_and_post 'journal={...}'
   TYPE ID TYPE ID kind=K note=T`, `links TYPE ID`, unlink with `delete
   record_link ID`. Refused: a missing end, a self-link, a pair linked twice.
 - Discussion comments exist on every type that has not opted out (tickets
-  use `ticket_comment`); use `comments add`, never `create comment`
+  use `ticket_comment`, which `comments add|list ticket ID` writes and reads); use `comments add`, never `create comment`
   ([desk.md](desk.md)). `watch TYPE ID` puts changes in your inbox.
 
 ## Attributes, custom fields, venture types

@@ -445,6 +445,8 @@ $(OUTDIR)/tests/test-docs: | $(OUTDIR)/venturectl $(OUTDIR)/venture
 $(OUTDIR)/tests/test-mfa: | $(OUTDIR)/venturectl
 # The trading verbs are driven as a person drives them: the real binary.
 $(OUTDIR)/tests/test-trading-cli: | $(OUTDIR)/venturectl
+# So are the comment verbs on a ticket.
+$(OUTDIR)/tests/test-cli-comments: | $(OUTDIR)/venturectl
 # The Blizzard test loads the optional plugin by path; it is built first so
 # `make test-one T=test-plugin-blizzard` does not skip itself on a fresh tree.
 $(OUTDIR)/tests/test-plugin-blizzard: | $(OUTDIR)/plugins-optional/blizzard-auctions.so

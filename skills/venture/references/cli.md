@@ -56,12 +56,14 @@ calendar), `--stake` (arbitrage calc), `-o/--output` (arbitrage export),
 `--from`/`--to` (money calendar, support rollup -- **not** `report`),
 `--kind` (money calendar), `--sort` (support rollup), `--matcher`/
 `--threshold` (reconcile), `--html`/`--limit` (mail), `--replace` (release
-changelog), `--prerelease` (release publish), `--apply-writes` (mcp only).
+changelog), `--prerelease` (release publish), `--internal` (comments add
+ticket), `--apply-writes` (mcp only).
 
 `--stage` proposes instead of applying, and is accepted only by `create`,
 `update`, `delete`, `act` (stageable actions), `dunning sweep`, `dedupe`,
 `journal post`, `sequence enroll`, `lead convert`, `billing`, `arbitrage
-record|close|reopen|abandon|execute` and `accounts post|record-flips` --
+record|close|reopen|abandon|execute`, `accounts post|record-flips` and
+`comments add ticket` --
 the routes that read it. Elsewhere it is refused, because a write route
 *ignores* an unknown parameter and would apply the change. The answer:
 

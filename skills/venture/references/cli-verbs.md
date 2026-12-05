@@ -30,7 +30,7 @@ take `organization_id=N` to work outside the default organization.
 | `settings list\|get KEY\|set KEY VALUE\|reset KEY [organization_id=N]` | workflow settings (quiet hours, warm-up, A/B defaults, AI messages switch, ...); same API and audit as the settings screen | [platform.md](platform.md) |
 | `watch TYPE ID`, `unwatch TYPE ID` | follow a record | [desk.md](desk.md) |
 | `activity TYPE ID` | a record's timeline: changes, comments, worklogs | [desk.md](desk.md) |
-| `comments list\|add\|reply\|edit\|delete\|get ...` | discussion on any record; BODY `-` reads stdin | [desk.md](desk.md) |
+| `comments list\|add\|reply\|edit\|delete\|get ...` | discussion on any record; BODY `-` reads stdin; `add\|list ticket` use `ticket_comment` (`--internal` = note) | [desk.md](desk.md) |
 | `ticket ID sla\|macro NAME\|worklog H [NOTE]` | clocks; canned reply + changes (not stageable); log time | [desk.md](desk.md) |
 | `ticket ID triage [--apply]\|summary\|draft [AIM]` | AI judgements; a draft is never posted | [desk.md](desk.md) |
 | `sprints`, `sprint ID` | sprints with their burn | [desk.md](desk.md) |

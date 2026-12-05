@@ -132,6 +132,21 @@ venturectl comments edit 31 "Fixed typo" ; venturectl comments delete 31 ; ventu
 venturectl activity invoice 5                 # timeline incl. comments, each with a url
 ```
 
+**On a ticket** the same verb writes the ticket's own `ticket_comment`:
+
+```bash
+venturectl comments add ticket 7 "Fixed in the next release."   # requester-visible; may be MAILED to them
+venturectl comments add ticket 7 "Check with billing" --internal  # a note
+venturectl comments list ticket 7                              # JSON when piped: {total, count, records[].internal}
+```
+
+`add` takes `--stage` here (only here) and files the record in the ticket's
+organization. `--internal` on any other type is refused. `reply|get|edit|delete`
+take a `comment` id, NOT a `ticket_comment` id (the same number may be an
+unrelated comment): use `get|update|delete ticket_comment ID`.
+
+The rest of this section is about `comment`, not tickets.
+
 - BODY is markdown (escaped; links only to http(s), `/path` or `#anchor`);
   `-` reads stdin -- use it for non-ASCII text, which argv refuses in a C
   locale. `@username` tells somebody **who may read the record** (anybody
