@@ -206,7 +206,9 @@ main () {
 	local allow=""
 	local self=0
 
-	root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+	# CDPATH cleared: with it set, cd prints the directory it found, and
+	# root became two lines -- "no allow-list at" a path with a newline.
+	root="$(CDPATH='' cd -- "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 	while [[ $# -gt 0 ]]
 	do
