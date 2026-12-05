@@ -70,7 +70,3 @@ src/plugin/venture-exec.c	venture_exec_run	KNOWN VIOLATION (VENTURE ticket #119)
 #   the change first (venture_confirmation_store_approve_as(): a second
 #   approval or a rejection during the wait is refused). Bound when it
 #   does not yield (a plain stack): the OCR deadline, 30 s at most.
-#
-# VENTURE ticket #122: identifying the OCR engine (tesseract --version) when
-#   the configuration is applied -- at start, or on a reload a request may
-#   cause. Bound: 2 s (venture_ocr_local_new()).

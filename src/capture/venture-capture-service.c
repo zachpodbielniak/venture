@@ -123,6 +123,13 @@ venture_capture_service_ingest_for_organization(VentureCaptureService *self, gin
 	db = service_db(self);
 	if (db == NULL)
 		return refuse(error, VENTURE_ERROR_DATABASE, "The database has been closed"), NULL;
+	/* Extraction is queued inside the transaction below, and queueing
+	 * needs the engine identified (tesseract --version). Done here,
+	 * before the transaction, that wait yields on the caller's fiber;
+	 * inside it, it would hold the main thread (VENTURE ticket #122). A
+	 * missing or broken engine refuses the capture, as the queue would. */
+	if (document_id > 0 && !venture_ocr_service_prepare(venture_ocr_service_get(db), error))
+		return NULL;
 	if (!begin_op(self, db, error))
 		return NULL;
 	item = VENTURE_ENTITY(venture_capture_item_new());

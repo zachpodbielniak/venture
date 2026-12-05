@@ -60,7 +60,11 @@ A step's Tesseract run is waited for without blocking the server: the
 =step= actions declare =waits-on-provider=, so the action route answers
 from a fiber that yields while the engine works (ticket #98). Identifying
 the executable (--version) uses its own two-second budget, so
-a short page deadline can still construct the engine. Use modest batches
+a short page deadline can still construct the engine. It runs on first
+use and yields there too: a capture that queues extraction identifies the
+engine before it opens its transaction (=venture_ocr_service_prepare()=,
+ticket #122), and applying the configuration only looks the executable
+up. Use modest batches
 on a busy server. There is no automatic background worker: continue a job
 or batch explicitly, or invoke its ordinary action from automation.
 

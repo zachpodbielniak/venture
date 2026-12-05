@@ -26,6 +26,22 @@ void venture_ocr_service_configure(VentureOcrService *self, VentureConfig *confi
  */
 gboolean venture_ocr_service_enabled(VentureOcrService *self);
 /**
+ * venture_ocr_service_prepare:
+ * @self: service
+ * @error: (out) (optional): the engine could not be identified
+ *
+ * Identifies the configured engine now (tesseract --version, at most two
+ * seconds) unless it already has been, so that a caller about to queue
+ * extraction inside a transaction of its own does not do it there: a
+ * wait inside a transaction cannot yield, and blocks the main thread
+ * (VENTURE ticket #122). Call it before the transaction opens, on the
+ * fiber the work runs on, where the wait yields. Nothing to do, and
+ * %TRUE, when OCR is off.
+ *
+ * Returns: whether queueing will find an engine
+ */
+gboolean venture_ocr_service_prepare(VentureOcrService *self, GError **error);
+/**
  * venture_ocr_service_set_engine:
  * @self: service
  * @engine: (nullable): substitute provider, NULL restores the local provider

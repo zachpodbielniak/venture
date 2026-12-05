@@ -68,6 +68,14 @@ static gboolean ready(VentureOcrService *self, gboolean require_engine, GError *
 	}
 	return self->engine != NULL;
 }
+gboolean venture_ocr_service_prepare(VentureOcrService *self, GError **error)
+{
+	g_return_val_if_fail(VENTURE_IS_OCR_SERVICE(self), FALSE);
+	if (self->config == NULL || !venture_ocr_service_enabled(self)) return TRUE;
+	/* The same readiness the queue asks for, the engine's probe included;
+	 * from here on it is answered from the engine already made. */
+	return ready(self, TRUE, error);
+}
 static gboolean save(VentureOcrService *self, VentureEntity *row, const VentureActor *actor, GError **error)
 {
 	gboolean ok;

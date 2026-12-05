@@ -511,6 +511,66 @@ static void test_held_step(Fixture *f, gconstpointer data)
 	venture_web_server_stop(server);
 	g_free(engine.started); g_free(engine.release);
 }
+/*
+ * Ticket #122. Breaks if a capture that queues extraction identifies the
+ * engine (tesseract --version) inside its own transaction: a wait there
+ * cannot yield, so the probe held the main thread for up to two seconds
+ * and a record GET by another client waited with it. The engine here
+ * holds its --version until let go; the capture must still be filed, and
+ * queue a job naming the engine the probe reported.
+ */
+static void test_held_capture_probe(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureEntity) document = NULL;
+	g_autoptr(VentureWebServer) server = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_OCR_JOB);
+	g_autoptr(GPtrArray) jobs = NULL;
+	g_autofree gchar *script = NULL, *read_path = NULL, *body = NULL, *text = NULL, *engine_name = NULL;
+	g_autofree gchar *quoted_started = NULL, *quoted_release = NULL;
+	VentureTestHeld held;
+	HeldEngine engine;
+	SoupMessage *answer;
+	(void)data;
+	if (!venture_test_need_decoder()) return;
+	memset(&held, 0, sizeof held);
+	memset(&engine, 0, sizeof engine);
+	document = image_document(f, "held-capture.png");
+	engine.started = g_build_filename(f->directory, "probe-started", NULL);
+	engine.release = g_build_filename(f->directory, "probe-release", NULL);
+	quoted_started = g_shell_quote(engine.started);
+	quoted_release = g_shell_quote(engine.release);
+	/* Not set_engine_script(): its --version answers at once. */
+	script = g_strdup_printf("#!/bin/sh\nif [ \"$1\" = --version ]; then : > %s\n"
+		"i=0; while [ ! -e %s ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done\n"
+		"printf 'held probe OCR 2\\n'; exit 0; fi\nprintf 'unused\\n'\n", quoted_started, quoted_release);
+	g_assert_true(g_file_set_contents(f->binary, script, -1, NULL));
+	g_assert_cmpint(g_chmod(f->binary, 0700), ==, 0);
+	g_object_set(f->config, "server-bind-address", "127.0.0.1", "server-port", (gint64)0, "security-require-auth", FALSE, NULL);
+	server = venture_web_server_new(f->context, &error); g_assert_no_error(error);
+	g_assert_true(venture_web_server_start(server, &error)); g_assert_no_error(error);
+	read_path = g_strdup_printf("/api/v1/document/%" G_GINT64_FORMAT, venture_entity_get_id(document));
+	body = g_strdup_printf("{\"kind\":\"receipt\",\"title\":\"Held capture\",\"document_id\":%" G_GINT64_FORMAT "}",
+		venture_entity_get_id(document));
+	held.base_url = venture_web_server_get_base_url(server);
+	held.read_path = read_path;
+	held.release = held_engine_release;
+	held.release_data = &engine;
+	venture_test_held_watch_file(&held, engine.started);
+	answer = venture_test_held_run(&held, "POST", "/api/v1/capture", "application/json", body, "capture engine probe");
+	text = venture_test_held_text(&held);
+	g_test_message("answer: %s", text);
+	g_assert_cmpuint(soup_message_get_status(answer), ==, 201);
+	g_assert_true(venture_query_add_filter_int(query, "document_id", VENTURE_FILTER_OP_EQ, venture_entity_get_id(document), NULL));
+	jobs = venture_database_find(f->database, query, &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(jobs->len, ==, 1);
+	g_object_get(g_ptr_array_index(jobs, 0), "engine", &engine_name, NULL);
+	g_assert_cmpstr(engine_name, ==, "held probe OCR 2 ");
+	venture_test_held_clear(&held);
+	venture_web_server_stop(server);
+	g_free(engine.started); g_free(engine.release);
+}
 typedef struct
 {
 	VentureConfirmationStore	*store;
@@ -639,6 +699,7 @@ main(int argc, char **argv)
 	g_test_add("/ocr/real-engine", Fixture, NULL, setup, test_real_engine, teardown);
 	g_test_add("/ocr/held/step", Fixture, NULL, setup, test_held_step, teardown);
 	g_test_add("/ocr/held/step-approval", Fixture, NULL, setup, test_held_step_approval, teardown);
+	g_test_add("/ocr/held/capture-probe", Fixture, NULL, setup, test_held_capture_probe, teardown);
 
 #endif
 	return g_test_run();
