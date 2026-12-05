@@ -31,6 +31,9 @@
 #endif
 
 #include "venture-test-util.h"
+#include "venture-test-accounting.h"
+#include "venture-test-held.h"
+#include "core/venture-avatar-test-private.h"
 
 /* --- Fixture pictures ------------------------------------------------------ */
 
@@ -2375,6 +2378,301 @@ test_malformed_version(Fixture *f, gconstpointer data)
 	}
 }
 
+/* --- A hosted install (VENTURE #146) -------------------------------------- */
+
+#define HOSTED_WORKSPACE "8f062b79-1d2b-4d7f-99e5-bd3bf588e05a"
+#define HOSTED_ORIGIN "http://127.0.0.1:8443"
+#define HOSTED_AUTHORITY "127.0.0.1:8443"
+
+/* How long a held decode waits to be let go before it goes on anyway: a
+ * server that decodes on its main thread cannot run the harness's release,
+ * and the test must still finish, and say how long the GET waited. */
+#define HOSTED_HOLD_BOUND_SECONDS (3)
+
+/* A decode held open on whichever thread decodes. */
+typedef struct
+{
+	GMutex		 lock;
+	GCond		 cond;
+	gboolean	 released;
+	VentureTestHeld	*held;
+} DecodeHold;
+
+static void
+decode_hold(gpointer data)
+{
+	DecodeHold *hold = data;
+	gint64 end = g_get_monotonic_time() + HOSTED_HOLD_BOUND_SECONDS * G_TIME_SPAN_SECOND;
+
+	venture_test_held_reached(hold->held);
+
+	g_mutex_lock(&hold->lock);
+	while (!hold->released)
+	{
+		if (!g_cond_wait_until(&hold->cond, &hold->lock, end))
+			break;
+	}
+	g_mutex_unlock(&hold->lock);
+}
+
+static void
+decode_release(gpointer data)
+{
+	DecodeHold *hold = data;
+
+	g_mutex_lock(&hold->lock);
+	hold->released = TRUE;
+	g_cond_broadcast(&hold->cond);
+	g_mutex_unlock(&hold->lock);
+}
+
+/* An API token for @user_id, as the hosted fixtures mint them. */
+static gchar *
+hosted_mint(
+	VentureDatabase	*db,
+	gint64		 user_id,
+	VentureUserRole	 role
+){
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureApiToken) token = venture_api_token_new();
+	gchar *secret;
+
+	g_object_set(token, "name", "picture test", "user-id", user_id, "role", role, NULL);
+	secret = venture_api_token_generate(token);
+	g_assert_true(venture_database_save(db, VENTURE_ENTITY(token), NULL, &error));
+	g_assert_no_error(error);
+
+	return secret;
+}
+
+/* A hosted member of @organization, provisioned under maintenance. */
+static gint64
+hosted_member(
+	VentureTenantService	*service,
+	VentureDatabase		*db,
+	const gchar		*username,
+	gint64			 organization
+){
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureTenantMaintenance) maintenance = NULL;
+	g_autoptr(VentureEntity) user = NULL;
+	g_autoptr(VentureEntity) tenant = NULL;
+	g_autoptr(VentureEntity) member = NULL;
+
+	maintenance = venture_tenant_service_enter_maintenance(service, "Provision a member", &error);
+	g_assert_no_error(error);
+	user = g_object_new(VENTURE_TYPE_USER, "username", username, "organization-id", organization,
+	                    "role", VENTURE_USER_ROLE_EDITOR, "active", TRUE, NULL);
+	g_assert_true(venture_database_save(db, user, NULL, &error));
+	g_assert_no_error(error);
+	tenant = g_object_new(VENTURE_TYPE_TENANT_MEMBERSHIP, "name", username,
+	                      "user-id", venture_entity_get_id(user),
+	                      "role", VENTURE_TENANT_ROLE_MEMBER, "active", TRUE, NULL);
+	g_assert_true(venture_database_save(db, tenant, NULL, &error));
+	g_assert_no_error(error);
+	member = g_object_new(VENTURE_TYPE_ORGANIZATION_MEMBERSHIP, "organization-id", organization,
+	                      "user-id", venture_entity_get_id(user),
+	                      "role", VENTURE_ORGANIZATION_ROLE_EDITOR, "active", TRUE, NULL);
+	g_assert_true(venture_database_save(db, member, NULL, &error));
+	g_assert_no_error(error);
+	g_assert_true(venture_tenant_maintenance_finish(maintenance, &error));
+	g_assert_no_error(error);
+
+	return venture_entity_get_id(user);
+}
+
+/* @user_id's stored picture version, read as trusted work; NULL for none. */
+static gchar *
+stored_version(
+	VentureDatabase	*db,
+	gint64		 user_id
+){
+	g_autoptr(VentureAccessScope) trusted = NULL;
+	g_autoptr(VentureEntity) user = NULL;
+	g_autoptr(GError) error = NULL;
+	gchar *version = NULL;
+
+	trusted = venture_access_policy_enter(venture_database_get_access_policy(db), NULL);
+	user = venture_database_get(db, VENTURE_TYPE_USER, user_id, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(user);
+	g_object_get(user, "avatar-version", &version, NULL);
+
+	return version;
+}
+
+/*
+ * VENTURE #146. Breaks if a hosted install decodes an uploaded picture on
+ * the request's own stack: hosted mode once kept the decode inline
+ * (venture_web_avatar_may_defer()), where the CPU work held the main
+ * thread and every other request waited for it. Here the decode is held
+ * open; while it is, a record GET by another client must be answered
+ * within a second. Let go, the upload is answered with its version, and
+ * the picture is stored on the uploader's own record in this workspace --
+ * the store ran on the request's fiber, under its scopes -- and on nobody
+ * else's.
+ */
+static void
+test_hosted_held_decode(void)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureDatabase) db = NULL;
+	g_autoptr(VentureConfig) config = venture_config_new();
+	g_autoptr(VentureContext) context = NULL;
+	g_autoptr(VentureWebServer) server = NULL;
+	g_autoptr(VentureEntity) org = NULL;
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_USER);
+	g_autoptr(GPtrArray) users = NULL;
+	g_autoptr(SoupSession) session = NULL;
+	g_autoptr(SoupMessage) message = NULL;
+	g_autoptr(GBytes) wide = NULL;
+	g_autoptr(JsonNode) state = NULL;
+	g_autofree gchar *directory = NULL;
+	g_autofree gchar *secret = NULL;
+	g_autofree gchar *bearer = NULL;
+	g_autofree gchar *read_path = NULL;
+	g_autofree gchar *url = NULL;
+	g_autofree gchar *text = NULL;
+	g_autofree gchar *stored = NULL;
+	g_autofree gchar *admin_version = NULL;
+	g_autofree gchar *file = NULL;
+	g_autofree gchar *picture_path = NULL;
+	VentureTenantService *service;
+	VentureTestHeld held;
+	DecodeHold hold;
+	Reply reply;
+	const gchar *version;
+	gint64 admin_id;
+	gint64 member_id;
+
+	if (!need_decoder())
+		return;
+
+	/* A hosted workspace: one organization, its bootstrap admin, and a
+	 * member who uploads their own picture. */
+	directory = g_dir_make_tmp("venture-avatars-hosted-XXXXXX", &error);
+	g_assert_no_error(error);
+	db = venture_test_accounting_database(&error);
+	g_assert_no_error(error);
+	g_object_set(config, "hosted-enabled", TRUE, "hosted-workspace-id", HOSTED_WORKSPACE,
+	             "hosted-origin", HOSTED_ORIGIN, "security-password-iterations", (gint64)2000,
+	             "state-dir", directory, "server-bind-address", "127.0.0.1",
+	             "server-port", (gint64)0, NULL);
+	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_no_error(error);
+	service = venture_tenant_service_get(db);
+	g_assert_true(venture_tenant_service_configure(service, config, &error));
+	g_assert_no_error(error);
+	g_assert_true(venture_tenant_service_initialize(service, &error));
+	g_assert_no_error(error);
+	org = g_object_new(VENTURE_TYPE_ORGANIZATION, "name", "Hosted Pictures", "active", TRUE, NULL);
+	g_assert_true(venture_database_save(db, org, NULL, &error));
+	g_assert_no_error(error);
+	g_assert_true(venture_tenant_service_bootstrap_admin(service, config, "provisioner",
+		"private-test-password", FALSE, "Picture fixture", &error));
+	g_assert_no_error(error);
+	users = venture_database_find(db, query, &error);
+	g_assert_no_error(error);
+	admin_id = venture_entity_get_id(g_ptr_array_index(users, 0));
+	member_id = hosted_member(service, db, "pia", venture_entity_get_id(org));
+	g_assert_cmpint(member_id, !=, admin_id);
+	secret = hosted_mint(db, member_id, VENTURE_USER_ROLE_EDITOR);
+	bearer = g_strconcat("Bearer ", secret, NULL);
+
+	context = venture_context_new(config, db);
+	server = venture_web_server_new(context, &error);
+	g_assert_no_error(error);
+	g_assert_true(venture_web_server_start(server, &error));
+	g_assert_no_error(error);
+
+	/* The reader: another client, the same member, a record of theirs. */
+	read_path = g_strdup_printf("/api/v1/organization/%" G_GINT64_FORMAT,
+	                            venture_entity_get_id(org));
+	memset(&held, 0, sizeof(held));
+	held.base_url = venture_web_server_get_base_url(server);
+	held.authorization = bearer;
+	held.host = HOSTED_AUTHORITY;
+	held.read_path = read_path;
+	held.release = decode_release;
+	held.release_data = &hold;
+
+	memset(&hold, 0, sizeof(hold));
+	g_mutex_init(&hold.lock);
+	g_cond_init(&hold.cond);
+	hold.held = &held;
+	venture_avatar_set_render_hook(decode_hold, &hold);
+
+	/* The upload is binary, so it is sent here rather than by the harness. */
+	wide = wide_png();
+	session = soup_session_new_with_options("timeout", 60, NULL);
+	url = g_strconcat(venture_web_server_get_base_url(server), "/api/v1/account/avatar", NULL);
+	message = soup_message_new("PUT", url);
+	soup_message_headers_replace(soup_message_get_request_headers(message), "Host", HOSTED_AUTHORITY);
+	soup_message_headers_replace(soup_message_get_request_headers(message), "Authorization", bearer);
+	soup_message_set_request_body_from_bytes(message, "image/png", wide);
+	memset(&reply, 0, sizeof(reply));
+	soup_session_send_and_read_async(session, message, G_PRIORITY_DEFAULT, NULL, reply_done, &reply);
+
+	(void)venture_test_held_run(&held, NULL, NULL, NULL, NULL, "hosted picture decode");
+
+	while (!reply.done)
+		g_main_context_iteration(NULL, TRUE);
+	venture_avatar_set_render_hook(NULL, NULL);
+	g_assert_no_error(reply.error);
+
+	/* Answered with the version, on the member's own record. */
+	text = g_strndup(g_bytes_get_data(reply.bytes, NULL), g_bytes_get_size(reply.bytes));
+	g_test_message("upload answered %u: %s", soup_message_get_status(message), text);
+	g_assert_cmpuint(soup_message_get_status(message), ==, 200);
+	state = venture_json_parse(text, &error);
+	g_assert_no_error(error);
+	g_assert_cmpint(json_object_get_int_member(json_node_get_object(state), "user_id"), ==, member_id);
+	version = json_object_get_string_member(json_node_get_object(state), "avatar_version");
+	g_assert_true(venture_avatar_version_is_valid(version));
+
+	/* Stored where this workspace keeps it: the member's row names the
+	 * version and the files are under the member's own directory; the
+	 * admin's record is untouched. */
+	stored = stored_version(db, member_id);
+	g_assert_cmpstr(stored, ==, version);
+	admin_version = stored_version(db, admin_id);
+	g_assert_null(admin_version);
+	file = g_strdup_printf("%s/avatars/%" G_GINT64_FORMAT "/%s-32.png", directory, member_id, version);
+	g_assert_true(g_file_test(file, G_FILE_TEST_IS_REGULAR));
+
+	/* And this workspace serves it, through the hosted pipeline. */
+	picture_path = g_strdup_printf("/avatar/%" G_GINT64_FORMAT "/32", member_id);
+	{
+		g_autoptr(SoupMessage) get = NULL;
+		g_autofree gchar *get_url = NULL;
+		Reply got;
+
+		get_url = g_strconcat(venture_web_server_get_base_url(server), picture_path, NULL);
+		get = soup_message_new("GET", get_url);
+		soup_message_headers_replace(soup_message_get_request_headers(get), "Host", HOSTED_AUTHORITY);
+		soup_message_headers_replace(soup_message_get_request_headers(get), "Authorization", bearer);
+		memset(&got, 0, sizeof(got));
+		soup_session_send_and_read_async(session, get, G_PRIORITY_DEFAULT, NULL, reply_done, &got);
+		while (!got.done)
+			g_main_context_iteration(NULL, TRUE);
+		g_assert_no_error(got.error);
+		g_assert_cmpuint(soup_message_get_status(get), ==, 200);
+		g_assert_cmpstr(soup_message_headers_get_content_type(soup_message_get_response_headers(get), NULL),
+		                ==, "image/png");
+		g_bytes_unref(got.bytes);
+	}
+
+	g_bytes_unref(reply.bytes);
+	venture_test_held_clear(&held);
+	g_mutex_clear(&hold.lock);
+	g_cond_clear(&hold.cond);
+	venture_web_server_stop(server);
+	g_clear_object(&server);
+	g_clear_object(&context);
+	venture_test_accounting_database_cleanup(db);
+	venture_test_remove_tree(directory);
+}
+
 #define AVATAR_TEST(path, func) \
 	g_test_add("/avatars/" path, Fixture, NULL, fixture_set_up, func, fixture_tear_down)
 
@@ -2402,6 +2700,7 @@ main(int argc, char **argv)
 	AVATAR_TEST("upload-busy", test_upload_busy);
 	AVATAR_TEST("purge-on-delete", test_purge_on_delete);
 	AVATAR_TEST("malformed-version", test_malformed_version);
+	g_test_add_func("/avatars/hosted/held-decode", test_hosted_held_decode);
 
 	return g_test_run();
 }
