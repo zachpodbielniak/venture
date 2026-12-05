@@ -1558,13 +1558,21 @@ venture_feeds_service_refresh(VentureFeedsService *self)
 	if ((NULL == self->worker) && !wanted)
 		return;
 
-	feeds_service_worker(self);
+	/* The read above yields this fiber (VENTURE #98 step 4b), and so may
+	 * freezing a source, which resolves its integration binding. The
+	 * service can be shut down at either point -- the worker stopped and
+	 * cleared -- and nothing is handed to a worker that has gone. */
+	if (NULL == feeds_service_worker(self))
+		return;
 
 	for (i = 0; i < rows->len; i++)
 	{
 		VentureEntity *record = g_ptr_array_index(rows, i);
 		g_autoptr(VentureFeedSource) spec = NULL;
 		g_autoptr(GError) freeze_error = NULL;
+
+		if (NULL == self->worker)
+			return;
 
 		if (venture_entity_is_deleted(record))
 		{
@@ -1574,6 +1582,9 @@ venture_feeds_service_refresh(VentureFeedsService *self)
 		}
 
 		spec = feeds_freeze(self->context, record, &freeze_error);
+
+		if (NULL == self->worker)
+			return;
 
 		if (NULL == spec)
 		{
