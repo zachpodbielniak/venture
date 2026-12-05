@@ -144,6 +144,40 @@ test_summarize_column(void)
 	assert_no_lone_id(output);
 }
 
+/*
+ * No columns array: the first row's keys, in order. A JSON null and a
+ * missing member are blank; a string whose text is "null" is not; a
+ * nested object prints as compact JSON.
+ */
+static void
+test_cells_and_fallback(void)
+{
+	g_autofree gchar *output = NULL;
+	g_auto(GStrv) lines = NULL;
+
+	output = render_query(
+		"{"
+		"\"rows\":["
+		"{\"label\":\"null\",\"gone\":null,\"meta\":{\"k\":1}},"
+		"{\"label\":\"x\"}"
+		"]"
+		"}");
+
+	g_test_message("rendered:\n%s", output);
+	lines = g_strsplit(output, "\n", -1);
+	g_assert_nonnull(lines[0]);
+	g_assert_nonnull(lines[1]);
+	g_assert_nonnull(lines[2]);
+	g_assert_true(g_str_has_prefix(lines[0], "label"));
+	g_assert_true(strstr(lines[0], "label") < strstr(lines[0], "gone"));
+	g_assert_true(strstr(lines[0], "gone") < strstr(lines[0], "meta"));
+	g_assert_true(g_str_has_prefix(lines[1], "null"));
+	g_assert_nonnull(strstr(lines[1], "{\"k\":1}"));
+	g_assert_true(g_str_has_prefix(lines[2], "x"));
+	g_assert_null(strstr(lines[2], "null"));
+	assert_no_lone_id(output);
+}
+
 int
 main(
 	int	 argc,
@@ -152,5 +186,6 @@ main(
 	g_test_init(&argc, &argv, NULL);
 	g_test_add_func("/cli/query-table/describe", test_describe_columns);
 	g_test_add_func("/cli/query-table/summarize", test_summarize_column);
+	g_test_add_func("/cli/query-table/cells-and-fallback", test_cells_and_fallback);
 	return g_test_run();
 }

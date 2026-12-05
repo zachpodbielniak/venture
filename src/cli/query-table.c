@@ -24,7 +24,13 @@ venture_cli_query_cell(
 ){
 	g_autofree gchar *cell = NULL;
 
-	if ((NULL != member) && JSON_NODE_HOLDS_VALUE(member) &&
+	/* A missing member and a JSON null are both blank. Decided on the node,
+	 * not on the rendered text, so a string whose text is "null" still
+	 * prints as itself. */
+	if ((NULL == member) || JSON_NODE_HOLDS_NULL(member))
+		return g_strdup("");
+
+	if (JSON_NODE_HOLDS_VALUE(member) &&
 	    (G_TYPE_STRING == json_node_get_value_type(member)))
 	{
 		cell = g_strdup(json_node_get_string(member));
@@ -32,12 +38,6 @@ venture_cli_query_cell(
 	else
 	{
 		cell = venture_json_to_string(member, FALSE);
-	}
-
-	if (0 == g_strcmp0(cell, "null"))
-	{
-		g_clear_pointer(&cell, g_free);
-		cell = g_strdup("");
 	}
 
 	return venture_truncate(cell, 40);
