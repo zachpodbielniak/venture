@@ -18,6 +18,8 @@
 
 #include "venture.h"
 
+#include "cli/query-table.h"
+
 #include <libsoup/soup.h>
 #include <stdio.h>
 #include <yaml-glib.h>
@@ -1288,12 +1290,11 @@ venture_cli_command_query(
 		return 0;
 	}
 
-	/* The table: the plan, or the rows as records with their columns. */
+	/* The table: the plan, or the rows under the answer's own columns. */
 	{
 		JsonObject *root = json_node_get_object(node);
-		g_autoptr(JsonObject) wrapped = json_object_new();
-		g_autoptr(JsonNode) records = NULL;
-		JsonArray *rows;
+		JsonNode *rows_node = NULL;
+		JsonArray *rows = NULL;
 
 		if (explain && json_object_has_member(root, "explain") &&
 		    !json_object_get_null_member(root, "explain"))
@@ -1302,18 +1303,19 @@ venture_cli_command_query(
 			return 0;
 		}
 
-		rows = json_object_get_array_member(root, "rows");
+		if (json_object_has_member(root, "rows"))
+			rows_node = json_object_get_member(root, "rows");
 
-		if (0 == json_array_get_length(rows))
+		if ((NULL != rows_node) && JSON_NODE_HOLDS_ARRAY(rows_node))
+			rows = json_node_get_array(rows_node);
+
+		if ((NULL == rows) || (0 == json_array_get_length(rows)))
 		{
 			g_print("(no rows)\n");
 			return 0;
 		}
 
-		json_object_set_array_member(wrapped, "records", json_array_ref(rows));
-		records = json_node_new(JSON_NODE_OBJECT);
-		json_node_set_object(records, wrapped);
-		venture_cli_print_records(cli, records);
+		venture_cli_print_query_table(node);
 	}
 
 	return 0;
