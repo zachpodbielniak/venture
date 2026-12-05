@@ -1665,6 +1665,45 @@ db_strict_check(VentureDatabase *self)
 	}
 }
 
+void
+venture_database_strict_undeclared_write(const gchar *route)
+{
+	VentureDatabaseStrict mode = db_strict_get();
+
+	g_return_if_fail(NULL != route);
+
+	if (VENTURE_DATABASE_STRICT_OFF == mode)
+		return;
+	g_atomic_int_inc(&db_strict_reports);
+
+	if (VENTURE_DATABASE_STRICT_CRITICAL == mode)
+	{
+		g_critical("%s wrote without being declared writing: add it to "
+		           "venture_web_writing_gets (src/web/venture-web-later.inc)", route);
+		return;
+	}
+
+	/* One line per request, as a plain-stack dispatch is: the report
+	 * counts them and names each route once. */
+	{
+		const gchar *path = g_getenv("VENTURE_DB_STRICT_LOG");
+		g_autofree gchar *line = g_strdup_printf("UNDECLARED\t%s\n", route);
+
+		if (NULL != path && '\0' != *path)
+		{
+			FILE *out = fopen(path, "a");
+
+			if (NULL != out)
+			{
+				fputs(line, out);
+				fclose(out);
+				return;
+			}
+		}
+		g_printerr("%s", line);
+	}
+}
+
 /**
  * venture_database_turn_is_held:
  * @self: a database

@@ -157,6 +157,22 @@ venture_database_get_turn_waiters(VentureDatabase *self);
 gboolean
 venture_database_turn_is_held(VentureDatabase *self);
 
+/*
+ * venture_database_strict_undeclared_write:
+ * @route: "GET /pattern", as the route was registered
+ *
+ * Reports, under strict mode (VENTURE_DB_STRICT; see
+ * venture_database_set_strict()), a GET route that wrote without being
+ * declared writing: its turn was taken lazily, so another writer's
+ * request could fall between its reads and its first write (VENTURE
+ * ticket #140). "critical" is a g_critical() (fatal in a test), "log" an
+ * UNDECLARED line in VENTURE_DB_STRICT_LOG that tools/db-strict-report.sh
+ * lists and fails on; off -- production -- reports nothing. Counted in
+ * venture_database_get_strict_reports() either way it reports.
+ */
+void
+venture_database_strict_undeclared_write(const gchar *route);
+
 G_END_DECLS
 
 #endif /* VENTURE_DATABASE_CONTEXT_PRIVATE_H */

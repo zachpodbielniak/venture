@@ -50,7 +50,9 @@
  * reading the GET handlers that save, and by a full test run that logged
  * every GET whose stack took the turn to write
  * (venture_database_stack_writes() across the route); a GET that writes
- * without being here is logged at debug level each time it does.
+ * without being here is logged at debug level each time it does, and
+ * reported by strict mode (venture_database_strict_undeclared_write():
+ * fatal in a test that sets it, a failure of make strict-check).
  */
 static const gchar *const venture_web_writing_gets[] = {
 	"/pay/:token/checkout",		/* creates or reuses a Stripe Checkout and stores it */
@@ -120,12 +122,38 @@ static VentureWebLaterTestHook	 later_test_hook;
 static gpointer			 later_test_hook_data;
 static VentureWebLaterCostHook	 later_cost_hook;
 static gpointer			 later_cost_hook_data;
+/* Test fixtures' GET routes declared writing, beside the list above. */
+static GPtrArray		*later_test_writing_gets;
 
 void
 venture_web_later_set_test_hook(VentureWebLaterTestHook hook, gpointer user_data)
 {
 	later_test_hook = hook;
 	later_test_hook_data = user_data;
+}
+
+void
+venture_web_later_declare_writing_get(const gchar *pattern)
+{
+	g_return_if_fail(NULL != pattern);
+
+	if (NULL == later_test_writing_gets)
+		later_test_writing_gets = g_ptr_array_new_with_free_func(g_free);
+	g_ptr_array_add(later_test_writing_gets, g_strdup(pattern));
+}
+
+/* Whether @pattern is a GET declared writing: the list, or a fixture's. */
+static gboolean
+venture_web_get_declared_writing(const gchar *pattern)
+{
+	guint i;
+
+	if (g_strv_contains(venture_web_writing_gets, pattern))
+		return TRUE;
+	for (i = 0; NULL != later_test_writing_gets && i < later_test_writing_gets->len; i++)
+		if (0 == g_strcmp0(g_ptr_array_index(later_test_writing_gets, i), pattern))
+			return TRUE;
+	return FALSE;
 }
 
 void
@@ -207,10 +235,20 @@ venture_web_later_run(gpointer data)
 	venture_web_pipeline_run(self, http, venture_web_later_route, self);
 	response = htmx_context_get_response(http);
 	later->response = (NULL != response) ? g_object_ref(response) : htmx_response_not_found();
+	/* A GET that wrote without being declared writing took its turn
+	 * lazily, statement by statement: correct, but another writer's
+	 * request could fall between its reads and its first write. Strict
+	 * mode reports it so the suite finds a new one before master does
+	 * (ticket #140); production only logs it at debug level. */
 	if (NULL != later->route && !later->route->writing &&
 	    venture_database_stack_writes(database) > later->writes_before)
-		g_debug("%s %s wrote without being declared writing; its turn was taken lazily",
+	{
+		g_autofree gchar *route = g_strdup_printf("%s %s",
 			htmx_method_to_string(later->route->method), later->route->pattern);
+
+		g_debug("%s wrote without being declared writing; its turn was taken lazily", route);
+		venture_database_strict_undeclared_write(route);
+	}
 	/* What this request alone sent, for a test that measures a route's
 	 * cost: the database's own counter also counts whatever else ran
 	 * while this fiber was parked on a statement (ticket #143). */
@@ -417,7 +455,7 @@ venture_web_route_add(VentureWebServer *self, HtmxMethod method, const gchar *pa
 	route->pattern = g_strdup(pattern);
 	route->method = method;
 	route->writing = HTMX_METHOD_GET != method && HTMX_METHOD_HEAD != method;
-	if (!route->writing && g_strv_contains(venture_web_writing_gets, pattern))
+	if (!route->writing && venture_web_get_declared_writing(pattern))
 		route->writing = TRUE;
 	g_ptr_array_add(self->routes, route);
 	htmx_router_add_route(htmx_server_get_router(self->server), method, pattern,

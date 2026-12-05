@@ -16,7 +16,9 @@
  *   - a writing route that yields parks its turn, so a plain stack can
  *     write meanwhile, and has it again when it resumes;
  *   - an error answer gives the turn back;
- *   - past server.max_request_fibers the server answers 503, Retry-After 1.
+ *   - past server.max_request_fibers the server answers 503, Retry-After 1;
+ *   - a GET that writes without being declared writing is reported by
+ *     strict mode (ticket #140), and a declared one is not.
  *
  * Each case asks from venture_web_later_set_test_hook(), which runs on the
  * request's fiber just before the handler.
@@ -27,6 +29,7 @@
 
 #include "core/venture-fiber-private.h"
 #include "db/venture-database-context-private.h"
+#include "db/venture-database-test-private.h"
 #include "web/venture-web-later-private.h"
 #include "venture-test-accounting.h"
 #include "venture-test-util.h"
@@ -196,6 +199,22 @@ fixture_tx_yield_route(HtmxRequest *request, GHashTable *params, gpointer data)
 	return htmx_response_new_with_content("committed");
 }
 
+/* A GET that writes: as /fixture/get-writes, not declared, its turn is
+ * taken lazily at the save; as /fixture/get-writes-declared, declared like
+ * the server's own in venture_web_writing_gets, before the handler
+ * (ticket #140). */
+static HtmxResponse *
+fixture_get_writes_route(HtmxRequest *request, GHashTable *params, gpointer data)
+{
+	Fixture *f = data;
+	g_autoptr(VentureEntity) company = g_object_new(VENTURE_TYPE_COMPANY, "name", "Lazily written", NULL);
+
+	(void)request;
+	(void)params;
+	g_assert_true(venture_database_save(f->database, company, NULL, NULL));
+	return htmx_response_new_with_content("written");
+}
+
 static HtmxResponse *
 fixture_error_route(HtmxRequest *request, GHashTable *params, gpointer data)
 {
@@ -258,6 +277,11 @@ fixture_setup(Fixture *f, gconstpointer data)
 		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, fixture_error_route, f);
 	venture_web_server_add_classified_route(f->server, HTMX_METHOD_POST, "/fixture/tx-yield",
 		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, fixture_tx_yield_route, f);
+	venture_web_server_add_classified_route(f->server, HTMX_METHOD_GET, "/fixture/get-writes",
+		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, fixture_get_writes_route, f);
+	venture_web_later_declare_writing_get("/fixture/get-writes-declared");
+	venture_web_server_add_classified_route(f->server, HTMX_METHOD_GET, "/fixture/get-writes-declared",
+		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, fixture_get_writes_route, f);
 	g_assert_true(venture_web_server_start(f->server, &error));
 	g_assert_no_error(error);
 	f->session = soup_session_new_with_options("timeout", 30, NULL);
@@ -324,6 +348,60 @@ test_get_declared_writing(Fixture *f, gconstpointer data)
 	g_assert_true(f->probe.on_fiber);
 	g_assert_true(f->probe.turn);
 	g_assert_cmpint(venture_database_get_turn_depth(f->database), ==, 0);
+}
+
+/*
+ * Ticket #140. A GET that writes without being declared writing takes its
+ * turn lazily: correct, but another writer's request can fall between its
+ * reads and its first write. Strict mode reports it -- an UNDECLARED line
+ * naming the route in the strict log (what make strict-check counts and
+ * tools/db-strict-report.sh fails on), a g_critical() in critical mode --
+ * and production does not. A GET declared writing that writes, and a GET
+ * that only reads, are never reported. Breaks if the lazy path goes back
+ * to a debug line only, or if a declared route is reported.
+ */
+static void
+test_undeclared_writing_get(Fixture *f, gconstpointer data)
+{
+	g_autofree gchar *log = g_build_filename(f->directory, "strict.log", NULL);
+	g_autofree gchar *text = NULL;
+	guint reports;
+
+	(void)data;
+	g_assert_true(g_setenv("VENTURE_DB_STRICT_LOG", log, TRUE));
+
+	/* Log mode: the undeclared GET is one line, naming its pattern. */
+	venture_database_set_strict(VENTURE_DATABASE_STRICT_LOG);
+	reports = venture_database_get_strict_reports();
+	g_assert_cmpuint(fixture_call(f, "GET", "/fixture/get-writes", NULL), ==, 200);
+	g_assert_cmpuint(venture_database_get_strict_reports(), ==, reports + 1);
+	g_assert_true(g_file_get_contents(log, &text, NULL, NULL));
+	g_assert_cmpstr(text, ==, "UNDECLARED\tGET /fixture/get-writes\n");
+
+	/* The same write in a GET declared writing, which holds the turn
+	 * from before its handler, and a GET that only reads. */
+	g_assert_cmpuint(fixture_call(f, "GET", "/fixture/get-writes-declared", NULL), ==, 200);
+	g_assert_cmpuint(f->probe.seen, ==, 1);
+	g_assert_true(f->probe.turn);
+	g_assert_cmpuint(fixture_call(f, "GET", "/api/v1/company", NULL), ==, 200);
+	g_assert_cmpuint(venture_database_get_strict_reports(), ==, reports + 1);
+	g_clear_pointer(&text, g_free);
+	g_assert_true(g_file_get_contents(log, &text, NULL, NULL));
+	g_assert_cmpstr(text, ==, "UNDECLARED\tGET /fixture/get-writes\n");
+
+	/* Critical mode: fatal in a test, so expected here. */
+	venture_database_set_strict(VENTURE_DATABASE_STRICT_CRITICAL);
+	g_test_expect_message("Venture", G_LOG_LEVEL_CRITICAL,
+		"GET /fixture/get-writes wrote without being declared writing*");
+	g_assert_cmpuint(fixture_call(f, "GET", "/fixture/get-writes", NULL), ==, 200);
+	g_test_assert_expected_messages();
+	g_assert_cmpuint(venture_database_get_strict_reports(), ==, reports + 2);
+
+	/* Production: the write still succeeds, and nothing is reported. */
+	venture_database_set_strict(VENTURE_DATABASE_STRICT_OFF);
+	g_assert_cmpuint(fixture_call(f, "GET", "/fixture/get-writes", NULL), ==, 200);
+	g_assert_cmpuint(venture_database_get_strict_reports(), ==, reports + 2);
+	g_unsetenv("VENTURE_DB_STRICT_LOG");
 }
 
 /* Breaks if a POST runs without the turn, or keeps it after answering. */
@@ -626,6 +704,8 @@ main(int argc, char **argv)
 	g_test_add("/request-fibers/get-declared-writing", Fixture, NULL, fixture_setup,
 		test_get_declared_writing, fixture_teardown);
 	g_test_add("/request-fibers/post", Fixture, NULL, fixture_setup, test_post, fixture_teardown);
+	g_test_add("/request-fibers/undeclared-writing-get", Fixture, NULL, fixture_setup,
+		test_undeclared_writing_get, fixture_teardown);
 	g_test_add("/request-fibers/table-route", Fixture, NULL, fixture_setup, test_table_route, fixture_teardown);
 	g_test_add("/request-fibers/error-releases-turn", Fixture, NULL, fixture_setup,
 		test_error_releases_turn, fixture_teardown);

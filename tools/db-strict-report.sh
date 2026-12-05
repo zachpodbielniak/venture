@@ -22,6 +22,16 @@
 # converted by step 4a, separately. Every other report is a timer or a
 # completion, which step 4b/4c converted, and is expected to be none: the
 # script exits 1 when there is any, and prints where each came from.
+#
+# Strict mode also writes a line for a GET route that wrote without being
+# declared writing (VENTURE ticket #140; venture_web_writing_gets in
+# src/web/venture-web-later.inc):
+#
+#   UNDECLARED<TAB>GET /pattern
+#
+# Each is listed with the test binaries that hit it, and any is a failure:
+# the route is to be declared, so it takes the writer turn before its
+# reads.
 
 set -euo pipefail
 
@@ -33,7 +43,9 @@ Usage: db-strict-report.sh DIR
 Reads every DIR/*.strict file a `make strict-check` run left (one per test
 binary), resolves the call sites and prints how many reports each kind
 had: request routes (step 4a) and everything else (timers and background
-completions, step 4b/4c). Exits 1 when the second count is not zero.
+completions, step 4b/4c), then every GET route that wrote without being
+declared writing. Exits 1 when the second count is not zero, or when any
+GET was undeclared.
 
 Examples:
   db-strict-report.sh build/release/strict-results
@@ -135,6 +147,10 @@ main () {
 	local key
 	local requests=0
 	local others=0
+	local undeclared=0
+	local route
+	local -A undeclared_routes=()
+	local -A undeclared_tests=()
 	local is_request
 	local i
 	local -a frames=()
@@ -156,6 +172,14 @@ main () {
 		test_name="$(basename "${file}" .strict)"
 		while IFS= read -r line
 		do
+			if [[ "${line}" == UNDECLARED$'\t'* ]]
+			then
+				route="${line#UNDECLARED$'\t'}"
+				undeclared=$((undeclared + 1))
+				undeclared_routes["${route}"]=$(( ${undeclared_routes["${route}"]:-0} + 1 ))
+				undeclared_tests["${route}"]="${undeclared_tests["${route}"]:+${undeclared_tests["${route}"]} }${test_name}"
+				continue
+			fi
 			[[ "${line}" == STRICT$'\t'* ]] || continue
 			IFS=$'\t' read -r _ source rest <<< "${line}"
 			read -r -a frames <<< "${rest}"
@@ -222,7 +246,17 @@ main () {
 		printf '    %5d  %s\n             in: %s\n' "${other_sites[${key}]}" "${key}" \
 			"$(tr ' ' '\n' <<< "${other_tests[${key}]}" | sort -u | head -n 5 | tr '\n' ' ')"
 	done
-	if [[ ${others} -ne 0 ]]
+	echo "  undeclared writing GETs: ${undeclared} in ${#undeclared_routes[@]} route(s)"
+	if [[ ${undeclared} -ne 0 ]]
+	then
+		echo "    (count  route: add each to venture_web_writing_gets, src/web/venture-web-later.inc)"
+		for route in "${!undeclared_routes[@]}"
+		do
+			printf '    %5d  %s\n             in: %s\n' "${undeclared_routes[${route}]}" "${route}" \
+				"$(tr ' ' '\n' <<< "${undeclared_tests[${route}]}" | sort -u | head -n 5 | tr '\n' ' ')"
+		done
+	fi
+	if [[ ${others} -ne 0 || ${undeclared} -ne 0 ]]
 	then
 		exit 1
 	fi

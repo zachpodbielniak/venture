@@ -42,6 +42,19 @@ void
 venture_web_later_set_test_hook(VentureWebLaterTestHook hook, gpointer user_data);
 
 /*
+ * venture_web_later_declare_writing_get:
+ * @pattern: a GET route's pattern, as it will be registered
+ *
+ * Declares a test fixture's GET route writing, as venture_web_writing_gets
+ * declares the server's own: it takes the writer turn before its handler,
+ * and strict mode does not report its writes (ticket #140). Call it on
+ * the main thread before the route is added; it lasts for the process.
+ * For the test suite only.
+ */
+void
+venture_web_later_declare_writing_get(const gchar *pattern);
+
+/*
  * VentureWebLaterCostHook:
  * @request: the request just answered (its response not yet written)
  * @statements: the SQL statements its fiber sent, on any database

@@ -2,6 +2,7 @@
 #include <venture.h>
 #include <libsoup/soup.h>
 #include <unistd.h>
+#include "web/venture-web-later-private.h"
 #include "venture-test-accounting.h"
 #include "venture-test-util.h"
 
@@ -763,6 +764,8 @@ test_tenant_http(TenantFixture *f, gconstpointer data)
 		"server-port", (gint64)port, NULL);
 	context = venture_context_new(f->config, f->database);
 	server = venture_web_server_new(context, &error); g_assert_no_error(error);
+	/* It suspends the workspace: a GET that writes, declared so (#140). */
+	venture_web_later_declare_writing_get("/fixture/concurrent-suspension");
 	venture_web_server_add_classified_route(server, HTMX_METHOD_GET, "/fixture/concurrent-suspension",
 		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, tenant_suspend_during_response, f);
 	g_assert_true(venture_web_server_start(server, &error)); g_assert_no_error(error);

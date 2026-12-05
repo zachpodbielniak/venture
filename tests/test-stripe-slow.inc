@@ -307,6 +307,8 @@ test_later_refused(Fixture *f, gconstpointer data)
 	g_assert_true(venture_tenant_service_initialize(tenant, &error));
 	g_assert_no_error(error);
 	server = start_server(f, &state_dir);
+	/* It suspends the workspace: a GET that writes, declared so (#140). */
+	venture_web_later_declare_writing_get("/test/later-refused");
 	venture_web_server_add_classified_route(server, HTMX_METHOD_GET, "/test/later-refused",
 		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, later_refused_route, server);
 	later_refused_runs = 0;
