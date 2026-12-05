@@ -334,11 +334,14 @@ venture_web_avatar_answer(
 }
 
 /*
- * Whether an upload may be answered after its handler returns. Hosted
- * installs keep every request on the main thread, as their read workers
- * do: the per-workspace support scope and admission wrap the handler
- * (venture_web_hosted_preflight()), and a save after it returns would run
- * outside them. There the decode stays inline, still in the one slot.
+ * Whether an upload may be answered after its handler returns. Not on a
+ * hosted install, where the decode stays inline, still in the one slot:
+ * the per-workspace support scope and admission once wrapped the handler
+ * on the main thread (venture_web_hosted_preflight()), and a save after
+ * it returned would have run outside them. Since #98 step 4a the whole
+ * pipeline, scopes included, runs on the request's fiber, so that reason
+ * is gone; the inline decode now just holds the main thread for its
+ * length. VENTURE ticket #146 is to drop this special case.
  */
 static gboolean
 venture_web_avatar_may_defer(VentureWebServer *self)

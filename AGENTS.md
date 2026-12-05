@@ -652,11 +652,13 @@ threads (`server.read_workers`, 4; 0 keeps everything on the main thread).
   bytes. Middleware that reads the response after `next()` must handle a
   deferred one with `htmx_response_on_complete()`, as the metrics
   middleware does.
-- **Hosted installs and in-memory databases never use the workers.** The
-  first because workspace admission and support scopes wrap the handler;
-  the second because each connection to `:memory:` is a different empty
-  database. So most of the suite runs the main-thread path, and
-  `tests/test-parallel.c` uses a file.
+- **Hosted installs and in-memory databases use them too, since #98 step
+  5** (`venture_web_parallel_start()`). Every request is a fiber, so a
+  support scope and admission travel with it, and an in-memory database is
+  a named memdb every connection of the process shares. They were once
+  excluded -- admission and support scopes wrapped a main-thread handler,
+  and each `:memory:` connection was a different empty database -- and
+  older passages may still say so. `tests/test-parallel.c` uses a file.
 - **A new parallel route** authenticates, checks roles and builds its
   query on the main thread, then submits; never authenticate on a worker
   (sessions are written on sign-in paths).

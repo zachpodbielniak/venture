@@ -483,11 +483,14 @@ venture_web_later_get_cancellable(HtmxRequest *request)
 
 /*
  * Whether a route that waits on a far end answers through
- * venture_web_answer_later(): always, except under a support capability,
- * where the route calls its work directly. Both now run on the request's
- * own fiber, under its own scopes (VENTURE #98 step 4a), so either way
- * the wait yields; the distinction is kept only because the support path
- * is the one venture_web_api_action_waits() documents.
+ * venture_web_answer_later() (TRUE) or calls its work directly (FALSE,
+ * under a support capability). Since VENTURE #98 step 4a the two are the
+ * same thing: every request runs its whole pipeline, support scope
+ * included, on a fiber of its own, and venture_web_answer_later() called
+ * from a route runs its callback at once on that fiber. Either way the
+ * work runs on the request's fiber, under its scopes, and its wait
+ * yields. The check survives only in the routes that still ask it, and
+ * venture_web_api_action_waits() makes the same choice for actions.
  */
 static gboolean
 venture_web_waits_later(VentureWebServer *self)

@@ -648,9 +648,11 @@ venture_fiber_release(VentureFiberHold *hold)
  * A wait does it the fiber's way instead. On a fiber it yields, and the
  * callback wakes it from the main loop -- not while a transaction is
  * open, which the database says has finished, as for a hold. On a plain
- * stack (a command-line tool, a test, a request under a support scope,
- * which must stay on its own dispatch) there is nothing to yield to, so
- * the call is made on a private context the caller iterates alone: it
+ * stack (a command-line tool, a test, work a fiber's own nested main loop
+ * dispatches) and on a fiber with a transaction open there is nothing to
+ * yield to, so the call is made on a private context the caller iterates
+ * alone. (A request under a support scope used to be such a stack; since
+ * #98 step 4a it runs on its own fiber, scope and all, and yields.) It
  * blocks, as a synchronous call does, but nothing else of the main
  * loop's -- no request, no automation -- runs nested inside it, and the
  * gate's and the listener's accounting is untouched. That loop is the

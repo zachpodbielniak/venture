@@ -92,7 +92,7 @@ Decoding is the expensive step: an honest 4096 pixel PNG costs about 220 ms and 
 
 There is exactly one decode slot in the process (=venture_avatar_render_slot_acquire()=). An upload that arrives while another picture is being decoded is refused at once -- 503 with =Retry-After: 5= from the API, the "busy" notice on the pages -- never queued, because a queue of decodes is a queue of that cost. The checks that need no decoder still run first, so a bad file is told what is wrong with it even while the slot is taken. A caller outside the web server (=venture_avatar_set()=, =venture_avatar_render()=) uses the same slot and is refused the same way, with =G_IO_ERROR_BUSY=.
 
-A hosted install keeps every request on the main thread, as its read workers do: its per-workspace support scope and admission wrap the handler, and a save made after the handler returned would run outside them. There the decode stays inline, still in the one slot.
+A hosted install still decodes inline, on the request's own stack, in the one slot (=venture_web_avatar_may_defer()= answers no when hosted mode or the tenant service is on). That was because a hosted request once ran on the main thread with its support scope and admission wrapped around the handler, so a save after the handler returned would have run outside them. Since #98 step 4a every request runs its whole pipeline -- preflight, support scope, admission -- on a fiber of its own that carries those scopes across a yield, so the reason no longer holds; but the decode does not yield, and while it runs the main thread serves nobody else. Ticket #146 is to render on the worker there too and wait for it the fiber's way.
 
 * What is kept
 

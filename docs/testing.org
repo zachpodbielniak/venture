@@ -401,7 +401,7 @@ answer = call(f, "/api/v1/lightsite/billing/enroll", body, 201);
 venture_web_later_set_cost_hook(NULL, NULL);
 #+end_src
 
-The tally does not see a read worker's statements; a hosted install, where these costs matter, never uses the workers. =/hosted-billing/enroll-cost-ignores-background= pins it: a statement sent from a spawned fiber while the enrollment is in flight moves the database's count for the window (130) and not the request's (129).
+The tally counts every statement the fiber itself sends, a read sent to a read connection included (it is counted on the stack that sends it); the render pool turns rows into JSON and sends none. =/hosted-billing/enroll-cost-ignores-background= pins it: a statement sent from a spawned fiber while the enrollment is in flight moves the database's count for the window (130) and not the request's (129).
 
 ** The demo's clock
 :PROPERTIES:

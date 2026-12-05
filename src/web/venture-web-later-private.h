@@ -63,8 +63,9 @@ venture_web_later_declare_writing_get(const gchar *pattern);
  *
  * Called on the request's fiber once its pipeline has answered. Counts
  * only that fiber's own work (venture_fiber_get_statement_count()), never
- * a timer's or another request's that ran while it was parked, and not a
- * read worker's (a hosted install never uses them). For the test suite
+ * a timer's or another request's that ran while it was parked; its reads
+ * sent to a read connection are counted, on the fiber that sent them, and
+ * the render pool sends no statements. For the test suite
  * only: a route whose cost must stay local is measured with it (ticket
  * #143). It must not call into the database.
  */
