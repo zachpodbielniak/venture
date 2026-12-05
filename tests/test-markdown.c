@@ -385,16 +385,32 @@ test_bounded(void)
  * from a character: the two that were quadratic (a wall of '[', and
  * "[a]("), the title scan, and the ones that stay linear (emphasis,
  * code, a bare address, a mention, a #type/id, a pipe row, a fence).
- * Each body is the renderer's own input cap. Under two seconds, and the
- * text comes back escaped rather than as a link, except the bare address
- * which is a link on purpose.
+ * Each body is the renderer's own input cap, and the text comes back
+ * escaped rather than as a link, except the bare address which is a link
+ * on purpose.
  *
- * The bound is this thread's CPU time, not wall time: rendering is pure
- * computation in the calling thread, so CPU time does not grow when the
- * machine is busy (a parallel make test pushed wall time past 2 s on a
- * 0.1 s render). The quadratic scans this guards against took 20 s and
- * more of CPU on these bodies, so 2 s still catches them.
+ * What is proved is that the scan is linear, not that the machine is
+ * fast (ticket #136). An absolute bound of 2 s of CPU failed under a
+ * parallel make test: CPU time is not wall time, but it still grows on a
+ * busy machine (shared caches, SMT siblings, a lower clock), and the
+ * wall of '[' took 2.9 s there against well under one alone. So each
+ * body is also rendered at a sixteenth of its size in the same run, and
+ * the full render may take at most MD_TEST_SCALE_SLACK times sixteen as
+ * long. A quadratic scan takes 256 times as long for sixteen times the
+ * text; a linear one about sixteen. Both renders run on the same core
+ * moments apart, so whatever load slows one slows the other.
+ *
+ * A render faster than MD_TEST_SCALE_FLOOR is not compared: a quadratic
+ * scan of the input cap takes tens of seconds (it did, before the fix),
+ * and below that floor the small render is short enough for timer and
+ * cache noise to swing the ratio. MD_TEST_HANG_SECONDS is a hang catcher
+ * only.
  */
+#define MD_TEST_SCALE_PARTS (16)
+#define MD_TEST_SCALE_SLACK (3.0)
+#define MD_TEST_SCALE_FLOOR (0.05)
+#define MD_TEST_HANG_SECONDS (10.0)
+
 static gchar *
 repeat_to(
 	const gchar	*unit,
@@ -433,23 +449,89 @@ thread_cpu_seconds(void)
 	return (gdouble)now.tv_sec + (gdouble)now.tv_nsec / 1e9;
 }
 
+/* The least of @runs renders of @text, in this thread's CPU seconds.
+ * The least, not the mean: a render is never faster than its work, so
+ * the smallest figure is the one with the least noise in it. Keeps the
+ * last render's markup in @html when it is not NULL. */
+static gdouble
+render_cpu_seconds(
+	const gchar	*text,
+	const VentureMarkdownOptions *options,
+	guint		 runs,
+	gchar		**html
+){
+	gdouble least = G_MAXDOUBLE;
+	guint run;
+
+	for (run = 0; run < runs; run++)
+	{
+		gdouble started;
+		gdouble elapsed;
+		gchar *rendered;
+
+		started = thread_cpu_seconds();
+		rendered = venture_markdown_to_html(text, options);
+		elapsed = thread_cpu_seconds() - started;
+
+		least = MIN(least, elapsed);
+
+		if (NULL != html && run + 1 == runs)
+			*html = rendered;
+		else
+			g_free(rendered);
+	}
+
+	return least;
+}
+
+/*
+ * render_within:
+ * @name: what the body is, for the failure message
+ * @text: the body, the renderer's input cap
+ * @options: (nullable): render options
+ *
+ * Renders @text, fails the test if the render does not scale linearly
+ * with the body (see the comment above), and checks the markup holds only
+ * the renderer's own tags.
+ *
+ * Returns: (transfer full): the markup of @text
+ */
 static gchar *
 render_within(
 	const gchar	*name,
 	const gchar	*text,
-	const VentureMarkdownOptions *options,
-	gdouble		 limit
+	const VentureMarkdownOptions *options
 ){
-	gdouble started;
-	gchar *html;
-	gdouble elapsed;
+	g_autofree gchar *part = NULL;
+	gchar *html = NULL;
+	gdouble whole;
+	gdouble small;
+	gdouble allowed;
 
-	started = thread_cpu_seconds();
-	html = venture_markdown_to_html(text, options);
-	elapsed = thread_cpu_seconds() - started;
+	/* The whole body first, once: a quadratic scan is caught by the hang
+	 * bound here before it is ever run twice. */
+	whole = render_cpu_seconds(text, options, 1, &html);
+	if (whole >= MD_TEST_HANG_SECONDS)
+		g_error("%s rendered in %.3fs of CPU (hang bound %.1fs)", name, whole, MD_TEST_HANG_SECONDS);
 
-	if (elapsed >= limit)
-		g_error("%s rendered in %.3fs of CPU (limit %.1fs)", name, elapsed, limit);
+	if (whole >= MD_TEST_SCALE_FLOOR)
+	{
+		/* Again, keeping the faster of the two, then the sixteenth
+		 * three times. Cutting a repeated unit mid-way leaves the
+		 * same pattern, which is all the scans see. */
+		whole = MIN(whole, render_cpu_seconds(text, options, 1, NULL));
+		part = g_strndup(text, strlen(text) / MD_TEST_SCALE_PARTS);
+		small = render_cpu_seconds(part, options, 3, NULL);
+		allowed = MAX(small, 1e-6) * MD_TEST_SCALE_PARTS * MD_TEST_SCALE_SLACK;
+
+		g_test_message("%s: %.4fs of CPU for 1/%d of the body, %.4fs for all of it (%.1fx)",
+			name, small, MD_TEST_SCALE_PARTS, whole, whole / MAX(small, 1e-6));
+
+		if (whole > allowed)
+			g_error("%s does not scale linearly: %.3fs of CPU for the body, %.4fs for 1/%d of it "
+				"(%.1fx; at most %.0fx allowed)", name, whole, small, MD_TEST_SCALE_PARTS,
+				whole / MAX(small, 1e-6), MD_TEST_SCALE_PARTS * MD_TEST_SCALE_SLACK);
+	}
 
 	assert_only_own_tags(html);
 
@@ -495,7 +577,7 @@ assert_plain_wall(
 	 * the whole 256 KiB that was rendered; the comparison is the text
 	 * the paragraph keeps. */
 	shown = g_strstrip(g_strdup(text));
-	html = render_within(name, text, NULL, 2.0);
+	html = render_within(name, text, NULL);
 	g_assert_true(strlen(html) == (strlen(shown) + strlen("<p></p>")));
 	g_assert_cmpint(memcmp(html + 3, shown, strlen(shown)), ==, 0);
 	g_assert_true(g_str_has_suffix(html, "</p>"));
@@ -522,7 +604,7 @@ test_link_scans_are_bounded(void)
 	assert_plain_wall("pipes", "|");
 
 	code = repeat_to("`x", total);
-	html = render_within("code", code, NULL, 2.0);
+	html = render_within("code", code, NULL);
 	g_assert_nonnull(strstr(html, "<code>x</code>"));
 	g_assert_null(strstr(html, "<a "));
 
@@ -531,14 +613,14 @@ test_link_scans_are_bounded(void)
 	 * and the quote is escaped. */
 	titles = repeat_to("[a](https://example.com/ \"x", total);
 	g_free(html);
-	html = render_within("link-title", titles, NULL, 2.0);
+	html = render_within("link-title", titles, NULL);
 	g_assert_true(g_str_has_prefix(html, "<p>[a]("));
 	g_assert_nonnull(strstr(html, "&quot;"));
 	g_assert_null(strstr(html, ">[a](https://example.com/"));
 
 	address = repeat_to("http://x", total);
 	g_free(html);
-	html = render_within("autolink", address, NULL, 2.0);
+	html = render_within("autolink", address, NULL);
 	g_assert_true(g_str_has_prefix(html,
 		"<p><a href=\"http://x"));
 	g_assert_nonnull(strstr(html, "</a></p>"));
@@ -549,7 +631,7 @@ test_link_scans_are_bounded(void)
 
 	mention = repeat_to("@a ", total);
 	g_free(html);
-	html = render_within("mention", mention, &options, 2.0);
+	html = render_within("mention", mention, &options);
 	{
 		g_autofree gchar *shown = g_strstrip(g_strdup(mention));
 
@@ -560,7 +642,7 @@ test_link_scans_are_bounded(void)
 
 	reference = repeat_to("#a/12 ", total);
 	g_free(html);
-	html = render_within("reference", reference, &options, 2.0);
+	html = render_within("reference", reference, &options);
 	{
 		g_autofree gchar *shown = g_strstrip(g_strdup(reference));
 
@@ -574,7 +656,7 @@ test_link_scans_are_bounded(void)
 	fence = repeat_to("`", total);
 	/* A line of backticks is a fence, one pass over the line, not a
 	 * search per backtick. */
-	html = render_within("fence", fence, NULL, 2.0);
+	html = render_within("fence", fence, NULL);
 	g_assert_cmpstr(html, ==, "<pre><code></code></pre>");
 }
 
@@ -727,7 +809,9 @@ test_excerpt_long_body(void)
 	timer = g_timer_new();
 	source = venture_notify_excerpt_source(body, &owned);
 	excerpt = venture_markdown_to_text(source, 140);
-	g_assert_cmpfloat(g_timer_elapsed(timer, NULL), <, 2.0);
+	/* Wall time, so a hang catcher only (ticket #136): what proves the
+	 * excerpt is bounded is the length of its source, asserted next. */
+	g_assert_cmpfloat(g_timer_elapsed(timer, NULL), <, MD_TEST_HANG_SECONDS);
 	g_assert_nonnull(owned);
 	g_assert_true(source == owned);
 	g_assert_cmpuint(strlen(source), <=, (gsize)VENTURE_NOTIFY_EXCERPT_SOURCE_BYTES);
