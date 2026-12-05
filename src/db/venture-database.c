@@ -2581,6 +2581,7 @@ venture_database_execute(
 	}
 
 	__atomic_add_fetch(&self->statements, 1, __ATOMIC_RELAXED);
+	venture_fiber_count_statement();
 	statement.kind = VENTURE_STATEMENT_EXECUTE;
 	statement.sql = sql;
 	statement.params = params;
@@ -2651,6 +2652,7 @@ venture_database_read(
 		reader = reader_pick(self);
 
 		__atomic_add_fetch(&self->statements, 1, __ATOMIC_RELAXED);
+		venture_fiber_count_statement();
 		ok = venture_database_send_on(self,
 			g_ptr_array_index(self->readers, reader), statement, &local_error);
 		reader_done(self, reader);
@@ -2670,6 +2672,7 @@ venture_database_read(
 		}
 
 		__atomic_add_fetch(&self->statements, 1, __ATOMIC_RELAXED);
+		venture_fiber_count_statement();
 		ok = venture_database_send(self, statement, &local_error);
 		writer_turn_unlock(self);
 	}
@@ -4280,6 +4283,7 @@ venture_database_find_each(
 		for (i = 0; i < chunk->len && go_on; i++)
 		{
 			__atomic_add_fetch(&self->streamed_rows, 1, __ATOMIC_RELAXED);
+			venture_fiber_count_streamed_row();
 			go_on = func(g_ptr_array_index(chunk, i), user_data);
 		}
 		if (!go_on || chunk->len < VENTURE_DATABASE_BUILD_CHUNK)

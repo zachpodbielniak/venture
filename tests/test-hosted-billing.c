@@ -7,6 +7,8 @@
 #include "venture-test-accounting.h"
 #include "venture-test-util.h"
 #include "db/venture-migrations.h"
+#include "core/venture-fiber-private.h"
+#include "web/venture-web-later-private.h"
 
 typedef struct {
 	VentureDatabase *db;
@@ -601,16 +603,85 @@ static gint64 signed_up(Fixture *f, guint n)
 	return json_object_get_int_member(json_node_get_object(business), "organization_id");
 }
 
-/* What one enrollment sends and builds, as statements and streamed rows. */
-static void enroll_cost(Fixture *f, gint64 business, guint64 *statements, guint64 *rows)
+/*
+ * One enrollment's own cost, as the request pipeline reports it: the
+ * statements and streamed rows of the enroll request's fiber alone.
+ *
+ * Not venture_database_get_statement_count() around the call: that counts
+ * every statement on the database, and since #98 step 5 the main loop
+ * keeps running while a request is parked on a statement, so a timer's
+ * fiber could land one inside the window -- 130 == 129 once under make
+ * -j20 test (ticket #143). The database-wide count is still returned, so
+ * a test can show that something else did run in the window.
+ */
+typedef struct {
+	guint64 statements;
+	guint64 rows;
+	guint answered;
+	/* Set by test_enroll_cost_ignores_background(): run one statement on
+	 * another fiber while the enroll request is in flight. */
+	VentureDatabase *inject;
+	gboolean background_ran;
+} EnrollWatch;
+
+static EnrollWatch enroll_watch;
+
+static void enroll_cost_seen(HtmxRequest *request, guint64 statements, guint64 rows, gpointer data)
+{
+	EnrollWatch *watch = data;
+	if (0 != g_strcmp0(htmx_request_get_path(request), "/api/v1/lightsite/billing/enroll")) return;
+	watch->statements = statements;
+	watch->rows = rows;
+	watch->answered++;
+}
+
+/* A timer's work, as far as the database can tell: a fiber of its own. */
+static void background_statement(gpointer data)
+{
+	EnrollWatch *watch = data;
+	g_autoptr(GError) error = NULL;
+	OrmResult *result = venture_database_query_raw(watch->inject, "SELECT 1", NULL, &error);
+	g_assert_no_error(error);
+	g_clear_object(&result);
+	watch->background_ran = TRUE;
+}
+
+/* On the enroll request's fiber, just before its route: start the
+ * background work, which runs while the request is still in flight. */
+static void inject_background(HtmxRequest *request, gpointer data)
+{
+	EnrollWatch *watch = data;
+	if (NULL == watch->inject || 0 != g_strcmp0(htmx_request_get_path(request), "/api/v1/lightsite/billing/enroll")) return;
+	g_assert_true(venture_fiber_spawn(watch->inject, background_statement, watch, NULL));
+}
+
+/* What one enrollment sends and builds, as statements and streamed rows;
+ * @database_statements, when given, is everything the database sent from
+ * before the call until the request's own work and any it injected ended. */
+static void enroll_cost_counted(Fixture *f, gint64 business, guint64 *statements, guint64 *rows, guint64 *database_statements)
 {
 	g_autofree gchar *body = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT ",\"plan_price_id\":%" G_GINT64_FORMAT "}",
 		business, f->price);
 	g_autoptr(JsonNode) answer = NULL;
-	guint64 sent = venture_database_get_statement_count(f->db), built = venture_database_get_streamed_row_count(f->db);
+	guint64 sent = venture_database_get_statement_count(f->db);
+	enroll_watch.answered = 0;
+	enroll_watch.background_ran = FALSE;
+	venture_web_later_set_cost_hook(enroll_cost_seen, &enroll_watch);
 	answer = call(f, "/api/v1/lightsite/billing/enroll", body, 201);
-	*statements = venture_database_get_statement_count(f->db) - sent;
-	*rows = venture_database_get_streamed_row_count(f->db) - built;
+	venture_web_later_set_cost_hook(NULL, NULL);
+	/* Injected work must have run before the window closes, or it proves
+	 * nothing: it waits for the request's writer turn, so it may still be
+	 * queued when the answer arrives. */
+	while (NULL != enroll_watch.inject && !enroll_watch.background_ran) g_main_context_iteration(NULL, TRUE);
+	g_assert_cmpuint(enroll_watch.answered, ==, 1);
+	*statements = enroll_watch.statements;
+	*rows = enroll_watch.rows;
+	if (NULL != database_statements) *database_statements = venture_database_get_statement_count(f->db) - sent;
+}
+
+static void enroll_cost(Fixture *f, gint64 business, guint64 *statements, guint64 *rows)
+{
+	enroll_cost_counted(f, business, statements, rows, NULL);
 }
 
 /* Enrollment answers the sign-up's plan step inside the daemon's and the
@@ -634,8 +705,37 @@ static void test_enroll_cost_is_local(Fixture *f, gconstpointer unused)
 	enroll_cost(f, signed_up(f, 11), &later_statements, &later_rows);
 	g_test_message("enroll: %" G_GUINT64_FORMAT " statements and %" G_GUINT64_FORMAT " rows second, "
 		"%" G_GUINT64_FORMAT " and %" G_GUINT64_FORMAT " twelfth", first_statements, first_rows, later_statements, later_rows);
+	g_assert_cmpuint(first_statements, >, 0);
 	g_assert_cmpuint(later_statements, ==, first_statements);
 	g_assert_cmpuint(later_rows, ==, first_rows);
+}
+
+/* The cost is the request's own: a statement another fiber sends while
+ * the enrollment is in flight -- a timer's, say -- is in the database's
+ * count for that window and not in the request's (ticket #143). Without
+ * the per-fiber tally this test's second figure would differ by one. */
+static void test_enroll_cost_ignores_background(Fixture *f, gconstpointer unused)
+{
+	guint64 first_statements, first_rows, quiet_database, statements, rows, database;
+	(void)unused;
+	enroll_cost(f, f->business, &first_statements, &first_rows);
+	enroll_cost_counted(f, signed_up(f, 0), &first_statements, &first_rows, &quiet_database);
+	enroll_watch.inject = f->db;
+	venture_web_later_set_test_hook(inject_background, &enroll_watch);
+	enroll_cost_counted(f, signed_up(f, 1), &statements, &rows, &database);
+	venture_web_later_set_test_hook(NULL, NULL);
+	enroll_watch.inject = NULL;
+	g_test_message("enroll: %" G_GUINT64_FORMAT " statements alone (%" G_GUINT64_FORMAT " on the database), "
+		"%" G_GUINT64_FORMAT " with background work (%" G_GUINT64_FORMAT " on the database)",
+		first_statements, quiet_database, statements, database);
+	g_assert_true(enroll_watch.background_ran);
+	g_assert_cmpuint(first_statements, >, 0);
+	/* The injected statement did land in the window... */
+	g_assert_cmpuint(database, >, statements);
+	g_assert_cmpuint(database, !=, quiet_database);
+	/* ...and the request's own cost did not move. */
+	g_assert_cmpuint(statements, ==, first_statements);
+	g_assert_cmpuint(rows, ==, first_rows);
 }
 
 int main(int argc, char **argv)
@@ -661,6 +761,7 @@ int main(int argc, char **argv)
 	g_test_add("/hosted-billing/cancel-published-prepaid", Fixture, "annual", setup, test_cancel_published_prepaid, teardown);
 	g_test_add("/hosted-billing/prepaid-monthly-refused", Fixture, NULL, setup, test_prepaid_terms, teardown);
 	g_test_add("/hosted-billing/enrollment", Fixture, NULL, setup, test_enrollment, teardown);
+	g_test_add("/hosted-billing/enroll-cost-ignores-background", Fixture, NULL, setup, test_enroll_cost_ignores_background, teardown);
 	g_test_add("/hosted-billing/enroll-cost-is-local", Fixture, NULL, setup, test_enroll_cost_is_local, teardown);
 	g_test_add("/hosted-billing/activation", Fixture, NULL, setup, test_activation, teardown);
 	g_test_add("/hosted-billing/publish-without-card", Fixture, NULL, setup, test_publish_without_card, teardown);

@@ -118,12 +118,21 @@ typedef struct
 
 static VentureWebLaterTestHook	 later_test_hook;
 static gpointer			 later_test_hook_data;
+static VentureWebLaterCostHook	 later_cost_hook;
+static gpointer			 later_cost_hook_data;
 
 void
 venture_web_later_set_test_hook(VentureWebLaterTestHook hook, gpointer user_data)
 {
 	later_test_hook = hook;
 	later_test_hook_data = user_data;
+}
+
+void
+venture_web_later_set_cost_hook(VentureWebLaterCostHook hook, gpointer user_data)
+{
+	later_cost_hook = hook;
+	later_cost_hook_data = user_data;
 }
 
 static void
@@ -202,6 +211,16 @@ venture_web_later_run(gpointer data)
 	    venture_database_stack_writes(database) > later->writes_before)
 		g_debug("%s %s wrote without being declared writing; its turn was taken lazily",
 			htmx_method_to_string(later->route->method), later->route->pattern);
+	/* What this request alone sent, for a test that measures a route's
+	 * cost: the database's own counter also counts whatever else ran
+	 * while this fiber was parked on a statement (ticket #143). */
+	if (NULL != later_cost_hook)
+	{
+		VentureFiber *fiber = venture_fiber_current();
+
+		later_cost_hook(later->request, venture_fiber_get_statement_count(fiber),
+			venture_fiber_get_streamed_row_count(fiber), later_cost_hook_data);
+	}
 	/* Given back after the answer is built, before it is written: the
 	 * done function writes it. Every path above comes through here. */
 	g_clear_pointer(&later->turn, venture_database_turn_free);

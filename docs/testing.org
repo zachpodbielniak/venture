@@ -374,6 +374,35 @@ Fakes the tests talk *to* -- an SMTP or IMAP stub, an OIDC provider, a receipt p
 
 =test-ports= starts a port-0 server and requires =get_port()= and the base URL to name the bound port and =/api/v1/health= to answer there; starts two port-0 servers in one process and requires two ports; occupies a port and requires a server told that port to fail with "Cannot listen on" (the phrase the subprocess retry keys on) while a port-0 server beside it starts; requires =venture_test_free_port()= never to return a held port and always to return a bindable one; and reads every file under =tests/= for a line that calls =getpid()= and mentions a port, so a fixture copied from an old one cannot bring the arithmetic back.
 
+** A request's statement cost
+:PROPERTIES:
+:CUSTOM_ID: request-statement-cost
+:END:
+
+A test that holds a route to a fixed cost -- "the twelfth business enrolls in the same statements as the second" -- measures the request's own statements, not the database's. =venture_database_get_statement_count()= counts every statement on the handle, and since #98 step 5 the main loop keeps running while a request is parked on a statement: a timer's fiber, or another request, can send one inside the window. =/hosted-billing/enroll-cost-is-local= read the database-wide counter around its call and failed once under =make -j20 test= with =130 == 129= (ticket #143).
+
+Each fiber keeps its own tally, counted where the database counts its own: =venture_fiber_count_statement()= and =venture_fiber_count_streamed_row()= add to the fiber that is running (=venture_fiber_current()=), so not a nested main loop's work on a fiber's stack and never another thread's (=src/core/venture-fiber.c=). =venture_web_later_set_cost_hook()= (=src/web/venture-web-later-private.h=) reports each request's tally from its fiber once the pipeline has answered:
+
+#+begin_src C
+static void
+cost_seen(HtmxRequest *request, guint64 statements, guint64 rows, gpointer data)
+{
+	Cost *cost = data;
+
+	if (0 == g_strcmp0(htmx_request_get_path(request), "/api/v1/lightsite/billing/enroll"))
+	{
+		cost->statements = statements;
+		cost->rows = rows;
+	}
+}
+
+venture_web_later_set_cost_hook(cost_seen, &cost);
+answer = call(f, "/api/v1/lightsite/billing/enroll", body, 201);
+venture_web_later_set_cost_hook(NULL, NULL);
+#+end_src
+
+The tally does not see a read worker's statements; a hosted install, where these costs matter, never uses the workers. =/hosted-billing/enroll-cost-ignores-background= pins it: a statement sent from a spawned fiber while the enrollment is in flight moves the database's count for the window (130) and not the request's (129).
+
 ** The demo's clock
 :PROPERTIES:
 :CUSTOM_ID: demo-clock

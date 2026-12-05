@@ -79,6 +79,8 @@ struct _VentureFiber
 	gpointer		 data;
 	VentureFiber		*outer;		/* running when this one was woken */
 	gint			 depth;		/* g_main_depth() it was woken at */
+	guint64			 statements;	/* sent on this fiber's own turns */
+	guint64			 streamed_rows;	/* built by find_each() on them */
 	gboolean		 started;
 	gboolean		 done;
 #ifdef VENTURE_FIBER_ASAN
@@ -239,6 +241,48 @@ venture_fiber_new(
 	self->data = data;
 	fiber_live++;
 	return self;
+}
+
+/*
+ * The tallies. Counted where the database counts its own (on the stack
+ * that sends the statement, before it is sent), against the fiber that
+ * is running: venture_fiber_current(), so not a nested main loop's work
+ * on a fiber's stack, and never another thread's. A request's cost is
+ * then its own, however much background work -- a timer's fiber, another
+ * request -- runs while it is parked on a statement (ticket #143).
+ */
+void
+venture_fiber_count_statement(void)
+{
+	VentureFiber *self = venture_fiber_current();
+
+	if (NULL != self)
+		self->statements++;
+}
+
+void
+venture_fiber_count_streamed_row(void)
+{
+	VentureFiber *self = venture_fiber_current();
+
+	if (NULL != self)
+		self->streamed_rows++;
+}
+
+guint64
+venture_fiber_get_statement_count(VentureFiber *self)
+{
+	g_return_val_if_fail(NULL != self, 0);
+
+	return self->statements;
+}
+
+guint64
+venture_fiber_get_streamed_row_count(VentureFiber *self)
+{
+	g_return_val_if_fail(NULL != self, 0);
+
+	return self->streamed_rows;
 }
 
 /*

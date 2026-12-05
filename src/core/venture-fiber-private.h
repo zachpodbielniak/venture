@@ -90,6 +90,44 @@ void
 venture_fiber_yield(void);
 
 /*
+ * venture_fiber_count_statement:
+ *
+ * Adds one statement to the running fiber's tally; nothing on a plain
+ * stack, in a nested main loop on a fiber's stack, or on another thread.
+ * The database calls it beside its own counter.
+ */
+void
+venture_fiber_count_statement(void);
+
+/*
+ * venture_fiber_count_streamed_row:
+ *
+ * As venture_fiber_count_statement(), for a row
+ * venture_database_find_each() built and handed on.
+ */
+void
+venture_fiber_count_streamed_row(void);
+
+/*
+ * venture_fiber_get_statement_count:
+ * @self: a fiber
+ *
+ * Returns: the statements sent while @self ran, on any database; unlike
+ *   venture_database_get_statement_count(), never another stack's
+ */
+guint64
+venture_fiber_get_statement_count(VentureFiber *self);
+
+/*
+ * venture_fiber_get_streamed_row_count:
+ * @self: a fiber
+ *
+ * Returns: the rows venture_database_find_each() built while @self ran
+ */
+guint64
+venture_fiber_get_streamed_row_count(VentureFiber *self);
+
+/*
  * venture_fiber_count:
  *
  * Returns: how many fibers have been made and not yet finished, started

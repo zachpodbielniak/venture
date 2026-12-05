@@ -602,7 +602,10 @@ venture_database_query_raw(
  * How many SQL statements this handle has sent since it was opened: every
  * execute and every query, whatever issued it. A page that grows this with
  * the size of the whole database, rather than its own organization, is the
- * kind of cost it exists to catch.
+ * kind of cost it exists to catch. It counts every stack's statements,
+ * including a timer's sent while a request is parked on one of its own;
+ * one request's own cost is its fiber's tally
+ * (venture_fiber_get_statement_count(), docs/testing.org).
  *
  * Returns: the running count
  */

@@ -41,6 +41,27 @@ typedef void (*VentureWebLaterTestHook)(HtmxRequest *request, gpointer user_data
 void
 venture_web_later_set_test_hook(VentureWebLaterTestHook hook, gpointer user_data);
 
+/*
+ * VentureWebLaterCostHook:
+ * @request: the request just answered (its response not yet written)
+ * @statements: the SQL statements its fiber sent, on any database
+ * @streamed_rows: the rows venture_database_find_each() built on it
+ * @user_data: what venture_web_later_set_cost_hook() was given
+ *
+ * Called on the request's fiber once its pipeline has answered. Counts
+ * only that fiber's own work (venture_fiber_get_statement_count()), never
+ * a timer's or another request's that ran while it was parked, and not a
+ * read worker's (a hosted install never uses them). For the test suite
+ * only: a route whose cost must stay local is measured with it (ticket
+ * #143). It must not call into the database.
+ */
+typedef void (*VentureWebLaterCostHook)(HtmxRequest *request, guint64 statements,
+	guint64 streamed_rows, gpointer user_data);
+
+/* Sets the hook above for every server in the process; %NULL removes it. */
+void
+venture_web_later_set_cost_hook(VentureWebLaterCostHook hook, gpointer user_data);
+
 G_END_DECLS
 
 #endif /* VENTURE_WEB_LATER_PRIVATE_H */
