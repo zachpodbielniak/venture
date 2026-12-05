@@ -291,6 +291,7 @@ venture_automation_handler_registry_call(
 	GError					**error
 ){
 	g_autoptr(GError) local_error = NULL;
+	g_autofree gchar *entry_name = NULL;
 	HandlerEntry *entry;
 
 	g_return_val_if_fail(VENTURE_IS_AUTOMATION_HANDLER_REGISTRY(self), FALSE);
@@ -312,6 +313,11 @@ venture_automation_handler_registry_call(
 		return FALSE;
 	}
 
+	/* Copied before the call: a handler may park its rule's pipe
+	 * (VENTURE ticket #119), and a plugin reload meanwhile can remove
+	 * @entry from the registry. */
+	entry_name = g_strdup(entry->name);
+
 	if (entry->func(context, entry->name, params, result, entry->user_data,
 	                &local_error))
 		return TRUE;
@@ -321,7 +327,7 @@ venture_automation_handler_registry_call(
 		/* The handler logged its own reason, as every built-in does. */
 		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_AUTOMATION,
 		            "The \"%s\" handler failed; see the log for why",
-		            entry->name);
+		            entry_name);
 		return FALSE;
 	}
 

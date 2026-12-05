@@ -1645,22 +1645,22 @@ venture_plugin_manager_build_exec_request(
 	return request;
 }
 
-VentureExecResult *
-venture_plugin_manager_run_exec(
+gboolean
+venture_plugin_manager_prepare_exec(
 	VenturePluginManager	 *self,
 	const gchar		 *name,
 	const gchar		 *command,
 	JsonObject		 *params,
-	JsonObject		 *secrets,
-	GCancellable		 *cancellable,
+	VentureExecSpec		**spec_out,
+	JsonObject		**request_out,
 	GError			**error
 ){
-	g_autoptr(JsonObject) request = NULL;
 	VentureExecSpec *spec;
 	gboolean allow_exec;
 
-	g_return_val_if_fail(VENTURE_IS_PLUGIN_MANAGER(self), NULL);
-	g_return_val_if_fail(NULL != name, NULL);
+	g_return_val_if_fail(VENTURE_IS_PLUGIN_MANAGER(self), FALSE);
+	g_return_val_if_fail(NULL != name, FALSE);
+	g_return_val_if_fail(NULL != spec_out && NULL != request_out, FALSE);
 
 	/* Asked again at every run, not only at load: switching it off on a
 	 * running install must stop the programs now, not at the next
@@ -1673,7 +1673,7 @@ venture_plugin_manager_run_exec(
 		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_PLUGIN,
 		            "The exec plugin %s cannot run: plugins.allow_exec is off",
 		            name);
-		return NULL;
+		return FALSE;
 	}
 
 	spec = venture_plugin_manager_lookup_exec(self, name);
@@ -1682,11 +1682,31 @@ venture_plugin_manager_run_exec(
 	{
 		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND,
 		            "No exec plugin named \"%s\" is loaded", name);
-		return NULL;
+		return FALSE;
 	}
 
-	request = venture_plugin_manager_build_exec_request(self, name, command,
-	                                                    params);
+	*spec_out = venture_exec_spec_ref(spec);
+	*request_out = venture_plugin_manager_build_exec_request(self, name,
+	                                                         command, params);
+	return TRUE;
+}
+
+VentureExecResult *
+venture_plugin_manager_run_exec(
+	VenturePluginManager	 *self,
+	const gchar		 *name,
+	const gchar		 *command,
+	JsonObject		 *params,
+	JsonObject		 *secrets,
+	GCancellable		 *cancellable,
+	GError			**error
+){
+	g_autoptr(VentureExecSpec) spec = NULL;
+	g_autoptr(JsonObject) request = NULL;
+
+	if (!venture_plugin_manager_prepare_exec(self, name, command, params,
+	                                         &spec, &request, error))
+		return NULL;
 
 	return venture_exec_run(spec, request, secrets, cancellable, error);
 }

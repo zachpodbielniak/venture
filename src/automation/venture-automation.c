@@ -743,11 +743,73 @@ venture_exec_handler_free(gpointer data)
  * automation that wants a write says so in its own pipeline, where the
  * reader of the rule can see it.
  *
- * The run blocks the main loop for as long as the program takes, up to the
- * manifest's `timeout`. Handlers are synchronous by design (see
- * venture_automation_build_engine()), and the exec run's own deadline is
- * what bounds this one.
+ * The program runs on a worker thread, and the rule waits for it without
+ * holding the main loop (VENTURE ticket #119): the handler asks podomation
+ * for a pending answer (pod_pending_begin()), and pod_pending_wait() parks
+ * the rule's whole pipe on its own stack while the program runs. When the
+ * program has answered, the pipe resumes on a fiber of its own
+ * (venture_automation_resume()) and pipes count, summary and detail on as
+ * before. The exec run's own deadline, the manifest's `timeout`, bounds
+ * the wait.
+ *
+ * Where the handler cannot park a pipe -- it was called directly
+ * (venture_automation_invoke()) rather than by a rule, the engine is
+ * stopping and runs what was queued in place, or no stack could be mapped
+ * for the dispatch -- the program still runs on the worker thread, and is
+ * waited for the way every other wait in VENTURE is
+ * (venture_fiber_wait_begin()): yielding on a fiber, and on a plain stack
+ * blocking on a private context that runs nothing else. It never runs on
+ * the main thread.
  */
+
+/* What a run hands back to the parked handler. Shared between the worker
+ * and the handler: either may be the last to let go, because a pipe the
+ * engine fails (stop, reload) stops waiting before the program ends. */
+typedef struct
+{
+	VentureExecSpec		*spec;
+	JsonObject		*request;
+	PodPending		*pending;	/* the completer's reference */
+	VentureExecResult	*run;		/* set by the worker */
+	GError			*error;		/* set by the worker */
+} VentureExecWait;
+
+static void
+venture_exec_wait_clear(gpointer data)
+{
+	VentureExecWait *wait = data;
+
+	g_clear_pointer(&wait->spec, venture_exec_spec_unref);
+	g_clear_pointer(&wait->request, json_object_unref);
+	g_clear_object(&wait->run);
+	g_clear_error(&wait->error);
+}
+
+static void
+venture_exec_wait_unref(gpointer data)
+{
+	g_atomic_rc_box_release_full(data, venture_exec_wait_clear);
+}
+
+/* On a GTask worker thread: the program, then the answer. */
+static void
+venture_exec_wait_thread(GTask *task, gpointer source, gpointer data, GCancellable *cancellable)
+{
+	VentureExecWait *wait = data;
+	PodPending *pending;
+
+	(void)source;
+	(void)cancellable;
+
+	wait->run = venture_exec_run(wait->spec, wait->request, NULL, NULL, &wait->error);
+	/* The answer is read once the wait is over, which the pending's lock
+	 * (or the task's completion) orders after these writes. */
+	pending = g_steal_pointer(&wait->pending);
+	if (NULL != pending)
+		pod_pending_complete(pending, NULL, NULL);
+	g_task_return_boolean(task, TRUE);
+}
+
 static gboolean
 venture_automation_exec_handler(
 	VentureContext	 *context,
@@ -760,6 +822,11 @@ venture_automation_exec_handler(
 	g_autoptr(VentureExecResult) run = NULL;
 	g_autoptr(JsonObject) request = NULL;
 	g_autoptr(GString) logs = NULL;
+	g_autoptr(GError) waited = NULL;
+	g_autofree gchar *step = NULL;
+	g_autoptr(GTask) task = NULL;
+	VentureExecWait *wait;
+	PodPending *pending;
 	VentureExecHandler *handler;
 	VenturePluginManager *manager;
 	JsonArray *args;
@@ -774,6 +841,10 @@ venture_automation_exec_handler(
 
 	handler = user_data;
 	manager = venture_context_get_plugin_manager(context);
+	/* @name and @handler belong to the handler registry, which a plugin
+	 * reload may change while this step is parked: what is needed after
+	 * the wait is copied now. */
+	step = g_strdup(name);
 
 	if (NULL == manager)
 	{
@@ -791,14 +862,68 @@ venture_automation_exec_handler(
 	request = json_object_new();
 	json_object_set_array_member(request, "args", args);
 
-	/* plugins.allow_exec is checked again in here, at every run. */
-	run = venture_plugin_manager_run_exec(manager, handler->plugin,
-	                                      handler->command, request, NULL,
-	                                      NULL, error);
-
-	if ((NULL == run) || !venture_exec_result_check(run, error))
+	/* plugins.allow_exec is checked again in here, at every run; the
+	 * request reads the plugin's settings, on this thread. */
+	wait = g_atomic_rc_box_new0(VentureExecWait);
+	if (!venture_plugin_manager_prepare_exec(manager, handler->plugin,
+	                                         handler->command, request,
+	                                         &wait->spec, &wait->request,
+	                                         error))
 	{
-		g_prefix_error(error, "venture->%s: ", name);
+		venture_exec_wait_unref(wait);
+		g_prefix_error(error, "venture->%s: ", step);
+		return FALSE;
+	}
+
+	pending = pod_pending_begin(0);
+
+	if (NULL == pending)
+	{
+		/* No pipe to park: wait the fiber's way (see above). */
+		VentureFiberWait *fiber_wait;
+		g_autoptr(GAsyncResult) done = NULL;
+
+		fiber_wait = venture_fiber_wait_begin(venture_context_get_database(context));
+		task = g_task_new(NULL, NULL, venture_fiber_wait_ready, fiber_wait);
+		g_task_set_task_data(task, g_atomic_rc_box_acquire(wait), venture_exec_wait_unref);
+		g_task_run_in_thread(task, venture_exec_wait_thread);
+		done = venture_fiber_wait_end(fiber_wait);
+	}
+	else
+	{
+		/* begin() handed over two references: the completer's goes to the
+		 * worker, the waiter's to pod_pending_wait() below. */
+		wait->pending = pending;
+		task = g_task_new(NULL, NULL, NULL, NULL);
+		g_task_set_task_data(task, g_atomic_rc_box_acquire(wait), venture_exec_wait_unref);
+		g_task_run_in_thread(task, venture_exec_wait_thread);
+
+		/* The pipe parks here until the program has answered; the main
+		 * loop goes on meanwhile. */
+		if (!pod_pending_wait(pending, NULL, &waited))
+		{
+			/* Failed by the engine (stopped, reloaded): the program may
+			 * still be running, and its answer is dropped when it comes. */
+			venture_exec_wait_unref(wait);
+			g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_PLUGIN,
+			            "venture->%s: %s", step, waited->message);
+			return FALSE;
+		}
+	}
+
+	run = g_steal_pointer(&wait->run);
+	if (NULL == run)
+	{
+		g_propagate_error(error, g_steal_pointer(&wait->error));
+		venture_exec_wait_unref(wait);
+		g_prefix_error(error, "venture->%s: ", step);
+		return FALSE;
+	}
+	venture_exec_wait_unref(wait);
+
+	if (!venture_exec_result_check(run, error))
+	{
+		g_prefix_error(error, "venture->%s: ", step);
 		return FALSE;
 	}
 
@@ -1204,7 +1329,6 @@ struct _VentureAutomation
 	VentureContext	*context;
 	PodEngine	*engine;
 	gboolean	 running;
-	guint		 dispatching;
 	gulong		 saved_handler;
 	gulong		 deleted_handler;
 };
@@ -1217,6 +1341,11 @@ venture_automation_finalize(GObject *object)
 	VentureAutomation *self;
 
 	self = VENTURE_AUTOMATION(object);
+
+	/* Stopped before it goes, so a rule parked on a program is failed and
+	 * unwound now; a parked rule keeps its engine alive otherwise. */
+	if (self->running)
+		venture_automation_stop(self);
 
 	if (NULL != self->context)
 	{
@@ -1275,6 +1404,65 @@ venture_automation_on_entity_deleted(
 }
 
 /*
+ * How a rule parked on an exec plugin's program goes on once the program
+ * has answered (VENTURE ticket #119): on a fiber of its own, as every
+ * main-loop entry point that reaches the database runs (#98), so the rest
+ * of the pipe's writes and waits behave as a request's do. It runs as the
+ * events that start rules run (venture_automation_on_entity_saved(), via
+ * the database's entity-saved emission): under an internal access scope,
+ * with second-person accounting approval suspended.
+ */
+typedef struct
+{
+	VentureContext		*context;
+	PodResumeCallback	 resume;
+	gpointer		 resume_data;
+} VentureAutomationResume;
+
+static void
+venture_automation_resume_free(gpointer data)
+{
+	VentureAutomationResume *resume = data;
+
+	g_clear_object(&resume->context);
+	g_free(resume);
+}
+
+static void
+venture_automation_resume_run(gpointer data)
+{
+	VentureAutomationResume *resume = data;
+	VentureDatabase *database = venture_context_get_database(resume->context);
+	g_autoptr(VentureAccessScope) internal = NULL;
+
+	internal = venture_access_policy_enter(venture_database_get_access_policy(database), NULL);
+	venture_accounting_operation_suspend(database);
+	resume->resume(resume->resume_data);
+	venture_accounting_operation_resume(database);
+}
+
+static void
+venture_automation_resume(
+	PodEngine		*engine,
+	PodResumeCallback	 resume,
+	gpointer		 resume_data,
+	gpointer		 user_data
+){
+	VentureAutomationResume *task;
+	VentureContext *context = user_data;
+
+	(void)engine;
+
+	task = g_new0(VentureAutomationResume, 1);
+	task->context = g_object_ref(context);
+	task->resume = resume;
+	task->resume_data = resume_data;
+	/* Where no fiber can be had (a command-line tool), it runs here. */
+	(void)venture_fiber_spawn(venture_context_get_database(context),
+		venture_automation_resume_run, task, venture_automation_resume_free);
+}
+
+/*
  * Builds a fresh engine with every module registered: the venture module as
  * a live instance, podomation's own from disk. Shared by construction and
  * reload, because a reload IS a reconstruction -- pods hold state, and the
@@ -1317,6 +1505,15 @@ venture_automation_build_engine(
 	 */
 	pod_config_set_handler_timeout_seconds(pod_engine_get_config(self->engine),
 	                                       0);
+
+	/*
+	 * A handler that waits -- an exec plugin's program -- parks its rule's
+	 * pipe instead of holding the main loop (pod-pending.h, VENTURE ticket
+	 * #119), and the pipe goes on from a fiber of its own once the answer
+	 * is in.
+	 */
+	pod_engine_set_resume_func(self->engine, venture_automation_resume,
+	                           g_object_ref(self->context), g_object_unref);
 
 	modules = pod_engine_get_module_manager(self->engine);
 
@@ -1631,7 +1828,10 @@ venture_automation_is_dispatching(VentureAutomation *self)
 
 	g_return_val_if_fail(VENTURE_IS_AUTOMATION(self), FALSE);
 
-	return 0 != self->dispatching;
+	/* Asked of the stack, not counted: a rule parked on a program
+	 * (VENTURE ticket #119), or suspended on its own statement, is not
+	 * "inside a handler" for anybody else's write. */
+	return NULL != self->engine && pod_engine_is_dispatching_here(self->engine);
 }
 
 guint
@@ -1673,7 +1873,15 @@ venture_automation_fire(
 	GPtrArray *pods;
 	guint i;
 
-	if (0 != self->dispatching)
+	/*
+	 * Only a write made inside a handler -- on the dispatch's own stack --
+	 * is swallowed. A write by anybody else while a rule is parked on its
+	 * program (VENTURE ticket #119), or suspended on one of its own
+	 * statements, raises its event as usual, and podomation queues it
+	 * behind the rule in progress. The guard was a count of dispatches in
+	 * progress, which silently dropped those writes' events instead.
+	 */
+	if (venture_automation_is_dispatching(self))
 	{
 		g_debug("venture_automation: not raising %s from inside a handler",
 		        event_name);
@@ -1684,8 +1892,6 @@ venture_automation_fire(
 
 	if (NULL == pods)
 		return;
-
-	self->dispatching++;
 
 	for (i = 0; i < pods->len; i++)
 	{
@@ -1702,8 +1908,6 @@ venture_automation_fire(
 
 		g_signal_emit_by_name(source, "event-fired", event_name, payload);
 	}
-
-	self->dispatching--;
 }
 
 void
@@ -1731,7 +1935,7 @@ venture_automation_emit_entity_event(
 
 	/* Checked here as well as in fire(), so a write made from inside a
 	 * handler does not even build its payload. */
-	if (0 != self->dispatching)
+	if (venture_automation_is_dispatching(self))
 	{
 		g_debug("venture_automation: not raising %s for %s from inside a "
 		        "handler", event_name, venture_entity_get_entity_name(entity));

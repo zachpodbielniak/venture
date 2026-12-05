@@ -2084,11 +2084,20 @@ is the tour.
   its own reason (every built-in does): the registry reports
   `VENTURE_ERROR_AUTOMATION` and a pod does not log it twice -- so a new
   handler that fails silently must `g_warning()`, and one that sets an
-  error must not use that code for it. Handlers stay synchronous; an exec
-  plugin's `automation_handler` blocks the main loop up to its manifest's
-  `timeout`, and `plugins.allow_exec` is checked at every call.
+  error must not use that code for it. Handlers run on the main thread;
+  an exec plugin's `automation_handler` runs its program on a worker
+  thread and parks the rule's pipe until it answers (podomation's
+  `pod_pending_*`, VENTURE #119), and `plugins.allow_exec` is checked at
+  every call. A new handler that waits on something does the same: ask
+  `pod_pending_begin()`, start the work with `pod_pending_complete()` at
+  its end, `pod_pending_wait()`; never block, never spin a loop. Copy
+  anything of the registry's you need after the wait -- a plugin reload
+  can change it while the pipe is parked.
 - **`venture_automation_emit()` goes through the same cascade guard as
-  record events.** An event raised from inside a handler goes nowhere. It
+  record events.** An event raised from inside a handler goes nowhere.
+  "Inside" is asked of the stack (`pod_engine_is_dispatching_here()`),
+  not counted: a write by anybody else while a rule is parked or
+  suspended raises its event, and podomation queues it behind the rule. It
   refuses an unregistered event even with automation off (a typo must be
   found the first time) and refuses `on_created`/`on_updated`/`on_deleted`,
   which only the database raises.

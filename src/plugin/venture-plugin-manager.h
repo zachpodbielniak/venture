@@ -392,6 +392,36 @@ venture_plugin_manager_build_exec_request(
 );
 
 /**
+ * venture_plugin_manager_prepare_exec:
+ * @self: a #VenturePluginManager
+ * @name: an exec plugin's name
+ * @command: (nullable): what to ask it to do; %NULL is "run"
+ * @params: (nullable): the command's parameters
+ * @spec_out: (out) (transfer full): the plugin's frozen spec
+ * @request_out: (out) (transfer full): the request it reads
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Everything venture_plugin_manager_run_exec() does before the run, on
+ * the main thread: refuses when `plugins.allow_exec` is off *now*, finds
+ * the plugin and builds its request (which reads its settings from the
+ * database). The two answers are what venture_exec_run() needs, and may
+ * go to a worker thread: the program then waits there, not on the main
+ * loop (VENTURE ticket #119).
+ *
+ * Returns: %TRUE with both set, %FALSE with @error set
+ */
+gboolean
+venture_plugin_manager_prepare_exec(
+	VenturePluginManager	 *self,
+	const gchar		 *name,
+	const gchar		 *command,
+	JsonObject		 *params,
+	VentureExecSpec		**spec_out,
+	JsonObject		**request_out,
+	GError			**error
+);
+
+/**
  * venture_plugin_manager_run_exec:
  * @self: a #VenturePluginManager
  * @name: an exec plugin's name

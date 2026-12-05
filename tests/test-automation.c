@@ -22,6 +22,8 @@
 #include <string.h>
 
 #include "venture-test-util.h"
+#include <libsoup/soup.h>
+#include "venture-test-held.h"
 
 typedef struct
 {
@@ -116,11 +118,11 @@ on_entity_saved(
  * and blocks the caller in g_main_loop_run() on the default context.
  * VenturePodModule implements only the synchronous handle_event, so
  * podomation's default wrapper runs it via g_task_run_in_thread -- and that
- * handler calls venture_database_save() and reads the `dispatching` cascade
- * guard, a plain guint. The symptoms are not a crash: they are automations
- * that silently stop firing for some records because a non-atomic counter
- * was mutated from two threads, and HTTP requests dispatched re-entrantly
- * from inside the nested loop.
+ * handler calls venture_database_save() and asks the cascade guard (then a
+ * plain guint; since #119 a question about the calling stack, which a
+ * worker thread would answer wrongly). The symptoms are not a crash: they
+ * are automations that silently stop firing for some records, and HTTP
+ * requests dispatched re-entrantly from inside the nested loop.
  *
  * The fix is one line in venture_automation_build_engine() setting the
  * timeout to zero. This test is what stops it being tidied away again.
@@ -176,7 +178,8 @@ test_automation_handlers_run_on_the_calling_thread(
  *
  * What breaks if this regresses: a rule bound to on_created that creates a
  * record is an unbounded loop with a disk-full at the end of it. The guard
- * is a depth counter in venture_automation_emit_entity_event(), and it is
+ * is asked in venture_automation_emit_entity_event() of the calling stack
+ * (pod_engine_is_dispatching_here(), since #119), and it is
  * only sound while handlers stay on one thread -- which is what the test
  * above pins. This one pins the behaviour that depends on it.
  */
@@ -947,6 +950,178 @@ test_automation_exec_handler(
 	venture_context_set_plugin_manager(fixture->context, NULL);
 }
 
+/* --- A rule waiting on its program holds nobody (VENTURE ticket #119) --- */
+
+typedef struct
+{
+	gboolean	 done;
+	guint		 status;
+} HeldPost;
+
+static void
+held_post_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+	HeldPost *post = data;
+	SoupMessage *message = soup_session_get_async_result_message(SOUP_SESSION(source), result);
+	g_autoptr(GBytes) body = soup_session_send_and_read_finish(SOUP_SESSION(source), result, NULL);
+
+	post->status = soup_message_get_status(message);
+	post->done = TRUE;
+}
+
+/*
+ * A rule on an entity event calls an exec plugin's handler whose program
+ * waits until it is let go, then pipes the program's answer on.
+ *
+ * What breaks if this regresses: the handler waited for the program on
+ * the main thread, so the whole server stopped for as long as the program
+ * ran -- the request whose save fired the rule, every other request, every
+ * timer. Now the rule's pipe parks (pod-pending.h) and the program runs
+ * on a worker thread. While the program is held, a record GET by another
+ * client must be answered within a second (tests/venture-test-held.h), the
+ * POST whose save fired the rule must have its answer, and once the
+ * program answers the rule's next step must still see {pipe->count} and
+ * {pipe->summary}.
+ */
+static void
+test_automation_held_exec_handler(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(VenturePluginManager) manager = NULL;
+	g_autoptr(VentureAutomation) automation = NULL;
+	g_autoptr(VentureWebServer) server = NULL;
+	g_autoptr(VentureEntity) existing = NULL;
+	g_autoptr(SoupSession) session = NULL;
+	g_autoptr(SoupMessage) post_message = NULL;
+	g_autoptr(GBytes) post_body = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *directory = NULL;
+	g_autofree gchar *script = NULL;
+	g_autofree gchar *script_path = NULL;
+	g_autofree gchar *manifest = NULL;
+	g_autofree gchar *manifest_path = NULL;
+	g_autofree gchar *started = NULL;
+	g_autofree gchar *release = NULL;
+	g_autofree gchar *quoted_started = NULL;
+	g_autofree gchar *quoted_release = NULL;
+	g_autofree gchar *read_path = NULL;
+	g_autofree gchar *url = NULL;
+	VentureAutomation *running;
+	VentureTestHeld held;
+	Witness witness = { 0, NULL, FALSE };
+	HeldPost post = { FALSE, 0 };
+	gint64 end;
+	static const gchar *const rules =
+		"pod watcher = venture->new();\n"
+		"watcher->on_created => venture->held_step(\"go\") "
+		"| venture->tally(\"{pipe->count} {pipe->summary}\");\n";
+
+	(void)user_data;
+
+	/* The program: says it has started, waits to be let go (5 s at
+	 * most, so a server that blocks on it fails rather than hangs), then
+	 * answers with a count and a summary. */
+	started = g_build_filename(fixture->state_dir, "program-started", NULL);
+	release = g_build_filename(fixture->state_dir, "program-release", NULL);
+	quoted_started = g_shell_quote(started);
+	quoted_release = g_shell_quote(release);
+	directory = g_build_filename(fixture->state_dir, "plugins", "held", NULL);
+	g_assert_cmpint(g_mkdir_with_parents(directory, 0755), ==, 0);
+	script = g_strdup_printf("#!/usr/bin/env bash\n"
+		"IFS= read -r request || true\n"
+		": > %s\n"
+		"i=0; while [[ ! -e %s ]] && (( i < 100 )); do sleep 0.05; i=$((i + 1)); done\n"
+		"printf '{\"type\":\"result\",\"count\":3,\"summary\":\"held\"}\\n'\n",
+		quoted_started, quoted_release);
+	script_path = g_build_filename(directory, "held.sh", NULL);
+	g_assert_true(g_file_set_contents(script_path, script, -1, NULL));
+	g_assert_cmpint(g_chmod(script_path, 0755), ==, 0);
+	manifest = g_strdup("name: held\nruntime: exec\nprotocol: 1\nentry: held.sh\n"
+		"exec:\n  timeout: 20\nprovides:\n"
+		"  - kind: automation_handler\n    name: held_step\n    command: hold\n");
+	manifest_path = g_build_filename(directory, "held.plugin.yaml", NULL);
+	g_assert_true(g_file_set_contents(manifest_path, manifest, -1, NULL));
+
+	g_object_set(fixture->config, "plugins-allow-exec", TRUE,
+	             "server-bind-address", "127.0.0.1", "server-port", (gint64)0,
+	             "security-require-auth", FALSE, NULL);
+	manager = venture_plugin_manager_new(fixture->context);
+	venture_context_set_plugin_manager(fixture->context, manager);
+	g_assert_true(venture_plugin_manager_load_file(manager, manifest_path, &error));
+	g_assert_no_error(error);
+	g_assert_true(venture_automation_handler_registry_add(
+		venture_context_get_automation_handlers(fixture->context), "tally",
+		NULL, witness_handler, &witness, NULL, &error));
+	g_assert_no_error(error);
+
+	/* The record the other client reads, made before any rule runs. */
+	existing = g_object_new(VENTURE_TYPE_COMPANY, "name", "Already here", NULL);
+	g_assert_true(venture_database_save(fixture->database, existing, NULL, &error));
+	g_assert_no_error(error);
+
+	running = start_rules(fixture, rules);
+	automation = running;
+	server = venture_web_server_new(fixture->context, &error);
+	g_assert_no_error(error);
+	g_assert_true(venture_web_server_start(server, &error));
+	g_assert_no_error(error);
+
+	/* The save that fires the rule, sent here: it is expected to answer
+	 * before the program does, which the harness would take for a wait
+	 * never held. */
+	session = soup_session_new_with_options("timeout", 30, NULL);
+	url = g_strconcat(venture_web_server_get_base_url(server), "/api/v1/company", NULL);
+	post_message = soup_message_new("POST", url);
+	post_body = g_bytes_new_static("{\"name\":\"Fires the rule\"}", strlen("{\"name\":\"Fires the rule\"}"));
+	soup_message_set_request_body_from_bytes(post_message, "application/json", post_body);
+	soup_session_send_and_read_async(session, post_message, G_PRIORITY_DEFAULT, NULL,
+	                                 held_post_done, &post);
+
+	memset(&held, 0, sizeof held);
+	read_path = g_strdup_printf("/api/v1/company/%" G_GINT64_FORMAT, venture_entity_get_id(existing));
+	held.base_url = venture_web_server_get_base_url(server);
+	held.read_path = read_path;
+	venture_test_held_watch_file(&held, started);
+	(void)venture_test_held_run(&held, NULL, NULL, NULL, NULL, "exec handler program");
+
+	/* The save's request is answered while the program is still held. */
+	end = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+	while (!post.done && g_get_monotonic_time() < end)
+		g_main_context_iteration(NULL, TRUE);
+	g_assert_true(post.done);
+	g_assert_cmpuint(post.status, ==, 201);
+	g_assert_false(g_file_test(release, G_FILE_TEST_EXISTS));
+	g_assert_cmpuint(witness.calls, ==, 0);
+
+	/* Another save while the rule is parked: its event is not swallowed
+	 * as if it came from inside a handler, and does not run beside the
+	 * parked rule; it waits its turn. */
+	{
+		g_autoptr(VentureEntity) second = g_object_new(VENTURE_TYPE_COMPANY,
+			"name", "Saved meanwhile", NULL);
+
+		g_assert_true(venture_database_save(fixture->database, second, NULL, &error));
+		g_assert_no_error(error);
+	}
+	g_assert_cmpuint(witness.calls, ==, 0);
+
+	/* Let go: the parked pipe resumes and its next step sees the answer;
+	 * then the queued save's rule runs, through the same program. */
+	g_assert_true(g_file_set_contents(release, "", 0, NULL));
+	end = g_get_monotonic_time() + 30 * G_TIME_SPAN_SECOND;
+	while (witness.calls < 2 && g_get_monotonic_time() < end)
+		g_main_context_iteration(NULL, TRUE);
+	g_assert_cmpuint(witness.calls, ==, 2);
+	g_assert_cmpstr(witness.last_argument, ==, "3 held");
+
+	venture_test_held_clear(&held);
+	venture_web_server_stop(server);
+	venture_automation_stop(automation);
+	venture_context_set_plugin_manager(fixture->context, NULL);
+	witness_clear(&witness);
+}
+
 /*
  * With exec off the plugin does not load and its handler does not exist;
  * an entry with a misspelt key fails the load rather than running the
@@ -1037,6 +1212,9 @@ main(
 	           fixture_tear_down);
 	g_test_add("/automation/custom-event-does-not-cascade", Fixture, NULL,
 	           fixture_set_up, test_automation_custom_event_does_not_cascade,
+	           fixture_tear_down);
+	g_test_add("/automation/held/exec-handler", Fixture, NULL,
+	           fixture_set_up, test_automation_held_exec_handler,
 	           fixture_tear_down);
 	g_test_add("/automation/exec-handler", Fixture, NULL,
 	           fixture_set_up, test_automation_exec_handler,

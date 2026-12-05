@@ -36,19 +36,14 @@ src/feeds/venture-series-worker.c	worker_thread	the feeds worker thread runs its
 src/forge/venture-work-service.c	venture_work_service_thread	the forge agent thread runs its own context's loop; never the main thread
 src/feeds/venture-data-source-provider.c	venture_feed_request_http_send	synchronous fetch for providers, on a private context; providers run on the series worker or a GTask fetch thread (func_provider_thread, feed_exec_thread), never the main thread
 src/stripe/venture-stripe-http.inc	http_send	private context; a fiber's Stripe call runs it on a pooled thread (attempt_yielding); only a plain-stack caller (CLI, tests, support scope, open transaction) runs it on the main thread, which then blocks without nesting
+src/plugin/venture-exec.c	venture_exec_run	an exec plugin's program, waited for on its own private context; only ever on a worker thread: feeds run it on a GTask thread (feed_exec_thread), and an automation handler on another (venture_exec_wait_thread), parking its rule's pipe meanwhile (VENTURE ticket #119)
 
-# --- Known violation, ticketed (VENTURE ticket #119) ------------------------
-# Not an exception: a wait on the main thread that #98 says should not be
-# there, kept as an interim because removing it would silently break rules
-# that pipe an exec handler's answer on ({pipe->count}). It goes when
-# podomation can let a handler answer later and resume the pipe from the
-# main loop (VENTURE ticket #119). No route calls it directly; a rule fired by
-# a save (an entity event) runs it inside that save's request.
-src/plugin/venture-exec.c	venture_exec_run	KNOWN VIOLATION (VENTURE ticket #119): an exec plugin's automation handler (venture_plugin_manager_run_exec) blocks the main thread on its private context for up to the manifest timeout, because podomation runs handlers synchronously; it nests nothing. Feeds run the same call on a GTask thread, which blocks nobody
-
-# Known violations with no line of their own -- waits through the
-# plain-stack branch of venture_fiber_wait_end() whose caller was not on a
-# fiber -- are none since VENTURE tickets #120, #121 and #122: a hosted
+# There is no known violation left: no function here blocks the main
+# thread where #98 says it should not. The last listed one, an exec
+# plugin's automation handler, went with VENTURE ticket #119. Known
+# violations with no line of their own -- waits through the plain-stack
+# branch of venture_fiber_wait_end() whose caller was not on a fiber --
+# are none since VENTURE tickets #120, #121 and #122: a hosted
 # provider bearer is verified, and an approved OCR step runs, on the
 # request's fiber (step 4a); the OCR engine probe runs before capture's
 # transaction (#122). See docs/architecture.org, "Who waits how".

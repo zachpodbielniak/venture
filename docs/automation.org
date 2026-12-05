@@ -108,17 +108,24 @@ A plugin adds a handler or an event in C (see [[file:extending.org][Extending VE
 exec plugin, names a handler in its manifest with the =automation_handler=
 provides kind, which runs its program (see [[file:plugins.org][Plugins]]).
 
-** Handlers stay synchronous
+** Handlers run on the main thread; an exec handler's program does not
 
-Every handler — built-in, a plugin's in C, an exec plugin's program — runs
-on the main thread, inside the pod or invocation that called it. The engine
-sets podomation's handler timeout to zero for this; a non-zero timeout
-would run handlers on a worker thread while the main loop spins underneath,
-and VENTURE's handlers write to the database and read a non-atomic cascade
-guard. An exec handler therefore blocks the server for as long as its
-program runs, bounded by its manifest's =timeout= -- the one wait left on
-the main thread after ticket #98, a known violation ticketed for removal
-(see [[file:architecture.org::*No request handler waits in place][No request handler waits in place]]). Keep exec handler timeouts short.
+Every handler — built-in, a plugin's in C, an exec plugin's — runs on the
+main thread, inside the pod or invocation that called it. The engine sets
+podomation's handler timeout to zero for this; a non-zero timeout would
+run handlers on a worker thread while the main loop spins underneath, and
+VENTURE's handlers write to the database.
+
+An exec handler's program is the exception that does not block (ticket
+#119): it runs on a worker thread, and the rule's pipe parks until the
+program answers -- podomation runs each event on a stack of its own and
+lets a handler answer later -- then goes on from a fiber with the answer
+piped on as before. While a rule is parked, events that arrive are queued
+and run, in order, once it has finished, so a rule that calls a slow
+program delays the rules after it, not the server. The manifest's
+=timeout= still bounds the program; stopping or reloading automations
+fails a parked rule and skips its remaining steps (see
+[[file:architecture.org::*No request handler waits in place][No request handler waits in place]]).
 
 Built-ins whose work waits on a far end do not hold the server: they start
 it and answer at once, and say how it went with an event (next section but
