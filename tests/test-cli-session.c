@@ -3,10 +3,12 @@
 #include <libsoup/soup.h>
 #include <glib/gstdio.h>
 #include <sys/stat.h>
+#include <locale.h>
 #include <unistd.h>
 #include "venture-test-util.h"
 
 static gchar *client_path;
+static gchar *server_path;
 typedef struct { gboolean done; gboolean ok; gchar *output; gchar *errors; GError *error; } ClientResult;
 typedef struct { guint requests; gboolean redirect; gboolean cookie_seen; } ServerResult;
 
@@ -110,6 +112,87 @@ test_session_transport(void)
 	venture_test_remove_tree(directory);
 }
 
+/* e-acute, a three-byte arrow and a four-byte emoji, spelled as bytes. */
+#define NON_ASCII_VALUE "caf\xc3\xa9 \xe2\x86\x92 \xf0\x9f\x98\x80"
+
+static void
+search_request(SoupServer *server, SoupServerMessage *message, const gchar *path,
+	GHashTable *query, gpointer data)
+{
+	gchar **search = data;
+	(void)server; (void)path;
+	g_free(*search);
+	*search = g_strdup((query != NULL) ? g_hash_table_lookup(query, "search") : NULL);
+	soup_server_message_set_status(message, 200, NULL);
+	soup_server_message_set_response(message, "application/json", SOUP_MEMORY_STATIC, "{\"status\":\"ok\"}", 15);
+}
+
+/* Run a built binary under C.UTF-8 and require it to succeed without GOption
+ * rejecting its argv. argv is NULL-terminated and starts with the program. */
+static void
+run_utf8(const gchar * const *argv)
+{
+	g_autoptr(GSubprocessLauncher) launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE);
+	g_autoptr(GSubprocess) child = NULL;
+	g_autoptr(GError) error = NULL;
+	ClientResult result = { FALSE, FALSE, NULL, NULL, NULL };
+	guint deadline;
+	g_subprocess_launcher_unsetenv(launcher, "VENTURE_TOKEN");
+	g_subprocess_launcher_setenv(launcher, "LANG", "C.UTF-8", TRUE);
+	g_subprocess_launcher_setenv(launcher, "LC_ALL", "C.UTF-8", TRUE);
+	/* CHARSET would override the locale's codeset inside GLib. */
+	g_subprocess_launcher_unsetenv(launcher, "CHARSET");
+	child = g_subprocess_launcher_spawnv(launcher, argv, &error);
+	g_assert_no_error(error); g_assert_nonnull(child);
+	deadline = g_timeout_add_seconds(10, client_deadline, child);
+	g_subprocess_communicate_utf8_async(child, NULL, NULL, client_done, &result);
+	while (!result.done) g_main_context_iteration(NULL, TRUE);
+	g_assert_null(g_object_get_data(G_OBJECT(child), "deadline-exceeded"));
+	g_source_remove(deadline);
+	g_assert_no_error(result.error); g_assert_true(result.ok);
+	g_assert_true(g_subprocess_get_if_exited(child));
+	g_test_message("%s: exit %d, stderr: %s", argv[0], g_subprocess_get_exit_status(child), result.errors);
+	g_assert_null(strstr(result.errors, "Invalid byte sequence"));
+	g_assert_cmpint(g_subprocess_get_exit_status(child), ==, 0);
+	g_free(result.output); g_free(result.errors);
+}
+
+/* GOption converts argv from the locale charset, so both binaries must adopt
+ * the environment's locale or any non-ASCII argument is refused. */
+static void
+test_non_ascii_argv(void)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(SoupServer) server = NULL;
+	g_autofree gchar *origin = NULL, *search = NULL;
+	GSList *uris;
+	if (setlocale(LC_CTYPE, "C.UTF-8") == NULL) {
+		g_test_skip("the C.UTF-8 locale is not available");
+		return;
+	}
+	setlocale(LC_CTYPE, "C");
+	server = soup_server_new(NULL, NULL);
+	soup_server_add_handler(server, NULL, search_request, &search, NULL);
+	g_assert_true(soup_server_listen_local(server, 0, SOUP_SERVER_LISTEN_IPV4_ONLY, &error)); g_assert_no_error(error);
+	uris = soup_server_get_uris(server);
+	origin = g_strdup_printf("http://127.0.0.1:%d", g_uri_get_port(uris->data));
+	g_slist_free_full(uris, (GDestroyNotify)g_uri_unref);
+	{
+		/* The positional value must reach the server byte for byte. */
+		const gchar *argv[] = { client_path, "--server", origin, "-f", "json",
+			"list", "ticket", "search=" NON_ASCII_VALUE, "limit=1", NULL };
+		run_utf8(argv);
+		g_assert_cmpstr(search, ==, NON_ASCII_VALUE);
+	}
+	{
+		/* The server parses its options the same way; --version exits
+		 * straight after parsing, so nothing is opened. */
+		const gchar *argv[] = { server_path, "--database", NON_ASCII_VALUE, "--version", NULL };
+		run_utf8(argv);
+	}
+	soup_server_disconnect(server);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -119,8 +202,11 @@ main(int argc, char **argv)
 	gint result;
 	g_test_init(&argc, &argv, NULL);
 	client_path = g_build_filename(parent, "venturectl", NULL);
+	server_path = g_build_filename(parent, "venture", NULL);
 	g_test_add_func("/cli/session-transport", test_session_transport);
+	g_test_add_func("/cli/non-ascii-argv", test_non_ascii_argv);
 	result = g_test_run();
 	g_free(client_path);
+	g_free(server_path);
 	return result;
 }

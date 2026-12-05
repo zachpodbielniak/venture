@@ -412,6 +412,7 @@ TEST_OBJS := $(patsubst tests/%.c,$(OBJDIR)/tests/%.o,$(TEST_SRCS))
 TEST_BINS := $(patsubst tests/%.c,$(OUTDIR)/tests/%,$(TEST_SRCS))
 
 # The settlement test drives the real CLI and its MCP tool against HTTP.
+$(OUTDIR)/tests/test-cli-session: | $(OUTDIR)/venturectl $(OUTDIR)/venture
 $(OUTDIR)/tests/test-stripe: | $(OUTDIR)/venturectl
 $(OUTDIR)/tests/test-receivables: | $(OUTDIR)/venturectl
 $(OUTDIR)/tests/test-assets: | $(OUTDIR)/venturectl

@@ -21,6 +21,7 @@
 #include "core/venture-fiber-private.h"
 
 #include <glib-unix.h>
+#include <locale.h>
 #include <stdlib.h>
 #include <glib/gstdio.h>
 #include <fcntl.h>
@@ -387,6 +388,9 @@ main(
 		  "Print licensing information and exit", NULL },
 		{ NULL }
 	};
+
+	/* GOption converts argv from the locale charset: ASCII until this is set. */
+	setlocale(LC_ALL, "");
 
 	options = g_option_context_new("- ERP and CRM for a portfolio of ventures");
 	g_option_context_add_main_entries(options, entries, NULL);

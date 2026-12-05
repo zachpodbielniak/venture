@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <yaml-glib.h>
 
+#include <locale.h>
 #include <stdlib.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -4673,6 +4674,9 @@ main(
 		  "support rollup: column to order by, - for descending", "COLUMN" },
 		{ NULL }
 	};
+
+	/* GOption converts argv from the locale charset: ASCII until this is set. */
+	setlocale(LC_ALL, "");
 
 	options = g_option_context_new("<command> [arguments] - talk to a VENTURE server");
 	g_option_context_add_main_entries(options, entries, NULL);
