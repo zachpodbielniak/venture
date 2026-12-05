@@ -20,8 +20,9 @@
  * token acts as its owning user, and a read-only token stays read-only.
  *
  * An upload is decoded off the main thread (venture_avatar_render_async())
- * and answered later through a deferred response; only the store -- four
- * small files and one save -- runs back on the main thread. One picture
+ * while the request's fiber yields, on every install, hosted or not; only
+ * the store -- four small files and one save -- runs back on the main
+ * thread, on that same fiber and inside its scopes. One picture
  * is decoded at a time: a second upload meanwhile is answered 503 with
  * Retry-After (the API) or the "busy" notice (the pages), not queued.
  */
@@ -297,7 +298,7 @@ venture_web_avatar_busy(const GError *busy)
  * The answer to an upload, once it is settled: @version on success, or
  * @error. @back is the page a form returns to with a notice, or NULL for
  * the API, which answers JSON. The same words and statuses whether the
- * picture was decoded on a worker or here.
+ * picture was decoded while this request yielded or on its own stack.
  */
 static HtmxResponse *
 venture_web_avatar_answer(
@@ -334,89 +335,28 @@ venture_web_avatar_answer(
 }
 
 /*
- * Whether an upload may be answered after its handler returns. Not on a
- * hosted install, where the decode stays inline, still in the one slot:
- * the per-workspace support scope and admission once wrapped the handler
- * on the main thread (venture_web_hosted_preflight()), and a save after
- * it returned would have run outside them. Since #98 step 4a the whole
- * pipeline, scopes included, runs on the request's fiber, so that reason
- * is gone; the inline decode now just holds the main thread for its
- * length. VENTURE ticket #146 is to drop this special case.
- */
-static gboolean
-venture_web_avatar_may_defer(VentureWebServer *self)
-{
-	VentureDatabase *database;
-	gboolean hosted;
-
-	database = venture_context_get_database(self->context);
-	hosted = FALSE;
-	g_object_get(venture_context_get_config(self->context),
-	             "hosted-enabled", &hosted, NULL);
-
-	return !hosted &&
-	       !venture_tenant_service_is_enabled(venture_tenant_service_get(database));
-}
-
-/* One upload being decoded on a worker, and what its answer needs. */
-typedef struct
-{
-	VentureWebServer	*server;
-	VentureAuthPrincipal	*principal;
-	HtmxResponse		*deferred;
-	GBytes			*upload;
-	gchar			*back;
-	gint64			 user_id;
-} VentureWebAvatarJob;
-
-static void
-venture_web_avatar_job_free(VentureWebAvatarJob *job)
-{
-	g_clear_object(&job->server);
-	g_clear_pointer(&job->principal, venture_auth_principal_free);
-	g_clear_object(&job->deferred);
-	g_clear_pointer(&job->upload, g_bytes_unref);
-	g_clear_pointer(&job->back, g_free);
-	g_free(job);
-}
-
-/* Back on the main thread: store the renditions and answer. */
-static void
-venture_web_avatar_rendered(
-	GObject		*source,
-	GAsyncResult	*result,
-	gpointer	 data
-){
-	VentureWebAvatarJob *job;
-	g_autoptr(GPtrArray) renditions = NULL;
-	g_autoptr(GError) error = NULL;
-	g_autoptr(HtmxResponse) response = NULL;
-	g_autofree gchar *version = NULL;
-
-	(void)source;
-
-	job = data;
-	renditions = venture_avatar_render_finish(result, &error);
-
-	if (NULL != renditions)
-	{
-		VentureActor actor;
-
-		venture_auth_to_actor(job->principal, &actor);
-		version = venture_avatar_store(job->server->context, job->user_id,
-		                               renditions, &actor, &error);
-	}
-
-	response = venture_web_avatar_answer(job->server, job->user_id, job->upload,
-	                                     job->back, version, error);
-	htmx_response_complete(job->deferred, response);
-	venture_web_avatar_job_free(job);
-}
-
-/*
- * Sets @user_id's picture from @upload, authority already checked: on a
- * worker, answered later, where the install allows it; here otherwise.
- * @back as venture_web_avatar_answer() takes it.
+ * Sets @user_id's picture from @upload, authority already checked, and
+ * answers. @back as venture_web_avatar_answer() takes it.
+ *
+ * The decode is CPU work, so it runs on a worker (venture_avatar_render_async())
+ * while the request's fiber yields (venture_fiber_wait_begin()): the main
+ * thread answers everybody else meanwhile. The fiber resumes once the worker
+ * is done, and the renditions are stored here, on the request's own stack --
+ * inside the request's access state, its organization pin and, on a hosted
+ * install, its support scope and admission, which the request fiber keeps
+ * across the yield (VENTURE #98 step 4a). Hosted installs and the rest take
+ * the same path (VENTURE #146). A stack that cannot yield -- a fiber with a
+ * transaction open, or a plain stack (a test calling the route directly) --
+ * waits for the worker on a private context instead: the decode still runs
+ * on the worker, and only that stack waits.
+ *
+ * What the wait reads afterwards, and why it is still there: the server
+ * and its context are held for the length of the wait (the context, and
+ * with it the database, lives until the server is finalized; stopping the
+ * server clears neither). @principal, @upload and @back belong to the
+ * caller's frame on this same stack. The user is looked up again by
+ * venture_avatar_store() after the yield, so one deleted meanwhile is
+ * refused as not found rather than written to.
  */
 static HtmxResponse *
 venture_web_avatar_change(
@@ -426,38 +366,37 @@ venture_web_avatar_change(
 	GBytes			*upload,
 	const gchar		*back
 ){
-	VentureWebAvatarJob *job;
+	g_autoptr(VentureWebServer) held = NULL;
+	g_autoptr(VentureContext) context = NULL;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GPtrArray) renditions = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *version = NULL;
+	VentureFiberWait *wait;
 
-	if (!venture_web_avatar_may_defer(self))
+	held = g_object_ref(self);
+	context = g_object_ref(self->context);
+
+	/* Begun before the call, so that on a stack that cannot yield the
+	 * render's task binds to the private context. A refusal that needs no
+	 * decoder (a bad file, the slot taken) comes back through the same
+	 * callback, on a later iteration, like a finished decode. */
+	wait = venture_fiber_wait_begin(venture_context_get_database(context));
+	venture_avatar_render_async(upload, NULL, venture_fiber_wait_ready, wait);
+	result = venture_fiber_wait_end(wait);
+	renditions = venture_avatar_render_finish(result, &error);
+
+	if (NULL != renditions)
 	{
-		g_autoptr(GError) error = NULL;
-		g_autofree gchar *version = NULL;
 		VentureActor actor;
 
 		venture_auth_to_actor(principal, &actor);
-		version = venture_avatar_set(self->context, user_id, upload, &actor,
-		                             &error);
-
-		return venture_web_avatar_answer(self, user_id, upload, back, version,
-		                                 error);
+		version = venture_avatar_store(context, user_id, renditions, &actor,
+		                               &error);
 	}
 
-	job = g_new0(VentureWebAvatarJob, 1);
-	job->server = g_object_ref(self);
-	job->principal = venture_auth_principal_copy(principal);
-	job->deferred = htmx_response_new_deferred();
-	job->upload = g_bytes_ref(upload);
-	job->back = g_strdup(back);
-	job->user_id = user_id;
-
-	/* A refusal that needs no decoder (a bad file, the slot taken) comes
-	 * back through the same callback, on a later iteration. The callback
-	 * stores the renditions from a fiber of its own (VENTURE #98 step 4c). */
-	venture_avatar_render_async(upload, NULL, venture_fiber_ready,
-	                            venture_fiber_ready_new(venture_context_get_database(self->context),
-	                                                    venture_web_avatar_rendered, job));
-
-	return g_object_ref(job->deferred);
+	return venture_web_avatar_answer(held, user_id, upload, back, version,
+	                                 error);
 }
 
 /* PUT or DELETE on @user_id's picture, once the caller is known. */

@@ -29,6 +29,7 @@
  */
 
 #include "venture.h"
+#include "venture-avatar-test-private.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -665,6 +666,23 @@ venture_avatar_png_encode(
 
 /* --- Decoding and the renditions ------------------------------------------ */
 
+/* The test suite's hook (venture-avatar-test-private.h), read under a lock
+ * because a decode runs on any thread. */
+static GMutex venture_avatar_render_hook_lock;
+static VentureAvatarRenderHook venture_avatar_render_hook = NULL;
+static gpointer venture_avatar_render_hook_data = NULL;
+
+void
+venture_avatar_set_render_hook(
+	VentureAvatarRenderHook	 hook,
+	gpointer		 user_data
+){
+	g_mutex_lock(&venture_avatar_render_hook_lock);
+	venture_avatar_render_hook = hook;
+	venture_avatar_render_hook_data = user_data;
+	g_mutex_unlock(&venture_avatar_render_hook_lock);
+}
+
 #ifdef VENTURE_HAVE_GDK_PIXBUF
 
 typedef struct
@@ -809,6 +827,22 @@ venture_avatar_rendition(
 		error);
 }
 
+/* Runs the test hook, if one is set, on this (decoding) thread. */
+static void
+venture_avatar_run_render_hook(void)
+{
+	VentureAvatarRenderHook hook;
+	gpointer data;
+
+	g_mutex_lock(&venture_avatar_render_hook_lock);
+	hook = venture_avatar_render_hook;
+	data = venture_avatar_render_hook_data;
+	g_mutex_unlock(&venture_avatar_render_hook_lock);
+
+	if (NULL != hook)
+		hook(data);
+}
+
 /*
  * The decode, the crop and every rendition, for bytes that passed
  * venture_avatar_check_upload() as @type, by a caller holding the slot.
@@ -827,6 +861,8 @@ venture_avatar_render_unlocked(
 	gint height;
 	gint side;
 	guint i;
+
+	venture_avatar_run_render_hook();
 
 	decoded = venture_avatar_decode(data, type, error);
 
