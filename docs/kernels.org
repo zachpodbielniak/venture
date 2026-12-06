@@ -56,7 +56,7 @@ A shim includes =<vk-kernels.h>= and calls =vk_<module>_<function>=. The generat
 
 The runtime is linked once per process. The server links it whole (=--whole-archive=, already exported with =--export-dynamic=) because the VM looks the runtime up with =dlsym=; =venturectl= links it as an ordinary archive.
 
-Build packages (Fedora): =libffi-devel= for the VM (=gobject-introspection-devel=, already required, provides =girepository-2.0=), and =z3= for =make kernels-verify= (without it the proof step is skipped, saying so). The image adds =libffi= at run time.
+Build packages (Fedora): =libffi-devel= for the VM (=gobject-introspection-devel=, already required, provides =girepository-2.0=), and =z3= for =make kernels-verify= (without it =make kernels-verify=, and so =make test=, fails: a run without a solver proves nothing). The image adds =libffi= at run time.
 
 ** Checking the kernels
 :PROPERTIES:

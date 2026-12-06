@@ -66,6 +66,7 @@ RUN dnf install -y --setopt=install_weak_deps=False \
         gnutls-devel \
         libdex-devel \
         libffi-devel \
+        z3 \
         gstreamer1-devel \
         gstreamer1-plugins-base-devel \
         glibc-gconv-extra \
