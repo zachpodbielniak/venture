@@ -653,7 +653,8 @@ test: $(TEST_RESULTS)
 #                 `requires`, every `ensures` checked, failures shrunk to a
 #                 minimal call (KERNELS_SEED makes a run reproducible)
 # kernels-verify  `tallow verify` proves the integer kernels' contracts with
-#                 an SMT solver (z3 or cvc5); skipped, loudly, without one
+#                 an SMT solver (z3 or cvc5); fails without one, so a green
+#                 run means the contracts were proved
 # kernels-native-check  the kernels are compiled code, never the VM: the
 #                 vk_* symbols are defined in both archives and the kernel
 #                 object references nothing of libtallow-suet
@@ -680,7 +681,7 @@ kernels-fuzz: $(TALLOWC)
 
 kernels-verify: $(TALLOWC)
 	$(Q)if ! command -v z3 >/dev/null 2>&1 && ! command -v cvc5 >/dev/null 2>&1; then \
-		echo "  VERIFY  skipped: no z3 or cvc5 on PATH (Fedora: z3)"; exit 0; \
+		echo "  VERIFY  no z3 or cvc5 on PATH (Fedora: z3): the kernel contracts are not proved"; exit 1; \
 	fi; \
 	echo "  VERIFY  $(KERNELS_DIR)"; \
 	for f in $(KERNELS_SRCS); do \

@@ -66,6 +66,7 @@ RUN dnf install -y --setopt=install_weak_deps=False \
         gnutls-devel \
         libdex-devel \
         libffi-devel \
+        z3 \
         gstreamer1-devel \
         gstreamer1-plugins-base-devel \
         glibc-gconv-extra \
@@ -88,6 +89,11 @@ RUN dnf install -y --setopt=install_weak_deps=False \
 # set in one pkg-config call, so a single missing package empties the flags
 # entirely and the build fails on a missing glib.h -- which points nowhere
 # near the actual cause.
+#
+# z3 is the solver for `make kernels-verify`. That target is part of
+# `make test`, which this stage runs, and it fails when neither z3 nor
+# cvc5 is on PATH: a green suite with no solver has proved nothing.
+# The runtime stage does not need it.
 
 WORKDIR /build
 

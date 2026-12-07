@@ -83,6 +83,10 @@ pure fn occurrences(day: i64, every: i64, times: i64, grace: i64) -> own [i64]
  */
 pure fn percent_of(amount: i64<minor>, exponent: i64, rate: i64<ppm>, rule: Rounding) -> ?i64<minor>
 	requires exponent >= 0 && exponent <= 12 && rate >= 0<ppm> && rate <= 1000000<ppm>
+	/* a rate of 0, or a base of 0, charges exactly 0 by every rule */
+	ensures (rate != 0<ppm> && amount != 0<minor>) || result == some 0<minor>
+	/* a share of a base that is not negative is not negative */
+	ensures amount < 0<minor> || (result ?? 0<minor>) >= 0<minor>
 = match rule {
 	HalfEven => R.mul_div(amount as i64, rate as i64, PPM_ONE, R.Mode.HalfEven) |> V.as_minor,
 	Whole => whole(amount, V.pow10(exponent), rate),
@@ -125,6 +129,8 @@ pure fn room(limit: i64, used: i64) -> i64
 /* a fee cut to the room under a limit */
 pure fn cut(fee: i64, limit: i64, used: i64) -> i64
 	ensures result <= fee && (result == fee || result >= 0)
+	/* never more than the room left under the limit */
+	ensures result <= room(limit, used)
 {
 	let left = room(limit, used);
 	return match fee > left {
@@ -164,6 +170,11 @@ pure fn at_least_zero(fee: i64<minor>) -> i64<minor>
 pure fn occurrence_amount(raw: i64<minor>, cap: ?i64<minor>, tier_committed: i64<minor>, max_total: ?i64<minor>,
 	max_rate: ?i64<ppm>, original: i64<minor>, committed: i64<minor>) -> i64<minor>
 	ensures result >= 0<minor> && result <= raw || raw < 0<minor>
+	/* never more than the room left under each cap the schedule sets */
+	ensures cap == none || result as i64 <= room((cap ?? 0<minor>) as i64, tier_committed as i64)
+	ensures max_total == none || result as i64 <= room((max_total ?? 0<minor>) as i64, committed as i64)
+	ensures percent_limit(original, max_rate) == none
+		|| result as i64 <= room((percent_limit(original, max_rate) ?? 0<minor>) as i64, committed as i64)
 = raw |> under(cap, tier_committed) |> under(max_total, committed) |> under(percent_limit(original, max_rate), committed)
 	|> at_least_zero;
 
@@ -196,6 +207,15 @@ test "percent of" {
 	assert((percent_of(-10050<minor>, 2, 15000<ppm>, Rounding.Down) ?? 0<minor>) == -150<minor>);
 	assert(percent_of(M.I64_MAX as i64<minor>, 2, 15000<ppm>, Rounding.Up) == none);
 	assert((percent_of(M.I64_MAX as i64<minor>, 2, 1000000<ppm>, Rounding.HalfEven) ?? 0<minor>) == M.I64_MAX as i64<minor>);
+	/* a rate of 0 or a base of 0 is exactly 0 by every rule (the fuzzer
+	 * rarely draws a 0, so the edges are named here) */
+	let rules = [Rounding.HalfEven, Rounding.Up, Rounding.Down, Rounding.Whole];
+	for rule in rules {
+		assert(percent_of(10050<minor>, 2, 0<ppm>, rule) == some 0<minor>);
+		assert(percent_of(-10050<minor>, 2, 0<ppm>, rule) == some 0<minor>);
+		assert(percent_of(0<minor>, 2, 15000<ppm>, rule) == some 0<minor>);
+		assert(percent_of(0<minor>, 0, 1000000<ppm>, rule) == some 0<minor>);
+	}
 }
 
 test "caps" {
