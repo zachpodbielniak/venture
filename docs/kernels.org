@@ -3,7 +3,7 @@
 #+authors: Zach Podbielniak
 #+categories: projects docs
 #+created: [2026-11-15]
-#+updated: [2026-11-15]
+#+updated: [2026-12-07]
 #+version: 0.2.0
 
 * Kernels
@@ -69,7 +69,7 @@ Build packages (Fedora): =libffi-devel= for the VM (=gobject-introspection-devel
 |--------+------|
 | =make kernels-test= | the =test "..." { }= blocks inside each kernel |
 | =make kernels-fuzz= | =tallow fuzz= on every kernel file with a contract; =KERNELS_SEED= (default =20261115=) makes a run reproducible, and a failure prints the =reproduce:= command |
-| =make kernels-verify= | =tallow verify= on every kernel file; fails on any obligation that does not hold, reports the rest as proved or skipped |
+| =make kernels-verify= | =tallow verify= on every kernel file; fails when neither =z3= nor =cvc5= is on =PATH=, fails on any obligation that does not hold, and reports the rest as proved or skipped |
 | =make kernels-native-check= | the kernels are compiled code, not the VM |
 | =make test-one T=test-kernels= | the generated C API as the shims call it, and one regression case per bug the kernels fixed |
 
@@ -148,10 +148,10 @@ Shims: =src/latefees/venture-late-fee-service.c=, =src/dunning/venture-dunning-s
 *** vk_latefees
 The arithmetic of a late-fee schedule.
 - =occurrences(day, every, times, grace)= gives a tier's chargeable days: from =day=, every =every= days, at most =times= (0 is no limit), never past day 365. Days inside the grace count toward =times= but are not charged.
-- =percent_of(amount, exponent, rate, Rounding)=, where =Rounding= is =HalfEven= | =Up= (away from zero) | =Down= | =Whole= (whole currency units, half to even).
-- =occurrence_amount(...)= cuts a fee to the room under the tier cap, then under the schedule's absolute cap, then under its percent-of-original cap. It never goes below 0.
+- =percent_of(amount, exponent, rate, Rounding)=, where =Rounding= is =HalfEven= | =Up= (away from zero) | =Down= | =Whole= (whole currency units, half to even). A rate of 0, or a base of 0, is exactly 0 under every rule, and a base that is not negative never yields a negative share. =tallow verify= skips this function, because it takes a =Rounding= and returns an optional; the test block names the zero edges and fuzz checks both contracts.
+- =occurrence_amount(...)= cuts a fee to the room under the tier cap, then under the schedule's absolute cap, then under its percent-of-original cap. It never goes below 0, and it never charges more than the room left under a cap the schedule actually sets. =tallow verify= skips it, because those caps are optional; fuzz checks the contracts.
 
-=room= and =cut= are proved free of overflow.
+=room= and =cut= are proved free of overflow, and =cut= is proved to stay within the room under its limit.
 
 Shim: =src/latefees/venture-late-fee-service.c=. A percent is read by =vk_percent_parse(text, 100, FALSE, TRUE)=. What changed:
 - =round: up= on a negative base now rounds away from zero; the C truncated toward zero.
