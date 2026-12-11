@@ -168,11 +168,11 @@ teardown(Fixture *f, gconstpointer data)
 }
 
 /*
- * One GET's own cost, as the request pipeline reports it: the statements of
- * that request's fiber alone.
+ * One GET's own cost, as the request pipeline reports it: the statements and
+ * streamed rows of that request's fiber alone.
  *
- * Not venture_database_get_statement_count() around the call: that counts
- * every statement on the database, and since #98 step 5 the main loop keeps
+ * Not venture_database_get_statement_count() (or _streamed_row_count())
+ * around the call: that counts everything on the database, and since #98 step 5 the main loop keeps
  * running while a request is parked on a statement, so a timer's fiber
  * could land one inside the window -- 111 == 109 under make -j20 test
  * (ticket #170, as #143 before it).
@@ -180,22 +180,45 @@ teardown(Fixture *f, gconstpointer data)
 typedef struct {
 	const gchar *path;
 	guint64 statements;
+	guint64 rows;
 	guint answered;
-	/* Set by test_cost_ignores_background(): run one statement on another
-	 * fiber while the request is in flight. */
+	/* Everything the database streamed over the same window. */
+	guint64 database_rows;
+	/* Set by the *_ignores_background() tests: run one statement on another
+	 * fiber while the request is in flight, and with @stream, walk the
+	 * organizations there too. */
 	VentureDatabase *inject;
+	gboolean stream;
 	guint64 background_statements;
+	guint64 background_rows;
 	gboolean background_ran;
 } CostWatch;
+
+/* A request's path carries no query string; the measured one may. */
+static gboolean
+is_measured(HtmxRequest *request, const CostWatch *watch)
+{
+	const gchar *path = htmx_request_get_path(request);
+	gsize length = strcspn(watch->path, "?");
+	return strlen(path) == length && 0 == strncmp(path, watch->path, length);
+}
 
 static void
 cost_seen(HtmxRequest *request, guint64 statements, guint64 rows, gpointer data)
 {
 	CostWatch *watch = data;
-	(void)rows;
-	if (0 != g_strcmp0(htmx_request_get_path(request), watch->path)) return;
+	if (!is_measured(request, watch)) return;
 	watch->statements = statements;
+	watch->rows = rows;
 	watch->answered++;
+}
+
+static gboolean
+walk_row(VentureEntity *entity, gpointer data)
+{
+	(void)entity;
+	(void)data;
+	return TRUE;
 }
 
 /* A timer's work, as far as the database can tell: a fiber of its own. */
@@ -208,6 +231,12 @@ background_statement(gpointer data)
 	g_assert_no_error(error);
 	g_clear_object(&result);
 	watch->background_statements = venture_fiber_get_statement_count(venture_fiber_current());
+	if (watch->stream) {
+		g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_ORGANIZATION);
+		g_assert_true(venture_database_find_each(watch->inject, query, walk_row, NULL, &error));
+		g_assert_no_error(error);
+		watch->background_rows = venture_fiber_get_streamed_row_count(venture_fiber_current());
+	}
 	watch->background_ran = TRUE;
 }
 
@@ -217,7 +246,7 @@ static void
 inject_background(HtmxRequest *request, gpointer data)
 {
 	CostWatch *watch = data;
-	if (0 != g_strcmp0(htmx_request_get_path(request), watch->path)) return;
+	if (!is_measured(request, watch)) return;
 	g_assert_true(venture_fiber_spawn(watch->inject, background_statement, watch, NULL));
 }
 
@@ -227,10 +256,11 @@ inject_background(HtmxRequest *request, gpointer data)
 static guint64
 cost_counted(Fixture *f, const gchar *path, CostWatch *watch, guint64 *database_statements)
 {
-	guint64 before;
+	guint64 before, rows_before;
 	g_assert_cmpuint(exchange(f, "GET", path, NULL, NULL), ==, 200);
 	watch->path = path;
 	before = venture_database_get_statement_count(f->db);
+	rows_before = venture_database_get_streamed_row_count(f->db);
 	venture_web_later_set_cost_hook(cost_seen, watch);
 	if (NULL != watch->inject) venture_web_later_set_test_hook(inject_background, watch);
 	g_assert_cmpuint(exchange(f, "GET", path, NULL, NULL), ==, 200);
@@ -241,6 +271,7 @@ cost_counted(Fixture *f, const gchar *path, CostWatch *watch, guint64 *database_
 	while (NULL != watch->inject && !watch->background_ran) g_main_context_iteration(NULL, TRUE);
 	g_assert_cmpuint(watch->answered, ==, 1);
 	g_assert_cmpuint(watch->statements, >, 0);
+	watch->database_rows = venture_database_get_streamed_row_count(f->db) - rows_before;
 	if (NULL != database_statements) *database_statements = venture_database_get_statement_count(f->db) - before;
 	return watch->statements;
 }
@@ -339,16 +370,14 @@ test_cost_ignores_background(Fixture *f, gconstpointer data)
 }
 
 /* The rows one signed-in GET of @path reads from the database, after a
- * warm-up. A list read streams one cursor, so its statement count stays the
- * same however many rows that cursor walks; this counts the rows. */
+ * warm-up: the request fiber's own tally. A list read streams one cursor, so
+ * its statement count stays the same however many rows that cursor walks;
+ * this counts the rows. */
 static guint64
-rows_read(Fixture *f, const gchar *path)
+rows_read(Fixture *f, const gchar *path, CostWatch *watch)
 {
-	guint64 before;
-	g_assert_cmpuint(exchange(f, "GET", path, NULL, NULL), ==, 200);
-	before = venture_database_get_streamed_row_count(f->db);
-	g_assert_cmpuint(exchange(f, "GET", path, NULL, NULL), ==, 200);
-	return venture_database_get_streamed_row_count(f->db) - before;
+	cost_counted(f, path, watch, NULL);
+	return watch->rows;
 }
 
 static const gchar *const lists[] = {
@@ -368,15 +397,18 @@ test_rows_are_local(Fixture *f, gconstpointer data)
 	guint64 shared[G_N_ELEMENTS(lists)];
 	guint i;
 	(void)data;
-	for (i = 0; i < G_N_ELEMENTS(lists); i++)
-		alone[i] = rows_read(f, lists[i]);
+	for (i = 0; i < G_N_ELEMENTS(lists); i++) {
+		CostWatch watch = { 0 };
+		alone[i] = rows_read(f, lists[i], &watch);
+	}
 	for (i = 0; i < 20; i++) {
 		g_autofree gchar *name = g_strdup_printf("Other business %u", i);
 		g_autofree gchar *username = g_strdup_printf("other%u", i);
 		business(f, name, username, 5);
 	}
 	for (i = 0; i < G_N_ELEMENTS(lists); i++) {
-		shared[i] = rows_read(f, lists[i]);
+		CostWatch watch = { 0 };
+		shared[i] = rows_read(f, lists[i], &watch);
 		g_test_message("%s: %" G_GUINT64_FORMAT " rows alone, %" G_GUINT64_FORMAT " beside 20 businesses",
 			lists[i], alone[i], shared[i]);
 	}
@@ -384,11 +416,41 @@ test_rows_are_local(Fixture *f, gconstpointer data)
 		g_assert_cmpuint(shared[i], ==, alone[i]);
 }
 
+/* Nor do the rows another fiber streams while the list is in flight count
+ * against it: they are in the database's count for that window only. */
+static void
+test_rows_ignore_background(Fixture *f, gconstpointer data)
+{
+	guint i;
+	(void)data;
+	for (i = 0; i < G_N_ELEMENTS(lists); i++) {
+		CostWatch quiet = { 0 };
+		CostWatch busy = { 0 };
+		guint64 alone, rows;
+		alone = rows_read(f, lists[i], &quiet);
+		busy.inject = f->db;
+		busy.stream = TRUE;
+		rows = rows_read(f, lists[i], &busy);
+		g_test_message("%s: %" G_GUINT64_FORMAT " rows alone, %" G_GUINT64_FORMAT
+			" with background work (%" G_GUINT64_FORMAT " on the database)",
+			lists[i], alone, rows, busy.database_rows);
+		/* The request streams rows, and so did the background fiber... */
+		g_assert_cmpuint(alone, >, 0);
+		g_assert_true(busy.background_ran);
+		g_assert_cmpuint(busy.background_rows, >, 0);
+		/* ...the request's own rows did not move... */
+		g_assert_cmpuint(rows, ==, alone);
+		/* ...and the database's count for the window did take them in. */
+		g_assert_cmpuint(busy.database_rows, >=, rows + busy.background_rows);
+	}
+}
+
 int
 main(int argc, char **argv)
 {
 	g_test_init(&argc, &argv, NULL);
 	g_test_add("/access-policy/list-rows-are-local", Fixture, NULL, setup, test_rows_are_local, teardown);
+	g_test_add("/access-policy/list-rows-ignore-background", Fixture, NULL, setup, test_rows_ignore_background, teardown);
 	g_test_add("/access-policy/page-cost-ignores-background", Fixture, NULL, setup, test_cost_ignores_background, teardown);
 	g_test_add("/access-policy/page-cost-is-local", Fixture, NULL, setup, test_cost_is_local, teardown);
 	g_test_add("/access-policy/page-cost-is-flat", Fixture, NULL, setup, test_cost_is_flat, teardown);
