@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "venture-test-util.h"
+#include "web/venture-web-later-private.h"
 
 /* Access records must participate in the generated model, not a private
  * authorization table that the forms and CLI cannot manage. */
@@ -1061,16 +1062,34 @@ cost_done(GObject *source, GAsyncResult *result, gpointer data)
 	r->done = TRUE;
 }
 
-/* The statements one signed-in GET of @path sends. */
+typedef struct { const gchar *path; guint64 statements; guint answered; } CostWatch;
+
+static void
+cost_seen(HtmxRequest *request, guint64 statements, guint64 rows, gpointer data)
+{
+	CostWatch *watch = data;
+	(void)rows;
+	if (0 != g_strcmp0(htmx_request_get_path(request), watch->path))
+		return;
+	watch->statements = statements;
+	watch->answered++;
+}
+
+/*
+ * The statements one signed-in GET of @path sends: the request fiber's own
+ * tally. The database-wide count also takes in whatever a timer sends while
+ * the request is parked on a statement (tickets #143, #170).
+ */
 static guint64
-page_statements(VentureWebServer *server, VentureDatabase *db, const gchar *secret, const gchar *path)
+page_statements(VentureWebServer *server, const gchar *secret, const gchar *path)
 {
 	g_autoptr(SoupSession) session = soup_session_new_with_options("timeout", 30, NULL);
 	g_autofree gchar *url = g_strconcat(venture_web_server_get_base_url(server), path, NULL);
 	g_autofree gchar *bearer = g_strconcat("Bearer ", secret, NULL);
 	g_autoptr(SoupMessage) message = soup_message_new("GET", url);
 	CostResult result = { NULL, NULL, FALSE };
-	guint64 before = venture_database_get_statement_count(db);
+	CostWatch watch = { path, 0, 0 };
+	venture_web_later_set_cost_hook(cost_seen, &watch);
 	soup_message_set_flags(message, SOUP_MESSAGE_NO_REDIRECT);
 	soup_message_headers_replace(soup_message_get_request_headers(message), "Authorization", bearer);
 	soup_session_send_and_read_async(session, message, G_PRIORITY_DEFAULT, NULL, cost_done, &result);
@@ -1078,8 +1097,11 @@ page_statements(VentureWebServer *server, VentureDatabase *db, const gchar *secr
 		g_main_context_iteration(NULL, TRUE);
 	g_assert_no_error(result.error);
 	g_bytes_unref(result.bytes);
+	venture_web_later_set_cost_hook(NULL, NULL);
 	g_assert_cmpuint(soup_message_get_status(message), ==, 200);
-	return venture_database_get_statement_count(db) - before;
+	g_assert_cmpuint(watch.answered, ==, 1);
+	g_assert_cmpuint(watch.statements, >, 0);
+	return watch.statements;
 }
 
 /* A business's pages cost what its own records cost. On a shared install
@@ -1124,8 +1146,8 @@ test_list_cost_is_local(void)
 	g_assert_no_error(error);
 	for (i = 0; i < G_N_ELEMENTS(paths); i++)
 	{
-		page_statements(server, db, secret, paths[i]);
-		alone[i] = page_statements(server, db, secret, paths[i]);
+		page_statements(server, secret, paths[i]);
+		alone[i] = page_statements(server, secret, paths[i]);
 	}
 	for (i = 0; i < 20; i++)
 	{
@@ -1142,7 +1164,7 @@ test_list_cost_is_local(void)
 	}
 	for (i = 0; i < G_N_ELEMENTS(paths); i++)
 	{
-		guint64 shared = page_statements(server, db, secret, paths[i]);
+		guint64 shared = page_statements(server, secret, paths[i]);
 		g_test_message("%s: %" G_GUINT64_FORMAT " statements alone, %" G_GUINT64_FORMAT " beside 20 businesses",
 			paths[i], alone[i], shared);
 		g_assert_cmpuint(shared, ==, alone[i]);

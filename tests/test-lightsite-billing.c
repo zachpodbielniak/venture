@@ -26,6 +26,7 @@
 #include <string.h>
 #include "venture-test-accounting.h"
 #include "venture-test-util.h"
+#include "web/venture-web-later-private.h"
 
 #define WORKSPACE "8f062b79-1d2b-4d7f-99e5-bd3bf588e05a"
 #define ORIGIN "https://example.test:8443"
@@ -1114,13 +1115,32 @@ test_overview_matches_views(Fixture *f, gconstpointer data)
 	g_assert_cmpuint(cards, ==, 1);
 }
 
-/* Statements the overview sends. */
+typedef struct { guint64 statements; guint answered; } OverviewWatch;
+
+static void
+overview_seen(HtmxRequest *request, guint64 statements, guint64 rows, gpointer data)
+{
+	OverviewWatch *watch = data;
+	(void)rows;
+	if (0 != g_strcmp0(htmx_request_get_path(request), OVERVIEW)) return;
+	watch->statements = statements;
+	watch->answered++;
+}
+
+/* Statements the overview sends: the request fiber's own tally. The
+ * database-wide count also takes in whatever a timer sends while the
+ * request is parked on a statement (tickets #143, #170). */
 static guint64
 overview_statements(Fixture *f)
 {
-	guint64 before = venture_database_get_statement_count(f->db);
-	g_autofree gchar *text = call_text(f, "GET", OVERVIEW, f->admin_secret, NULL, NULL, 200);
-	return venture_database_get_statement_count(f->db) - before;
+	OverviewWatch watch = { 0, 0 };
+	g_autofree gchar *text = NULL;
+	venture_web_later_set_cost_hook(overview_seen, &watch);
+	text = call_text(f, "GET", OVERVIEW, f->admin_secret, NULL, NULL, 200);
+	venture_web_later_set_cost_hook(NULL, NULL);
+	g_assert_cmpuint(watch.answered, ==, 1);
+	g_assert_cmpuint(watch.statements, >, 0);
+	return watch.statements;
 }
 
 /* The overview runs on the server's one loop, so its cost must not grow

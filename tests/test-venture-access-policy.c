@@ -9,14 +9,16 @@
  * read every business's rows and checked them one at a time, a tiny business
  * waited over a second per click on an install of a hundred others.
  *
- * The measure is the number of SQL statements a signed-in GET sends, which is
- * exact and does not depend on how busy the machine is.
+ * The measure is the number of SQL statements a signed-in GET's own request
+ * sends, which is exact and does not depend on how busy the machine is.
  */
 #include <venture.h>
 #include <libsoup/soup.h>
 #include <string.h>
 #include "venture-test-accounting.h"
 #include "venture-test-util.h"
+#include "core/venture-fiber-private.h"
+#include "web/venture-web-later-private.h"
 
 #define WORKSPACE "5d0c3c8e-6f8e-4d59-9a59-1f3c7c1b2a10"
 #define ORIGIN "https://example.test:8443"
@@ -165,15 +167,89 @@ teardown(Fixture *f, gconstpointer data)
 	g_free(f->cookie);
 }
 
-/* The statements one signed-in GET of @path sends, after a warm-up. */
+/*
+ * One GET's own cost, as the request pipeline reports it: the statements of
+ * that request's fiber alone.
+ *
+ * Not venture_database_get_statement_count() around the call: that counts
+ * every statement on the database, and since #98 step 5 the main loop keeps
+ * running while a request is parked on a statement, so a timer's fiber
+ * could land one inside the window -- 111 == 109 under make -j20 test
+ * (ticket #170, as #143 before it).
+ */
+typedef struct {
+	const gchar *path;
+	guint64 statements;
+	guint answered;
+	/* Set by test_cost_ignores_background(): run one statement on another
+	 * fiber while the request is in flight. */
+	VentureDatabase *inject;
+	guint64 background_statements;
+	gboolean background_ran;
+} CostWatch;
+
+static void
+cost_seen(HtmxRequest *request, guint64 statements, guint64 rows, gpointer data)
+{
+	CostWatch *watch = data;
+	(void)rows;
+	if (0 != g_strcmp0(htmx_request_get_path(request), watch->path)) return;
+	watch->statements = statements;
+	watch->answered++;
+}
+
+/* A timer's work, as far as the database can tell: a fiber of its own. */
+static void
+background_statement(gpointer data)
+{
+	CostWatch *watch = data;
+	g_autoptr(GError) error = NULL;
+	OrmResult *result = venture_database_query_raw(watch->inject, "SELECT 1", NULL, &error);
+	g_assert_no_error(error);
+	g_clear_object(&result);
+	watch->background_statements = venture_fiber_get_statement_count(venture_fiber_current());
+	watch->background_ran = TRUE;
+}
+
+/* On the measured request's fiber, just before its route: start the
+ * background work, which runs while the request is still in flight. */
+static void
+inject_background(HtmxRequest *request, gpointer data)
+{
+	CostWatch *watch = data;
+	if (0 != g_strcmp0(htmx_request_get_path(request), watch->path)) return;
+	g_assert_true(venture_fiber_spawn(watch->inject, background_statement, watch, NULL));
+}
+
+/* The statements one signed-in GET of @path sends, after a warm-up;
+ * @database_statements, when given, is everything the database sent from
+ * before the call until the request's own work and any it injected ended. */
 static guint64
-cost(Fixture *f, const gchar *path)
+cost_counted(Fixture *f, const gchar *path, CostWatch *watch, guint64 *database_statements)
 {
 	guint64 before;
 	g_assert_cmpuint(exchange(f, "GET", path, NULL, NULL), ==, 200);
+	watch->path = path;
 	before = venture_database_get_statement_count(f->db);
+	venture_web_later_set_cost_hook(cost_seen, watch);
+	if (NULL != watch->inject) venture_web_later_set_test_hook(inject_background, watch);
 	g_assert_cmpuint(exchange(f, "GET", path, NULL, NULL), ==, 200);
-	return venture_database_get_statement_count(f->db) - before;
+	venture_web_later_set_cost_hook(NULL, NULL);
+	venture_web_later_set_test_hook(NULL, NULL);
+	/* Injected work must have run before the window closes, or it proves
+	 * nothing: it may still be queued when the answer arrives. */
+	while (NULL != watch->inject && !watch->background_ran) g_main_context_iteration(NULL, TRUE);
+	g_assert_cmpuint(watch->answered, ==, 1);
+	g_assert_cmpuint(watch->statements, >, 0);
+	if (NULL != database_statements) *database_statements = venture_database_get_statement_count(f->db) - before;
+	return watch->statements;
+}
+
+static guint64
+cost(Fixture *f, const gchar *path)
+{
+	CostWatch watch = { 0 };
+	return cost_counted(f, path, &watch, NULL);
 }
 
 static const gchar *const pages[] = {
@@ -238,6 +314,30 @@ test_cost_is_flat(Fixture *f, gconstpointer data)
 		g_assert_cmpuint(large[i], ==, small[i]);
 }
 
+/* The cost is the request's own: a statement another fiber sends while the
+ * page is in flight -- a timer's, say -- is in the database's count for that
+ * window and not in the request's (ticket #170). */
+static void
+test_cost_ignores_background(Fixture *f, gconstpointer data)
+{
+	CostWatch quiet = { 0 };
+	CostWatch busy = { 0 };
+	guint64 alone, statements, database;
+	(void)data;
+	alone = cost_counted(f, "/e/company", &quiet, NULL);
+	busy.inject = f->db;
+	statements = cost_counted(f, "/e/company", &busy, &database);
+	g_test_message("/e/company: %" G_GUINT64_FORMAT " statements alone, %" G_GUINT64_FORMAT
+		" with background work (%" G_GUINT64_FORMAT " on the database)", alone, statements, database);
+	/* The injected statement did run... */
+	g_assert_true(busy.background_ran);
+	g_assert_cmpuint(busy.background_statements, ==, 1);
+	/* ...the request's own cost did not move... */
+	g_assert_cmpuint(statements, ==, alone);
+	/* ...and the database's count for the window did take it in. */
+	g_assert_cmpuint(database, >=, statements + busy.background_statements);
+}
+
 /* The rows one signed-in GET of @path reads from the database, after a
  * warm-up. A list read streams one cursor, so its statement count stays the
  * same however many rows that cursor walks; this counts the rows. */
@@ -289,6 +389,7 @@ main(int argc, char **argv)
 {
 	g_test_init(&argc, &argv, NULL);
 	g_test_add("/access-policy/list-rows-are-local", Fixture, NULL, setup, test_rows_are_local, teardown);
+	g_test_add("/access-policy/page-cost-ignores-background", Fixture, NULL, setup, test_cost_ignores_background, teardown);
 	g_test_add("/access-policy/page-cost-is-local", Fixture, NULL, setup, test_cost_is_local, teardown);
 	g_test_add("/access-policy/page-cost-is-flat", Fixture, NULL, setup, test_cost_is_flat, teardown);
 	return g_test_run();
