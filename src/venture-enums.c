@@ -354,6 +354,17 @@ VENTURE_DEFINE_ENUM_TYPE(venture_forge_link_origin_get_type,
                          "VentureForgeLinkOrigin",
                          venture_forge_link_origin_values)
 
+static const GEnumValue venture_forge_issue_sync_values[] = {
+	VE(VENTURE_FORGE_ISSUE_SYNC_FOLLOW, "follow"),
+	VE(VENTURE_FORGE_ISSUE_SYNC_ON,     "on"),
+	VE(VENTURE_FORGE_ISSUE_SYNC_OFF,    "off"),
+	VE_END
+};
+
+VENTURE_DEFINE_ENUM_TYPE(venture_forge_issue_sync_get_type,
+                         "VentureForgeIssueSync",
+                         venture_forge_issue_sync_values)
+
 static const GEnumValue venture_invoice_status_values[] = {
 	VE(VENTURE_INVOICE_STATUS_DRAFT, "draft"),
 	VE(VENTURE_INVOICE_STATUS_SENT,  "sent"),

@@ -455,6 +455,29 @@ typedef enum
 } VentureForgeLinkOrigin;
 
 /**
+ * VentureForgeIssueSync:
+ * @VENTURE_FORGE_ISSUE_SYNC_FOLLOW: on when the repository accepts issues
+ *   (`accept-issues`), off when it does not
+ * @VENTURE_FORGE_ISSUE_SYNC_ON: a linked ticket's done, cancelled and
+ *   reopen are sent to its issue
+ * @VENTURE_FORGE_ISSUE_SYNC_OFF: nothing is sent; no forge call at all
+ *
+ * Whether a linked ticket's state goes back to its forge issue (VENTURE
+ * #271), per repository.
+ *
+ * Follow is zero for the reason %VENTURE_FORGE_LINK_ORIGIN_FORGE is: a
+ * repository enrolled before the column existed reads NULL, which is zero,
+ * and gets the default -- on exactly where issues already come in from the
+ * forge -- with no backfill.
+ */
+typedef enum
+{
+	VENTURE_FORGE_ISSUE_SYNC_FOLLOW = 0,
+	VENTURE_FORGE_ISSUE_SYNC_ON,
+	VENTURE_FORGE_ISSUE_SYNC_OFF
+} VentureForgeIssueSync;
+
+/**
  * VentureInvoiceStatus:
  * @VENTURE_INVOICE_STATUS_DRAFT: being written; not yet a claim on anybody
  * @VENTURE_INVOICE_STATUS_SENT: issued to the customer and awaiting payment
@@ -1183,6 +1206,7 @@ typedef enum
 #define VENTURE_TYPE_AGENT_SESSION_STATE	(venture_agent_session_state_get_type())
 #define VENTURE_TYPE_FORGE_RUN_STATE		(venture_forge_run_state_get_type())
 #define VENTURE_TYPE_FORGE_LINK_ORIGIN		(venture_forge_link_origin_get_type())
+#define VENTURE_TYPE_FORGE_ISSUE_SYNC		(venture_forge_issue_sync_get_type())
 #define VENTURE_TYPE_INVOICE_STATUS		(venture_invoice_status_get_type())
 #define VENTURE_TYPE_CHAT_ROLE			(venture_chat_role_get_type())
 #define VENTURE_TYPE_COMPANY_KIND		(venture_company_kind_get_type())
@@ -1228,6 +1252,7 @@ GType venture_forge_trigger_get_type		(void) G_GNUC_CONST;
 GType venture_agent_session_state_get_type	(void) G_GNUC_CONST;
 GType venture_forge_run_state_get_type		(void) G_GNUC_CONST;
 GType venture_forge_link_origin_get_type	(void) G_GNUC_CONST;
+GType venture_forge_issue_sync_get_type	(void) G_GNUC_CONST;
 GType venture_invoice_status_get_type		(void) G_GNUC_CONST;
 GType venture_chat_role_get_type		(void) G_GNUC_CONST;
 GType venture_company_kind_get_type		(void) G_GNUC_CONST;

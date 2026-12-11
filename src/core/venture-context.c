@@ -7,6 +7,7 @@
 
 #include "venture.h"
 #include "db/venture-database-context-private.h"
+#include "forge/venture-forge-issue-sync-private.h"
 #include <string.h>
 #include <errno.h>
 #include "formula/venture-formula-private.h"
@@ -106,6 +107,9 @@ venture_context_dispose(GObject *object)
 	 * (VENTURE #98 step 5). Bounded; a no-op inside a dispatch. */
 	if (NULL != self->database)
 		(void)venture_database_wait_idle(self->database, 10);
+	/* Not waited for: a forge call in flight finishes on its worker and
+	 * its answer is dropped (VENTURE #271). */
+	venture_forge_issue_sync_shutdown(self);
 #ifdef VENTURE_HAVE_SQLITE
 	venture_feeds_shutdown(VENTURE_CONTEXT(object));
 #endif
@@ -174,6 +178,10 @@ venture_context_new(
 	venture_notify_install(self);
 	venture_sla_install(self);
 	venture_desk_install(self);
+
+	/* A linked ticket done, cancelled or reopened tells its forge issue
+	 * (VENTURE #271), queued from any writer and sent off the request. */
+	venture_forge_issue_sync_install(self);
 
 	/* A deleted user's picture is deleted with them, once the deletion
 	 * commits; the store is under this context's state directory. */

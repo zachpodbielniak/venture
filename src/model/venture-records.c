@@ -2999,6 +2999,24 @@ static const VentureFieldDecl venture_forge_repo_fields[] = {
 	                   "support request from somebody else",
 	                   venture_ticket_kind_get_type,
 	                   VENTURE_COLUMN_FLAG_NONE),
+	/*
+	 * The other direction (VENTURE #271): a linked ticket done,
+	 * cancelled or reopened here closes or reopens its issue there, with
+	 * one comment saying so. Follow is the zero value -- on where issues
+	 * come in from the forge, off elsewhere -- so a repository enrolled
+	 * before the column existed needs no backfill. Off makes no forge
+	 * call at all.
+	 */
+	VENTURE_FIELD_ENUM("sync-issue-state", "Send ticket state upstream",
+	                   "Follow: on when accepting issues. On: done, "
+	                   "cancelled and reopen close or reopen the issue. "
+	                   "Off: nothing is sent",
+	                   venture_forge_issue_sync_get_type,
+	                   VENTURE_COLUMN_FLAG_NONE),
+	VENTURE_FIELD("leave-open-on-cancel", "Leave issues open on cancel",
+	              "A cancelled ticket comments on its issue but does not "
+	              "close it",
+	              VENTURE_FIELD_KIND_BOOLEAN, VENTURE_COLUMN_FLAG_NONE),
 	VENTURE_FIELD("active", "Active", NULL, VENTURE_FIELD_KIND_BOOLEAN,
 	              VENTURE_COLUMN_FLAG_INDEXED),
 	VENTURE_FIELD_TEXT("notes", "Notes", NULL)
@@ -3139,6 +3157,37 @@ static const VentureFieldDecl venture_ticket_link_fields[] = {
 	VENTURE_FIELD("last-delivery-id", "Last delivery", NULL,
 	              VENTURE_FIELD_KIND_STRING, VENTURE_COLUMN_FLAG_INDEXED),
 	VENTURE_FIELD("synced-at", "Last synced", NULL,
+	              VENTURE_FIELD_KIND_DATETIME, VENTURE_COLUMN_FLAG_NONE),
+	/*
+	 * The issue's state as VENTURE last made it or was told it, open or
+	 * closed (VENTURE #271). A webhook whose close or reopen matches it
+	 * is the echo of a change already applied, and is not applied to the
+	 * ticket again; a ticket whose state already matches sends nothing.
+	 */
+	VENTURE_FIELD("sync-state", "Issue state", "open or closed, as last "
+	              "sent or received", VENTURE_FIELD_KIND_STRING,
+	              VENTURE_COLUMN_FLAG_NONE),
+	/* The last transition sent to the issue in full: kind@version of the
+	 * ticket, e.g. done@7. */
+	VENTURE_FIELD("sync-transition", "Last sent", "The ticket transition "
+	              "last sent to the issue", VENTURE_FIELD_KIND_STRING,
+	              VENTURE_COLUMN_FLAG_NONE),
+	/* A transition queued or failing. Its key is fixed when it is first
+	 * queued, so a retry is the same transition and never a second. */
+	VENTURE_FIELD("sync-pending", "Waiting to send", "A transition not yet "
+	              "sent; retried with backoff", VENTURE_FIELD_KIND_STRING,
+	              VENTURE_COLUMN_FLAG_INDEXED),
+	/* The transition whose comment is posted: a retry after the comment
+	 * and before the state call does not comment twice. */
+	VENTURE_FIELD("sync-comment-key", "Commented for", NULL,
+	              VENTURE_FIELD_KIND_STRING, VENTURE_COLUMN_FLAG_NONE),
+	VENTURE_FIELD_TEXT("sync-error", "Sync error",
+	                   "Why the last attempt to update the issue failed; "
+	                   "shown on the ticket until one succeeds"),
+	VENTURE_FIELD("sync-attempts", "Attempts", "Failed attempts at the "
+	              "waiting transition", VENTURE_FIELD_KIND_INTEGER,
+	              VENTURE_COLUMN_FLAG_NONE),
+	VENTURE_FIELD("sync-retry-at", "Next attempt", NULL,
 	              VENTURE_FIELD_KIND_DATETIME, VENTURE_COLUMN_FLAG_NONE)
 };
 

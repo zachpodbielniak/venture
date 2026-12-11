@@ -16,6 +16,7 @@
 #include "quotes/venture-quote-mail.h"
 #include "statements/venture-statements-private.h"
 #include "lql/venture-lql.h"
+#include "forge/venture-forge-issue-sync-private.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -13807,6 +13808,8 @@ venture_web_append_ticket_forge_block(
 	g_autofree gchar *forge_base_url = NULL;
 	g_autofree gchar *branch = NULL;
 	g_autofree gchar *issue_url = NULL;
+	g_autofree gchar *sync_error = NULL;
+	g_autofree gchar *sync_pending = NULL;
 	gint64 ticket_id;
 	gint64 repo_id = 0;
 	gint64 forge_id = 0;
@@ -13841,7 +13844,8 @@ venture_web_append_ticket_forge_block(
 	if (NULL != link)
 	{
 		g_object_get(link, "branch", &branch, "issue-number", &issue_number,
-		             "issue-url", &issue_url, NULL);
+		             "issue-url", &issue_url, "sync-error", &sync_error,
+		             "sync-pending", &sync_pending, NULL);
 	}
 
 	g_string_append(content, "<div class=\"card\"><div class=\"card-head\">"
@@ -13918,6 +13922,21 @@ venture_web_append_ticket_forge_block(
 	else
 	{
 		g_string_append_printf(content, "#%" G_GINT64_FORMAT, issue_number);
+	}
+
+	/*
+	 * The issue-state sync's trouble, where whoever moved the ticket will
+	 * look (VENTURE #271): why the issue was not closed or reopened, and
+	 * that it is being retried. Gone once an attempt succeeds.
+	 */
+	if (!venture_string_is_empty(sync_error))
+	{
+		g_string_append(content, "</dd><dt>Issue sync</dt><dd>"
+		                         "<span class=\"badge badge-warn\">");
+		g_string_append(content, (NULL != sync_pending) ? "retrying"
+		                                                : "failed");
+		g_string_append(content, "</span> ");
+		venture_html_escape_append(content, sync_error);
 	}
 
 	g_string_append(content, "</dd></dl>");
@@ -27271,6 +27290,29 @@ venture_web_forge_webhook_apply(
 	 * and is pushed again. The close and the reopen themselves count too:
 	 * they change neither the title nor the body.
 	 */
+	/*
+	 * Loop guard four (VENTURE #271): the echo of a change VENTURE made.
+	 *
+	 * When a ticket here closes or reopens its issue, the link records
+	 * the issue's state as sync-state. A close or reopen arriving for an
+	 * issue already in that state is the forge reporting VENTURE's own
+	 * PATCH -- from an account the bot-sender guard does not know, or
+	 * late, after the ticket moved again here -- and must not move the
+	 * ticket back. Guard one catches the usual case; this one holds
+	 * without it.
+	 */
+	if (NULL != link)
+	{
+		g_autofree gchar *sync_state = NULL;
+
+		g_object_get(link, "sync-state", &sync_state, NULL);
+
+		if (closes && (0 == g_strcmp0(sync_state, "closed")))
+			closes = FALSE;
+		if (reopens && (0 == g_strcmp0(sync_state, "open")))
+			reopens = FALSE;
+	}
+
 	if (!created && !reopens && !closes &&
 	    (0 == g_strcmp0(existing_title, event.title)) &&
 	    (0 == g_strcmp0(existing_body, event.body)))
@@ -27291,6 +27333,12 @@ venture_web_forge_webhook_apply(
 		g_object_set(ticket, "status", VENTURE_TICKET_STATUS_TODO,
 		             "resolved-at", NULL, NULL);
 	}
+
+	/* The issue is already in the state the ticket takes: this save
+	 * queues no sync back to it (VENTURE #271). */
+	if (closes || reopens || created)
+		g_object_set_data(G_OBJECT(ticket), VENTURE_FORGE_ISSUE_SYNC_FROM_FORGE,
+		                  GINT_TO_POINTER(1));
 
 	if (!venture_database_save(venture_context_get_database(self->context),
 	                           ticket, &actor, &error))
@@ -27317,6 +27365,13 @@ venture_web_forge_webhook_apply(
 	             "last-delivery-id", event.delivery_id,
 	             "synced-at", now,
 	             NULL);
+
+	/* What the issue is now, as the forge says: a sync from a later
+	 * ticket change starts from it, and its echo is recognised. */
+	if (closes || (created && (0 == g_strcmp0(event.state, "closed"))))
+		g_object_set(link, "sync-state", "closed", NULL);
+	else if (reopens || created)
+		g_object_set(link, "sync-state", "open", NULL);
 
 	if (!venture_database_save(venture_context_get_database(self->context),
 	                           VENTURE_ENTITY(link), &actor, &error))
@@ -38364,6 +38419,7 @@ venture_web_server_start(
 			venture_federation_sync_start(self->context);
 			venture_stripe_collection_start(self->context);
 			venture_mail_delivery_start(self->context);
+			venture_forge_issue_sync_start(self->context);
 			venture_web_server_watch_stalls(self);
 			return TRUE;
 		}
@@ -38389,6 +38445,7 @@ venture_web_server_start(
 	venture_federation_sync_start(self->context);
 	venture_stripe_collection_start(self->context);
 	venture_mail_delivery_start(self->context);
+	venture_forge_issue_sync_start(self->context);
 	venture_web_server_watch_stalls(self);
 	return TRUE;
 }
@@ -38402,6 +38459,7 @@ venture_web_server_stop(VentureWebServer *self)
 	venture_federation_sync_stop(self->context);
 	venture_stripe_collection_stop(self->context);
 	venture_mail_delivery_stop(self->context);
+	venture_forge_issue_sync_stop(self->context);
 	venture_http_limits_shutdown(htmx_server_get_soup_server(self->server));
 	soup_server_disconnect(htmx_server_get_soup_server(self->server));
 	htmx_server_stop(self->server);
