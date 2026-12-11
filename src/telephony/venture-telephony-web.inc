@@ -321,7 +321,7 @@ venture_web_telephony_settings(HtmxRequest *request, GHashTable *params, gpointe
 		{
 			const gchar *country = htmx_request_get_form_value(request, "telephony_country");
 			const gchar *quiet = htmx_request_get_form_value(request, "telephony_quiet_hours");
-			g_autofree gchar *upper = country != NULL ? g_ascii_strup(g_strstrip(g_strdup(country)), -1) : g_strdup("");
+			g_autofree gchar *upper = country != NULL ? g_strstrip(g_ascii_strup(country, -1)) : g_strdup("");
 			if (*upper != '\0' && venture_phone_country_code(upper) == NULL)
 				g_set_error_literal(&error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION, "Venture does not know that country's calling code; write numbers with their + code instead");
 			else

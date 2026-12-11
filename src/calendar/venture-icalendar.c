@@ -105,7 +105,7 @@ static gboolean split_line(const gchar *line, gchar **name, gchar **tzid, gboole
 		if (!quoted && *p == ':') { colon = p; break; }
 	}
 	if (!colon || !name_end || name_end == line) return FALSE;
-	*name = g_ascii_strup(g_strndup(line, name_end - line), -1);
+	*name = g_ascii_strup(line, name_end - line);
 	*value = g_strdup(colon + 1);
 	*tzid = NULL;
 	*is_date = FALSE;

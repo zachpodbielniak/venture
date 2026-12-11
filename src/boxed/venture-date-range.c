@@ -423,7 +423,7 @@ venture_date_range_parse_at(
 	/* Accept dashes, spaces and mixed case interchangeably: this string
 	 * arrives from a CLI flag, a query parameter and an AI tool argument,
 	 * and none of them agree on spelling. */
-	normalised = g_ascii_strdown(g_strstrip(g_strdup(text)), -1);
+	normalised = g_strstrip(g_ascii_strdown(text, -1));
 	g_strdelimit(normalised, "- ", '_');
 
 	/* An explicit inclusive span: "2026-01-01..2026-03-31". Checked
