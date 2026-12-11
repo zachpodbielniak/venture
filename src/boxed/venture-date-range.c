@@ -297,6 +297,58 @@ venture_date_range_parse_iso_day(
 	return g_date_time_new(timezone, year, month, day, 0, 0, 0.0);
 }
 
+/* GLib's GDateTime years. Outside this, g_date_time_new() returns NULL. */
+#define VENTURE_DATE_RANGE_YEAR_MIN (1)
+#define VENTURE_DATE_RANGE_YEAR_MAX (9999)
+
+/*
+ * A day count that can still land inside year 1..9999 no matter which
+ * day "today" is. A larger count makes g_date_time_add_days() return
+ * NULL, and the labelled constructor would then build an open range
+ * instead of failing the parse.
+ */
+#define VENTURE_DATE_RANGE_MAX_DAYS (366U * 9998U)
+
+/*
+ * The refusal every unrecognised or out-of-range period uses. Callers
+ * (LQL among them) read error->message after a NULL return, so a NULL
+ * without this set is a crash, not a parse failure.
+ */
+static void
+venture_date_range_unrecognised(
+	GError		**error,
+	const gchar	 *text
+){
+	g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,
+	            "\"%s\" is not a period I recognise. Try one of: today, "
+	            "yesterday, this_week, this_month, last_month, this_quarter, "
+	            "this_year, ytd, mtd, qtd, fy, last_30_days, 2026, 2026-03, "
+	            "2026-Q2, 2026-01-01..2026-03-31, all",
+	            (NULL != text) ? text : "");
+}
+
+/* A constructed range, or the unrecognised error when the build failed. */
+static VentureDateRange *
+venture_date_range_parse_checked(
+	VentureDateRange	 *range,
+	const gchar		 *text,
+	GError			**error
+){
+	if (NULL != range)
+		return range;
+
+	venture_date_range_unrecognised(error, text);
+
+	return NULL;
+}
+
+static gboolean
+venture_date_range_year_ok(gint year)
+{
+	return (year >= VENTURE_DATE_RANGE_YEAR_MIN) &&
+	       (year <= VENTURE_DATE_RANGE_YEAR_MAX);
+}
+
 VentureDateRange *
 venture_date_range_parse(
 	const gchar	 *text,
@@ -327,7 +379,13 @@ venture_date_range_parse_at(
 	gint quarter;
 	guint days;
 
-	g_return_val_if_fail(NULL != text, NULL);
+	/* A missing expression is a bad argument, not an assertion. Callers
+	 * that pass an error pointer must be able to read it. */
+	if (NULL == text)
+	{
+		venture_date_range_unrecognised(error, text);
+		return NULL;
+	}
 
 	if ((fiscal_year_start_month < 1) || (fiscal_year_start_month > 12))
 		fiscal_year_start_month = 1;
@@ -401,18 +459,33 @@ venture_date_range_parse_at(
 		 * is not. Advancing by a day is the conversion. */
 		end = g_date_time_add_days(parsed_end, 1);
 
-		return venture_date_range_new(start, end);
+		/* The written span is inclusive. parsed_end is that last day;
+		 * a start after it is inverted. Comparing the exclusive end
+		 * would treat "Jan 2..Jan 1" as empty (start == end) and let
+		 * the constructor accept it. A NULL advance is the same refusal. */
+		if ((NULL == end) || (g_date_time_compare(start, parsed_end) > 0))
+		{
+			g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,
+			            "\"%s\" is not a valid YYYY-MM-DD..YYYY-MM-DD span",
+			            text);
+			return NULL;
+		}
+
+		return venture_date_range_parse_checked(
+			venture_date_range_new(start, end), text, error);
 	}
 
 	if ((0 == g_strcmp0(normalised, "all")) ||
 	    (0 == g_strcmp0(normalised, "all_time")) ||
 	    (0 == g_strcmp0(normalised, "ever")))
 	{
-		return venture_date_range_new_all_time();
+		return venture_date_range_parse_checked(
+			venture_date_range_new_all_time(), text, error);
 	}
 
 	if (0 == g_strcmp0(normalised, "today"))
-		return venture_date_range_new_day(today, utc);
+		return venture_date_range_parse_checked(
+			venture_date_range_new_day(today, utc), text, error);
 
 	if (0 == g_strcmp0(normalised, "yesterday"))
 	{
@@ -420,7 +493,14 @@ venture_date_range_parse_at(
 
 		yesterday = g_date_time_add_days(today, -1);
 
-		return venture_date_range_new_day(yesterday, utc);
+		if (NULL == yesterday)
+		{
+			venture_date_range_unrecognised(error, text);
+			return NULL;
+		}
+
+		return venture_date_range_parse_checked(
+			venture_date_range_new_day(yesterday, utc), text, error);
 	}
 
 	if ((0 == g_strcmp0(normalised, "this_week")) ||
@@ -436,26 +516,49 @@ venture_date_range_parse_at(
 		weekday = g_date_time_get_day_of_week(today);
 		start = g_date_time_add_days(today, -(weekday - 1));
 
+		if (NULL == start)
+		{
+			venture_date_range_unrecognised(error, text);
+			return NULL;
+		}
+
 		if (0 == g_strcmp0(normalised, "last_week"))
 		{
 			g_autoptr(GDateTime) shifted = NULL;
 
 			shifted = g_date_time_add_days(start, -7);
+
+			if (NULL == shifted)
+			{
+				venture_date_range_unrecognised(error, text);
+				return NULL;
+			}
+
 			g_clear_pointer(&start, g_date_time_unref);
 			start = g_steal_pointer(&shifted);
 		}
 
 		end = g_date_time_add_days(start, 7);
 
-		return venture_date_range_new_labelled(start, end,
-			(0 == g_strcmp0(normalised, "last_week")) ? "Last week"
-			                                          : "This week");
+		if (NULL == end)
+		{
+			venture_date_range_unrecognised(error, text);
+			return NULL;
+		}
+
+		return venture_date_range_parse_checked(
+			venture_date_range_new_labelled(start, end,
+				(0 == g_strcmp0(normalised, "last_week")) ? "Last week"
+				                                          : "This week"),
+			text, error);
 	}
 
 	if (0 == g_strcmp0(normalised, "this_month"))
 	{
-		return venture_date_range_new_month(g_date_time_get_year(now),
-		                                    g_date_time_get_month(now), utc);
+		return venture_date_range_parse_checked(
+			venture_date_range_new_month(g_date_time_get_year(now),
+			                            g_date_time_get_month(now), utc),
+			text, error);
 	}
 
 	if (0 == g_strcmp0(normalised, "last_month"))
@@ -464,17 +567,27 @@ venture_date_range_parse_at(
 
 		previous = g_date_time_add_months(now, -1);
 
-		return venture_date_range_new_month(g_date_time_get_year(previous),
-		                                    g_date_time_get_month(previous),
-		                                    utc);
+		if (NULL == previous)
+		{
+			venture_date_range_unrecognised(error, text);
+			return NULL;
+		}
+
+		return venture_date_range_parse_checked(
+			venture_date_range_new_month(g_date_time_get_year(previous),
+			                            g_date_time_get_month(previous),
+			                            utc),
+			text, error);
 	}
 
 	if (0 == g_strcmp0(normalised, "this_quarter"))
 	{
 		quarter = ((g_date_time_get_month(now) - 1) / 3) + 1;
 
-		return venture_date_range_new_quarter(g_date_time_get_year(now),
-		                                      quarter, utc);
+		return venture_date_range_parse_checked(
+			venture_date_range_new_quarter(g_date_time_get_year(now),
+			                              quarter, utc),
+			text, error);
 	}
 
 	if (0 == g_strcmp0(normalised, "last_quarter"))
@@ -482,17 +595,39 @@ venture_date_range_parse_at(
 		g_autoptr(GDateTime) previous = NULL;
 
 		previous = g_date_time_add_months(now, -3);
+
+		if (NULL == previous)
+		{
+			venture_date_range_unrecognised(error, text);
+			return NULL;
+		}
+
 		quarter = ((g_date_time_get_month(previous) - 1) / 3) + 1;
 
-		return venture_date_range_new_quarter(g_date_time_get_year(previous),
-		                                      quarter, utc);
+		return venture_date_range_parse_checked(
+			venture_date_range_new_quarter(g_date_time_get_year(previous),
+			                              quarter, utc),
+			text, error);
 	}
 
 	if (0 == g_strcmp0(normalised, "this_year"))
-		return venture_date_range_new_year(g_date_time_get_year(now), utc);
+		return venture_date_range_parse_checked(
+			venture_date_range_new_year(g_date_time_get_year(now), utc),
+			text, error);
 
 	if (0 == g_strcmp0(normalised, "last_year"))
-		return venture_date_range_new_year(g_date_time_get_year(now) - 1, utc);
+	{
+		year = g_date_time_get_year(now) - 1;
+
+		if (!venture_date_range_year_ok(year))
+		{
+			venture_date_range_unrecognised(error, text);
+			return NULL;
+		}
+
+		return venture_date_range_parse_checked(
+			venture_date_range_new_year(year, utc), text, error);
+	}
 
 	/* The "to date" forms all share a shape: the start of some period up
 	 * to the end of today. */
@@ -526,7 +661,15 @@ venture_date_range_parse_at(
 			label = "Quarter to date";
 		}
 
-		return venture_date_range_new_labelled(start, end, label);
+		if ((NULL == start) || (NULL == end))
+		{
+			venture_date_range_unrecognised(error, text);
+			return NULL;
+		}
+
+		return venture_date_range_parse_checked(
+			venture_date_range_new_labelled(start, end, label),
+			text, error);
 	}
 
 	if (0 == g_strcmp0(normalised, "fy"))
@@ -539,29 +682,71 @@ venture_date_range_parse_at(
 		if (g_date_time_get_month(now) < fiscal_year_start_month)
 			year -= 1;
 
-		return venture_date_range_new_fiscal_year(year,
-		                                          fiscal_year_start_month, utc);
+		if (!venture_date_range_year_ok(year))
+		{
+			venture_date_range_unrecognised(error, text);
+			return NULL;
+		}
+
+		return venture_date_range_parse_checked(
+			venture_date_range_new_fiscal_year(year,
+			                                  fiscal_year_start_month, utc),
+			text, error);
 	}
 
 	if (1 == sscanf(normalised, "fy_%4d", &year))
 	{
-		return venture_date_range_new_fiscal_year(year,
-		                                          fiscal_year_start_month, utc);
+		/* %4d will take 0 and negative years. The constructor then
+		 * returns NULL from g_date_time_new() with no error. */
+		if (!venture_date_range_year_ok(year))
+		{
+			venture_date_range_unrecognised(error, text);
+			return NULL;
+		}
+
+		return venture_date_range_parse_checked(
+			venture_date_range_new_fiscal_year(year,
+			                                  fiscal_year_start_month, utc),
+			text, error);
 	}
 
-	if ((1 == sscanf(normalised, "last_%u_days", &days)) && (days > 0))
+	if (1 == sscanf(normalised, "last_%u_days", &days))
 	{
 		g_autoptr(GDateTime) start = NULL;
 		g_autoptr(GDateTime) end = NULL;
 		g_autofree gchar *label = NULL;
 
+		/* Zero is not a window. A count past the calendar makes the
+		 * day shift return NULL, and casting it to gint would overflow. */
+		if ((0 == days) || (days > VENTURE_DATE_RANGE_MAX_DAYS))
+		{
+			venture_date_range_unrecognised(error, text);
+			return NULL;
+		}
+
 		/* The same whole days venture_date_range_new_last_days() counts,
 		 * ending at the end of the operator's today. */
 		end = g_date_time_add_days(today, 1);
+
+		if (NULL == end)
+		{
+			venture_date_range_unrecognised(error, text);
+			return NULL;
+		}
+
 		start = g_date_time_add_days(end, -(gint)days);
+
+		if (NULL == start)
+		{
+			venture_date_range_unrecognised(error, text);
+			return NULL;
+		}
+
 		label = g_strdup_printf("Last %u days", days);
 
-		return venture_date_range_new_labelled(start, end, label);
+		return venture_date_range_parse_checked(
+			venture_date_range_new_labelled(start, end, label),
+			text, error);
 	}
 
 	/* A bare ISO day is a one-day range, which is what someone asking for
@@ -576,7 +761,8 @@ venture_date_range_parse_at(
 		day = venture_date_range_parse_iso_day(text, utc);
 
 		if (NULL != day)
-			return venture_date_range_new_day(day, utc);
+			return venture_date_range_parse_checked(
+				venture_date_range_new_day(day, utc), text, error);
 
 		/* Shaped like a day but not one (2026-02-31): refused, not
 		 * read as the month it starts with. */
@@ -589,20 +775,51 @@ venture_date_range_parse_at(
 	}
 
 	if (2 == sscanf(normalised, "%4d_q%1d", &year, &quarter))
-		return venture_date_range_new_quarter(year, quarter, utc);
+	{
+		/* Checked before the constructor: quarter 0 or 5 hits
+		 * g_return_val_if_fail and returns NULL with no GError. */
+		if (!venture_date_range_year_ok(year) ||
+		    (quarter < 1) || (quarter > 4))
+		{
+			venture_date_range_unrecognised(error, text);
+			return NULL;
+		}
+
+		return venture_date_range_parse_checked(
+			venture_date_range_new_quarter(year, quarter, utc),
+			text, error);
+	}
 
 	if (2 == sscanf(normalised, "%4d_%2d", &year, &month))
-		return venture_date_range_new_month(year, month, utc);
+	{
+		/* "3-0" and "2026-13" match this shape. Month 0 is a CRITICAL
+		 * inside new_month(); year 0 is a silent NULL from GDateTime. */
+		if (!venture_date_range_year_ok(year) ||
+		    (month < 1) || (month > 12))
+		{
+			venture_date_range_unrecognised(error, text);
+			return NULL;
+		}
+
+		return venture_date_range_parse_checked(
+			venture_date_range_new_month(year, month, utc),
+			text, error);
+	}
 
 	if ((4 == strlen(normalised)) && (1 == sscanf(normalised, "%4d", &year)))
-		return venture_date_range_new_year(year, utc);
+	{
+		/* "0.2=" is four characters and %4d reads 0. new_year(0) is NULL. */
+		if (!venture_date_range_year_ok(year))
+		{
+			venture_date_range_unrecognised(error, text);
+			return NULL;
+		}
 
-	g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,
-	            "\"%s\" is not a period I recognise. Try one of: today, "
-	            "yesterday, this_week, this_month, last_month, this_quarter, "
-	            "this_year, ytd, mtd, qtd, fy, last_30_days, 2026, 2026-03, "
-	            "2026-Q2, 2026-01-01..2026-03-31, all",
-	            text);
+		return venture_date_range_parse_checked(
+			venture_date_range_new_year(year, utc), text, error);
+	}
+
+	venture_date_range_unrecognised(error, text);
 
 	return NULL;
 }

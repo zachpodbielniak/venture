@@ -241,6 +241,7 @@ venture_lql_period(
 	g_autoptr(GDateTime) now = venture_lql_call_now(call);
 	g_autoptr(GError) local_error = NULL;
 	VentureDateRange *range;
+	const gchar *why;
 
 	/* The calendar captured with the environment, not the context's:
 	 * this may run on a query worker. */
@@ -249,12 +250,18 @@ venture_lql_period(
 
 	if (NULL == range)
 	{
-		/* LQL adds the call's position; the message says what is known. */
+		/* LQL adds the call's position; the message says what is known.
+		 * parse_at sets local_error for every NULL. If it ever does not,
+		 * still do not dereference NULL. */
+		why = (NULL != local_error)
+			? local_error->message
+			: "not a period I recognise";
+
 		g_set_error(error, LQL_ERROR, LQL_ERROR_ARGUMENT,
 		            "period(\"%s\"): %s (periods are the report period names: "
 		            "today, this_week, this_month, last_month, this_quarter, "
 		            "this_year, ytd, last_30_days, 2026-03, ...)",
-		            text, local_error->message);
+		            text, why);
 		return NULL;
 	}
 

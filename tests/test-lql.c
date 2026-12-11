@@ -1147,6 +1147,15 @@ test_functions(
 	g_assert_nonnull(strstr(error->message, "someday"));
 	g_clear_error(&error);
 
+	/* "0-2" is shaped like a period and used to come back NULL with no
+	 * GError, so period() dereferenced NULL and the server crashed. */
+	g_assert_null(lql_environment_run_sync(environment,
+	                                       "data {} | fields v = period(\"0-2\")",
+	                                       NULL, NULL, &error));
+	g_assert_error(error, LQL_ERROR, LQL_ERROR_ARGUMENT);
+	g_assert_nonnull(strstr(error->message, "0-2"));
+	g_clear_error(&error);
+
 	/* `team_id in my_teams()` and `assignee == me()` reach the database,
 	 * and find the viewer's team ticket and their three. */
 	{

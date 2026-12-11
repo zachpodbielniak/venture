@@ -920,6 +920,106 @@ test_report_date_string_keeps_calendar_dates(void)
 	g_assert_cmpstr(evening_text, ==, "2026-02-28");
 }
 
+/*
+ * A period that looks numeric but is not a real year, month, quarter or
+ * day count must come back NULL with VENTURE_ERROR_INVALID_ARGUMENT, and
+ * must not trip a constructor assertion. Those used to return NULL with
+ * *error unset (and, for a month or quarter out of 1..12 / 1..4, a
+ * CRITICAL), which made venture_lql_period() dereference NULL.
+ */
+static void
+test_report_period_out_of_range_sets_error(void)
+{
+	static const gchar *const bad[] = {
+		"3-0",
+		"13-0",
+		"0-2",
+		"0-0",
+		"0-1",
+		"0000-01",
+		"0000-12",
+		"2026-00",
+		"2026-13",
+		"9999-13",
+		"1-0",
+		"1-13",
+		"-1-01",
+		"2026--1",
+		"0.2=",
+		"0000",
+		"-001",
+		"+000",
+		"10000",
+		"2026-Q0",
+		"2026-Q5",
+		"2026-Q9",
+		"0-Q1",
+		"0-Q2",
+		"0000-Q1",
+		"9999-Q0",
+		"9999-Q5",
+		"1-Q0",
+		"1-Q5",
+		"-1-Q1",
+		"fy_0",
+		"fy_0000",
+		"fy_-1",
+		"last_0_days",
+		"last_3659269_days",
+		"last_4000000_days",
+		"2026-02-31",
+		"2026-13-01",
+		"0000-01-01",
+		"2026-03-31..2026-01-01",
+		"2026-02-31..2026-03-01",
+		"not-a-date..2026-01-01",
+		"..",
+		"nope"
+	};
+	static const gchar *const good[] = {
+		"0001",
+		"9999",
+		"0001-01",
+		"9999-12",
+		"2026-03",
+		"1-1",
+		"0001-Q1",
+		"9999-Q4",
+		"2026-Q2",
+		"fy_1",
+		"fy_9999",
+		"fy_2026",
+		"last_1_days",
+		"last_365_days",
+		"2026-01-01..2026-01-01",
+		"2026-01-01..2026-03-31"
+	};
+	g_autoptr(GTimeZone) utc = g_time_zone_new_utc();
+	gsize i;
+
+	g_assert_nonnull(utc);
+
+	for (i = 0; i < G_N_ELEMENTS(bad); i++)
+	{
+		g_autoptr(GError) error = NULL;
+		g_autoptr(VentureDateRange) range = NULL;
+
+		range = venture_date_range_parse(bad[i], utc, 1, &error);
+		g_assert_null(range);
+		g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT);
+	}
+
+	for (i = 0; i < G_N_ELEMENTS(good); i++)
+	{
+		g_autoptr(GError) error = NULL;
+		g_autoptr(VentureDateRange) range = NULL;
+
+		range = venture_date_range_parse(good[i], utc, 1, &error);
+		g_assert_no_error(error);
+		g_assert_nonnull(range);
+	}
+}
+
 /* --- Ideas --------------------------------------------------------------- */
 
 static void
@@ -1134,6 +1234,8 @@ main(
 	ADD("/report/monthly-splits-period", test_report_monthly_splits_period);
 	g_test_add_func("/report/period-boundaries-are-calendar-dates",
 	                test_report_period_boundaries_are_calendar_dates);
+	g_test_add_func("/report/period-out-of-range-sets-error",
+	                test_report_period_out_of_range_sets_error);
 	g_test_add_func("/report/date-string-keeps-calendar-dates",
 	                test_report_date_string_keeps_calendar_dates);
 

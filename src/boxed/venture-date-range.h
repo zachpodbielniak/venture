@@ -216,6 +216,13 @@ venture_date_range_new_all_time(void);
  * converted to the half-open internal form by advancing the end by one day.
  * That is what a person means when they write two dates.
  *
+ * A text that is not one of those forms, or that only looks like one,
+ * returns %NULL and sets @error to %VENTURE_ERROR_INVALID_ARGUMENT when
+ * @error is not %NULL. That includes a year outside 1..9999, a month
+ * outside 1..12, a quarter outside 1..4, a non-positive or impossibly
+ * long "last_N_days", an inverted span, and a value whose calendar day
+ * cannot be built. The return is never %NULL with @error left unset.
+ *
  * Returns: (transfer full) (nullable): the parsed range, or %NULL on error
  */
 VentureDateRange *
@@ -240,6 +247,11 @@ venture_date_range_parse(
  * length of its work: an LQL query reads every period, and now(), at one
  * instant, and a test pins it to a known date. @reference is read in
  * @timezone.
+ *
+ * Failure is the same as venture_date_range_parse(): %NULL, and @error
+ * set to %VENTURE_ERROR_INVALID_ARGUMENT whenever @error is not %NULL,
+ * including when the text is shaped like a period but the numbers are
+ * not a real year, month, quarter or day count.
  *
  * Returns: (transfer full) (nullable): the parsed range, or %NULL on error
  */
