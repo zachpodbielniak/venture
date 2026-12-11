@@ -887,8 +887,8 @@ calendar_line(GString *calendar, const gchar *name, const gchar *value, gboolean
 static void
 calendar_date(GString *calendar, const gchar *name, GDateTime *date)
 {
-	g_autoptr(GDateTime) utc = g_date_time_to_utc(date);
-	g_autofree gchar *value = g_date_time_format(utc, "%Y%m%dT%H%M%SZ");
+	g_autofree gchar *value = venture_icalendar_format_utc(date);
+
 	calendar_line(calendar, name, value, FALSE);
 }
 

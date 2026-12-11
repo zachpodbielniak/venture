@@ -89,6 +89,30 @@ gchar *venture_ical_event_format_dates(const VentureICalEvent *event, GDateTime 
  * needs to draw it across whole days.
  */
 void venture_ical_event_append(GString *calendar, const VentureICalEvent *event, GDateTime *stamp);
+/**
+ * venture_icalendar_format_date:
+ * @date: an instant; the year, month and day are that instant's own
+ *
+ * RFC 5545 DATE: YYYYMMDD. g_date_time_format()'s %Y does not zero-pad, so
+ * a year below 1000 is shorter than four digits and the parser in this
+ * module refuses the line. #GDateTime only allows years 1 through 9999,
+ * which is why the %04d year is always exactly four digits.
+ *
+ * Returns: (transfer full) (nullable): the date, or %NULL when @date is %NULL
+ */
+gchar *venture_icalendar_format_date(GDateTime *date);
+/**
+ * venture_icalendar_format_utc:
+ * @date: an instant, converted to UTC before it is written
+ *
+ * RFC 5545 DATE-TIME in UTC: YYYYMMDDTHHMMSSZ. The year is four digits for
+ * the same reason as venture_icalendar_format_date(): #GDateTime only
+ * allows years 1 through 9999, so %04d is always exactly four digits,
+ * and g_date_time_format()'s %Y is not.
+ *
+ * Returns: (transfer full) (nullable): the stamp, or %NULL when @date is %NULL
+ */
+gchar *venture_icalendar_format_utc(GDateTime *date);
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(VentureICalEvent, venture_ical_event_free)
 G_END_DECLS
 #endif

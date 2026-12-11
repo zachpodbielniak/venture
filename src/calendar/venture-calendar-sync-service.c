@@ -282,7 +282,7 @@ static gchar *planner_rrule(VentureEntity *event, gboolean all_day)
 	if (recurrence <= 0 || recurrence >= (gint)G_N_ELEMENTS(freq)) return NULL;
 	if (until) {
 		g_autoptr(GDateTime) utc = g_date_time_to_utc(until);
-		g_autofree gchar *day = g_date_time_format(utc, "%Y%m%d");
+		g_autofree gchar *day = venture_icalendar_format_date(utc);
 		return g_strdup_printf("FREQ=%s;UNTIL=%s%s", freq[recurrence], day, all_day ? "" : "T235959Z");
 	}
 	return g_strdup_printf("FREQ=%s", freq[recurrence]);

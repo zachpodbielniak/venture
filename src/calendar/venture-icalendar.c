@@ -172,6 +172,43 @@ VentureICalEvent *venture_ical_event_parse(const gchar *text, GError **error)
 	if (event->all_day && !event->ends) event->ends = g_date_time_add_days(event->starts, 1);
 	return event;
 }
+/* RFC 5545 DATE. The year is printed with %04d because GDateTime's range
+ * is 1..9999 (always four digits) and g_date_time_format()'s %Y is not
+ * padded: year 313 became "3130603", which this file's parser rejects. */
+gchar *
+venture_icalendar_format_date(GDateTime *date)
+{
+	g_return_val_if_fail(NULL != date, NULL);
+
+	return g_strdup_printf("%04d%02d%02d",
+		g_date_time_get_year(date),
+		g_date_time_get_month(date),
+		g_date_time_get_day_of_month(date));
+}
+
+/* UTC DATE-TIME with a Z suffix. Same four-digit year as
+ * venture_icalendar_format_date(). */
+gchar *
+venture_icalendar_format_utc(GDateTime *date)
+{
+	g_autoptr(GDateTime) utc = NULL;
+
+	g_return_val_if_fail(NULL != date, NULL);
+
+	utc = g_date_time_to_utc(date);
+
+	if (NULL == utc)
+		return NULL;
+
+	return g_strdup_printf("%04d%02d%02dT%02d%02d%02dZ",
+		g_date_time_get_year(utc),
+		g_date_time_get_month(utc),
+		g_date_time_get_day_of_month(utc),
+		g_date_time_get_hour(utc),
+		g_date_time_get_minute(utc),
+		g_date_time_get_second(utc));
+}
+
 /* Writes one VEVENT. @dates says whether an all-day event is written with
  * DATE values: the unified calendar's feed does, while the CalDAV push
  * keeps writing DATE-TIMEs as it always has, because changing what it
@@ -187,12 +224,12 @@ append_vevent(GString *calendar, const VentureICalEvent *event, GDateTime *stamp
 	if (dates && event->all_day)
 	{
 		g_autoptr(GDateTime) start = g_date_time_to_utc(event->starts);
-		g_autofree gchar *first = g_date_time_format(start, "%Y%m%d");
+		g_autofree gchar *first = venture_icalendar_format_date(start);
 		venture_activity_calendar_append_line(calendar, "DTSTART;VALUE=DATE", first, FALSE);
 		if (event->ends)
 		{
 			g_autoptr(GDateTime) end = g_date_time_to_utc(event->ends);
-			g_autofree gchar *last = g_date_time_format(end, "%Y%m%d");
+			g_autofree gchar *last = venture_icalendar_format_date(end);
 			venture_activity_calendar_append_line(calendar, "DTEND;VALUE=DATE", last, FALSE);
 		}
 	}

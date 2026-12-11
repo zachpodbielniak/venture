@@ -606,6 +606,119 @@ test_icalendar_invalid_utf8_at_fold(void)
 	g_assert_cmpuint((guint)(end - text) + (guint)strlen("END:VCALENDAR\r\n"), ==, (guint)strlen(text));
 }
 
+/* A DATE whose year is below 1000 must come back as the same day.
+ * g_date_time_format()'s %Y does not zero-pad, so 03130603 was written
+ * 3130603 and the parser refused it. */
+static void
+assert_date_roundtrip(const gchar *text, gint year, gint month, gint day)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureICalEvent) event = NULL;
+	g_autoptr(VentureICalEvent) back = NULL;
+	g_autofree gchar *written = NULL;
+	gchar padded[9];
+
+	event = venture_ical_event_parse(text, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(event);
+	g_assert_cmpint(g_date_time_get_year(event->starts), ==, year);
+	g_assert_cmpint(g_date_time_get_month(event->starts), ==, month);
+	g_assert_cmpint(g_date_time_get_day_of_month(event->starts), ==, day);
+	written = venture_ical_event_format_dates(event, event->starts);
+	g_assert_nonnull(written);
+	back = venture_ical_event_parse(written, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(back);
+	g_assert_true(g_date_time_equal(back->starts, event->starts));
+	g_assert_cmpint(g_date_time_get_year(back->starts), ==, year);
+	g_assert_cmpint(g_date_time_get_month(back->starts), ==, month);
+	g_assert_cmpint(g_date_time_get_day_of_month(back->starts), ==, day);
+	g_snprintf(padded, sizeof(padded), "%04d%02d%02d", year, month, day);
+	g_assert_nonnull(strstr(written, padded));
+}
+
+static void test_icalendar_year_pad(void)
+{
+	assert_date_roundtrip("BEGIN:VEVENT\nUID:S\nDTSTART:03130603", 313, 6, 3);
+	assert_date_roundtrip("BEGIN:VEVENT\nUID:x\nDTSTART:02260923", 226, 9, 23);
+}
+
+/* Year 9 is four digits in both a DATE and a UTC DATE-TIME. */
+static void test_icalendar_year_nine(void)
+{
+	g_autoptr(VentureICalEvent) event = venture_ical_event_new();
+	g_autoptr(GDateTime) when = g_date_time_new_utc(9, 1, 1, 0, 0, 0.0);
+	g_autofree gchar *dates = NULL;
+	g_autofree gchar *timed = NULL;
+	g_autofree gchar *plain = NULL;
+	g_autofree gchar *utc = NULL;
+
+	g_assert_nonnull(when);
+	plain = venture_icalendar_format_date(when);
+	utc = venture_icalendar_format_utc(when);
+	g_assert_cmpstr(plain, ==, "00090101");
+	g_assert_cmpstr(utc, ==, "00090101T000000Z");
+	event->uid = g_strdup("y9");
+	event->starts = g_date_time_ref(when);
+	event->all_day = TRUE;
+	dates = venture_ical_event_format_dates(event, when);
+	timed = venture_ical_event_format(event, when);
+	g_assert_nonnull(dates);
+	g_assert_nonnull(timed);
+	g_assert_nonnull(strstr(dates, "DTSTART;VALUE=DATE:00090101"));
+	g_assert_nonnull(strstr(timed, "DTSTART:00090101T000000Z"));
+	g_assert_nonnull(strstr(timed, "DTSTAMP:00090101T000000Z"));
+}
+
+/* The activity export writes DTSTART through calendar_date(). An hour
+ * past midnight stays an instant, so the stored year is the ISO form. */
+static void test_activity_year_pad(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureEntity) row = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *ics = NULL;
+
+	(void)data;
+	row = meeting(f, "ben", "Year nine", "0009-01-01T01:00:00Z", "0009-01-01T02:00:00Z");
+	ics = venture_activity_service_calendar(venture_database_get_activity_service(f->db), f->org, "ben", &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(ics);
+	g_assert_nonnull(strstr(ics, "DTSTART:00090101T010000Z\r\n"));
+	g_assert_nonnull(strstr(ics, "DTEND:00090101T020000Z\r\n"));
+}
+
+/* Planner RRULE UNTIL is a DATE plus T235959Z. Year 313 must stay four digits. */
+static void test_planner_until_year_pad(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureEntity) account_row = NULL;
+	g_autoptr(VentureEntity) ben = NULL;
+	g_autoptr(VentureEntity) weekly = NULL;
+	g_autoptr(GDateTime) starts = NULL;
+	g_autoptr(GDateTime) until = NULL;
+	g_autofree gchar *uid = NULL;
+	g_autofree gchar *href = NULL;
+	const gchar *remote;
+
+	(void)data;
+	account_row = account(f, "VENTURE_CALDAV_SECRET");
+	ben = g_object_new(VENTURE_TYPE_USER, "username", "ben", "role", VENTURE_USER_ROLE_OWNER, "active", TRUE, NULL);
+	save(f, ben);
+	starts = g_date_time_new_utc(313, 6, 3, 1, 0, 0.0);
+	until = g_date_time_new_utc(313, 6, 10, 0, 0, 0.0);
+	g_assert_nonnull(starts);
+	g_assert_nonnull(until);
+	weekly = g_object_new(VENTURE_TYPE_EVENT, "organization-id", f->org, "name", "Old",
+		"starts-at", starts, "recurrence", VENTURE_EVENT_RECURRENCE_WEEKLY, "recurs-until", until,
+		"organizer-user-id", venture_entity_get_id(ben), NULL);
+	save(f, weekly);
+	uid = venture_calendar_sync_planner_uid(weekly);
+	href = g_strdup_printf("/calendars/ben/default/%s.ics", uid);
+	g_assert_cmpint(run_sync(f, account_row), ==, 1);
+	remote = venture_fake_caldav_client_get_remote(f->caldav, href);
+	g_assert_nonnull(remote);
+	g_assert_nonnull(strstr(remote, "RRULE:FREQ=WEEKLY;UNTIL=03130610T235959Z"));
+}
+
 /* Rule 4: the scheduling link offers free slots in the owner's zone and refuses a double booking. */
 static VentureEntity *page(Fixture *f)
 {
@@ -1417,6 +1530,10 @@ int main(int argc, char **argv)
 	g_test_add_func("/calendar/icalendar", test_icalendar);
 	g_test_add_func("/calendar/icalendar-invalid-utf8", test_icalendar_invalid_utf8);
 	g_test_add_func("/calendar/icalendar-invalid-utf8-at-fold", test_icalendar_invalid_utf8_at_fold);
+	g_test_add_func("/calendar/icalendar-year-pad", test_icalendar_year_pad);
+	g_test_add_func("/calendar/icalendar-year-nine", test_icalendar_year_nine);
+	g_test_add("/calendar/activity-year-pad", Fixture, NULL, setup, test_activity_year_pad, teardown);
+	g_test_add("/calendar/planner-until-year-pad", Fixture, NULL, setup, test_planner_until_year_pad, teardown);
 	g_test_add("/calendar/missing-secret", Fixture, NULL, setup, test_missing_secret, teardown);
 	g_test_add("/calendar/secret-env-prefix", Fixture, NULL, setup, test_secret_env_prefix, teardown);
 	g_test_add("/calendar/push", Fixture, NULL, setup, test_push, teardown);

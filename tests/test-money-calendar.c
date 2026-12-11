@@ -1057,6 +1057,28 @@ test_subscription_reminders(Fixture *f, gconstpointer unused)
 	g_assert_no_error(error);
 }
 
+/* A year below 1000 is still an 8-digit DATE. No database: the feed formats
+ * the event it is given. */
+static void
+test_ics_year_pad(void)
+{
+	g_autoptr(GDateTime) date = g_date_time_new_utc(9, 1, 1, 0, 0, 0.0);
+	g_autoptr(VentureMoney) amount = venture_money_new(100, "USD", 2);
+	g_autoptr(GPtrArray) rows = g_ptr_array_new_with_free_func(g_object_unref);
+	g_autofree gchar *ics = NULL;
+	VentureMoneyCalendarEvent *event;
+
+	g_assert_nonnull(date);
+	g_assert_nonnull(amount);
+	event = venture_money_calendar_event_new("bill", date, "Old bill", amount, "out", "vendor_bill", 1);
+	g_assert_nonnull(event);
+	g_ptr_array_add(rows, event);
+	ics = venture_money_calendar_ics(rows);
+	g_assert_nonnull(ics);
+	g_assert_nonnull(strstr(ics, "DTSTART;VALUE=DATE:00090101\r\n"));
+	g_assert_nonnull(strstr(ics, "DTEND;VALUE=DATE:00090102\r\n"));
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1081,6 +1103,7 @@ main(int argc, char **argv)
 	g_test_add("/money-calendar/report-options", Fixture, NULL, setup, test_report_options, teardown);
 	g_test_add("/money-calendar/module-off", Fixture, NULL, setup, test_module_off, teardown);
 	g_test_add("/money-calendar/ics", Fixture, NULL, setup, test_ics, teardown);
+	g_test_add_func("/money-calendar/ics-year-pad", test_ics_year_pad);
 	g_test_add("/money-calendar/web/page", ServerFixture, NULL, server_setup, test_web_page, server_teardown);
 	g_test_add("/money-calendar/web/ics", ServerFixture, NULL, server_setup, test_web_ics, server_teardown);
 	g_test_add("/money-calendar/cli", ServerFixture, NULL, server_setup, test_cli, server_teardown);

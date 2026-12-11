@@ -979,6 +979,31 @@ test_recurrence(
 	ASSERT_CONTAINS(error->message, "at most");
 }
 
+/* A repeating event's feed uid carries the occurrence day. Year 9 must
+ * be four digits, or two occurrences a millennium apart can share a uid. */
+static void
+test_recurrence_year_pad(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(VentureEntity) daily = NULL;
+	g_autoptr(VentureCalendarResult) span = NULL;
+	const gchar *const events_only[] = { "event", NULL };
+	VentureCalendarItem *item;
+
+	(void)user_data;
+
+	daily = event_new(fixture, "Ancient", "0009-01-01T01:00:00Z", NULL);
+	field(daily, "recurrence", "daily");
+	save(fixture, daily);
+	span = calendar(fixture, "0009-01-01", "0009-01-02", events_only, 0, FALSE);
+	g_assert_cmpuint(items(span, "event", "Ancient"), ==, 1);
+	item = item_titled(span, "Ancient");
+	g_assert_nonnull(item);
+	g_assert_nonnull(item->uid);
+	g_assert_nonnull(strstr(item->uid, "-00090101@venture"));
+}
+
 /*
  * The feed: one VEVENT per item, an all-day item as DATE values with an
  * exclusive end, a timed one in UTC, a cancelled event marked so. What
@@ -2320,6 +2345,7 @@ main(
 	ADD("/planner/calendar/module-off", test_module_off);
 	ADD("/planner/calendar/row-bound", test_row_bound);
 	ADD("/planner/calendar/recurrence", test_recurrence);
+	ADD("/planner/calendar/recurrence-year-pad", test_recurrence_year_pad);
 	ADD("/planner/calendar/ics", test_ics);
 	ADD("/planner/calendar/view-range", test_view_range);
 	ADD("/planner/calendar/money", test_money_source);

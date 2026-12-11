@@ -473,7 +473,7 @@ event_item(
 	if (recurring)
 	{
 		g_autoptr(GDateTime) utc = g_date_time_to_utc(occurrence_start);
-		g_autofree gchar *stamp = g_date_time_format(utc, "%Y%m%d");
+		g_autofree gchar *stamp = venture_icalendar_format_date(utc);
 
 		item->uid = g_strdup_printf("%s-%s@venture", venture_entity_get_uuid(event), stamp);
 	}

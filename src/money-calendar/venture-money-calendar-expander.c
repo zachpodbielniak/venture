@@ -377,7 +377,7 @@ venture_money_calendar_ics(GPtrArray *events)
 	g_autoptr(GString) calendar = g_string_new("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//VENTURE//Money calendar//EN\r\nCALSCALE:GREGORIAN\r\n");
 	g_autoptr(GDateTime) now = venture_time_now();
 	g_autoptr(GDateTime) now_utc = g_date_time_to_utc(now);
-	g_autofree gchar *stamp = g_date_time_format(now_utc, "%Y%m%dT%H%M%SZ");
+	g_autofree gchar *stamp = venture_icalendar_format_utc(now_utc);
 	guint i;
 	g_return_val_if_fail(events != NULL, NULL);
 	for (i = 0; i < events->len; i++)
@@ -385,8 +385,8 @@ venture_money_calendar_ics(GPtrArray *events)
 		VentureMoneyCalendarEvent *event = g_ptr_array_index(events, i);
 		GDateTime *date = venture_money_calendar_event_get_date(event);
 		g_autoptr(GDateTime) next = g_date_time_add_days(date, 1);
-		g_autofree gchar *start = g_date_time_format(date, "%Y%m%d");
-		g_autofree gchar *end = g_date_time_format(next, "%Y%m%d");
+		g_autofree gchar *start = venture_icalendar_format_date(date);
+		g_autofree gchar *end = venture_icalendar_format_date(next);
 		g_autofree gchar *uid = venture_money_calendar_event_get_uid(event);
 		g_autofree gchar *amount = venture_money_to_string(venture_money_calendar_event_get_amount(event));
 		g_autofree gchar *description = g_strdup_printf("%s %s %s%s\n%s/%" G_GINT64_FORMAT,
