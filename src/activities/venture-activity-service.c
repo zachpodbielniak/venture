@@ -827,15 +827,33 @@ fail:
 }
 
 /* Fold by octets without cutting a UTF-8 sequence. Continuation whitespace
- * counts toward the next line's 75-octet limit. */
+ * counts toward the next line's 75-octet limit.
+ *
+ * UID, SUMMARY, DESCRIPTION and imported .ics values are caller bytes.
+ * g_utf8_next_char() trusts the lead byte, so a lone 0xEE steps three
+ * bytes past the NUL and copies the heap into the calendar. Repair the
+ * value first. The fold still clamps each step to line->len, so a later
+ * caller that skips the repair cannot read past the buffer either. */
 static void
 calendar_line(GString *calendar, const gchar *name, const gchar *value, gboolean escape)
 {
 	g_autoptr(GString) line = g_string_new(name);
+	g_autofree gchar *owned = NULL;
+	const gchar *safe;
 	const gchar *p;
+	const gchar *end;
 	guint width = 0;
+
+	if ((NULL != value) && !g_utf8_validate(value, -1, NULL))
+	{
+		owned = g_utf8_make_valid(value, -1);
+		safe = owned;
+	}
+	else
+		safe = (NULL != value) ? value : "";
+
 	g_string_append_c(line, ':');
-	for (p = value ? value : ""; *p; p++)
+	for (p = safe; '\0' != *p; p++)
 	{
 		if (escape && (*p == '\\' || *p == ';' || *p == ','))
 			g_string_append_c(line, '\\');
@@ -846,18 +864,22 @@ calendar_line(GString *calendar, const gchar *name, const gchar *value, gboolean
 		else
 			g_string_append_c(line, *p);
 	}
-	for (p = line->str; *p; )
+	end = line->str + line->len;
+	for (p = line->str; p < end; )
 	{
 		const gchar *next = g_utf8_next_char(p);
-		gsize size = next - p;
+		gsize size = (gsize)MIN((gsize)(next - p), (gsize)(end - p));
+
+		if (0 == size)
+			break;
 		if (width + size > 75)
 		{
 			g_string_append(calendar, "\r\n ");
 			width = 1;
 		}
-		g_string_append_len(calendar, p, size);
-		width += size;
-		p = next;
+		g_string_append_len(calendar, p, (gssize)size);
+		width += (guint)size;
+		p += size;
 	}
 	g_string_append(calendar, "\r\n");
 }

@@ -536,6 +536,76 @@ static void test_icalendar(void)
 	g_assert_nonnull(strstr(text, "\r\n "));
 }
 
+/* A lone 0xEE is a 3-byte lead. g_utf8_next_char() would step past the
+ * NUL and copy whatever follows into the folded line. The writer has to
+ * turn that into U+FFFD and stop at the property. */
+static void
+test_icalendar_invalid_utf8(void)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureICalEvent) event = NULL;
+	g_autofree gchar *text = NULL;
+	const gchar *uid_line;
+	const gchar *crlf;
+	const gchar *end;
+	static const gchar replacement[] = "UID:\xef\xbf\xbd";
+
+	event = venture_ical_event_parse("BEGIN:VEVENT\nUID:\xee\nDTSTART:20260924", &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(event);
+	text = venture_ical_event_format(event, event->starts);
+	g_assert_nonnull(text);
+	g_assert_true(g_utf8_validate(text, -1, NULL));
+	g_assert_true(g_str_has_suffix(text, "\r\n"));
+	uid_line = strstr(text, "UID:");
+	g_assert_nonnull(uid_line);
+	crlf = strstr(uid_line, "\r\n");
+	g_assert_nonnull(crlf);
+	g_assert_cmpuint((guint)(crlf - uid_line), ==, (guint)strlen(replacement));
+	g_assert_cmpint(memcmp(uid_line, replacement, strlen(replacement)), ==, 0);
+	end = strstr(text, "END:VCALENDAR\r\n");
+	g_assert_nonnull(end);
+	g_assert_cmpuint((guint)(end - text) + (guint)strlen("END:VCALENDAR\r\n"), ==, (guint)strlen(text));
+}
+
+/* The invalid lead is octet 75 of SUMMARY (the name, the colon, 66 ASCII
+ * bytes, then 0xEE). That is the fold boundary, and it is also the last
+ * byte of the value, so an unclamped step reads past the line. */
+static void
+test_icalendar_invalid_utf8_at_fold(void)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureICalEvent) event = NULL;
+	g_autoptr(GString) input = NULL;
+	g_autofree gchar *text = NULL;
+	const gchar *summary;
+	const gchar *crlf;
+	const gchar *end;
+	guint i;
+
+	input = g_string_new("BEGIN:VEVENT\nUID:fold-boundary\nSUMMARY:");
+	for (i = 0; i < 66; i++)
+		g_string_append_c(input, 'A');
+	g_string_append_c(input, '\xee');
+	g_string_append(input, "\nDTSTART:20260924");
+	event = venture_ical_event_parse(input->str, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(event);
+	text = venture_ical_event_format(event, event->starts);
+	g_assert_nonnull(text);
+	g_assert_true(g_utf8_validate(text, -1, NULL));
+	g_assert_true(g_str_has_suffix(text, "\r\n"));
+	summary = strstr(text, "SUMMARY:");
+	g_assert_nonnull(summary);
+	crlf = strstr(summary, "\r\n");
+	g_assert_nonnull(crlf);
+	g_assert_null(memchr(summary, '\xee', (gsize)(crlf - summary)));
+	g_assert_nonnull(strstr(text, "\r\n \xef\xbf\xbd\r\n"));
+	end = strstr(text, "END:VCALENDAR\r\n");
+	g_assert_nonnull(end);
+	g_assert_cmpuint((guint)(end - text) + (guint)strlen("END:VCALENDAR\r\n"), ==, (guint)strlen(text));
+}
+
 /* Rule 4: the scheduling link offers free slots in the owner's zone and refuses a double booking. */
 static VentureEntity *page(Fixture *f)
 {
@@ -1345,6 +1415,8 @@ int main(int argc, char **argv)
 	g_test_add("/calendar/private-import", Fixture, NULL, setup, test_private_import, teardown);
 	g_test_add_func("/calendar/records", test_records);
 	g_test_add_func("/calendar/icalendar", test_icalendar);
+	g_test_add_func("/calendar/icalendar-invalid-utf8", test_icalendar_invalid_utf8);
+	g_test_add_func("/calendar/icalendar-invalid-utf8-at-fold", test_icalendar_invalid_utf8_at_fold);
 	g_test_add("/calendar/missing-secret", Fixture, NULL, setup, test_missing_secret, teardown);
 	g_test_add("/calendar/secret-env-prefix", Fixture, NULL, setup, test_secret_env_prefix, teardown);
 	g_test_add("/calendar/push", Fixture, NULL, setup, test_push, teardown);
