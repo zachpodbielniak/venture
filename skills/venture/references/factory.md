@@ -93,6 +93,12 @@ account the token belongs to (configure already verifies). Install the
 separately generated webhook secret on the forge (`/hooks/forge/:id`,
 HMAC-checked; a forge with no secret is refused).
 
+- **Issue state goes both ways** (#271): an issue closed/reopened upstream
+  moves its ticket (webhook); a linked ticket moved to done, cancelled, or
+  back to open here comments once on its issue and closes/reopens it,
+  off the request, retried with backoff, failures shown on the ticket
+  (`sync_error`). Per repo: `sync_issue_state` [follow|on|off],
+  `leave_open_on_cancel`. See docs/forge.org "Issue state, both ways".
 - **Rules resolve most-specific-first**: repository+type, repository
   catch-all, forge+type, forge catch-all, then nothing. **Nothing is a
   legitimate answer** -- a repository nobody enrolled does not get an AI

@@ -93,6 +93,9 @@ hidden from the related-records walk).
   enrolled before the column existed was backfilled to `external` (a
   support request) by migration 001082. A ticket made from a repo with no
   venture of its own takes the repo's venture, on creation only.
+  `sync_issue_state` [follow|on|off] (follow = on when `accept_issues`)
+  sends a linked ticket's done/cancelled/reopen to its issue;
+  `leave_open_on_cancel` makes cancel comment without closing (#271).
 - `forge_rule` -- what may happen automatically: scope (`repo_id` or
   `forge_id`), `issue_type` or `all_issue_types`, `enabled`, `trigger`
   [manual|on_create|on_todo|on_in_progress], `runner` [agent|cli],
@@ -100,7 +103,11 @@ hidden from the related-records walk).
   `max_turns`, `timeout_seconds`, `max_runs_per_day`, `require_approval`.
   Admin-only.
 - `ticket_link` -- a ticket in a repository: issue number/URL, `branch`,
-  pull request, `origin` [forge|venture].
+  pull request, `origin` [forge|venture]. Issue-state sync record (#271):
+  `sync_state` [open|closed, as last sent or received], `sync_transition`
+  (last sent, `done@7`), `sync_pending` (queued or failing),
+  `sync_comment_key`, `sync_error` (shown on the ticket), `sync_attempts`,
+  `sync_retry_at`.
 - `forge_run` -- one attempt by a runner (read-only evidence): `state`
   [queued|running|succeeded|failed|cancelled|refused|interrupted], tokens,
   `cost`, `summary`, `log`, `failure_reason`.

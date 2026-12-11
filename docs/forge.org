@@ -294,6 +294,46 @@ VENTURE files an issue; the forge delivers a webhook for it; without care that b
 
 A closed issue closes the ticket. An open one does *not* reopen it on an edit: somebody moved that ticket into review deliberately, and the forge does not get to move it back. Only an explicit reopen upstream reopens a /Done/ ticket, back to /To do/.
 
+A fourth guard belongs to the other direction, below: a close or reopen that matches the issue state VENTURE last sent (the link's =sync_state=) is the echo of VENTURE's own change, and does not move the ticket -- even when it arrives late, after the ticket moved again here, and even from an account guard one does not know.
+
+* Issue state, both ways
+:PROPERTIES:
+:CUSTOM_ID: issue-state-sync
+:END:
+
+Since VENTURE #271 a linked ticket and its issue keep each other's state, in both directions.
+
+** Forge to VENTURE
+The webhook above. An issue /closed/ upstream moves its ticket to /Done/ (unless the ticket is already done or cancelled); an issue /reopened/ upstream moves a /Done/ ticket back to /To do/. An edit never moves a ticket. A ticket moved this way is saved with a mark that queues nothing back to the forge -- the issue is already in that state -- and the link records the issue's state (=sync_state=).
+
+** VENTURE to forge
+A ticket with a filed link (=issue_number= not zero) on a repository that sends state upstream, moved by anybody -- the board, a form, the API, an approved change, the AI, a webhook from somewhere else -- tells its issue:
+
+| The ticket becomes | The issue gets |
+|--------------------+----------------|
+| /Done/ | one comment and =state: closed=. The comment names the ticket and its title, its resolution, its branch and pull request if it has them, and the commits naming =#<id>= when the repository's checkout (=workspace_path=) is reachable |
+| /Cancelled/ | "Closed as cancelled in VENTURE #N." and =state: closed= -- or, on a repository that leaves cancelled issues open, "Cancelled in VENTURE #N. This repository leaves cancelled issues open." and no state call |
+| any open status, from /Done/ or /Cancelled/ | "Reopened from VENTURE: ticket #N is <status> again." and =state: open= -- only when VENTURE or the forge last left the issue closed |
+
+Moving between two open statuses, or editing anything else, sends nothing. An issue already closed (upstream, or by the other closing status) gets the comment and no second close.
+
+*Per repository.* Two settings on the repository:
+
+- *Send ticket state upstream* (=sync_issue_state=): =follow= (the default) is on exactly when the repository accepts issues (=accept_issues=), off otherwise; =on= and =off= say so outright. /Off makes no forge call at all/. =follow= is the zero value, so a repository enrolled before the setting existed gets the default with no backfill.
+- *Leave issues open on cancel* (=leave_open_on_cancel=): off by default, so a cancelled ticket closes its issue.
+
+It also needs the forge's credential binding: a forge with no usable binding is recorded as a failure on the link and not retried.
+
+*Exactly once.* Every transition has a key -- the kind and the ticket's version when it was first queued, e.g. =done@7= -- written to the link as =sync_pending= before any call is made. A retry is the same transition, never a second one. The comment is recorded against the key (=sync_comment_key=) the moment it is posted, so a retry after the comment and before the state call does not comment again; a transition sent in full is =sync_transition=, and running it again sends nothing. (The one window left: a crash between the forge accepting the comment and VENTURE writing that down. The retry after the restart comments again.)
+
+*Never on the request.* The ticket's save is not held up and not undone. A save validator notes the status the row had; the handler after the save, when the ticket crossed between open, done and cancelled, only queues its id. An idle hands the queue to a fiber of its own, which reads the link, repository and ticket and hands the forge calls -- comment, PATCH and the =git log= for the commits -- to a worker thread. The answer comes back through =venture_fiber_ready()= to a new fiber, which records it. No fiber waits on the forge, so a forge that stalls holds nothing of VENTURE's (=/forge-issue-sync/stalled-forge-keeps-loop-free=: a 5 s stall per call, the status change answers in milliseconds, a 50 ms timer keeps firing). One link is synced by one call at a time; a transition that arrives meanwhile runs when that one ends, so done then reopened quickly cannot land out of order.
+
+*Failures* -- the forge down, the token revoked, the issue deleted -- never block or roll back the ticket's status. Each is logged, kept on the link as =sync_error= with the attempt count, and *shown on the ticket*: the Code panel gains an /Issue sync/ row, marked /retrying/ or /failed/, with the error, until an attempt succeeds. The daemon's sweep retries every 30 seconds what is due: 30 s, doubling to an hour between attempts, eight attempts (=sync_attempts=, =sync_retry_at=). A 404 is not retried -- the issue is gone.
+
+*Shutdown* with a call in flight does not wait for the forge: the sync stops, the call finishes on its worker, and its answer is dropped (=/forge-issue-sync/shutdown-mid-call-is-bounded=).
+
+*Storage.* Migration =001084_forge_issue_state_sync= (SQLite and PostgreSQL) checks the columns reconciliation adds: on =forge_repos=, =sync_issue_state= and =leave_open_on_cancel=; on =ticket_links=, =sync_state=, =sync_transition=, =sync_pending=, =sync_comment_key=, =sync_error=, =sync_attempts= and =sync_retry_at=, beside the existing =synced_at=.
+
 * Three worked configurations
 
 ** 1. Link only
