@@ -692,6 +692,39 @@ test_database_query_filters(
 }
 
 /*
+ * venture_database_find() hands back the batch it built, including
+ * the empty one.
+ *
+ * VENTURE #359: db_build_records allocates that GPtrArray on the
+ * worker, statement_send stores it, and fetch steals it for the
+ * caller. tests/test-telephony.c read ->len on two empty results
+ * (a hosted image after the MMS receive, a text message after a
+ * consent refusal) and dropped the pointer. LeakSanitizer then
+ * reported 64 bytes in two direct shells from those drops. The library
+ * path is a successful transfer, not a cancel and not orm-glib.
+ * Returning NULL for a zero-length batch would break every caller
+ * that dereferences ->len, which those tests do. This case holds
+ * the empty array in g_autoptr so the transferred shell is freed.
+ */
+static void
+test_database_empty_find_returns_an_owned_array(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(VentureQuery) query = NULL;
+	g_autoptr(GPtrArray) rows = NULL;
+	g_autoptr(GError) error = NULL;
+
+	(void)user_data;
+
+	query = venture_query_new(VENTURE_TYPE_TICKET);
+	rows = venture_database_find(fixture->database, query, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(rows);
+	g_assert_cmpuint(rows->len, ==, 0);
+}
+
+/*
  * An empty string filter means "blank", and blank is two things.
  *
  * A text column that was never written is NULL; one that was written and
@@ -2734,6 +2767,8 @@ main(
 	ADD("/database/query-filters", test_database_query_filters);
 	ADD("/database/empty-filter-matches-null-and-blank",
 	    test_database_empty_filter_matches_null_and_blank);
+	ADD("/database/empty-find-returns-an-owned-array",
+	    test_database_empty_find_returns_an_owned_array);
 	ADD("/database/counts-by-enum-column",
 	    test_database_counts_by_enum_column);
 	ADD("/database/rejects-an-ordinal-outside-the-enum",

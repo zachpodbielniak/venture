@@ -987,7 +987,18 @@ test_voipms_receive(Fixture *f, gconstpointer data)
 		g_object_get(document, "kind", &kind, NULL);
 		g_assert_cmpstr(kind, ==, "text-media");
 	}
-	g_assert_cmpuint(rows_of(f, VENTURE_TYPE_HOSTED_IMAGE, NULL, 0)->len, ==, 0);
+	/*
+	 * find() transfers the batch even when nothing matched. Reading
+	 * ->len and dropping the pointer leaked the empty shell
+	 * (VENTURE #359, db_build_records).
+	 */
+	{
+		g_autoptr(GPtrArray) hosted = NULL;
+
+		hosted = rows_of(f, VENTURE_TYPE_HOSTED_IMAGE, NULL, 0);
+		g_assert_nonnull(hosted);
+		g_assert_cmpuint(hosted->len, ==, 0);
+	}
 }
 
 /* A provider that signs: a forged status is refused, a genuine one marks
@@ -1116,6 +1127,7 @@ test_consent_refusal(Fixture *f, gconstpointer data)
 	g_autoptr(VentureEntity) line = connect_voipms(f);
 	g_autoptr(GDateTime) now = at("2026-09-14T15:00:00Z");
 	g_autoptr(VentureEntity) refused = NULL, queued = NULL;
+	g_autoptr(GPtrArray) texts = NULL;
 	g_autoptr(GError) error = NULL;
 	(void)data;
 	refused = venture_telephony_service_send_text(f->service, f->ada, "Hello", 0, now, NULL, &error);
@@ -1125,7 +1137,13 @@ test_consent_refusal(Fixture *f, gconstpointer data)
 	queued = venture_telephony_service_queue_text(f->service, f->ada, "Hello", NULL, "manual", now, NULL, &error);
 	g_assert_null(queued);
 	g_assert_nonnull(error);
-	g_assert_cmpuint(rows_of(f, VENTURE_TYPE_TEXT_MESSAGE, NULL, 0)->len, ==, 0);
+	/*
+	 * Same transfer as the hosted-image assert: an empty text batch
+	 * is still owned by this caller (VENTURE #359).
+	 */
+	texts = rows_of(f, VENTURE_TYPE_TEXT_MESSAGE, NULL, 0);
+	g_assert_nonnull(texts);
+	g_assert_cmpuint(texts->len, ==, 0);
 	g_assert_cmpuint(f->fake.hits->len, ==, 0);
 }
 
