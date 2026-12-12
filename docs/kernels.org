@@ -280,7 +280,7 @@ The functions:
 - =ewma= and =mean= (=Average=);
 - =bulk_cost= (=Fill=), =realisable=, =sale_estimate=, =heat= (=Heat=) and =learn_interval=.
 
-Proved: =share_ceil=, =share_floor=, =midpoint=, =is_jump=, =heat_cell=, =clamp=, =larger=, =smaller= and =ewma_weight=. Shim: =src/series/venture-series-math.c=. Its output matched the old C on 200000 random inputs.
+Proved: =share_ceil=, =share_floor=, =midpoint=, =is_jump=, =heat_cell=, =clamp=, =larger=, =smaller= and =ewma_weight=. =share_ceil= and =share_floor= prove the percent product as a match on the percent (each arm multiplies by a literal) and the remainder's division by subtracting 100, so each solver step is linear (VENTURE #357). Shim: =src/series/venture-series-math.c=. Its output matched the old C on 200000 random inputs.
 
 *Speed, and a lead for later.* This is the one kernel slower than the C it replaced: 3-7x in a release build. That is about 5.4-6 µs per order book against 0.75-1.4 µs, and about 12 µs against 4 µs per round of EWMA, median and deal price. At the store's volume (about 10000 instruments a venue an hour) that comes to about 50 ms of CPU a venue an hour, so the port was accepted.
 

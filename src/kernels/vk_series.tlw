@@ -96,24 +96,207 @@ pure fn ewma_weight(days_ago: i64) -> i64
 	_ => 0,
 };
 
+/* floor(I64_MAX / 100): a quotient this small times 100 still fits in i64 */
+let SHARE_QUOT_MAX = 92233720368547758;
+
+/* units / 100, with the remainder bounds written so a caller adds them linearly.
+ * The loop never runs. verify does not inline a function that loops, so a
+ * caller sees these ensures and not the division. */
+pure fn share_quot100(n: i64) -> i64
+	requires n >= 0
+	ensures result >= 0 && result <= SHARE_QUOT_MAX && result * 100 <= n && n - result * 100 >= 0 && n - result * 100 <= 99
+{
+	var hide = 0;
+	while hide < 0
+		invariant hide == 0
+		decreases 0 - hide
+	{
+		hide = 1;
+	}
+	return n / 100;
+}
+
+/*
+ * q * percent for percent in 0..100. Each arm multiplies by a literal, which
+ * is linear, so the overflow check does not ask z3 to multiply two variables.
+ */
+pure fn share_mul_pct(q: i64, percent: i64) -> i64
+	requires q >= 0 && q <= SHARE_QUOT_MAX && percent >= 0 && percent <= 100
+	ensures result >= 0 && result <= q * 100
+{
+	var hide = 0;
+	while hide < 0
+		invariant hide == 0
+		decreases 0 - hide
+	{
+		hide = 1;
+	}
+	return match percent {
+		0 => q * 0,
+		1 => q * 1,
+		2 => q * 2,
+		3 => q * 3,
+		4 => q * 4,
+		5 => q * 5,
+		6 => q * 6,
+		7 => q * 7,
+		8 => q * 8,
+		9 => q * 9,
+		10 => q * 10,
+		11 => q * 11,
+		12 => q * 12,
+		13 => q * 13,
+		14 => q * 14,
+		15 => q * 15,
+		16 => q * 16,
+		17 => q * 17,
+		18 => q * 18,
+		19 => q * 19,
+		20 => q * 20,
+		21 => q * 21,
+		22 => q * 22,
+		23 => q * 23,
+		24 => q * 24,
+		25 => q * 25,
+		26 => q * 26,
+		27 => q * 27,
+		28 => q * 28,
+		29 => q * 29,
+		30 => q * 30,
+		31 => q * 31,
+		32 => q * 32,
+		33 => q * 33,
+		34 => q * 34,
+		35 => q * 35,
+		36 => q * 36,
+		37 => q * 37,
+		38 => q * 38,
+		39 => q * 39,
+		40 => q * 40,
+		41 => q * 41,
+		42 => q * 42,
+		43 => q * 43,
+		44 => q * 44,
+		45 => q * 45,
+		46 => q * 46,
+		47 => q * 47,
+		48 => q * 48,
+		49 => q * 49,
+		50 => q * 50,
+		51 => q * 51,
+		52 => q * 52,
+		53 => q * 53,
+		54 => q * 54,
+		55 => q * 55,
+		56 => q * 56,
+		57 => q * 57,
+		58 => q * 58,
+		59 => q * 59,
+		60 => q * 60,
+		61 => q * 61,
+		62 => q * 62,
+		63 => q * 63,
+		64 => q * 64,
+		65 => q * 65,
+		66 => q * 66,
+		67 => q * 67,
+		68 => q * 68,
+		69 => q * 69,
+		70 => q * 70,
+		71 => q * 71,
+		72 => q * 72,
+		73 => q * 73,
+		74 => q * 74,
+		75 => q * 75,
+		76 => q * 76,
+		77 => q * 77,
+		78 => q * 78,
+		79 => q * 79,
+		80 => q * 80,
+		81 => q * 81,
+		82 => q * 82,
+		83 => q * 83,
+		84 => q * 84,
+		85 => q * 85,
+		86 => q * 86,
+		87 => q * 87,
+		88 => q * 88,
+		89 => q * 89,
+		90 => q * 90,
+		91 => q * 91,
+		92 => q * 92,
+		93 => q * 93,
+		94 => q * 94,
+		95 => q * 95,
+		96 => q * 96,
+		97 => q * 97,
+		98 => q * 98,
+		99 => q * 99,
+		100 => q * 100,
+		_ => 0,
+	};
+}
+
+/*
+ * n / 100 when n is at most bound * 100 and bound is at most 99.
+ * Subtracting 100, at most 99 times, keeps every proof step linear.
+ */
+pure fn share_quot_bounded(n: i64, bound: i64) -> i64
+	requires n >= 0 && bound >= 0 && bound <= 99 && n <= bound * 100
+	ensures result >= 0 && result <= bound && result * 100 <= n && n - result * 100 >= 0 && n - result * 100 <= 99
+{
+	var q = 0;
+	var left = n;
+	while left >= 100
+		invariant q >= 0 && q <= bound && left >= 0 && q * 100 + left == n
+		decreases left
+	{
+		assert(q < bound);
+		q = q + 1;
+		left = left - 100;
+	}
+	return q;
+}
+
 /* ceil(units x percent / 100), without forming units x percent */
 pure fn share_ceil(units: i64, percent: i64) -> i64
 	requires units >= 0 && percent >= 1 && percent <= 100
 	ensures result >= 0 && result <= units
 {
-	let whole = (units / 100) * percent;
-	let part = (units % 100) * percent;
-	return whole + part / 100 + match part % 100 != 0 {
+	let q = share_quot100(units);
+	let r = units - q * 100;
+	assert(r >= 0 && r <= 99);
+	let whole = share_mul_pct(q, percent);
+	let part = share_mul_pct(r, percent);
+	assert(whole >= 0 && whole <= q * 100);
+	assert(part >= 0 && part <= r * 100);
+	let part_q = share_quot_bounded(part, r);
+	let part_r = part - part_q * 100;
+	assert(part_q >= 0 && part_q <= r);
+	assert(part_r >= 0 && part_r <= 99);
+	let bump = match part_r != 0 {
 		true => 1,
 		false => 0,
 	};
+	assert(part_q + bump <= r);
+	return whole + part_q + bump;
 }
 
 /* floor(units x percent / 100), without forming units x percent */
 pure fn share_floor(units: i64, percent: i64) -> i64
 	requires units >= 0 && percent >= 1 && percent <= 100
 	ensures result >= 0 && result <= units
-= (units / 100) * percent + ((units % 100) * percent) / 100;
+{
+	let q = share_quot100(units);
+	let r = units - q * 100;
+	assert(r >= 0 && r <= 99);
+	let whole = share_mul_pct(q, percent);
+	let part = share_mul_pct(r, percent);
+	assert(whole <= q * 100 && part <= r * 100);
+	let part_q = share_quot_bounded(part, r);
+	assert(part_q <= r);
+	return whole + part_q;
+}
 
 /*
  * The mean of two values at least zero, half to even, without adding them
@@ -1168,6 +1351,10 @@ pure fn window_maxima(xs: [i64], i: i64, acc: own [i64]) -> own [i64]
 
 test "integer core" {
 	assert(share_ceil(7, 15) == 2 && share_floor(7, 30) == 2);
+	assert(share_ceil(0, 100) == 0 && share_ceil(1, 1) == 1 && share_floor(1, 1) == 0);
+	assert(share_ceil(199, 50) == 100 && share_floor(199, 50) == 99);
+	assert(share_ceil(M.I64_MAX, 100) == M.I64_MAX && share_floor(M.I64_MAX, 100) == M.I64_MAX);
+	assert(share_ceil(M.I64_MAX, 1) == M.I64_MAX / 100 + 1 && share_floor(M.I64_MAX, 1) == M.I64_MAX / 100);
 	assert(midpoint(7, 8) == 8 && midpoint(6, 9) == 8 && midpoint(M.I64_MAX, M.I64_MAX) == M.I64_MAX);
 	assert(is_jump(100, 120) && !is_jump(100, 119));
 	assert(heat_cell(0) == 3 * 24 && heat_cell(-1) == 2 * 24 + 23);
