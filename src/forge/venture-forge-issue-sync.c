@@ -37,8 +37,12 @@
  *   its answer is dropped.
  *
  * - Every transition has a key, kind@version of the ticket when it was
- *   first queued, written to the link as sync-pending before any call is
- *   made. A retry is the same key. The comment is recorded against the key
+ *   first queued, written to the link as sync-pending in the ticket's own
+ *   save transaction (VENTURE #372) -- a save step, so a stop between the
+ *   commit and the fiber cannot lose it -- and in any case before any
+ *   call is made. A retry is the same key. A waiting transition always
+ *   has a next attempt time, so the sweep finds one whose run never
+ *   happened, and the sweep runs once as soon as the daemon starts. The comment is recorded against the key
  *   (sync-comment-key) as soon as it is posted, so a retry after the
  *   comment and before the state call does not comment twice, and a
  *   transition already sent in full (sync-transition) sends nothing.
@@ -69,12 +73,14 @@
 
 #include "venture.h"
 #include "core/venture-fiber-private.h"
+#include "db/venture-database-context-private.h"
 #include "forge/venture-forge-issue-sync-private.h"
 
 #include <string.h>
 
 #define ISSUE_SYNC_KEY "venture-forge-issue-sync"
 #define ISSUE_SYNC_WAS "venture-forge-issue-sync-was"
+#define ISSUE_SYNC_STEP_KEY "venture-forge-issue-sync-step"
 #define ISSUE_SYNC_BACKOFF_FIRST (30)
 #define ISSUE_SYNC_BACKOFF_MAX (3600)
 #define ISSUE_SYNC_COMMITS_MAX (20)
@@ -100,6 +106,7 @@ typedef struct
 	GHashTable	*in_flight;	/* link ids with a run under way */
 	GHashTable	*again;		/* link ids to run once more after */
 	guint		 sweep;		/* the retry timer */
+	guint		 first_pass;	/* the sweep's pass at start */
 	VentureFiberTick *tick;		/* the retry sweep's fiber */
 	GHashTable	*actions;	/* ticket id -> TicketActionState */
 } IssueSync;
@@ -584,8 +591,12 @@ link_sync_start(
 	 * restart, and the sweep retries it. */
 	if (0 != g_strcmp0(pending, key))
 	{
+		g_autoptr(GDateTime) due = venture_time_now();
+
+		/* Due now, not "no next attempt": a stop while the call is out
+		 * leaves it for the sweep rather than for nobody. */
 		g_object_set(link, "sync-pending", key, "sync-attempts", (gint64)0,
-		             "sync-error", NULL, "sync-retry-at", NULL, NULL);
+		             "sync-error", NULL, "sync-retry-at", due, NULL);
 		if (!venture_database_save(self->database, VENTURE_ENTITY(link),
 		                           issue_sync_actor(), &error))
 		{
@@ -992,6 +1003,110 @@ ticket_saved(
 	}
 }
 
+/*
+ * Inside every ticket save's own transaction (a save step, VENTURE #372):
+ * a ticket that crossed between open, done and cancelled marks each of its
+ * filed links on a repository that sends state upstream as owing the
+ * transition -- sync-pending, due now. It commits with the status or not
+ * at all, so a daemon stopped before the queued fiber runs leaves the mark
+ * for the sweep instead of an issue left in its old state. The queue
+ * still runs it at once; this is what survives when it does not.
+ *
+ * Only the database, and only what is owed: a reopen of an issue nobody
+ * closed, a key already waiting and a repository with sync off write
+ * nothing.
+ */
+static gboolean
+ticket_mark_pending(
+	VentureDatabase	 *database,
+	VentureEntity	 *entity,
+	VentureEntity	 *previous,
+	gpointer	  user_data,
+	GError		**error
+){
+	g_autoptr(VentureQuery) query = NULL;
+	g_autoptr(GPtrArray) links = NULL;
+	g_autoptr(GDateTime) now = NULL;
+	g_autofree gchar *key = NULL;
+	VentureTicketStatus status = VENTURE_TICKET_STATUS_TRIAGE;
+	VentureTicketStatus was = VENTURE_TICKET_STATUS_TRIAGE;
+	const gchar *kind;
+	guint i;
+
+	(void)user_data;
+
+	if (NULL == previous ||
+	    NULL != g_object_get_data(G_OBJECT(entity),
+	                               VENTURE_FORGE_ISSUE_SYNC_FROM_FORGE))
+		return TRUE;
+	g_object_get(entity, "status", &status, NULL);
+	g_object_get(previous, "status", &was, NULL);
+	if (status_side(status) == status_side(was))
+		return TRUE;
+
+	switch (status_side(status))
+	{
+	case 1:
+		kind = "done";
+		break;
+	case 2:
+		kind = "cancelled";
+		break;
+	default:
+		kind = "reopened";
+		break;
+	}
+	/* The version this save gives the ticket: what the fiber would read. */
+	key = g_strdup_printf("%s@%" G_GINT64_FORMAT, kind,
+	                      venture_entity_get_version(entity));
+
+	query = venture_query_new(VENTURE_TYPE_TICKET_LINK);
+	if (!venture_query_add_filter_int(query, "ticket-id", VENTURE_FILTER_OP_EQ,
+	                                  venture_entity_get_id(entity), error) ||
+	    !venture_query_add_filter_int(query, "issue-number",
+	                                  VENTURE_FILTER_OP_NE, 0, error))
+		return FALSE;
+	links = venture_database_find(database, query, error);
+	if (NULL == links)
+		return FALSE;
+
+	now = venture_time_now();
+	for (i = 0; i < links->len; i++)
+	{
+		VentureEntity *link = g_ptr_array_index(links, i);
+		g_autoptr(VentureEntity) repo = NULL;
+		g_autofree gchar *pending = NULL;
+		g_autofree gchar *sync_state = NULL;
+		VentureForgeIssueSync mode = VENTURE_FORGE_ISSUE_SYNC_FOLLOW;
+		gboolean accept_issues = FALSE;
+		gint64 repo_id = 0;
+
+		g_object_get(link, "repo-id", &repo_id, "sync-pending", &pending,
+		             "sync-state", &sync_state, NULL);
+		if (0 == g_strcmp0(pending, key))
+			continue;
+		/* Nothing closed it, so there is nothing to reopen. */
+		if (0 == g_strcmp0(kind, "reopened") &&
+		    0 != g_strcmp0(sync_state, "closed"))
+			continue;
+		repo = venture_database_get(database, VENTURE_TYPE_FORGE_REPO,
+		                            repo_id, NULL);
+		if (NULL == repo)
+			continue;
+		g_object_get(repo, "accept-issues", &accept_issues,
+		             "sync-issue-state", &mode, NULL);
+		if ((VENTURE_FORGE_ISSUE_SYNC_OFF == mode) ||
+		    ((VENTURE_FORGE_ISSUE_SYNC_FOLLOW == mode) && !accept_issues))
+			continue;
+
+		g_object_set(link, "sync-pending", key, "sync-attempts", (gint64)0,
+		             "sync-error", NULL, "sync-retry-at", now, NULL);
+		if (!venture_database_save(database, link, issue_sync_actor(), error))
+			return FALSE;
+	}
+	return TRUE;
+}
+
 void
 venture_forge_issue_sync_install(VentureContext *context)
 {
@@ -1020,6 +1135,16 @@ venture_forge_issue_sync_install(VentureContext *context)
 
 	venture_database_add_save_validator(self->database, VENTURE_TYPE_TICKET,
 	                                    ticket_validate, NULL, NULL);
+	/* Once per database: a second context on the same one (a restart in
+	 * a test) would otherwise mark every transition twice. */
+	if (NULL == g_object_get_data(G_OBJECT(self->database),
+	                              ISSUE_SYNC_STEP_KEY))
+	{
+		venture_database_add_save_step(self->database, VENTURE_TYPE_TICKET,
+		                               ticket_mark_pending, NULL, NULL);
+		g_object_set_data(G_OBJECT(self->database), ISSUE_SYNC_STEP_KEY,
+		                  GINT_TO_POINTER(1));
+	}
 	/* Disconnected at shutdown, which the context's dispose calls. */
 	g_signal_connect(self->database, "entity-saved",
 	                 G_CALLBACK(ticket_saved), self);
@@ -1050,6 +1175,11 @@ venture_forge_issue_sync_shutdown(VentureContext *context)
 	{
 		g_source_remove(self->sweep);
 		self->sweep = 0;
+	}
+	if (0 != self->first_pass)
+	{
+		g_source_remove(self->first_pass);
+		self->first_pass = 0;
 	}
 }
 
@@ -1489,8 +1619,9 @@ venture_forge_issue_sync_run_due(
 
 		g_object_get(link, "sync-retry-at", &retry_at, NULL);
 
-		/* No next attempt: given up, or queued and not yet failed --
-		 * which its own run is seeing to. */
+		/* No next attempt: given up. A waiting transition always has
+		 * one otherwise (VENTURE #372), due as soon as it is marked, so
+		 * one whose run a stop cut short is found here. */
 		if (NULL == retry_at || g_date_time_compare(retry_at, now) > 0)
 			continue;
 		id = venture_entity_get_id(link);
@@ -1529,7 +1660,10 @@ venture_forge_issue_sync_busy(VentureContext *context)
 	self = issue_sync_of(context);
 	if (NULL == self)
 		return 0;
-	return g_hash_table_size(self->queued) + self->fibers;
+	return g_hash_table_size(self->queued) + self->fibers +
+	       ((0 != self->first_pass) ? 1 : 0) +
+	       ((NULL != self->tick && venture_fiber_tick_is_running(self->tick))
+	            ? 1 : 0);
 }
 
 /* The sweep's fiber. */
@@ -1554,6 +1688,20 @@ sweep_tick(gpointer data)
 	return G_SOURCE_CONTINUE;
 }
 
+/* The sweep's pass at start: what a stop left owing goes out now, not
+ * thirty seconds later (VENTURE #372). */
+static gboolean
+sweep_first_pass(gpointer data)
+{
+	IssueSync *self = data;
+
+	self->first_pass = 0;
+	if (!self->stopping)
+		venture_fiber_tick_fire(self->tick, self->database,
+		                        issue_sync_ref(self), issue_sync_unref);
+	return G_SOURCE_REMOVE;
+}
+
 void
 venture_forge_issue_sync_start(VentureContext *context)
 {
@@ -1570,6 +1718,17 @@ venture_forge_issue_sync_start(VentureContext *context)
 		VENTURE_FORGE_ISSUE_SYNC_SWEEP_SECONDS, sweep_tick,
 		issue_sync_ref(self), issue_sync_unref);
 	g_source_set_name_by_id(self->sweep, "venture-forge-issue-sync-sweep");
+	if (0 == self->first_pass)
+	{
+		GSource *source = g_idle_source_new();
+
+		g_source_set_priority(source, G_PRIORITY_DEFAULT);
+		g_source_set_callback(source, sweep_first_pass, issue_sync_ref(self),
+		                      issue_sync_unref);
+		g_source_set_static_name(source, "venture-forge-issue-sync-first");
+		self->first_pass = g_source_attach(source, g_main_context_default());
+		g_source_unref(source);
+	}
 }
 
 void
@@ -1584,4 +1743,9 @@ venture_forge_issue_sync_stop(VentureContext *context)
 		return;
 	g_source_remove(self->sweep);
 	self->sweep = 0;
+	if (0 != self->first_pass)
+	{
+		g_source_remove(self->first_pass);
+		self->first_pass = 0;
+	}
 }

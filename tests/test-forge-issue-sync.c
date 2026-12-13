@@ -24,6 +24,11 @@
  *                                  the loop runs, one issue, shown after
  *   branch-off-request             the same for "Create the branch"
  *   file-upstream-error-shown      a refused filing shown on the ticket
+ *
+ * VENTURE #372:
+ *
+ *   stop-before-fiber-is-recovered a stop between the save and its fiber
+ *                                  loses nothing; agreeing calls nothing
  */
 
 #include <venture.h>
@@ -269,6 +274,7 @@ typedef struct
 	SoupSession		*session;
 	MockForge		*forge;
 	gchar			*state_dir;
+	gchar			*uri;
 	gchar			*cookie;
 	guint16			 port;
 	gint64			 org;
@@ -538,7 +544,11 @@ fixture_set_up(
 	             "security-session-secret-env", "VENTURE_TEST_SESSION_SECRET",
 	             "security-password-iterations", (gint64)100000,
 	             "forge-request-timeout", (gint64)10, NULL);
-	fixture->database = venture_database_new("sqlite://:memory:", &error);
+	/* A file, so a case can stop the daemon and start it again on the
+	 * same rows with a database handle of its own (VENTURE #372). */
+	fixture->uri = g_strdup_printf("sqlite://%s/venture.db",
+	                               fixture->state_dir);
+	fixture->database = venture_database_new(fixture->uri, &error);
 	g_assert_no_error(error);
 	fixture->context = venture_context_new(fixture->config, fixture->database);
 	g_assert_true(venture_database_migrate(fixture->database,
@@ -604,6 +614,7 @@ fixture_tear_down(
 	if (NULL != fixture->server)
 		venture_web_server_stop(fixture->server);
 	g_clear_pointer(&fixture->cookie, g_free);
+	g_clear_pointer(&fixture->uri, g_free);
 	g_clear_object(&fixture->session);
 	g_clear_object(&fixture->server);
 	g_clear_object(&fixture->context);
@@ -1059,6 +1070,115 @@ test_shutdown_mid_call_is_bounded(
 	g_assert_cmpuint(mock_count(fixture->forge, "PATCH", "/issues/42"), ==, 0);
 }
 
+/* ── A stop between the save and the fiber (VENTURE #372) ───────────── */
+
+/* A daemon start on the fixture's database file, as after a restart: a
+ * database handle of its own, migrated (a check, on a migrated file), and
+ * a context and server on it. */
+static void
+restart(Fixture *fixture)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GBytes) key = g_bytes_new_static("01234567890123456789012345678901", 32);
+
+	fixture->database = venture_database_new(fixture->uri, &error);
+	g_assert_no_error(error);
+	g_assert_true(venture_database_migrate(fixture->database,
+		venture_entity_registry_get_default(), &error));
+	g_assert_no_error(error);
+	/* The credential key a daemon reads from its environment at start;
+	 * venture_test_forge_bind() gave the first handle the same one. */
+	g_assert_true(venture_integration_service_set_key(
+		venture_integration_service_get(fixture->database), key, &error));
+	g_assert_no_error(error);
+	fixture->context = venture_context_new(fixture->config, fixture->database);
+	fixture->server = venture_web_server_new(fixture->context, &error);
+	g_assert_no_error(error);
+	g_assert_true(venture_web_server_start(fixture->server, &error));
+	g_assert_no_error(error);
+	fixture->port = venture_web_server_get_port(fixture->server);
+}
+
+/* The daemon stops: server, context and database handle go, the file
+ * stays. Whatever the stopped sync left on the loop runs and drops, for a
+ * while, so that a sync still alive would be seen calling the forge. */
+static void
+stop(Fixture *fixture)
+{
+	gint64 until;
+
+	venture_web_server_stop(fixture->server);
+	g_clear_object(&fixture->server);
+	g_clear_object(&fixture->context);
+	g_clear_object(&fixture->database);
+	until = g_get_monotonic_time() + 300 * 1000;
+	while (g_get_monotonic_time() < until)
+	{
+		g_main_context_iteration(NULL, FALSE);
+		g_usleep(5000);
+	}
+}
+
+/*
+ * Acceptance of #372: a ticket made done, and the daemon stopped before
+ * the fiber that sends it -- before even the idle that queues it -- has
+ * run. The transition is on the link in the status's own commit, and
+ * the start after sends it: the issue is closed, with one comment. A
+ * start with ticket and link agreeing calls nothing. Breaks if the
+ * transition is again only queued in memory: nothing is owed after the
+ * stop, and the issue stays open.
+ */
+static void
+test_stop_before_fiber_is_recovered(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(VentureEntity) ticket = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *pending = NULL;
+	g_autofree gchar *after = NULL;
+	g_autofree gchar *state = NULL;
+	g_autofree gchar *transition = NULL;
+	guint calls;
+
+	(void)user_data;
+
+	/* Saved the way any writer saves it, then the stop, with nothing of
+	 * the main loop run in between. */
+	ticket = load(fixture, VENTURE_TYPE_TICKET, fixture->ticket_id);
+	g_object_set(ticket, "status", VENTURE_TICKET_STATUS_DONE, NULL);
+	g_assert_true(venture_database_save(fixture->database, ticket, NULL,
+	                                    &error));
+	g_assert_no_error(error);
+	stop(fixture);
+	g_assert_cmpuint(mock_total(fixture->forge), ==, 0);
+
+	restart(fixture);
+	/* What the stop left owing is on the link: it committed with the
+	 * status. The start's own pass has not run yet. */
+	pending = link_string(fixture, fixture->link_id, "sync-pending");
+	g_assert_nonnull(pending);
+	g_assert_true(g_str_has_prefix(pending, "done@"));
+
+	settle(fixture);
+	g_assert_cmpuint(mock_count(fixture->forge, "POST", "/issues/42/comments"),
+	                 ==, 1);
+	g_assert_cmpuint(mock_count(fixture->forge, "PATCH", "/issues/42"), ==, 1);
+	state = link_string(fixture, fixture->link_id, "sync-state");
+	g_assert_cmpstr(state, ==, "closed");
+	transition = link_string(fixture, fixture->link_id, "sync-transition");
+	g_assert_cmpstr(transition, ==, pending);
+	after = link_string(fixture, fixture->link_id, "sync-pending");
+	g_assert_null(after);
+
+	/* Ticket and link agree: the next start sends nothing. */
+	calls = mock_total(fixture->forge);
+	stop(fixture);
+	restart(fixture);
+	settle(fixture);
+	g_assert_cmpuint(mock_total(fixture->forge), ==, calls);
+}
+
 /* ── The ticket page's buttons (VENTURE #371) ────────────────────────── */
 
 /*
@@ -1329,6 +1449,8 @@ main(
 	ADD("/forge-issue-sync/branch-off-request", test_branch_off_request);
 	ADD("/forge-issue-sync/file-upstream-error-shown",
 	    test_file_upstream_error_shown);
+	ADD("/forge-issue-sync/stop-before-fiber-is-recovered",
+	    test_stop_before_fiber_is_recovered);
 #undef ADD
 
 	return g_test_run();

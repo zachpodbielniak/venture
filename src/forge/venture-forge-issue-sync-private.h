@@ -34,9 +34,10 @@ G_BEGIN_DECLS
  * @context: the context
  *
  * Watches every ticket save, from any writer: a ticket with a forge link
- * that becomes done or cancelled, or reopens from either, is queued and
- * sent to its issue on a fiber of its own, the forge calls themselves on
- * a worker thread. Nothing of it runs on the saving request. Idempotent.
+ * that becomes done or cancelled, or reopens from either, is marked on the
+ * link in the save's own transaction, queued and sent to its issue on a
+ * fiber of its own, the forge calls themselves on a worker thread. No
+ * forge call runs on the saving request. Idempotent.
  */
 void
 venture_forge_issue_sync_install(VentureContext *context);
@@ -56,9 +57,11 @@ venture_forge_issue_sync_shutdown(VentureContext *context);
  * venture_forge_issue_sync_start:
  * @context: the context
  *
- * Starts the retry sweep: every VENTURE_FORGE_ISSUE_SYNC_SWEEP_SECONDS, a
- * transition whose next attempt is due is tried again. The web server
- * starts it with its other timers.
+ * Starts the retry sweep: once at once, then every
+ * VENTURE_FORGE_ISSUE_SYNC_SWEEP_SECONDS, a transition whose next attempt
+ * is due is tried again -- among them one a stop left owing, which the
+ * ticket's save marked on the link in its own transaction (VENTURE #372).
+ * The web server starts it with its other timers.
  */
 void
 venture_forge_issue_sync_start(VentureContext *context);
