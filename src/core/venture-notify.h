@@ -30,8 +30,9 @@ G_BEGIN_DECLS
  *
  * Connects the inbox to the database's audit signal, so that from now on
  * a change to a watched record, a comment naming somebody, and a ticket
- * handed over each put a row in the right inbox. Called once, by the
- * context, after the database is open.
+ * handed over each put a row in the right inbox. Called by the context,
+ * after the database is open. The handler lasts as long as @context, and
+ * calling this again replaces it rather than adding a second.
  */
 void
 venture_notify_install(VentureContext *context);

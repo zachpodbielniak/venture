@@ -55,7 +55,9 @@ typedef struct
  * @context: the wiring
  *
  * Installs the save validator that stamps due times on a ticket, and the
- * hook that stamps its first reply. Called once by the context.
+ * hook that stamps its first reply. Called by the context. The hook lasts
+ * as long as @context, and calling this again adds neither a second hook
+ * nor a second validator.
  */
 void
 venture_sla_install(VentureContext *context);

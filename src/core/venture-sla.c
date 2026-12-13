@@ -7,6 +7,9 @@
 
 #include "venture.h"
 
+/* Set on a context once its SLA validator is on the database. */
+#define VENTURE_SLA_INSTALLED_KEY "venture-sla-installed"
+
 /*
  * Warning starts inside the last fifth of a target. A fixed fraction
  * rather than a fixed number of minutes, because a one-hour and a
@@ -413,11 +416,24 @@ venture_sla_install(VentureContext *context)
 
 	database = venture_context_get_database(context);
 
-	venture_database_add_save_validator(database, VENTURE_TYPE_TICKET,
-	                                    venture_sla_validate_ticket,
-	                                    context, NULL);
-	g_signal_connect(database, "entity-saved",
-	                 G_CALLBACK(venture_sla_on_comment_saved), context);
+	/* The validator once per context: a database has no way to take one
+	 * back, so a second install marks nothing twice by adding nothing. */
+	if (NULL == g_object_get_data(G_OBJECT(context), VENTURE_SLA_INSTALLED_KEY))
+	{
+		g_object_set_data(G_OBJECT(context), VENTURE_SLA_INSTALLED_KEY,
+		                  GINT_TO_POINTER(1));
+		venture_database_add_save_validator(database, VENTURE_TYPE_TICKET,
+		                                    venture_sla_validate_ticket,
+		                                    context, NULL);
+	}
+
+	/* Tied to the context, which the database can outlive, and replaced
+	 * on a second install rather than doubled. */
+	g_signal_handlers_disconnect_by_func(database,
+	                                     G_CALLBACK(venture_sla_on_comment_saved),
+	                                     context);
+	g_signal_connect_object(database, "entity-saved",
+	                        G_CALLBACK(venture_sla_on_comment_saved), context, 0);
 }
 
 /* --- The sweep ------------------------------------------------------------- */
