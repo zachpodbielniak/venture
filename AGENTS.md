@@ -51,6 +51,57 @@ deliberate — do not collapse it. Two binaries, `venture` and `venturectl`,
 and each must build on its own: `make venturectl` has to work on a machine
 that cannot build the server at all.
 
+## Versioning
+
+The version lives in `config.mk` (`VERSION_MAJOR`, `VERSION_MINOR`,
+`VERSION_MICRO`), and every release on master carries an annotated tag
+`v<MAJOR>.<MINOR>.<MICRO>` on the commit that sets it. `venturectl
+health` reports it, and so does the web interface, so a server that runs
+code different from what its tag says tells the reader nothing about
+what is running. 104 commits landed under 0.11.0 before this rule
+existed; that is the reason it exists.
+
+- **Micro** (+1): every landing on master that changes what is built:
+  bug fixes, patches, small features, new options, verbs or routes,
+  polish (`fix`, `perf`, small `feat`, `refactor`). A change that
+  touches only docs, tests, the skill or tooling (`docs`, `test`, `ci`,
+  `chore`) does not bump; it rides with the next release.
+- **Minor** (+1, micro back to 0): a major feature (a new module, a new
+  subsystem, a new kind of integration), or anything that breaks
+  compatibility: a REST route or answer shape, a `venturectl` verb, flag
+  or exit code, a config key, a record type's fields or actions, a
+  webhook event, a migration that an older binary cannot read, or the
+  shapes clawtilla's mirror reads (`tests/fixtures/` contract files).
+- **Major**: never bumped without asking the user first.
+
+One bump per landing, the highest kind it contains: a run of commits that
+lands together bumps once.
+
+- **Every landing that changes the build is released at once**: bumped,
+  tagged and pushed with its tag. Nothing that changes the build waits on
+  master untagged.
+- **Tag only after the gate passes with zero warnings**: `make DEBUG=1
+  -j$(( $(nproc) / 2 )) test` and a plain `make` (release). Stop at the
+  first failure rather than running the rest.
+- **Working on master**: bump `config.mk` in the change's own commit, or
+  in the last of a run, then tag it:
+
+  ```bash
+  $EDITOR config.mk                 # bump VERSION_MINOR or VERSION_MICRO
+  make DEBUG=1 -j$(( $(nproc) / 2 )) test && make
+  git commit                        # the message names the new version
+  git tag -a v0.12.1 -m 'v0.12.1'
+  git push origin master v0.12.1
+  ```
+
+- **Merging a branch**: bump in the merge commit itself (`git merge
+  --no-ff --no-commit`), so the tag marks the merge and the branch never
+  carries a version.
+- Tag only a commit whose `config.mk` matches the tag; never move or
+  delete a pushed tag; a broken release is fixed by the next micro.
+- A version bump is always pushed with its tag. Anything else still waits
+  for the user to ask.
+
 ## The one idea
 
 **Everything derives from GObject property metadata.** A record type is a
