@@ -403,6 +403,15 @@ venture_web_later_set_cost_hook(NULL, NULL);
 
 The tally counts every statement the fiber itself sends, a read sent to a read connection included (it is counted on the stack that sends it); the render pool turns rows into JSON and sends none. =/hosted-billing/enroll-cost-ignores-background= pins it: a statement sent from a spawned fiber while the enrollment is in flight moves the database's count for the window (130) and not the request's (129).
 
+** Holding a request where the test can see it
+:PROPERTIES:
+:CUSTOM_ID: holding-a-request
+:END:
+
+A test that needs a request to be /inside/ some stage -- admitted, holding a lock, mid-transaction -- while it sends another holds it at a point only that stage reaches, with a gate it releases itself, and never with a delay and a guess. =/db-yield/hosted= used to make its first request slow (a 100 ms statement delay) and wait for the writer turn to be taken, taking a held turn to mean an admitted request. In hosted mode it does not: the preflight authenticates before admission, and authenticating records the token's use (=last-used-at=, a write), so the turn is taken before the request is admitted. The second request, wanting the turn for the same write, reached admission either before the first request's handler took the turn (429, as asserted) or after the whole of it (200); under load, about one run in four was the second (ticket #364).
+
+The gate is a statement hook (=venture_database_set_statement_hook()=) that parks the connection's worker on a statement only the stage sends -- the handler's =INSERT INTO "companies"= there -- until the test lets go. It runs on the thread that sends the statement, so it never calls into the database, refuses to hold on the main thread (where waiting would stop the loop the test needs), and bounds its wait so a broken run fails rather than hangs. The test waits for the gate and fails by name if it is not reached, before it sends anything else. =test-federation='s =/federation/local-race= holds a read the same way.
+
 ** The demo's clock
 :PROPERTIES:
 :CUSTOM_ID: demo-clock
