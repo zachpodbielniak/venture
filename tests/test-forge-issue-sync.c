@@ -17,6 +17,13 @@
  *   off-makes-no-calls             acceptance 6
  *   stalled-forge-keeps-loop-free  acceptance 7
  *   shutdown-mid-call-is-bounded   shutdown with a call in flight
+ *
+ * VENTURE #371, the ticket page's forge buttons, on the same worker:
+ *
+ *   file-upstream-off-request      a 5 s stall: the press answers at once,
+ *                                  the loop runs, one issue, shown after
+ *   branch-off-request             the same for "Create the branch"
+ *   file-upstream-error-shown      a refused filing shown on the ticket
  */
 
 #include <venture.h>
@@ -50,6 +57,8 @@ typedef struct
 	GPtrArray	*bodies;	/* the request bodies, in step */
 	guint		 comment_status;
 	guint		 patch_status;
+	guint		 create_status;	/* POST .../issues (VENTURE #371) */
+	guint		 branch_status;	/* GET .../branches/NAME: 404 is absent */
 	guint		 stall_ms;	/* every request waits this long */
 	guint		 started;	/* requests that have arrived */
 } MockForge;
@@ -67,6 +76,10 @@ mock_handler(
 	g_autoptr(GBytes) bytes = soup_message_body_flatten(body);
 	const gchar *method = soup_server_message_get_method(message);
 	gboolean comment = g_str_has_suffix(path, "/comments");
+	gboolean post = 0 == g_strcmp0(method, "POST");
+	gboolean create = post && g_str_has_suffix(path, "/issues");
+	gboolean branch_get = !post && NULL != strstr(path, "/branches/");
+	gboolean branch_post = post && g_str_has_suffix(path, "/branches");
 	guint status;
 	guint stall;
 	const gchar *reply;
@@ -80,6 +93,12 @@ mock_handler(
 	                                         g_bytes_get_size(bytes)));
 	forge->started++;
 	status = comment ? forge->comment_status : forge->patch_status;
+	if (create)
+		status = forge->create_status;
+	else if (branch_get)
+		status = forge->branch_status;
+	else if (branch_post)
+		status = SOUP_STATUS_CREATED;
 	stall = forge->stall_ms;
 	g_mutex_unlock(&forge->lock);
 
@@ -87,8 +106,15 @@ mock_handler(
 	if (stall > 0)
 		g_usleep((gulong)stall * 1000);
 
-	reply = comment ? "{\"id\":7,\"body\":\"ok\"}"
-	                : "{\"number\":42,\"state\":\"closed\"}";
+	if (create)
+		reply = "{\"number\":43,\"html_url\":"
+		        "\"https://git.example.com/zach/venture/issues/43\"}";
+	else if (branch_get || branch_post)
+		reply = (SOUP_STATUS_NOT_FOUND == status)
+			? "{\"message\":\"not found\"}" : "{\"name\":\"b\"}";
+	else
+		reply = comment ? "{\"id\":7,\"body\":\"ok\"}"
+		                : "{\"number\":42,\"state\":\"closed\"}";
 	soup_server_message_set_status(message, status, NULL);
 	soup_server_message_set_response(message, "application/json",
 	                                 SOUP_MEMORY_COPY, reply, strlen(reply));
@@ -134,6 +160,8 @@ mock_start(void)
 	forge->bodies = g_ptr_array_new_with_free_func(g_free);
 	forge->comment_status = SOUP_STATUS_CREATED;
 	forge->patch_status = SOUP_STATUS_CREATED;
+	forge->create_status = SOUP_STATUS_CREATED;
+	forge->branch_status = SOUP_STATUS_NOT_FOUND;
 	forge->thread = g_thread_new("mock-forgejo", mock_thread, forge);
 	g_assert_nonnull(g_async_queue_timeout_pop(forge->ready,
 	                                           10 * G_USEC_PER_SEC));
@@ -217,6 +245,16 @@ mock_set(
 	forge->comment_status = comment_status;
 	forge->patch_status = patch_status;
 	forge->stall_ms = stall_ms;
+	g_mutex_unlock(&forge->lock);
+}
+
+static void
+mock_set_create(
+	MockForge	*forge,
+	guint		 create_status
+){
+	g_mutex_lock(&forge->lock);
+	forge->create_status = create_status;
 	g_mutex_unlock(&forge->lock);
 }
 
@@ -1021,6 +1059,247 @@ test_shutdown_mid_call_is_bounded(
 	g_assert_cmpuint(mock_count(fixture->forge, "PATCH", "/issues/42"), ==, 0);
 }
 
+/* ── The ticket page's buttons (VENTURE #371) ────────────────────────── */
+
+/*
+ * A ticket on the fixture's repository with no link yet, the repository
+ * set to take issues pushed to it: what "File upstream" acts on.
+ */
+static gint64
+unfiled_ticket(Fixture *fixture)
+{
+	g_autoptr(VentureEntity) ticket = VENTURE_ENTITY(venture_ticket_new());
+	g_autoptr(VentureEntity) repo = load(fixture, VENTURE_TYPE_FORGE_REPO,
+	                                     fixture->repo_id);
+	g_autoptr(GError) error = NULL;
+
+	g_object_set(repo, "push-issues", TRUE, NULL);
+	g_assert_true(venture_database_save(fixture->database, repo, NULL, &error));
+	g_assert_no_error(error);
+
+	venture_entity_set_organization_id(ticket, fixture->org);
+	g_object_set(ticket, "title", "Filed from the page", "description",
+	             "steps to reproduce", "status",
+	             VENTURE_TICKET_STATUS_IN_PROGRESS, "repo-id",
+	             fixture->repo_id, NULL);
+	g_assert_true(venture_database_save(fixture->database, ticket, NULL,
+	                                    &error));
+	g_assert_no_error(error);
+	return venture_entity_get_id(ticket);
+}
+
+/* The ticket's link, or NULL. */
+static VentureEntity *
+link_of(
+	Fixture	*fixture,
+	gint64	 ticket_id
+){
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_TICKET_LINK);
+	g_autoptr(GPtrArray) links = NULL;
+
+	g_assert_true(venture_query_add_filter_int(query, "ticket-id",
+	                                           VENTURE_FILTER_OP_EQ, ticket_id,
+	                                           NULL));
+	links = venture_database_find(fixture->database, query, NULL);
+	g_assert_nonnull(links);
+	g_assert_cmpuint(links->len, <=, 1);
+	return (links->len > 0) ? g_object_ref(g_ptr_array_index(links, 0)) : NULL;
+}
+
+/* POSTs a button and says how long the answer took, in microseconds. */
+static gint64
+press(
+	Fixture		*fixture,
+	gint64		 ticket_id,
+	const gchar	*button
+){
+	g_autofree gchar *path = g_strdup_printf("/tickets/%" G_GINT64_FORMAT "/%s",
+	                                         ticket_id, button);
+	gint64 started = g_get_monotonic_time();
+
+	g_assert_cmpuint(request(fixture, "POST", path,
+	                         "application/x-www-form-urlencoded", "", NULL,
+	                         NULL, NULL), ==, SOUP_STATUS_FOUND);
+	return g_get_monotonic_time() - started;
+}
+
+/* The ticket's Code panel, as it polls itself. */
+static gchar *
+code_panel(
+	Fixture	*fixture,
+	gint64	 ticket_id
+){
+	g_autofree gchar *path = g_strdup_printf("/tickets/%" G_GINT64_FORMAT "/code",
+	                                         ticket_id);
+	gchar *body = NULL;
+
+	g_assert_cmpuint(request(fixture, "GET", path, NULL, NULL, NULL, &body,
+	                         NULL), ==, SOUP_STATUS_OK);
+	return body;
+}
+
+/*
+ * Acceptance 1 and 2 of #371, for "File upstream": with the forge
+ * stalling 5 s per call the button answers in well under a second, a
+ * 50 ms timer keeps firing until the forge has answered, the panel says
+ * "filing" and polls itself meanwhile, a second press starts nothing, and
+ * the issue is created once and shown once the worker is done. Breaks if
+ * the route calls the forge itself again: the press then takes 5 s.
+ */
+static void
+test_file_upstream_off_request(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(VentureEntity) link = NULL;
+	g_autofree gchar *panel = NULL;
+	g_autofree gchar *created = NULL;
+	gint64 ticket_id;
+	gint64 started;
+	gint64 took;
+	gint64 waited;
+	gint64 number = 0;
+	guint ticks = 0;
+	guint timer;
+
+	(void)user_data;
+
+	ticket_id = unfiled_ticket(fixture);
+	mock_set(fixture->forge, SOUP_STATUS_CREATED, SOUP_STATUS_CREATED, 5000);
+	timer = g_timeout_add(50, count_tick, &ticks);
+
+	started = g_get_monotonic_time();
+	took = press(fixture, ticket_id, "link");
+	g_test_message("File upstream answered in %" G_GINT64_FORMAT " ms",
+	               took / 1000);
+	g_assert_cmpint(took, <, 1000 * 1000);
+
+	/* Under way: said so, polling, and a second press is a no-op. */
+	panel = code_panel(fixture, ticket_id);
+	g_assert_nonnull(strstr(panel, "filing"));
+	g_assert_nonnull(strstr(panel, "/code\" hx-trigger=\"every 2s\""));
+	g_assert_cmpint(press(fixture, ticket_id, "link"), <, 1000 * 1000);
+
+	settle(fixture);
+	waited = g_get_monotonic_time() - started;
+	g_source_remove(timer);
+	g_test_message("the filing took %" G_GINT64_FORMAT " ms; the 50 ms timer "
+	               "fired %u times", waited / 1000, ticks);
+	g_assert_cmpint(waited, >=, 4500 * 1000);
+	g_assert_cmpuint(ticks, >=, (guint)(waited / 1000 / 50 / 2));
+
+	/* Created once, and on the ticket. */
+	g_assert_cmpuint(mock_count(fixture->forge, "POST", "/issues"), ==, 1);
+	created = mock_body(fixture->forge, "/issues", 0);
+	g_assert_nonnull(strstr(created, "Filed from the page"));
+	link = link_of(fixture, ticket_id);
+	g_assert_nonnull(link);
+	g_object_get(link, "issue-number", &number, NULL);
+	g_assert_cmpint(number, ==, 43);
+	g_clear_pointer(&panel, g_free);
+	panel = code_panel(fixture, ticket_id);
+	g_assert_nonnull(strstr(panel, "issues/43"));
+	g_assert_null(strstr(panel, "filing"));
+	g_assert_null(strstr(panel, "hx-trigger=\"every 2s\""));
+
+	/* Filed: pressing again goes nowhere near the forge. */
+	press(fixture, ticket_id, "link");
+	settle(fixture);
+	g_assert_cmpuint(mock_count(fixture->forge, "POST", "/issues"), ==, 1);
+}
+
+/*
+ * The same for "Create the branch": the lookup and the create run on the
+ * worker while the request answers at once, and the branch is on the
+ * link afterwards.
+ */
+static void
+test_branch_off_request(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(VentureEntity) link = NULL;
+	g_autofree gchar *panel = NULL;
+	g_autofree gchar *branch = NULL;
+	gint64 ticket_id;
+	gint64 took;
+	guint ticks = 0;
+	guint timer;
+
+	(void)user_data;
+
+	ticket_id = unfiled_ticket(fixture);
+	mock_set(fixture->forge, SOUP_STATUS_CREATED, SOUP_STATUS_CREATED, 5000);
+	timer = g_timeout_add(50, count_tick, &ticks);
+
+	took = press(fixture, ticket_id, "branch");
+	g_test_message("Create the branch answered in %" G_GINT64_FORMAT " ms",
+	               took / 1000);
+	g_assert_cmpint(took, <, 1000 * 1000);
+	panel = code_panel(fixture, ticket_id);
+	g_assert_nonnull(strstr(panel, "creating"));
+
+	settle(fixture);
+	g_source_remove(timer);
+	/* A lookup and a create, each stalled 5 s, and the loop ran. */
+	g_assert_cmpuint(ticks, >=, 50);
+	g_assert_cmpuint(mock_total(fixture->forge), ==, 2);
+	g_assert_cmpuint(mock_count(fixture->forge, "POST", "/branches"), ==, 1);
+	link = link_of(fixture, ticket_id);
+	g_assert_nonnull(link);
+	g_object_get(link, "branch", &branch, NULL);
+	g_assert_nonnull(branch);
+	g_assert_cmpstr(branch, !=, "");
+	g_clear_pointer(&panel, g_free);
+	panel = code_panel(fixture, ticket_id);
+	g_assert_nonnull(strstr(panel, branch));
+	g_assert_null(strstr(panel, "creating"));
+}
+
+/*
+ * Acceptance 2's error: a forge that refuses the issue leaves the ticket
+ * unfiled and says why on its panel; the next press, answered, files it
+ * and the error goes.
+ */
+static void
+test_file_upstream_error_shown(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(VentureEntity) link = NULL;
+	g_autofree gchar *panel = NULL;
+	gint64 ticket_id;
+	gint64 number = 0;
+
+	(void)user_data;
+
+	ticket_id = unfiled_ticket(fixture);
+	mock_set_create(fixture->forge, SOUP_STATUS_INTERNAL_SERVER_ERROR);
+	press(fixture, ticket_id, "link");
+	settle(fixture);
+
+	link = link_of(fixture, ticket_id);
+	if (NULL != link)
+		g_object_get(link, "issue-number", &number, NULL);
+	g_assert_cmpint(number, ==, 0);
+	panel = code_panel(fixture, ticket_id);
+	g_assert_nonnull(strstr(panel, "Could not file the issue"));
+	g_assert_nonnull(strstr(panel, "badge-warn"));
+
+	mock_set_create(fixture->forge, SOUP_STATUS_CREATED);
+	press(fixture, ticket_id, "link");
+	settle(fixture);
+	g_clear_object(&link);
+	link = link_of(fixture, ticket_id);
+	g_assert_nonnull(link);
+	g_object_get(link, "issue-number", &number, NULL);
+	g_assert_cmpint(number, ==, 43);
+	g_clear_pointer(&panel, g_free);
+	panel = code_panel(fixture, ticket_id);
+	g_assert_null(strstr(panel, "Could not file the issue"));
+	g_assert_cmpuint(mock_count(fixture->forge, "POST", "/issues"), ==, 2);
+}
+
 int
 main(
 	int	 argc,
@@ -1045,6 +1324,11 @@ main(
 	    test_stalled_forge_keeps_loop_free);
 	ADD("/forge-issue-sync/shutdown-mid-call-is-bounded",
 	    test_shutdown_mid_call_is_bounded);
+	ADD("/forge-issue-sync/file-upstream-off-request",
+	    test_file_upstream_off_request);
+	ADD("/forge-issue-sync/branch-off-request", test_branch_off_request);
+	ADD("/forge-issue-sync/file-upstream-error-shown",
+	    test_file_upstream_error_shown);
 #undef ADD
 
 	return g_test_run();

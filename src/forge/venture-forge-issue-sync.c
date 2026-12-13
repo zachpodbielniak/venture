@@ -57,6 +57,14 @@
  * - One link is synced by one call at a time. A transition that arrives
  *   while one is in flight is run again when that one finishes, so done
  *   then reopened quickly can never be applied out of order.
+ *
+ * The ticket page's "File upstream" and "Create the branch" buttons use the
+ * same worker-and-fiber shape (VENTURE #371): the route hands the call over
+ * and redirects at once, the forge is called on a worker, and a fiber of
+ * its own writes the issue or the branch onto the link. What the page
+ * shows meanwhile -- under way, or why it failed -- is kept here in
+ * memory, one action per ticket at a time, so a second press while the
+ * first is out starts nothing.
  */
 
 #include "venture.h"
@@ -93,7 +101,28 @@ typedef struct
 	GHashTable	*again;		/* link ids to run once more after */
 	guint		 sweep;		/* the retry timer */
 	VentureFiberTick *tick;		/* the retry sweep's fiber */
+	GHashTable	*actions;	/* ticket id -> TicketActionState */
 } IssueSync;
+
+/*
+ * A ticket's forge button, as its page shows it (VENTURE #371): the call
+ * under way, if any, and why the last one failed. One per ticket that has
+ * had either.
+ */
+typedef struct
+{
+	VentureForgeTicketAction	 running;
+	gchar				*error;
+} TicketActionState;
+
+static void
+ticket_action_state_free(gpointer data)
+{
+	TicketActionState *state = data;
+
+	g_free(state->error);
+	g_free(state);
+}
 
 static IssueSync *
 issue_sync_ref(IssueSync *self)
@@ -114,6 +143,7 @@ issue_sync_unref(gpointer data)
 	g_clear_pointer(&self->queued, g_hash_table_unref);
 	g_clear_pointer(&self->in_flight, g_hash_table_unref);
 	g_clear_pointer(&self->again, g_hash_table_unref);
+	g_clear_pointer(&self->actions, g_hash_table_unref);
 	g_clear_pointer(&self->tick, venture_fiber_tick_unref);
 	g_free(self);
 }
@@ -983,6 +1013,8 @@ venture_forge_issue_sync_install(VentureContext *context)
 	                                        g_free, NULL);
 	self->again = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free,
 	                                    NULL);
+	self->actions = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free,
+	                                      ticket_action_state_free);
 	g_object_set_data_full(G_OBJECT(context), ISSUE_SYNC_KEY, self,
 	                       issue_sync_unref);
 
@@ -1019,6 +1051,403 @@ venture_forge_issue_sync_shutdown(VentureContext *context)
 		g_source_remove(self->sweep);
 		self->sweep = 0;
 	}
+}
+
+/* ── The ticket page's buttons ───────────────────────────────────────── */
+
+/*
+ * One press of "File upstream" or "Create the branch" (VENTURE #371).
+ * Everything the worker needs is copied here on the request's fiber; the
+ * worker touches only the client and these strings, and writes its
+ * outcome back for the fiber that records it.
+ */
+typedef struct
+{
+	IssueSync			*sync;		/* (owned) */
+	VentureForgeTicketAction	 action;
+	gint64				 ticket_id;
+	gint64				 repo_id;
+	gint64				 organization_id;
+	VentureForgeClient		*client;	/* (owned) */
+	gchar				*repo_name;
+	gchar				*title;		/* FILE */
+	gchar				*body;		/* FILE */
+	gchar				*branch;	/* BRANCH */
+	gchar				*base;		/* BRANCH */
+	VentureActorKind		 actor_kind;
+	gchar				*actor_name;
+	/* outcome */
+	gint64				 number;
+	gchar				*issue_url;
+	GError				*error;
+} TicketActionCall;
+
+static void
+ticket_action_call_free(gpointer data)
+{
+	TicketActionCall *call = data;
+
+	issue_sync_unref(call->sync);
+	g_clear_object(&call->client);
+	g_free(call->repo_name);
+	g_free(call->title);
+	g_free(call->body);
+	g_free(call->branch);
+	g_free(call->base);
+	g_free(call->actor_name);
+	g_free(call->issue_url);
+	g_clear_error(&call->error);
+	g_free(call);
+}
+
+static const gchar *
+ticket_action_label(VentureForgeTicketAction action)
+{
+	switch (action)
+	{
+	case VENTURE_FORGE_TICKET_ACTION_FILE:
+		return "file the issue";
+	case VENTURE_FORGE_TICKET_ACTION_BRANCH:
+		return "create the branch";
+	case VENTURE_FORGE_TICKET_ACTION_NONE:
+		return "do nothing";
+	}
+	return "do nothing";
+}
+
+/* The forge calls, on a worker: the client is synchronous by design. */
+static void
+ticket_action_thread(
+	GTask		*task,
+	gpointer	 source,
+	gpointer	 data,
+	GCancellable	*cancellable
+){
+	TicketActionCall *call = data;
+
+	(void)source;
+
+	if (g_cancellable_set_error_if_cancelled(cancellable, &call->error))
+		goto done;
+
+	if (VENTURE_FORGE_TICKET_ACTION_FILE == call->action)
+	{
+		(void)venture_forge_client_create_issue(call->client, call->repo_name,
+		                                        call->title, call->body, NULL,
+		                                        &call->number,
+		                                        &call->issue_url,
+		                                        &call->error);
+	}
+	else
+	{
+		gboolean exists = FALSE;
+
+		/* A branch already there is the answer, not a failure: the
+		 * button is safe to press twice. */
+		if (venture_forge_client_branch_exists(call->client,
+		                                       call->repo_name, call->branch,
+		                                       &exists, &call->error) &&
+		    !exists &&
+		    !g_cancellable_set_error_if_cancelled(cancellable, &call->error))
+			(void)venture_forge_client_create_branch(call->client,
+			                                         call->repo_name,
+			                                         call->branch, call->base,
+			                                         &call->error);
+	}
+
+done:
+	g_task_return_boolean(task, TRUE);
+}
+
+/*
+ * The ticket's link to its repository, re-read on the recording fiber:
+ * the webhook or another button may have made it while the call was out.
+ * A new one, not yet saved, when there is none.
+ */
+static VentureEntity *
+ticket_action_link(
+	IssueSync		*self,
+	TicketActionCall	*call
+){
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_TICKET_LINK);
+	g_autoptr(GPtrArray) links = NULL;
+	VentureEntity *link;
+
+	if (venture_query_add_filter_int(query, "ticket-id", VENTURE_FILTER_OP_EQ,
+	                                 call->ticket_id, NULL) &&
+	    venture_query_add_filter_int(query, "repo-id", VENTURE_FILTER_OP_EQ,
+	                                 call->repo_id, NULL))
+	{
+		venture_query_set_limit(query, 1);
+		links = venture_database_find(self->database, query, NULL);
+	}
+	if (NULL != links && links->len > 0)
+		return g_object_ref(g_ptr_array_index(links, 0));
+
+	link = VENTURE_ENTITY(venture_ticket_link_new());
+	g_object_set(link, "ticket-id", call->ticket_id, "repo-id", call->repo_id,
+	             "origin", VENTURE_FORGE_LINK_ORIGIN_VENTURE, NULL);
+	venture_entity_set_organization_id(link, call->organization_id);
+	return link;
+}
+
+/* Writes a successful call onto the link, read again first. */
+static gboolean
+ticket_action_record(
+	IssueSync		 *self,
+	TicketActionCall	 *call,
+	GError			**error
+){
+	g_autoptr(VentureEntity) link = ticket_action_link(self, call);
+	g_autoptr(GDateTime) now = venture_time_now();
+	VentureActor actor = { call->actor_kind, call->actor_name, NULL, NULL, NULL };
+	gint64 number = 0;
+
+	if (VENTURE_FORGE_TICKET_ACTION_FILE == call->action)
+	{
+		g_object_get(link, "issue-number", &number, NULL);
+		/* Filed meanwhile by another way in: the issue made here is a
+		 * second one, and saying so beats hiding it. */
+		if (0 != number && number != call->number)
+			g_message("venture_forge: ticket #%" G_GINT64_FORMAT " was filed "
+			          "as %s #%" G_GINT64_FORMAT " while this request made #%"
+			          G_GINT64_FORMAT, call->ticket_id, call->repo_name, number,
+			          call->number);
+		if (0 == number)
+			g_object_set(link, "issue-number", call->number,
+			             "issue-url", call->issue_url, NULL);
+	}
+	else
+	{
+		g_object_set(link, "branch", call->branch, NULL);
+	}
+	g_object_set(link, "synced-at", now, NULL);
+
+	return venture_database_save(self->database, link,
+	                             (NULL != call->actor_name) ? &actor : NULL,
+	                             error);
+}
+
+/* The forge's answer, on a fiber of its own (venture_fiber_ready()). */
+static void
+ticket_action_done(
+	GObject		*source,
+	GAsyncResult	*result,
+	gpointer	 data
+){
+	TicketActionCall *call = data;
+	IssueSync *self = call->sync;
+	TicketActionState *state;
+	g_autoptr(GError) failure = NULL;
+	guint tries;
+
+	(void)source;
+	(void)result;
+
+	if (self->stopping)
+	{
+		self->fibers--;
+		ticket_action_call_free(call);
+		return;
+	}
+
+	if (NULL != call->error)
+	{
+		failure = g_steal_pointer(&call->error);
+	}
+	else
+	{
+		/* A conflict is somebody writing the link meanwhile -- the
+		 * webhook for this very issue, typically: read it again. */
+		for (tries = 0; tries < 4 && !self->stopping; tries++)
+		{
+			g_clear_error(&failure);
+			if (ticket_action_record(self, call, &failure))
+				break;
+			if (!g_error_matches(failure, VENTURE_ERROR,
+			                     VENTURE_ERROR_CONFLICT))
+				break;
+		}
+	}
+
+	if (NULL != failure)
+		g_message("venture_forge: ticket #%" G_GINT64_FORMAT " (%s) could "
+		          "not %s: %s", call->ticket_id,
+		          (NULL != call->repo_name) ? call->repo_name : "?",
+		          ticket_action_label(call->action), failure->message);
+
+	state = g_hash_table_lookup(self->actions, &call->ticket_id);
+	if (NULL != state)
+	{
+		state->running = VENTURE_FORGE_TICKET_ACTION_NONE;
+		g_clear_pointer(&state->error, g_free);
+		if (NULL != failure)
+			state->error = g_strdup_printf("Could not %s: %s",
+			                               ticket_action_label(call->action),
+			                               failure->message);
+		/* Nothing left to show: the link says the rest. */
+		if (NULL == state->error)
+			g_hash_table_remove(self->actions, &call->ticket_id);
+	}
+	/* Busy until the answer is on the link, which is what a test
+	 * waiting on venture_forge_issue_sync_busy() reads next. */
+	self->fibers--;
+	ticket_action_call_free(call);
+}
+
+/*
+ * Marks @call's ticket as busy and starts the worker, unless the ticket
+ * already has an action under way. Takes @call either way.
+ */
+static gboolean
+ticket_action_start(
+	IssueSync		*self,
+	TicketActionCall	*call
+){
+	TicketActionState *state;
+	GTask *task;
+
+	if (self->stopping)
+	{
+		ticket_action_call_free(call);
+		return FALSE;
+	}
+
+	state = g_hash_table_lookup(self->actions, &call->ticket_id);
+	if (NULL != state && VENTURE_FORGE_TICKET_ACTION_NONE != state->running)
+	{
+		ticket_action_call_free(call);
+		return FALSE;
+	}
+	if (NULL == state)
+	{
+		gint64 *key = g_new(gint64, 1);
+
+		*key = call->ticket_id;
+		state = g_new0(TicketActionState, 1);
+		g_hash_table_insert(self->actions, key, state);
+	}
+	state->running = call->action;
+	g_clear_pointer(&state->error, g_free);
+
+	/* Counted as busy until the answer is recorded. */
+	self->fibers++;
+	task = g_task_new(NULL, self->cancellable, venture_fiber_ready,
+		venture_fiber_ready_new(self->database, ticket_action_done, call));
+	g_task_set_source_tag(task, ticket_action_start);
+	g_task_set_task_data(task, call, NULL);
+	g_task_run_in_thread(task, ticket_action_thread);
+	g_object_unref(task);
+	return TRUE;
+}
+
+static TicketActionCall *
+ticket_action_new(
+	IssueSync			*self,
+	VentureForgeTicketAction	 action,
+	VentureEntity			*ticket,
+	gint64				 repo_id,
+	VentureForgeClient		*client,
+	const gchar			*repo_name,
+	const VentureActor		*actor
+){
+	TicketActionCall *call = g_new0(TicketActionCall, 1);
+
+	call->sync = issue_sync_ref(self);
+	call->action = action;
+	call->ticket_id = venture_entity_get_id(ticket);
+	call->repo_id = repo_id;
+	call->organization_id = venture_entity_get_organization_id(ticket);
+	call->client = g_object_ref(client);
+	call->repo_name = g_strdup(repo_name);
+	if (NULL != actor)
+	{
+		call->actor_kind = actor->kind;
+		call->actor_name = g_strdup(actor->name);
+	}
+	return call;
+}
+
+gboolean
+venture_forge_issue_sync_file_issue(
+	VentureContext		*context,
+	VentureEntity		*ticket,
+	gint64			 repo_id,
+	VentureForgeClient	*client,
+	const gchar		*repo_name,
+	const VentureActor	*actor
+){
+	IssueSync *self;
+	TicketActionCall *call;
+
+	g_return_val_if_fail(VENTURE_IS_CONTEXT(context), FALSE);
+	g_return_val_if_fail(VENTURE_IS_TICKET(ticket), FALSE);
+	g_return_val_if_fail(VENTURE_IS_FORGE_CLIENT(client), FALSE);
+
+	self = issue_sync_of(context);
+	if (NULL == self)
+		return FALSE;
+
+	call = ticket_action_new(self, VENTURE_FORGE_TICKET_ACTION_FILE, ticket,
+	                         repo_id, client, repo_name, actor);
+	g_object_get(ticket, "title", &call->title, "description", &call->body,
+	             NULL);
+	return ticket_action_start(self, call);
+}
+
+gboolean
+venture_forge_issue_sync_create_branch(
+	VentureContext		*context,
+	VentureEntity		*ticket,
+	gint64			 repo_id,
+	VentureForgeClient	*client,
+	const gchar		*repo_name,
+	const gchar		*branch,
+	const gchar		*base,
+	const VentureActor	*actor
+){
+	IssueSync *self;
+	TicketActionCall *call;
+
+	g_return_val_if_fail(VENTURE_IS_CONTEXT(context), FALSE);
+	g_return_val_if_fail(VENTURE_IS_TICKET(ticket), FALSE);
+	g_return_val_if_fail(VENTURE_IS_FORGE_CLIENT(client), FALSE);
+	g_return_val_if_fail(NULL != branch, FALSE);
+
+	self = issue_sync_of(context);
+	if (NULL == self)
+		return FALSE;
+
+	call = ticket_action_new(self, VENTURE_FORGE_TICKET_ACTION_BRANCH, ticket,
+	                         repo_id, client, repo_name, actor);
+	call->branch = g_strdup(branch);
+	call->base = g_strdup(base);
+	return ticket_action_start(self, call);
+}
+
+VentureForgeTicketAction
+venture_forge_issue_sync_ticket_action(
+	VentureContext	 *context,
+	gint64		  ticket_id,
+	gchar		**out_error
+){
+	IssueSync *self;
+	TicketActionState *state;
+
+	g_return_val_if_fail(VENTURE_IS_CONTEXT(context),
+	                     VENTURE_FORGE_TICKET_ACTION_NONE);
+
+	if (NULL != out_error)
+		*out_error = NULL;
+	self = issue_sync_of(context);
+	if (NULL == self)
+		return VENTURE_FORGE_TICKET_ACTION_NONE;
+	state = g_hash_table_lookup(self->actions, &ticket_id);
+	if (NULL == state)
+		return VENTURE_FORGE_TICKET_ACTION_NONE;
+	if (NULL != out_error)
+		*out_error = g_strdup(state->error);
+	return state->running;
 }
 
 /* ── The retry sweep ─────────────────────────────────────────────────── */

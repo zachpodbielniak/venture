@@ -13810,6 +13810,8 @@ venture_web_append_ticket_forge_block(
 	g_autofree gchar *issue_url = NULL;
 	g_autofree gchar *sync_error = NULL;
 	g_autofree gchar *sync_pending = NULL;
+	g_autofree gchar *action_error = NULL;
+	VentureForgeTicketAction action;
 	gint64 ticket_id;
 	gint64 repo_id = 0;
 	gint64 forge_id = 0;
@@ -13848,7 +13850,25 @@ venture_web_append_ticket_forge_block(
 		             "sync-pending", &sync_pending, NULL);
 	}
 
-	g_string_append(content, "<div class=\"card\"><div class=\"card-head\">"
+	/*
+	 * A button's forge call under way (VENTURE #371) makes the panel poll
+	 * itself (GET /tickets/:id/code) until the call is answered, so the
+	 * issue, the branch or the error appears without a reload.
+	 */
+	action = venture_forge_issue_sync_ticket_action(self->context, ticket_id,
+	                                                &action_error);
+
+	g_string_append_printf(content, "<div class=\"card\" id=\"ticket-code-%"
+	                       G_GINT64_FORMAT "\"", ticket_id);
+
+	if (VENTURE_FORGE_TICKET_ACTION_NONE != action)
+	{
+		g_string_append_printf(content,
+			" hx-get=\"/tickets/%" G_GINT64_FORMAT "/code\""
+			" hx-trigger=\"every 2s\" hx-swap=\"outerHTML\"", ticket_id);
+	}
+
+	g_string_append(content, "><div class=\"card-head\">"
 	                         "<h2>Code</h2></div><div class=\"card-body\">");
 
 	g_string_append(content, "<dl class=\"detail detail-grid\"><dt>Repository"
@@ -13856,9 +13876,15 @@ venture_web_append_ticket_forge_block(
 	venture_html_escape_append(content, repo_name);
 	g_string_append(content, "</dd><dt>Branch</dt><dd>");
 
+	if (VENTURE_FORGE_TICKET_ACTION_BRANCH == action)
+	{
+		g_string_append(content, "<span class=\"badge\">creating</span> ");
+	}
+
 	if (venture_string_is_empty(branch))
 	{
-		g_string_append(content, "<span class=\"muted\">none yet</span>");
+		if (VENTURE_FORGE_TICKET_ACTION_BRANCH != action)
+			g_string_append(content, "<span class=\"muted\">none yet</span>");
 	}
 	else
 	{
@@ -13908,9 +13934,15 @@ venture_web_append_ticket_forge_block(
 
 	g_string_append(content, "</dd><dt>Issue</dt><dd>");
 
+	if (VENTURE_FORGE_TICKET_ACTION_FILE == action)
+	{
+		g_string_append(content, "<span class=\"badge\">filing</span> ");
+	}
+
 	if (0 == issue_number)
 	{
-		g_string_append(content, "<span class=\"muted\">not filed</span>");
+		if (VENTURE_FORGE_TICKET_ACTION_FILE != action)
+			g_string_append(content, "<span class=\"muted\">not filed</span>");
 	}
 	else if (venture_web_url_is_web(issue_url))
 	{
@@ -13937,6 +13969,15 @@ venture_web_append_ticket_forge_block(
 		                                                : "failed");
 		g_string_append(content, "</span> ");
 		venture_html_escape_append(content, sync_error);
+	}
+
+	/* The last button's failure, until another is pressed (VENTURE #371). */
+	if (!venture_string_is_empty(action_error))
+	{
+		g_string_append(content, "</dd><dt>Forge</dt><dd>"
+		                         "<span class=\"badge badge-warn\">failed"
+		                         "</span> ");
+		venture_html_escape_append(content, action_error);
 	}
 
 	g_string_append(content, "</dd></dl>");
@@ -25964,13 +26005,17 @@ venture_web_ui_relation_delete(
 /*
  * POST /tickets/:id/link - file this ticket as an issue upstream.
  *
- * The link row is written before the issue is created and updated after,
- * rather than only once at the end. That ordering matters: the forge assigns
- * the issue number, so between the request and the reply there is a window
- * in which the forge has already delivered a webhook for an issue VENTURE
- * has no record of. The row existing -- even with number 0 -- is not what
- * closes that window; the sender check is. But it does mean a failure
- * halfway leaves evidence rather than nothing.
+ * Never on the request (VENTURE #371): this checks what it can without the
+ * forge -- the ticket, its repository, a link already filed -- builds the
+ * client and hands the call to the issue sync, which creates the issue on
+ * a worker and writes its number onto the link from a fiber of its own.
+ * The redirect is immediate; the ticket's page shows the filing as under
+ * way, then the issue, or why it failed. A second press while the first is
+ * out starts nothing.
+ *
+ * The forge assigns the issue number, so between the call and the record
+ * there is a window in which the forge has already delivered a webhook for
+ * an issue VENTURE has no record of. The sender check is what closes it.
  */
 static HtmxResponse *
 venture_web_ui_ticket_link(
@@ -25985,12 +26030,8 @@ venture_web_ui_ticket_link(
 	g_autoptr(VentureForge) forge = NULL;
 	g_autoptr(VentureForgeClient) client = NULL;
 	g_autoptr(VentureTicketLink) link = NULL;
-	g_autoptr(GDateTime) now = NULL;
 	g_autoptr(GError) error = NULL;
 	g_autofree gchar *repo_name = NULL;
-	g_autofree gchar *title = NULL;
-	g_autofree gchar *description = NULL;
-	g_autofree gchar *issue_url = NULL;
 	g_autofree gchar *destination = NULL;
 	HtmxResponse *redirect;
 	VentureActor actor;
@@ -26084,23 +26125,10 @@ venture_web_ui_ticket_link(
 	if (NULL == client)
 		return venture_web_error_response(error);
 
-	g_object_get(ticket, "title", &title, "description", &description, NULL);
-
-	if (!venture_forge_client_create_issue(client, repo_name, title,
-	                                       description, NULL, &number,
-	                                       &issue_url, &error))
-		return venture_web_error_response(error);
-
-	now = g_date_time_new_now_utc();
-	g_object_set(link,
-	             "issue-number", number,
-	             "issue-url", issue_url,
-	             "synced-at", now,
-	             NULL);
-
-	if (!venture_database_save(venture_context_get_database(self->context),
-	                           VENTURE_ENTITY(link), &actor, &error))
-		return venture_web_error_response(error);
+	/* FALSE is a second press while the first is out: the page already
+	 * says the filing is under way. */
+	(void)venture_forge_issue_sync_file_issue(self->context, ticket, repo_id,
+	                                          client, repo_name, &actor);
 
 	return venture_web_redirect_to(destination);
 }
@@ -26113,6 +26141,10 @@ venture_web_ui_ticket_link(
  * minutes of network and a working tree to clean up for something the forge
  * will do atomically. It also means this works in a container that has no
  * git at all.
+ *
+ * And not on the request (VENTURE #371): the name and the base are worked
+ * out here, the lookup and the create run on a worker, and the branch is
+ * written onto the link from a fiber of its own; the redirect is immediate.
  */
 static HtmxResponse *
 venture_web_ui_ticket_branch(
@@ -26128,7 +26160,6 @@ venture_web_ui_ticket_branch(
 	g_autoptr(VentureForgeClient) client = NULL;
 	g_autoptr(VentureForgeRule) rule = NULL;
 	g_autoptr(VentureTicketLink) link = NULL;
-	g_autoptr(GDateTime) now = NULL;
 	g_autoptr(GError) error = NULL;
 	g_autofree gchar *repo_name = NULL;
 	g_autofree gchar *title = NULL;
@@ -26145,7 +26176,6 @@ venture_web_ui_ticket_branch(
 	gint64 repo_id = 0;
 	gint64 forge_id = 0;
 	gint64 number = 0;
-	gboolean exists = FALSE;
 
 	{
 		HtmxResponse *gate;
@@ -26221,42 +26251,13 @@ venture_web_ui_ticket_branch(
 	if (NULL == client)
 		return venture_web_error_response(error);
 
-	if (!venture_forge_client_branch_exists(client, repo_name, branch,
-	                                        &exists, &error))
-		return venture_web_error_response(error);
-
-	if (!exists)
-	{
-		const gchar *base;
-
-		base = !venture_string_is_empty(rule_base) ? rule_base
-		                                           : default_branch;
-
-		if (!venture_forge_client_create_branch(client, repo_name, branch,
-		                                        base, &error))
-			return venture_web_error_response(error);
-	}
-
-	if (NULL == link)
-	{
-		link = venture_ticket_link_new();
-		g_object_set(link,
-		             "ticket-id", ticket_id,
-		             "repo-id", repo_id,
-		             "origin", VENTURE_FORGE_LINK_ORIGIN_VENTURE,
-		             NULL);
-		venture_entity_set_organization_id(VENTURE_ENTITY(link),
-			venture_entity_get_organization_id(ticket));
-	}
-
-	now = g_date_time_new_now_utc();
-	g_object_set(link, "branch", branch, "synced-at", now, NULL);
-
 	venture_auth_to_actor(principal, &actor);
 
-	if (!venture_database_save(venture_context_get_database(self->context),
-	                           VENTURE_ENTITY(link), &actor, &error))
-		return venture_web_error_response(error);
+	/* FALSE is a second press while the first is out. */
+	(void)venture_forge_issue_sync_create_branch(self->context, ticket,
+		repo_id, client, repo_name, branch,
+		!venture_string_is_empty(rule_base) ? rule_base : default_branch,
+		&actor);
 
 	return venture_web_redirect_to(destination);
 }
@@ -26499,6 +26500,53 @@ venture_web_ui_run_cancel(
 	destination = g_strdup_printf("/e/forge_run/%" G_GINT64_FORMAT, run_id);
 
 	return venture_web_redirect_to(destination);
+}
+
+/*
+ * GET /tickets/:id/code - the ticket's Code panel on its own.
+ *
+ * What the panel polls while one of its buttons has a forge call out
+ * (VENTURE #371): the same renderer as the ticket page, so the issue or
+ * branch -- or the error -- replaces "filing" or "creating" in place, and
+ * the polling stops with it.
+ */
+static HtmxResponse *
+venture_web_ui_ticket_code(
+	HtmxRequest	*request,
+	GHashTable	*params,
+	gpointer	 user_data
+){
+	VentureWebServer *self = user_data;
+	g_autoptr(VentureEntity) ticket = NULL;
+	g_autoptr(GString) content = NULL;
+	g_autoptr(GError) error = NULL;
+	HtmxResponse *denied;
+
+	{
+		HtmxResponse *gate;
+
+		gate = venture_web_require_module_ui(self, request, "forge");
+
+		if (NULL != gate)
+			return gate;
+	}
+
+	denied = venture_web_api_require(self, request, VENTURE_USER_ROLE_VIEWER);
+
+	if (NULL != denied)
+		return denied;
+
+	ticket = venture_database_get(venture_context_get_database(self->context),
+		VENTURE_TYPE_TICKET,
+		g_ascii_strtoll(g_hash_table_lookup(params, "id"), NULL, 10), &error);
+
+	if (NULL == ticket)
+		return venture_web_error_response(error);
+
+	content = g_string_new(NULL);
+	venture_web_append_ticket_forge_block(self, content, ticket);
+
+	return venture_web_html_response(g_strdup(content->str), 200);
 }
 
 /*
@@ -37836,6 +37884,7 @@ venture_web_server_new(
 	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/tickets/:id/branch", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_ui_ticket_branch, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/tickets/:id/work", VENTURE_DATA_CLASS_PLATFORM, VENTURE_HOSTED_ROUTE_NONE, venture_web_ui_ticket_work, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/tickets/:id/runs", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_ui_ticket_runs, self);
+	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/tickets/:id/code", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_ui_ticket_code, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/runs/:id/cancel", VENTURE_DATA_CLASS_PLATFORM, VENTURE_HOSTED_ROUTE_NONE, venture_web_ui_run_cancel, self);
 
 	/* Credentials, the same shape as /users/:id/password. */
