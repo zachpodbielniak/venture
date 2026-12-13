@@ -16,10 +16,12 @@
  * (venture-forge-issue-sync.c, VENTURE #271 and #371), and the agent runs
  * and git clones live on the work service's own thread. A caller that
  * needs a forge call on behalf of a request copies what the call needs,
- * runs it there, and records the answer from a fiber of its own. Two
- * callers still make one on the request, each for at most the configured
- * timeout: the forge's Test button (whoami, both the page and the API)
- * and the factory's release publish.
+ * runs it there, and records the answer from a fiber of its own. The two
+ * callers that need the answer before they can answer their own request
+ * -- the forge's Test button (whoami: the settings page, its API and the
+ * verify routes) and the factory's release publish -- run it on a worker
+ * and wait the fiber's way (venture-forge-call-private.h), so the request
+ * yields and the loop keeps serving.
  *
  * Two members of the interface look like they belong in the webhook route
  * rather than here: verifying a signature and parsing an event. They are

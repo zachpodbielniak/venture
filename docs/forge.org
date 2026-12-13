@@ -110,6 +110,9 @@ with the current connection ID and version. Rotation preserves the verified
 account and API origin; changing either requires *Disconnect* followed by a new
 connection. A stale form naming an old connection cannot rotate its replacement.
 *Test account* performs an authenticated read with the exact displayed binding.
+The read (and the one *Connect or rotate* makes to learn the account) runs on a
+worker while the request yields, so a slow forge holds only that request, never
+the server; see [[#where-things-run][Where things run]].
 *Disconnect* disables it and revokes active credential snapshots. Retained
 ciphertext remains part of the encrypted backup/key-retention contract.
 
@@ -441,10 +444,17 @@ A coding agent is a separate thing from the chat assistant, on a separate execut
 - *A run says =interrupted=* — the server stopped while it was going. Nothing is resumed automatically, because nobody observed how far it got. Start a new one when you have looked at the branch.
 
 * Where things run
+:PROPERTIES:
+:CUSTOM_ID: where-things-run
+:END:
 
 A coding run takes minutes. Everything else in VENTURE takes milliseconds on one main loop, so runs get a background thread of their own — with its own main context, and a rule that it never touches the database (the feeds worker is the only other long-lived thread, under the same rule; AGENTS.md lists every thread). Progress crosses back as plain data and is written to the run record on the main thread.
 
-Forge API calls are *not* on that thread: they happen inside the request that asked for them, bounded by =forge.request_timeout=. That is the same shape as the AI chat route and the invoice actions, and it is why the timeout is worth keeping short.
+Forge API calls are *not* on that thread, and never on the main loop either. Calls whose answer can wait -- issue state, *File upstream*, *Create the branch* -- go to the issue sync's worker and are recorded by a fiber of their own while the page polls (see [[#ticket-buttons][The ticket page's buttons]]). The two whose answer the request itself returns -- the Test button's whoami (=POST /forges/:id/settings= and =/api/v1/forge/:id/settings= with =test= or =configure=, and =forge verify=: =POST /forges/:id/verify=, =/api/v1/forge/:id/verify=) and the factory's release publish -- run the synchronous client on a worker thread and wait the fiber's way (=src/forge/venture-forge-call.c=): the request's fiber yields, gives back the writer turn it holds, and the loop serves everybody else until the forge answers or =forge.request_timeout= ends the call. Their answers are unchanged: the same status and the same body. Until VENTURE #371 and its follow-up these all ran on the request's fiber, which is the main thread, so one slow forge stopped the whole server for the length of the timeout.
+
+One call still waits in place: *Import legacy credentials* asks the forge who the old token is inside the transaction that swaps the plaintext for the binding, and a fiber with a transaction open cannot yield (whatever ran meanwhile would write inside it), so it waits on a private context for at most the timeout. It is a one-time migration step.
+
+=tests/test-forge-off-loop.c= pins it: with the forge stalling two seconds, another page answers before the forge does and a 50 ms timer keeps firing, for publish, verify and the settings test; with the calls back on the request both fail.
 
 * Credential lifetime, cloning and uncertain outcomes
 

@@ -17,6 +17,7 @@
 #include "statements/venture-statements-private.h"
 #include "lql/venture-lql.h"
 #include "forge/venture-forge-issue-sync-private.h"
+#include "forge/venture-forge-call-private.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -25815,7 +25816,10 @@ venture_web_ui_forge_verify(
 	if (NULL == client)
 		return venture_web_error_response(error);
 
-	login = venture_forge_client_whoami(client, &error);
+	/* On a worker: the request yields while the forge answers. */
+	login = venture_forge_call_whoami(client,
+	                                  venture_context_get_database(self->context),
+	                                  &error);
 	if (login && !venture_forge_credentials_revalidate(venture_forge_client_get_credentials(client), venture_context_get_database(self->context), &error)) return venture_web_error_response(error);
 
 	if (NULL == login)
@@ -26852,7 +26856,10 @@ venture_web_api_forge_verify(
 	if (NULL == client)
 		return venture_web_error_response(error);
 
-	login = venture_forge_client_whoami(client, &error);
+	/* On a worker: the request yields while the forge answers. */
+	login = venture_forge_call_whoami(client,
+	                                  venture_context_get_database(self->context),
+	                                  &error);
 	if (login && !venture_forge_credentials_revalidate(venture_forge_client_get_credentials(client), venture_context_get_database(self->context), &error)) return venture_web_error_response(error);
 
 	if (NULL == login)

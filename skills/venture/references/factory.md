@@ -39,6 +39,16 @@ venturectl incident 2 ticket ; venturectl incident 2 postmortem
   the same every time; the AI only narrates. The AI drafts (notes,
   postmortem, build triage, briefing) write nothing -- a draft reaches a
   record only as a person's own save.
+- **Publishing is made once.** One publish of a release at a time: a
+  second while the first is out (double click, retry after a lost answer,
+  the assistant and a person together) is refused with 409 "being
+  published already" and never reaches the forge; afterwards, 409 "already
+  on the forge". The forge call is never retried: a network error or
+  timeout may still have cut the release, so check the forge (or `get
+  release ID` for its `url`) before publishing again -- never loop on it.
+  The call runs off the server's loop; a slow forge no longer stalls other
+  requests, and the answer is unchanged (the release, with `url` and
+  `external_id`).
 - **Publishing cannot be staged** (it creates a tag on another system); MCP
   offers it only with `--apply-writes`. A changelog draft is an ordinary
   update and stages; so does recording a deployment. Rollback (two writes)
@@ -89,7 +99,10 @@ organization; account/origin changes require disconnect first. Settings
 remain an owner/admin capability -- organization membership does not
 authorize arbitrary forge origins or host execution. `forge set-token` and
 `forge set-secret` are retired and refuse; `forge verify ID` records which
-account the token belongs to (configure already verifies). Install the
+account the token belongs to (configure already verifies). Verify, the
+settings `test` and `configure` ask the forge from a worker while the
+request yields, so a slow forge holds only that request; the answers are
+unchanged. Install the
 separately generated webhook secret on the forge (`/hooks/forge/:id`,
 HMAC-checked; a forge with no secret is refused).
 

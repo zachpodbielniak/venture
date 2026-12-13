@@ -106,6 +106,13 @@ memberships, which is how an agent is confined to one organization.
 
 ## Skill baseline -- maintained
 
+Forge calls off the loop (2026-12-13, branch fix/forge-async on 5fe16229):
+`release publish` and the forge Test (`forge verify`, `forge settings`
+test/configure) answer as before but no longer stall the server; a second
+publish of a release while one is out is refused 409 "being published
+already", and a publish is never retried (factory.md, troubleshooting.md).
+No verb, flag or route changed.
+
 The 2026-11-26 fixes epic (checked 2026-11-27 against daaa5a4a): the invoice email's Pay
 now button `GET /pay/:token/checkout` (billing.md, api-routes.md); the
 owner's tax filing preview `/tax-filings/preview` then `/tax-filings/prepare`
