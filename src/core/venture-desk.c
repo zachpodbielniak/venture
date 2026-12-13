@@ -465,10 +465,20 @@ venture_desk_install(VentureContext *context)
 	g_return_if_fail(VENTURE_IS_CONTEXT(context));
 
 	database = venture_context_get_database(context);
-	g_signal_connect(database, "entity-saved",
-	                 G_CALLBACK(venture_desk_on_entity_saved), context);
-	g_signal_connect(database, "entity-deleted",
-	                 G_CALLBACK(venture_desk_on_worklog_changed), context);
+
+	/* Tied to the context, which the database can outlive, and replaced
+	 * on a second install rather than doubled. */
+	g_signal_handlers_disconnect_by_func(database,
+	                                     G_CALLBACK(venture_desk_on_entity_saved),
+	                                     context);
+	g_signal_handlers_disconnect_by_func(database,
+	                                     G_CALLBACK(venture_desk_on_worklog_changed),
+	                                     context);
+	g_signal_connect_object(database, "entity-saved",
+	                        G_CALLBACK(venture_desk_on_entity_saved), context, 0);
+	g_signal_connect_object(database, "entity-deleted",
+	                        G_CALLBACK(venture_desk_on_worklog_changed), context,
+	                        0);
 }
 
 /* --- Sprints --------------------------------------------------------------- */

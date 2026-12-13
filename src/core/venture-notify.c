@@ -1549,11 +1549,23 @@ venture_notify_on_audit(
 void
 venture_notify_install(VentureContext *context)
 {
+	VentureDatabase *database;
+
 	g_return_if_fail(VENTURE_IS_CONTEXT(context));
 
-	/* The context holds the database, so the database cannot outlive
-	 * the context this handler points at; no reference is taken, for
-	 * the same reason the validators take none. */
-	g_signal_connect(venture_context_get_database(context), "audit",
-	                 G_CALLBACK(venture_notify_on_audit), context);
+	database = venture_context_get_database(context);
+
+	/*
+	 * The context holds the database, but the database can outlive the
+	 * context: a second context made on the same handle (a reload, a
+	 * test that restarts the daemon on its rows) left this handler
+	 * pointing at a freed context, and calling this again connected a
+	 * second one, so every change put two rows in the inbox. Tied to
+	 * the context's lifetime, and replaced rather than added to.
+	 */
+	g_signal_handlers_disconnect_by_func(database,
+	                                     G_CALLBACK(venture_notify_on_audit),
+	                                     context);
+	g_signal_connect_object(database, "audit",
+	                        G_CALLBACK(venture_notify_on_audit), context, 0);
 }

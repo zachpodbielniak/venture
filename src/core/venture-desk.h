@@ -28,7 +28,8 @@ G_BEGIN_DECLS
  * @context: the wiring
  *
  * Installs the hook that keeps a ticket's logged hours in step with its
- * worklogs. Called once by the context.
+ * worklogs. Called by the context. The hook lasts as long as @context,
+ * and calling this again replaces it rather than adding a second.
  */
 void
 venture_desk_install(VentureContext *context);

@@ -1773,6 +1773,115 @@ test_desk_delivery_report(
 	g_assert_true(saw_cost);
 }
 
+/* --- Installers --------------------------------------------------------- */
+
+/* How many of @database's handlers for @signal point at @data. */
+static guint
+handlers_for(
+	VentureDatabase	*database,
+	const gchar	*signal,
+	gpointer	 data
+){
+	guint id = g_signal_lookup(signal, G_OBJECT_TYPE(database));
+	guint n;
+
+	g_assert_cmpuint(id, !=, 0);
+	/* Blocking returns how many matched; unblocking puts them back. */
+	n = g_signal_handlers_block_matched(database,
+		G_SIGNAL_MATCH_ID | G_SIGNAL_MATCH_DATA, id, 0, NULL, NULL, data);
+	(void)g_signal_handlers_unblock_matched(database,
+		G_SIGNAL_MATCH_ID | G_SIGNAL_MATCH_DATA, id, 0, NULL, NULL, data);
+	return n;
+}
+
+/*
+ * The inbox, webhook, worklog and service-level installers, called a
+ * second time on a running context, replace their handlers rather than
+ * adding to them: the audit trail and the save signal reach each one
+ * once, and an assignment puts one row in the assignee's inbox, not two.
+ *
+ * What breaks if this regresses: every notification, webhook and
+ * first-reply stamp doubled after anything reinstalls the workdesk.
+ */
+static void
+test_desk_reinstall_does_not_double(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(VentureEntity) ticket = NULL;
+	guint audit;
+	guint saved;
+	guint deleted;
+	gint64 bob;
+
+	(void)user_data;
+
+	audit = handlers_for(fixture->database, "audit", fixture->context);
+	saved = handlers_for(fixture->database, "entity-saved", fixture->context);
+	deleted = handlers_for(fixture->database, "entity-deleted",
+	                       fixture->context);
+	g_assert_cmpuint(audit, >=, 2);
+	g_assert_cmpuint(saved, >=, 2);
+	g_assert_cmpuint(deleted, >=, 1);
+
+	venture_notify_install(fixture->context);
+	venture_webhook_install(fixture->context);
+	venture_desk_install(fixture->context);
+	venture_sla_install(fixture->context);
+
+	g_assert_cmpuint(handlers_for(fixture->database, "audit",
+	                              fixture->context), ==, audit);
+	g_assert_cmpuint(handlers_for(fixture->database, "entity-saved",
+	                              fixture->context), ==, saved);
+	g_assert_cmpuint(handlers_for(fixture->database, "entity-deleted",
+	                              fixture->context), ==, deleted);
+
+	create_user(fixture, "alice", VENTURE_USER_ROLE_EDITOR);
+	bob = create_user(fixture, "bob", VENTURE_USER_ROLE_EDITOR);
+	ticket = create_ticket(fixture, "Printer on fire", "bob", "alice");
+	g_assert_cmpint(venture_notify_unread_count(fixture->context, bob), ==, 1);
+}
+
+/*
+ * The database outlives a context made on it: once that context is gone,
+ * none of the four installers' signal handlers is left pointing at it.
+ * Before, each stayed connected to the freed context, and the next audit
+ * or save called it.
+ *
+ * Signals only. Save validators cannot be taken off a database at all,
+ * and a dozen installers add one holding the context (the SLA's among
+ * them), so nothing is saved here after the second context goes: one of
+ * those would run against it.
+ */
+static void
+test_desk_handlers_go_with_the_context(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	VentureContext *second;
+	gpointer stale;
+
+	(void)user_data;
+
+	second = venture_context_new(fixture->config, fixture->database);
+	g_assert_cmpuint(handlers_for(fixture->database, "audit", second), >=, 2);
+	g_object_add_weak_pointer(G_OBJECT(second), (gpointer *)&second);
+	stale = second;
+	g_object_unref(second);
+	g_assert_null(second);
+
+	/* Only compared, never followed: the address of what was freed. */
+	g_assert_cmpuint(handlers_for(fixture->database, "audit", stale), ==, 0);
+	g_assert_cmpuint(handlers_for(fixture->database, "entity-saved", stale),
+	                 ==, 0);
+	g_assert_cmpuint(handlers_for(fixture->database, "entity-deleted", stale),
+	                 ==, 0);
+
+	/* The context that remains still has its own. */
+	g_assert_cmpuint(handlers_for(fixture->database, "audit",
+	                              fixture->context), >=, 2);
+}
+
 int
 main(
 	int	 argc,
@@ -1805,6 +1914,9 @@ main(
 	    test_desk_budget_refuses_when_exhausted);
 	ADD("/desk/external-runs", test_desk_external_runs);
 	ADD("/desk/incident-opens-its-fix", test_desk_incident_opens_its_fix);
+	ADD("/desk/reinstall-does-not-double", test_desk_reinstall_does_not_double);
+	ADD("/desk/handlers-go-with-the-context",
+	    test_desk_handlers_go_with_the_context);
 	ADD("/desk/delivery-report", test_desk_delivery_report);
 
 #undef ADD

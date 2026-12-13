@@ -1140,12 +1140,20 @@ venture_webhook_on_audit(
 void
 venture_webhook_install(VentureContext *context)
 {
+	VentureDatabase *database;
+
 	g_return_if_fail(VENTURE_IS_CONTEXT(context));
 
-	/* No reference, for the same reason the validators take none: the
-	 * context holds the database, so the database cannot outlive it. */
-	g_signal_connect(venture_context_get_database(context), "audit",
-	                 G_CALLBACK(venture_webhook_on_audit), context);
+	database = venture_context_get_database(context);
+
+	/* The database can outlive the context (a second context on the
+	 * same handle), and a second install must not send every event
+	 * twice: tied to the context, and replaced rather than added to. */
+	g_signal_handlers_disconnect_by_func(database,
+	                                     G_CALLBACK(venture_webhook_on_audit),
+	                                     context);
+	g_signal_connect_object(database, "audit",
+	                        G_CALLBACK(venture_webhook_on_audit), context, 0);
 }
 
 /* --- Operator actions ------------------------------------------------------ */

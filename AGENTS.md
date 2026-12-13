@@ -813,6 +813,7 @@ missing package empties the flags and the build fails on a missing `glib.h`.
 - That work runs on a worker thread: `GTask` + `g_task_run_in_thread()`, a libdex thread-pool scheduler (never blocking work in a fiber on the main scheduler), a bounded `GThreadPool`, or a dedicated I/O thread with its own `GMainContext`. Workers get copied inputs and never touch loop-owned state; the completion applies the result on the loop after re-checking the entity and generation.
 - This covers every loop callback: signal handlers, idles, timeouts, D-Bus methods, HTTP routes, MCP tool handlers (use deferred tools), and GTK actions. Moving a blocking call into `g_idle_add()` or a timeout does not fix it, and small or "fast" I/O is not an exception.
 - Every loop-facing operation that does I/O has a test that stalls the dependency and asserts that a heartbeat on the loop keeps firing.
+- A synchronous client whose answer the request itself returns (the forge client: the Test button's whoami, release publish) runs on a GTask worker and is waited for the fiber's way -- `venture_fiber_wait_begin()`, the task made after it, `venture_fiber_wait_end()` -- so the request yields and gives back its writer turn; `src/forge/venture-forge-call.c` is the shape. Once a route yields, anything irreversible it does can be asked for twice while it is out: claim it before the call (release publish refuses a second publish of a release in flight with a conflict) and never retry the call itself.
 - `venture_database_run_on_writer()` and what is built on it (`venture_database_writer_inspector()`, `_writer_columns()`) run on the calling thread, outside the statement path: a fiber does not yield there. Ask whether a table exists with `venture_database_has_table()` or `venture_database_list_tables()`, which send one ordinary read. A merge that asked an `OrmInspector` per registered type held the loop for seconds (VENTURE #365).
 
 ## Tests
@@ -917,9 +918,17 @@ than one that fails.
 - **Publish asks permission before it touches the forge**
   (`venture_access_policy_check_write()` at the top), and a conflict on the
   final save re-reads the row and writes the forge's id, tag and page onto
-  it. The forge's own webhook can land while the blocking call is waiting
-  and save the row first; giving up there leaves a release that is out on
-  the forge and unpublished here.
+  it. The forge's own webhook can land while the call is waiting and save
+  the row first; giving up there leaves a release that is out on the forge
+  and unpublished here.
+- **Publish is made once.** Its forge call yields (a worker,
+  `venture_forge_call_create_release()`), so a second publish of the same
+  release can arrive while the first is out. `venture_factory_publish_release()`
+  claims the release id first and refuses a second claim with a conflict,
+  then re-reads the stored row's `url` rather than trusting the caller's
+  copy. The forge call is never retried: an answer lost on the way back may
+  still have cut the release. `/forge-off-loop/second-publish-refused` saw
+  the second publish answer 200 -- two releases -- without the claim.
 - **The factory's dates are derived, on every writer.**
   `venture_factory_install()` registers save validators: an incident's
   started/resolved, a deployment's deployed, a milestone's completed, a

@@ -6,6 +6,7 @@
  */
 
 #include "venture.h"
+#include "forge/venture-forge-call-private.h"
 
 /*
  * "in_progress" as "In progress", for a changelog heading.
@@ -163,8 +164,125 @@ venture_factory_apply_changelog(
 	return TRUE;
 }
 
+/*
+ * Publishing a release is irreversible, and its forge call now yields
+ * (venture_forge_call_create_release()), so a second press, a client that
+ * sends the request again after losing the first answer, or the assistant
+ * and a person at once could each pass the "already on the forge" check
+ * before either has written the answer down. The releases being published
+ * are kept here, per context, and a second publish of one while the first
+ * is out is refused rather than sent: one release, one call.
+ *
+ * In memory on purpose: a restart ends the call that was out, and what it
+ * did is then on the forge and, when it answered in time, on the record.
+ */
+#define VENTURE_FACTORY_PUBLISHING_KEY "venture-factory-publishing"
+
+static GMutex venture_factory_publishing_lock;
+
+/* Marks @release_id as being published; FALSE when it already is. */
+static gboolean
+venture_factory_publish_claim(
+	VentureContext	*context,
+	gint64		 release_id
+){
+	GHashTable *publishing;
+	gboolean claimed = FALSE;
+
+	g_mutex_lock(&venture_factory_publishing_lock);
+	publishing = g_object_get_data(G_OBJECT(context),
+	                               VENTURE_FACTORY_PUBLISHING_KEY);
+	if (NULL == publishing)
+	{
+		publishing = g_hash_table_new_full(g_int64_hash, g_int64_equal,
+		                                   g_free, NULL);
+		g_object_set_data_full(G_OBJECT(context),
+		                       VENTURE_FACTORY_PUBLISHING_KEY, publishing,
+		                       (GDestroyNotify)g_hash_table_unref);
+	}
+	if (!g_hash_table_contains(publishing, &release_id))
+	{
+		gint64 *key = g_new(gint64, 1);
+
+		*key = release_id;
+		g_hash_table_add(publishing, key);
+		claimed = TRUE;
+	}
+	g_mutex_unlock(&venture_factory_publishing_lock);
+	return claimed;
+}
+
+static void
+venture_factory_publish_unclaim(
+	VentureContext	*context,
+	gint64		 release_id
+){
+	GHashTable *publishing;
+
+	g_mutex_lock(&venture_factory_publishing_lock);
+	publishing = g_object_get_data(G_OBJECT(context),
+	                               VENTURE_FACTORY_PUBLISHING_KEY);
+	if (NULL != publishing)
+		g_hash_table_remove(publishing, &release_id);
+	g_mutex_unlock(&venture_factory_publishing_lock);
+}
+
+static gboolean
+venture_factory_publish_claimed(
+	VentureContext		 *context,
+	VentureEntity		 *release,
+	gboolean		  prerelease,
+	const VentureActor	 *actor,
+	GError			**error
+);
+
 gboolean
 venture_factory_publish_release(
+	VentureContext		 *context,
+	VentureEntity		 *release,
+	gboolean		  prerelease,
+	const VentureActor	 *actor,
+	GError			**error
+){
+	g_autofree gchar *label = NULL;
+	gint64 release_id;
+	gboolean published;
+
+	g_return_val_if_fail(VENTURE_IS_CONTEXT(context), FALSE);
+	g_return_val_if_fail(VENTURE_IS_RELEASE(release), FALSE);
+
+	release_id = venture_entity_get_id(release);
+
+	/* A release never saved has no row to race on. */
+	if (release_id <= 0)
+		return venture_factory_publish_claimed(context, release, prerelease,
+		                                       actor, error);
+
+	if (!venture_factory_publish_claim(context, release_id))
+	{
+		g_object_get(release, "number", &label, NULL);
+		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT,
+		            "Release %s is being published already; this request "
+		            "did not publish it again. Reload it in a moment to see "
+		            "the forge's answer.",
+		            venture_string_is_empty(label) ? "(no version)" : label);
+		return FALSE;
+	}
+
+	published = venture_factory_publish_claimed(context, release, prerelease,
+	                                             actor, error);
+	venture_factory_publish_unclaim(context, release_id);
+	return published;
+}
+
+/*
+ * The publish itself, with the release claimed (or never saved). Whether
+ * it is out already is read from the row as stored now, not only from the
+ * caller's copy: the copy may predate a publish that finished while this
+ * request was being read.
+ */
+static gboolean
+venture_factory_publish_claimed(
 	VentureContext		 *context,
 	VentureEntity		 *release,
 	gboolean		  prerelease,
@@ -217,6 +335,23 @@ venture_factory_publish_release(
 	             "changelog", &changelog, "url", &existing_url,
 	             "repo-id", &repo_id,
 	             NULL);
+
+	/* The stored row too: the caller read its copy before claiming, and a
+	 * publish that finished in between wrote its answer there. */
+	if (venture_string_is_empty(existing_url) &&
+	    venture_entity_get_id(release) > 0)
+	{
+		g_autoptr(VentureEntity) stored = NULL;
+
+		stored = venture_database_get(database, VENTURE_TYPE_RELEASE,
+		                              venture_entity_get_id(release), NULL);
+		if (NULL != stored)
+		{
+			g_free(existing_url);
+			existing_url = NULL;
+			g_object_get(stored, "url", &existing_url, NULL);
+		}
+	}
 
 	if (!venture_string_is_empty(existing_url))
 	{
@@ -288,13 +423,21 @@ venture_factory_publish_release(
 		tag = g_strdup_printf("v%s", version);
 	}
 
-	if (!venture_forge_client_create_release(client, repo_name, tag, NULL,
-	                                         !venture_string_is_empty(name)
-	                                                 ? name
-	                                                 : (venture_string_is_empty(version)
-	                                                    ? tag : version),
-	                                         changelog, FALSE, prerelease,
-	                                         &external_id, &url, error))
+	/*
+	 * On a worker, the request yielding meanwhile (it used to hold the
+	 * main loop for up to forge.request_timeout). Called once: an answer
+	 * lost on the way back is a failure here, and nothing tries again --
+	 * the forge may well have the release, and a second call would cut
+	 * it twice on a forge that allows that.
+	 */
+	if (!venture_forge_call_create_release(client, database, repo_name, tag,
+	                                       NULL,
+	                                       !venture_string_is_empty(name)
+	                                               ? name
+	                                               : (venture_string_is_empty(version)
+	                                                  ? tag : version),
+	                                       changelog, FALSE, prerelease,
+	                                       &external_id, &url, error))
 		return FALSE;
 
 	if (!venture_forge_credentials_revalidate(venture_forge_client_get_credentials(client), database, error)) return FALSE;

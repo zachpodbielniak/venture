@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
 #include "db/venture-database-context-private.h"
+#include "forge/venture-forge-call-private.h"
 #include <string.h>
 
 struct _VentureForgeCredentials
@@ -303,7 +304,9 @@ VentureIntegrationConnection *venture_forge_settings_configure(VentureDatabase *
 	}
 	client = venture_forgejo_client_new(base, token, 30, error);
 	if (!client) return NULL;
-	login = venture_forge_client_whoami(VENTURE_FORGE_CLIENT(client), error);
+	/* On a worker, the request yielding meanwhile: the forge may take
+	 * its whole timeout to say who the token is. */
+	login = venture_forge_call_whoami(VENTURE_FORGE_CLIENT(client), database, error);
 	if (venture_string_is_empty(login)) { if (error == NULL || *error == NULL) refuse(error, "Forge did not identify an account"); return NULL; }
 	{
 		const gchar *p;
@@ -437,7 +440,7 @@ JsonNode *venture_forge_settings_apply(VentureDatabase *database, gint64 forge_i
 	{
 		client = venture_forge_client_for_database(database, forge_id, 30, error);
 		if (!client) return NULL;
-		login = venture_forge_client_whoami(client, error);
+		login = venture_forge_call_whoami(client, database, error);
 		if (!login || !venture_forge_credentials_revalidate(venture_forge_client_get_credentials(client), database, error)) return NULL;
 		g_object_get(binding, "account-id", &account, NULL);
 		if (g_strcmp0(account, login)) { refuse(error, "The credential now identifies another account; disconnect and configure explicitly"); return NULL; }

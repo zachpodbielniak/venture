@@ -96,6 +96,8 @@ Five habits that settle most problems before a theory is needed:
 | forge webhook does nothing / 401 | secret and binding, *Accept issues*, exact `owner/repo` | [factory.md](factory.md) |
 | no rule applies to a ticket | resolution order; nothing is a legitimate answer | [factory.md](factory.md) |
 | publish refused under MCP | it cannot be staged; `--apply-writes` or a person | [factory.md](factory.md) |
+| `release publish` 409 "being published already" | another publish of it is out; wait and `get release ID` -- never send it again | [factory.md](factory.md) |
+| `release publish` failed with a network error | the forge may have cut it anyway; look on the forge before pressing again | [factory.md](factory.md) |
 | assistant cannot do X | `ai.policy`; deletes always stage; no webhook/token tools | [desk.md](desk.md) |
 
 ## Market data, trading, accounts

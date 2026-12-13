@@ -96,6 +96,14 @@ venture_factory_apply_changelog(
  * forge, names no repository, or the forge module is off -- and a
  * refusal writes nothing.
  *
+ * The forge call runs on a worker and the caller waits the fiber's way:
+ * a request's fiber yields while the forge answers, so the server keeps
+ * serving. Publishing cannot be undone, so it is made once: a second
+ * publish of the same release while one is out is refused with
+ * %VENTURE_ERROR_CONFLICT, without calling the forge, and the forge call
+ * is never retried -- an answer lost on the way back is reported as a
+ * failure, and the release may be on the forge regardless.
+ *
  * Returns: %TRUE on success
  */
 gboolean

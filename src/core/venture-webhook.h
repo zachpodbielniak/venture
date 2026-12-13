@@ -39,8 +39,10 @@ G_BEGIN_DECLS
  * venture_webhook_install:
  * @context: the wiring
  *
- * Connects the sender to the database's audit signal. Called once, by
- * the context, after the database is open.
+ * Connects the sender to the database's audit signal. Called by the
+ * context, after the database is open. The handler lasts as long as
+ * @context, and calling this again replaces it rather than adding a
+ * second.
  */
 void
 venture_webhook_install(VentureContext *context);
