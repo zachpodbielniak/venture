@@ -513,12 +513,12 @@ venture_ledger_check_write(VentureDatabase *db, VentureEntity *entity,
 			return TRUE;
 		if (G_TYPE_INVALID == venture_entity_registry_lookup(venture_entity_registry_get_default(), "journal_line"))
 		{
-			g_autoptr(OrmInspector) inspector = venture_database_writer_inspector(db, error);
 			g_autoptr(VentureJournalLine) prototype = venture_journal_line_new();
-			if (NULL == inspector)
+			gboolean exists = FALSE;
+			if (!venture_database_has_table(db, venture_entity_get_table_name(VENTURE_ENTITY(prototype)), &exists, error))
 				return FALSE;
-			if (!orm_inspector_has_table(inspector, venture_entity_get_table_name(VENTURE_ENTITY(prototype)), NULL, error))
-				return NULL == error || NULL == *error;
+			if (!exists)
+				return TRUE;
 		}
 		venture_query_set_limit(query, 0);
 		venture_query_add_filter_int(query, "account-id", VENTURE_FILTER_OP_EQ, venture_entity_get_id(entity), NULL);

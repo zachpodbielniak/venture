@@ -77,7 +77,14 @@ transaction the service:
    =RETAIN_REFERENCE= to preserve original evidence, that the tables declare against the
    kind, in whatever module and whether or not that module is on, from the
    loser to the survivor; a type whose table was never created because its
-   module has never been on is skipped rather than failing the merge. The list is not hand-written: it is every
+   module has never been on is skipped rather than failing the merge. Which
+   tables exist is read once per merge, as one statement through the
+   database's ordinary read path (=venture_database_list_tables()=), so the
+   request's fiber yields while it runs. It used to be asked of an
+   =OrmInspector= once per registered type -- some 350 catalogue reads on
+   the main thread's own stack, which held the loop up to 1.5 s at a time
+   and a REST merge for 7-11 s, past a client's 15 s timeout under load
+   (VENTURE #365; =/dedupe/merge-reads-tables-once=). The list is not hand-written: it is every
    =VENTURE_FIELD_REF= whose target is =company= or =contact=, so
    interactions, activities, deals, quotes, invoices, bills, tickets, leads,
    payments, credits, subscriptions and a plugin's records are all covered,

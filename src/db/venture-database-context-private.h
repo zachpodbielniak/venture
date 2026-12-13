@@ -74,6 +74,48 @@ venture_database_writer_inspector(
 	GError		**error
 );
 
+/*
+ * venture_database_list_tables:
+ * @self: a #VentureDatabase
+ * @error: return location for a #GError
+ *
+ * Every table in the database's schema (SQLite's main schema, PostgreSQL's
+ * current one), read with one statement sent like any other read: a fiber
+ * yields while it runs, and nothing waits on the main thread (VENTURE
+ * #365). Use this, not an OrmInspector, to ask whether an optional
+ * module's table exists: venture_database_writer_inspector() runs its
+ * catalogue queries on the calling thread, and a merge that asked it once
+ * per registered type held the main loop for seconds at a time.
+ *
+ * Returns: (transfer full) (nullable): a set of table names, or %NULL
+ *   with @error set
+ */
+GHashTable *
+venture_database_list_tables(
+	VentureDatabase	 *self,
+	GError		**error
+);
+
+/*
+ * venture_database_has_table:
+ * @self: a #VentureDatabase
+ * @table: a table name
+ * @exists: (out): whether it exists
+ * @error: return location for a #GError
+ *
+ * Whether @table exists, asked the way venture_database_list_tables()
+ * asks: one statement, never on the main thread's own stack.
+ *
+ * Returns: %FALSE with @error set when the question could not be asked
+ */
+gboolean
+venture_database_has_table(
+	VentureDatabase	 *self,
+	const gchar	 *table,
+	gboolean	 *exists,
+	GError		**error
+);
+
 gboolean
 venture_database_writer_create_table(
 	VentureDatabase	 *self,

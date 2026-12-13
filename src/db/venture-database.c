@@ -2222,6 +2222,81 @@ venture_database_writer_inspector(
 	return inspector;
 }
 
+/*
+ * The schema's tables, through the statement path rather than an
+ * OrmInspector (VENTURE #365). An inspector runs its catalogue queries on
+ * the calling thread; this sends one read like any other, so a fiber
+ * yields while it runs. Base tables only -- what an optional module's
+ * migration makes.
+ */
+static const gchar *
+venture_database_tables_sql(VentureDatabase *self, gboolean one)
+{
+	if (VENTURE_DATABASE_BACKEND_POSTGRES == self->backend)
+		return one
+			? "SELECT c.relname::text FROM pg_catalog.pg_class c "
+			  "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+			  "WHERE c.relkind IN ('r', 'p') "
+			  "AND n.nspname = current_schema() AND c.relname = $1"
+			: "SELECT c.relname::text FROM pg_catalog.pg_class c "
+			  "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+			  "WHERE c.relkind IN ('r', 'p') "
+			  "AND n.nspname = current_schema()";
+	return one
+		? "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?"
+		: "SELECT name FROM sqlite_master WHERE type = 'table'";
+}
+
+GHashTable *
+venture_database_list_tables(
+	VentureDatabase	 *self,
+	GError		**error
+){
+	g_autoptr(OrmResult) result = NULL;
+	GHashTable *tables;
+
+	g_return_val_if_fail(VENTURE_IS_DATABASE(self), NULL);
+
+	result = venture_database_query_raw(self,
+		venture_database_tables_sql(self, FALSE), NULL, error);
+	if (NULL == result)
+		return NULL;
+	tables = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	while (orm_result_next(result))
+	{
+		const gchar *name = orm_row_get_string(orm_result_get_row(result), 0);
+
+		if (NULL != name)
+			g_hash_table_add(tables, g_strdup(name));
+	}
+	return tables;
+}
+
+gboolean
+venture_database_has_table(
+	VentureDatabase	 *self,
+	const gchar	 *table,
+	gboolean	 *exists,
+	GError		**error
+){
+	g_autoptr(OrmResult) result = NULL;
+	GList *params;
+
+	g_return_val_if_fail(VENTURE_IS_DATABASE(self), FALSE);
+	g_return_val_if_fail(NULL != table, FALSE);
+	g_return_val_if_fail(NULL != exists, FALSE);
+
+	*exists = FALSE;
+	params = g_list_append(NULL, orm_value_new_string(table));
+	result = venture_database_query_raw(self,
+		venture_database_tables_sql(self, TRUE), params, error);
+	g_list_free_full(params, (GDestroyNotify)orm_value_free);
+	if (NULL == result)
+		return FALSE;
+	*exists = orm_result_next(result);
+	return TRUE;
+}
+
 typedef struct
 {
 	GType type;

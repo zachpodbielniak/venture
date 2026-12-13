@@ -111,14 +111,9 @@ venture_business_events_capture(VentureDatabase *database, VentureEntity *entity
 	if (!venture_business_events_store(database, VENTURE_ENTITY(event), error)) return FALSE;
 	if (!venture_entity_registry_is_type_enabled(venture_entity_registry_get_default(), "webhook"))
 	{
-		g_autoptr(GError) inspection_error = NULL;
-		g_autoptr(OrmInspector) inspector = venture_database_writer_inspector(database, &inspection_error);
-		gboolean present = inspector != NULL && orm_inspector_has_table(inspector, "webhooks", NULL, &inspection_error);
-		if (inspection_error != NULL)
-		{
-			g_propagate_error(error, g_steal_pointer(&inspection_error));
+		gboolean present = FALSE;
+		if (!venture_database_has_table(database, "webhooks", &present, error))
 			return FALSE;
-		}
 		/* A never-enabled module has no subscriptions. Existing subscriptions
 		 * still accumulate obligations while their transport is switched off. */
 		if (!present) return TRUE;

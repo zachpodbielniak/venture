@@ -187,11 +187,11 @@ find_rows(VenturePayablesService *self, GType type, const gchar *field,
 	if (G_TYPE_INVALID == venture_entity_registry_lookup(venture_entity_registry_get_default(),
 		venture_entity_get_entity_name(prototype)))
 	{
-		g_autoptr(OrmInspector) inspector = venture_database_writer_inspector(self->database, error);
-		if (NULL == inspector)
+		gboolean exists = FALSE;
+		if (!venture_database_has_table(self->database, venture_entity_get_table_name(prototype), &exists, error))
 			return NULL;
-		if (!orm_inspector_has_table(inspector, venture_entity_get_table_name(prototype), NULL, error))
-			return (error != NULL && *error != NULL) ? NULL : g_ptr_array_new_with_free_func(g_object_unref);
+		if (!exists)
+			return g_ptr_array_new_with_free_func(g_object_unref);
 	}
 
 	query = venture_query_new(type);

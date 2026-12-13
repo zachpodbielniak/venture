@@ -813,6 +813,7 @@ missing package empties the flags and the build fails on a missing `glib.h`.
 - That work runs on a worker thread: `GTask` + `g_task_run_in_thread()`, a libdex thread-pool scheduler (never blocking work in a fiber on the main scheduler), a bounded `GThreadPool`, or a dedicated I/O thread with its own `GMainContext`. Workers get copied inputs and never touch loop-owned state; the completion applies the result on the loop after re-checking the entity and generation.
 - This covers every loop callback: signal handlers, idles, timeouts, D-Bus methods, HTTP routes, MCP tool handlers (use deferred tools), and GTK actions. Moving a blocking call into `g_idle_add()` or a timeout does not fix it, and small or "fast" I/O is not an exception.
 - Every loop-facing operation that does I/O has a test that stalls the dependency and asserts that a heartbeat on the loop keeps firing.
+- `venture_database_run_on_writer()` and what is built on it (`venture_database_writer_inspector()`, `_writer_columns()`) run on the calling thread, outside the statement path: a fiber does not yield there. Ask whether a table exists with `venture_database_has_table()` or `venture_database_list_tables()`, which send one ordinary read. A merge that asked an `OrmInspector` per registered type held the loop for seconds (VENTURE #365).
 
 ## Tests
 

@@ -602,21 +602,6 @@ bound(gint64 first, gint64 second, gboolean two)
 	if (two) params = g_list_append(params, orm_value_new_integer(second));
 	return params;
 }
-/* A registered type whose module has never been on has no table yet; the
- * walk over the registry must skip it rather than fail the merge on it. */
-static gboolean
-table_exists(VentureDedupeService *self, const gchar *table, gboolean *exists, GError **error)
-{
-	g_autoptr(GError) local = NULL;
-	g_autoptr(OrmInspector) inspector = venture_database_writer_inspector(self->database, &local);
-	if (inspector != NULL)
-		*exists = orm_inspector_has_table(inspector, table, NULL, &local);
-	if (local != NULL) {
-		g_propagate_error(error, g_steal_pointer(&local));
-		return FALSE;
-	}
-	return inspector != NULL;
-}
 /* Operational references follow the survivor even when their module is off.
  * Explicitly retained evidence must keep the original subject: rewriting it
  * would change what was authorized rather than merely where it is filed. */
@@ -628,8 +613,16 @@ repoint_references(VentureDedupeService *self, const gchar *kind, gint64 survivo
 	g_auto(GStrv) names = venture_entity_registry_list_all_names(registry);
 	gboolean postgres = venture_database_get_backend(self->database) == VENTURE_DATABASE_BACKEND_POSTGRES;
 	const gchar *first_parameter = postgres ? "$1" : "?", *second_parameter = postgres ? "$2" : "?";
+	g_autoptr(GHashTable) tables = NULL;
 	guint i, j;
-	gboolean present;
+	/* A registered type whose module has never been on has no table yet;
+	 * the walk must skip it rather than fail the merge on it. The tables
+	 * are read once, as one statement: asking an OrmInspector per type
+	 * ran some 350 catalogue reads on the main thread's own stack, which
+	 * held the loop up to 1.5 s at a time and a merge for 7-11 s, past
+	 * the clients' 15 s timeout under load (VENTURE #365). */
+	tables = venture_database_list_tables(self->database, error);
+	if (tables == NULL) return FALSE;
 	for (i = 0; names[i] != NULL; i++)
 	{
 		GType type = venture_entity_registry_lookup_any(registry, names[i]);
@@ -640,8 +633,7 @@ repoint_references(VentureDedupeService *self, const gchar *kind, gint64 survivo
 			continue;
 		prototype = g_object_new(type, NULL);
 		specs = venture_entity_get_field_specs(prototype);
-		if (!table_exists(self, venture_entity_get_table_name(prototype), &present, error)) return FALSE;
-		if (!present) continue;
+		if (!g_hash_table_contains(tables, venture_entity_get_table_name(prototype))) continue;
 		table = venture_schema_quote_identifier(venture_entity_get_table_name(prototype));
 		for (j = 0; j < specs->len; j++)
 		{
