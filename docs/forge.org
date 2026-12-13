@@ -334,6 +334,19 @@ It also needs the forge's credential binding: a forge with no usable binding is 
 
 *Storage.* Migration =001084_forge_issue_state_sync= (SQLite and PostgreSQL) checks the columns reconciliation adds: on =forge_repos=, =sync_issue_state= and =leave_open_on_cancel=; on =ticket_links=, =sync_state=, =sync_transition=, =sync_pending=, =sync_comment_key=, =sync_error=, =sync_attempts= and =sync_retry_at=, beside the existing =synced_at=.
 
+* The ticket page's buttons
+:PROPERTIES:
+:CUSTOM_ID: ticket-buttons
+:END:
+
+A ticket with a repository gets a /Code/ panel with *File upstream* (=POST /tickets/:id/link=) and *Create the branch* (=POST /tickets/:id/branch=).
+
+*Never on the request* (VENTURE #371). Both used to call the synchronous forge client on the request's own fiber, so a slow or unreachable forge held that request -- and the writer turn a POST takes -- for the whole =forge.request_timeout=. Now the route does what needs no forge -- it reads the ticket, the repository and the link, works out the branch name and its base, and builds the forge client from the credential binding -- and hands the call to the issue sync's worker (=src/forge/venture-forge-issue-sync.c=), the same shape as [[#issue-state-sync][issue state]]: the forge is called on a worker thread, and a fiber of its own writes the issue's number and address, or the branch, onto the ticket's link (making the link if there is none). The route redirects back to the ticket at once.
+
+*What the page shows.* While a call is out the panel says /filing/ beside /Issue/ or /creating/ beside /Branch/, and polls itself (=GET /tickets/:id/code=, the panel alone, every two seconds) until the answer is recorded; then the issue or branch appears in place and the polling stops. A failure -- the forge down, the token refused, a 500 -- is logged and shown on the panel as a /Forge/ row, /failed/ with the forge's error, until the button is pressed again. That state is kept in memory: a restart ends a call in flight, and the button is there to press again.
+
+*Once.* One action per ticket at a time: a second press while the first is out starts nothing. A ticket already filed is not filed again -- the route only saves the link -- and *Create the branch* looks the branch up first and creates it only when it is missing, so pressing it twice is harmless. =/forge-issue-sync/file-upstream-off-request= and =/forge-issue-sync/branch-off-request= pin it: with the forge stalling 5 s per call the press answers in milliseconds, a 50 ms timer on the main loop keeps firing, and the issue is created once; =/forge-issue-sync/file-upstream-error-shown= pins the failure on the panel.
+
 * Three worked configurations
 
 ** 1. Link only

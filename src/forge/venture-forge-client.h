@@ -10,14 +10,16 @@
  * they would each be another, and the factory refuses them until one exists
  * rather than aiming a Forgejo-shaped request at a GitHub URL.
  *
- * These calls are synchronous, and that is a deliberate constraint rather
- * than an oversight: htmx-glib's handler interface returns a response
- * directly, so a route cannot yield. A forge call from a button press
- * therefore blocks the main loop for at most the configured timeout, which
- * is the same shape as the AI chat route and the invoice actions already in
- * this tree. What must not block is the minutes-long work -- the agent runs
- * and the git clones -- and that lives on the work service's own thread for
- * exactly this reason.
+ * These calls are synchronous, so they belong on a worker thread, never on
+ * the main loop or a request's fiber: the ticket page's buttons and the
+ * issue-state sync hand them to the issue sync's worker
+ * (venture-forge-issue-sync.c, VENTURE #271 and #371), and the agent runs
+ * and git clones live on the work service's own thread. A caller that
+ * needs a forge call on behalf of a request copies what the call needs,
+ * runs it there, and records the answer from a fiber of its own. Two
+ * callers still make one on the request, each for at most the configured
+ * timeout: the forge's Test button (whoami, both the page and the API)
+ * and the factory's release publish.
  *
  * Two members of the interface look like they belong in the webhook route
  * rather than here: verifying a signature and parsing an event. They are

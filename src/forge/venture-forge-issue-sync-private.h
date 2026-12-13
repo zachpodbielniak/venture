@@ -107,10 +107,114 @@ venture_forge_issue_sync_kick_link(
  * @context: the context
  *
  * Returns: how many syncs are queued, waiting for a fiber, or have a forge
- *   call in flight -- what a test waits on reaching zero
+ *   call in flight, ticket page actions included -- what a test waits on
+ *   reaching zero
  */
 guint
 venture_forge_issue_sync_busy(VentureContext *context);
+
+/*
+ * The ticket page's two forge buttons, off the request (VENTURE #371).
+ *
+ * "File upstream" and "Create the branch" used to call the synchronous
+ * forge client on the request's own fiber, so a slow or unreachable forge
+ * held that request -- and the writer turn a POST takes -- for the whole
+ * HTTP timeout. Now the route checks what it can without the forge, builds
+ * the client, and hands the call here: it runs on a worker thread, a new
+ * fiber records the answer on the ticket's link, and the route redirects
+ * at once. The ticket page shows the action as under way, then the issue
+ * or branch, or the error.
+ */
+
+/*
+ * VentureForgeTicketAction:
+ * @VENTURE_FORGE_TICKET_ACTION_NONE: nothing under way
+ * @VENTURE_FORGE_TICKET_ACTION_FILE: filing the ticket as an issue
+ * @VENTURE_FORGE_TICKET_ACTION_BRANCH: creating the ticket's branch
+ *
+ * A forge call a ticket's page asked for.
+ */
+typedef enum
+{
+	VENTURE_FORGE_TICKET_ACTION_NONE = 0,
+	VENTURE_FORGE_TICKET_ACTION_FILE,
+	VENTURE_FORGE_TICKET_ACTION_BRANCH
+} VentureForgeTicketAction;
+
+/*
+ * venture_forge_issue_sync_file_issue:
+ * @context: the context
+ * @ticket: the ticket, read on the request
+ * @repo_id: its repository
+ * @client: the forge's client (a reference is taken)
+ * @repo_name: the repository, owner/name
+ * @actor: (nullable): who asked; the link is saved as them
+ *
+ * Files @ticket as an issue upstream: the call runs on a worker, and the
+ * issue's number and address are written to the ticket's link (made if
+ * there is none) by a fiber of its own. Returns at once.
+ *
+ * Returns: %FALSE when an action for @ticket is already under way, and
+ *   nothing new was started -- a second press of the button
+ */
+gboolean
+venture_forge_issue_sync_file_issue(
+	VentureContext		*context,
+	VentureEntity		*ticket,
+	gint64			 repo_id,
+	VentureForgeClient	*client,
+	const gchar		*repo_name,
+	const VentureActor	*actor
+);
+
+/*
+ * venture_forge_issue_sync_create_branch:
+ * @context: the context
+ * @ticket: the ticket, read on the request
+ * @repo_id: its repository
+ * @client: the forge's client (a reference is taken)
+ * @repo_name: the repository, owner/name
+ * @branch: the branch to make
+ * @base: the branch to make it from
+ * @actor: (nullable): who asked; the link is saved as them
+ *
+ * Creates @branch on the forge unless it is there already, on a worker,
+ * and writes it to the ticket's link (made if there is none) from a fiber
+ * of its own. Returns at once.
+ *
+ * Returns: %FALSE when an action for @ticket is already under way
+ */
+gboolean
+venture_forge_issue_sync_create_branch(
+	VentureContext		*context,
+	VentureEntity		*ticket,
+	gint64			 repo_id,
+	VentureForgeClient	*client,
+	const gchar		*repo_name,
+	const gchar		*branch,
+	const gchar		*base,
+	const VentureActor	*actor
+);
+
+/*
+ * venture_forge_issue_sync_ticket_action:
+ * @context: the context
+ * @ticket_id: a ticket
+ * @out_error: (out) (optional) (transfer full) (nullable): why the last
+ *   action for @ticket_id failed, until another is asked for
+ *
+ * What the ticket's page shows of its forge buttons. Kept in memory: an
+ * action cut off by a restart is simply not under way any more, and the
+ * button is there to press again.
+ *
+ * Returns: the action under way for @ticket_id, if any
+ */
+VentureForgeTicketAction
+venture_forge_issue_sync_ticket_action(
+	VentureContext	 *context,
+	gint64		  ticket_id,
+	gchar		**out_error
+);
 
 G_END_DECLS
 
