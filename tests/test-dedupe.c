@@ -8,6 +8,7 @@
 #include <venture.h>
 #include <string.h>
 #include "venture-test-util.h"
+#include "db/venture-database-test-private.h"
 
 typedef struct {
 	VentureDatabase *db;
@@ -686,6 +687,58 @@ static void test_surfaces(ServerFixture *s, gconstpointer unused)
 	g_assert_nonnull(strstr(page, "No duplicates"));
 }
 
+/*
+ * A merge walks every registered type to re-point references, skipping the
+ * ones whose module never made a table. It used to ask an OrmInspector per
+ * type -- some 350 catalogue reads on the main thread's own stack, none of
+ * them a statement a fiber could yield on -- which held the loop up to
+ * 1.5 s at a time and a REST merge for 7-11 s; under load the client's
+ * 15 s timeout fired (VENTURE #365). Now the tables are one statement, sent
+ * like every other read. Breaks if the walk goes back to asking per type:
+ * the catalogue read is then not seen here at all.
+ */
+typedef struct { guint catalogue; } MergeStatements;
+static void merge_statement_seen(VentureDatabase *database, const gchar *sql, gpointer data)
+{
+	MergeStatements *seen = data;
+	(void)database;
+	if (strstr(sql, "sqlite_master") != NULL) seen->catalogue++;
+}
+static gboolean merge_heartbeat(gpointer data)
+{
+	gint64 *beat = data;
+	gint64 now = g_get_monotonic_time();
+	if (beat[0] != 0 && now - beat[0] > beat[1]) beat[1] = now - beat[0];
+	beat[0] = now;
+	return G_SOURCE_CONTINUE;
+}
+static void test_merge_reads_tables_once(ServerFixture *s, gconstpointer unused)
+{
+	Fixture *f = &s->base;
+	g_autoptr(VentureEntity) ab = NULL;
+	g_autofree gchar *path = NULL, *form = NULL, *body = NULL;
+	MergeStatements seen = { 0 };
+	gint64 beat[2] = { 0, 0 };
+	gint64 a, b;
+	guint timer;
+	(void)unused;
+	a = company(f, "Acme Inc", "sales@acme.com", "", "");
+	b = company(f, "ACME, Inc.", "sales@acme.com", "", "");
+	g_assert_cmpint(scan(f, "company"), ==, 1);
+	ab = candidate_for(f, a, b);
+	g_assert_nonnull(ab);
+	path = g_strdup_printf("/api/v1/duplicate_candidate/%" G_GINT64_FORMAT "/actions/merge", venture_entity_get_id(ab));
+	form = g_strdup_printf("{\"survivor\":%" G_GINT64_FORMAT "}", a);
+	venture_database_set_statement_hook(f->db, merge_statement_seen, &seen);
+	timer = g_timeout_add(20, merge_heartbeat, beat);
+	g_assert_cmpuint(request(s, "POST", path, form, &body, NULL), ==, 200);
+	g_source_remove(timer);
+	venture_database_set_statement_hook(f->db, NULL, NULL);
+	g_assert_nonnull(strstr(body, "\"merged\""));
+	g_test_message("the merge's longest main-loop gap: %" G_GINT64_FORMAT " ms", beat[1] / 1000);
+	g_assert_cmpuint(seen.catalogue, ==, 1);
+}
+
 /* Upgrading with the module disabled keeps the CRM tables and adds nothing. */
 static void test_migrate_disabled(void)
 {
@@ -738,6 +791,7 @@ int main(int argc, char **argv)
 	g_test_add("/dedupe/generic-writes", Fixture, NULL, setup, test_generic_writes, teardown);
 	g_test_add("/dedupe/module-off", Fixture, NULL, setup, test_module_off, teardown);
 	g_test_add("/dedupe/surfaces", ServerFixture, NULL, server_setup, test_surfaces, server_teardown);
+	g_test_add("/dedupe/merge-reads-tables-once", ServerFixture, NULL, server_setup, test_merge_reads_tables_once, server_teardown);
 	g_test_add_func("/dedupe/migrate-disabled", test_migrate_disabled);
 	return g_test_run();
 }

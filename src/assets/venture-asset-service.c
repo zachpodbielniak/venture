@@ -1285,12 +1285,12 @@ venture_deferral_service_cancel_invoice_impl(VentureDeferralService *service,
 	/* Optional modules may never have created tables; disabled existing history still counts. */
 	if (!venture_entity_registry_is_type_enabled(venture_entity_registry_get_default(), "deferral"))
 	{
-		g_autoptr(OrmInspector) inspector = venture_database_writer_inspector(db, error);
 		g_autoptr(VentureEntity) prototype = VENTURE_ENTITY(venture_deferral_new());
-		if (inspector == NULL)
+		gboolean exists = FALSE;
+		if (!venture_database_has_table(db, venture_entity_get_table_name(prototype), &exists, error))
 			return FALSE;
-		if (!orm_inspector_has_table(inspector, venture_entity_get_table_name(prototype), NULL, error))
-			return error == NULL || *error == NULL;
+		if (!exists)
+			return TRUE;
 	}
 	self = venture_asset_service_get(db);
 	if (!venture_database_begin(db, error))

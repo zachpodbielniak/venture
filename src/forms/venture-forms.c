@@ -3088,13 +3088,9 @@ forms_forget_mail_rows(VentureDatabase *database, VentureQuery *query, const Ven
 	gint64 *cancelled, GError **error)
 {
 	g_autoptr(GPtrArray) rows = NULL;
-	g_autoptr(OrmInspector) inspector = venture_database_writer_inspector(database, error);
-	g_autoptr(GError) inspection_error = NULL;
-	gboolean exists;
+	gboolean exists = FALSE;
 	guint i;
-	if (inspector == NULL) return FALSE;
-	exists = orm_inspector_has_table(inspector, "mail_messages", NULL, &inspection_error);
-	if (inspection_error != NULL) { g_propagate_error(error, g_steal_pointer(&inspection_error)); return FALSE; }
+	if (!venture_database_has_table(database, "mail_messages", &exists, error)) return FALSE;
 	if (!exists) return TRUE;
 	rows = venture_database_find(database, query, error);
 	if (rows == NULL) return FALSE;
