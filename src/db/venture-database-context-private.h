@@ -54,6 +54,32 @@ venture_database_permit_get(
 	gint		 permit
 );
 
+/*
+ * venture_database_add_save_step:
+ * @self: a #VentureDatabase
+ * @entity_type: the record type; subclasses too
+ * @step: called as a #VentureSaveValidator is, with the same arguments
+ * @user_data: (nullable): passed to @step
+ * @destroy: (nullable): called on @user_data when the database is finalised
+ *
+ * Registers a step that runs inside every save of @entity_type, in the
+ * save's own transaction, after the row is written and before it commits:
+ * what it writes commits with the change or not at all, and a %FALSE
+ * rolls the whole save back. For an obligation a change creates that
+ * must not be lost to a stop between the commit and a later handler
+ * (VENTURE #372, the forge issue a ticket's new status must reach). Keep
+ * it to the database: it runs holding the writer turn with the
+ * transaction open.
+ */
+void
+venture_database_add_save_step(
+	VentureDatabase		*self,
+	GType			 entity_type,
+	VentureSaveValidator	 step,
+	gpointer		 user_data,
+	GDestroyNotify		 destroy
+);
+
 /* Drops every context keyed by @fiber. venture-fiber.c calls this as
  * the fiber's stack is unmapped. */
 void

@@ -173,6 +173,15 @@ struct _VentureDatabase
 	 * through venture_database_save(), so every writer gets the check.
 	 */
 	GPtrArray		*validators;
+
+	/*
+	 * Save steps (venture_database_add_save_step()): the same shape, run
+	 * inside the save's own transaction, after the row is written. What
+	 * a change owes somebody else -- the forge issue a ticket's status
+	 * must reach (VENTURE #372) -- is recorded here so that it commits
+	 * with the change or not at all.
+	 */
+	GPtrArray		*save_steps;
 	VentureAssetService *asset_service;
 	VentureAccessPolicy *access_policy;
 	VentureBillingService *billing;
@@ -275,6 +284,7 @@ venture_database_finalize(GObject *object)
 	g_queue_clear(&self->turn_waiters);
 	g_mutex_clear(&self->waiters_mu);
 	g_clear_pointer(&self->validators, g_ptr_array_unref);
+	g_clear_pointer(&self->save_steps, g_ptr_array_unref);
 	g_clear_object(&self->asset_service);
 	g_clear_object(&self->activities);
 
@@ -374,6 +384,8 @@ venture_database_init(VentureDatabase *self)
 	venture_database_context_open(self);
 	self->home_thread = g_thread_self();
 	self->validators = g_ptr_array_new_with_free_func(
+		venture_database_validator_free);
+	self->save_steps = g_ptr_array_new_with_free_func(
 		venture_database_validator_free);
 	self->activities = venture_activity_service_new(self);
 	venture_headline_install_validators(self);
@@ -1182,6 +1194,29 @@ venture_database_add_save_validator(
 	validator->destroy = destroy;
 
 	g_ptr_array_add(self->validators, validator);
+}
+
+void
+venture_database_add_save_step(
+	VentureDatabase		*self,
+	GType			 entity_type,
+	VentureSaveValidator	 step,
+	gpointer		 user_data,
+	GDestroyNotify		 destroy
+){
+	VentureDatabaseValidator *entry;
+
+	g_return_if_fail(VENTURE_IS_DATABASE(self));
+	g_return_if_fail(g_type_is_a(entity_type, VENTURE_TYPE_ENTITY));
+	g_return_if_fail(NULL != step);
+
+	entry = g_new0(VentureDatabaseValidator, 1);
+	entry->entity_type = entity_type;
+	entry->validate = step;
+	entry->user_data = user_data;
+	entry->destroy = destroy;
+
+	g_ptr_array_add(self->save_steps, entry);
 }
 
 VentureDatabaseBackend
@@ -4145,6 +4180,25 @@ database_save_unwrapped(VentureDatabase *self, VentureEntity *entity,
 			venture_database_rollback(self);
 			writer_turn_unlock(self);
 			return FALSE;
+		}
+		{
+			guint v;
+
+			for (v = 0; v < self->save_steps->len; v++)
+			{
+				VentureDatabaseValidator *step;
+
+				step = g_ptr_array_index(self->save_steps, v);
+				if (!g_type_is_a(G_OBJECT_TYPE(entity), step->entity_type))
+					continue;
+				if (!step->validate(self, entity, previous,
+				                    step->user_data, error))
+				{
+					venture_database_rollback(self);
+					writer_turn_unlock(self);
+					return FALSE;
+				}
+			}
 		}
 		if (!venture_business_events_capture(self, entity, previous, error))
 		{
