@@ -816,6 +816,19 @@ body::before {
 .card-head h2, .card-head h3 { margin: 0; }
 .card-head h2 { font-size: 16px; }
 
+/*
+ * A content card's own actions (Copy, Copy as Markdown on a ticket's
+ * description) sit at the far end of its head, and wrap under the label
+ * on a narrow screen rather than pushing it out of the card.
+ */
+.record-content .card-head { flex-wrap: wrap; }
+.record-content .card-tools {
+	display: flex;
+	align-items: center;
+	gap: var(--space-2);
+	margin-left: auto;
+}
+
 /* Generous internal padding is what makes a flat box read as considered
  * rather than as a div with a border on it. */
 .card-body { padding: var(--space-5); }

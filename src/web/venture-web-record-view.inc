@@ -722,6 +722,61 @@ venture_web_is_prose(
 }
 
 /*
+ * Copy and Copy as Markdown for a markdown card's head: the first takes
+ * the words the card shows, the second the source exactly as stored.
+ *
+ * The source rides in a <template>, escaped, so it is inert text the
+ * script reads back with textContent -- never a JS string and never a
+ * fetch. It sits in the head, not the body, so nothing that reads the
+ * rendered body meets the raw syntax. A carriage return is written as a
+ * character reference because the HTML parser folds a literal one into
+ * a newline, and a textarea submits CRLF: the copy would not be what
+ * was stored. The handler is wireContentCopy() in venture.js.
+ */
+static void
+venture_web_append_copy_tools(
+	GString		*html,
+	const gchar	*source
+){
+	const gchar *cursor;
+	const gchar *run;
+
+	g_string_append(html,
+		"<div class=\"card-tools\">"
+		"<button type=\"button\" class=\"btn btn-sm\" "
+		"data-copy-content=\"text\" "
+		"title=\"Copy the description as plain text\">Copy</button>"
+		"<button type=\"button\" class=\"btn btn-sm\" "
+		"data-copy-content=\"markdown\" "
+		"title=\"Copy the description's markdown source\">"
+		"Copy as Markdown</button>"
+		"<template data-copy-source>");
+
+	/* Escape each run between carriage returns, then the return itself. */
+	for (run = cursor = source; ; cursor++)
+	{
+		if (('\r' != *cursor) && ('\0' != *cursor))
+			continue;
+
+		if (cursor > run)
+		{
+			g_autofree gchar *piece = NULL;
+
+			piece = g_strndup(run, (gsize)(cursor - run));
+			venture_html_escape_append(html, piece);
+		}
+
+		if ('\0' == *cursor)
+			break;
+
+		g_string_append(html, "&#13;");
+		run = cursor + 1;
+	}
+
+	g_string_append(html, "</template></div>");
+}
+
+/*
  * The content somebody wrote -- a message, notes, a description -- each
  * in a card of its own with room to be read. Only what is set; a record
  * with no notes has no Notes card.
@@ -757,7 +812,9 @@ venture_web_append_record_content(
 		venture_html_escape_append(html, venture_field_spec_get_label(spec));
 		if (venture_web_field_is_markdown(record, spec))
 		{
-			g_string_append(html, "</h2></div><div class=\"card-body prose markdown\">");
+			g_string_append(html, "</h2>");
+			venture_web_append_copy_tools(html, g_value_get_string(&value));
+			g_string_append(html, "</div><div class=\"card-body prose markdown\">");
 			venture_web_append_user_markdown(self, html, record,
 			                                 g_value_get_string(&value));
 		}

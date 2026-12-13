@@ -925,6 +925,19 @@ body::after {
 .card-head h2::after, .card-head h3::after { content: "]"; color: var(--text-faint); }
 
 .card-body { padding: var(--space-4); }
+
+/*
+ * A content card's own actions (Copy, Copy as Markdown on a ticket's
+ * description) sit at the far end of its head, and wrap under the label
+ * on a narrow screen rather than pushing it out of the card.
+ */
+.record-content .card-head { flex-wrap: wrap; }
+.record-content .card-tools {
+	display: flex;
+	align-items: center;
+	gap: var(--space-2);
+	margin-left: auto;
+}
 .card-body.flush { padding: 0; }
 
 .card.interactive:hover,

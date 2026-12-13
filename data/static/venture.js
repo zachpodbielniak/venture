@@ -3116,6 +3116,152 @@
 		});
 	}
 
+	/*
+	 * Copy and Copy as Markdown on a ticket's description card.
+	 *
+	 * "text" copies what the reader sees -- the rendered body's innerText,
+	 * which follows the layout, so paragraphs and list items keep their
+	 * breaks and no syntax is left. "markdown" copies the source the
+	 * server escaped into the card's <template data-copy-source>, whose
+	 * textContent is the stored text again.
+	 *
+	 * The clipboard API exists only in a secure context, and VENTURE is
+	 * often opened over plain http on a tailnet, so without it (or when
+	 * it refuses) a hidden textarea and execCommand("copy") stand in.
+	 * When both fail the button says so and a toast says why; a copy
+	 * button that silently does nothing is worse than none. Delegated
+	 * from the document, so a card that is swapped keeps working.
+	 */
+	function copyByTextarea(value) {
+		var area = document.createElement("textarea");
+		var active = document.activeElement;
+		var copied = false;
+
+		area.value = value;
+		area.setAttribute("readonly", "");
+		area.style.position = "fixed";
+		area.style.top = "0";
+		area.style.left = "0";
+		area.style.width = "1px";
+		area.style.height = "1px";
+		area.style.opacity = "0";
+		document.body.appendChild(area);
+		area.select();
+
+		try {
+			copied = document.execCommand("copy");
+		} catch (e) {
+			copied = false;
+		}
+
+		document.body.removeChild(area);
+
+		/* Selecting the textarea took the focus from the button. */
+		if (active && active.focus) {
+			active.focus();
+		}
+
+		return copied;
+	}
+
+	/*
+	 * The text a rendered body shows. innerText follows the layout, but a
+	 * list item's number or bullet is a ::marker and never part of it, so
+	 * "1. Run this" would copy as "Run this". Each marker is written in as
+	 * text for the read and taken out again before anything paints.
+	 */
+	function shownText(body) {
+		var added = [];
+		var text;
+
+		body.querySelectorAll("li").forEach(function (item) {
+			var list = item.parentNode;
+			var mark = document.createElement("span");
+
+			if (list && list.tagName === "OL") {
+				mark.textContent = ((list.start || 1)
+					+ Array.prototype.indexOf.call(list.children, item)) + ". ";
+			} else {
+				mark.textContent = "\u2022 ";
+			}
+
+			item.insertBefore(mark, item.firstChild);
+			added.push(mark);
+		});
+
+		text = body.innerText;
+		added.forEach(function (mark) {
+			mark.parentNode.removeChild(mark);
+		});
+
+		return text.replace(/\s+$/, "");
+	}
+
+	function wireContentCopy() {
+		document.addEventListener("click", function (event) {
+			var button = event.target.closest("[data-copy-content]");
+			var card;
+			var value = null;
+			var label;
+
+			if (!button) {
+				return;
+			}
+
+			event.preventDefault();
+			card = button.closest(".card");
+
+			if (button.ventureLabel === undefined) {
+				button.ventureLabel = button.textContent;
+			}
+
+			label = button.ventureLabel;
+
+			if (card && button.getAttribute("data-copy-content") === "markdown") {
+				var source = card.querySelector("template[data-copy-source]");
+
+				if (source) {
+					value = source.content.textContent;
+				}
+			} else if (card) {
+				var body = card.querySelector(".card-body");
+
+				if (body) {
+					value = shownText(body);
+				}
+			}
+
+			function settle(ok) {
+				window.clearTimeout(button.ventureCopyTimer);
+				button.textContent = ok ? "Copied" : "Copy failed";
+				button.ventureCopyTimer = window.setTimeout(function () {
+					button.textContent = label;
+				}, 1500);
+
+				if (!ok) {
+					toast("Could not copy: this browser refused the clipboard", "negative");
+				}
+			}
+
+			if (value === null) {
+				settle(false);
+				return;
+			}
+
+			if (navigator.clipboard && navigator.clipboard.writeText) {
+				navigator.clipboard.writeText(value).then(function () {
+					settle(true);
+				}, function () {
+					settle(copyByTextarea(value));
+				});
+
+				return;
+			}
+
+			settle(copyByTextarea(value));
+		});
+	}
+
 	function wireRowLinks(root) {
 		(root || document).querySelectorAll("tr[data-href]").forEach(function (row) {
 			if (row.ventureRowWired) {
@@ -5402,6 +5548,7 @@
 
 		wireShortcuts();
 		wireCopyButtons();
+		wireContentCopy();
 		wireRowLinks(document);
 		wireBoard(document);
 		wireServerEvents();

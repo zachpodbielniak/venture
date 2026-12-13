@@ -333,6 +333,72 @@ test_ticket_page_is_safe(Fixture *f, gconstpointer data)
 }
 
 /*
+ * The description card's head carries Copy and Copy as Markdown, and the
+ * source they copy is in the page as inert, escaped text, exactly as
+ * stored: a script stays text, an ampersand and backticks survive, and a
+ * carriage return is a character reference (the HTML parser folds a
+ * literal one, and a textarea submits CRLF). If this regresses, Copy as
+ * Markdown hands back something other than what was written -- or the
+ * page runs the stranger's script.
+ */
+static void
+test_ticket_description_copy(Fixture *f, gconstpointer data)
+{
+	static const gchar *const source =
+		"## Steps\r\n"
+		"\r\n"
+		"Run `make && make test` & then <script>alert(1)</script>\n"
+		"```\nx < y\n```";
+	static const gchar *const escaped =
+		"<template data-copy-source>"
+		"## Steps&#13;\n"
+		"&#13;\n"
+		"Run `make &amp;&amp; make test` &amp; then "
+		"&lt;script&gt;alert(1)&lt;/script&gt;\n"
+		"```\nx &lt; y\n```"
+		"</template>";
+	g_autoptr(VentureEntity) ticket = NULL;
+	g_autofree gchar *page = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *description = NULL;
+	const gchar *card;
+	const gchar *body;
+
+	(void)data;
+
+	ticket = make_ticket(f, source, "ann", "zed");
+	path = g_strdup_printf("/e/ticket/%" G_GINT64_FORMAT,
+	                       venture_entity_get_id(ticket));
+	page = get(f, path);
+
+	card = strstr(page, "<section class=\"card record-content\">");
+	g_assert_nonnull(card);
+	body = strstr(card, "<div class=\"card-body prose markdown\">");
+	g_assert_nonnull(body);
+
+	/* Both buttons, in the head, before the body. */
+	g_assert_nonnull(g_strstr_len(card, body - card,
+		"<button type=\"button\" class=\"btn btn-sm\" "
+		"data-copy-content=\"text\" "
+		"title=\"Copy the description as plain text\">Copy</button>"));
+	g_assert_nonnull(g_strstr_len(card, body - card,
+		"<button type=\"button\" class=\"btn btn-sm\" "
+		"data-copy-content=\"markdown\" "
+		"title=\"Copy the description's markdown source\">"
+		"Copy as Markdown</button>"));
+
+	/* The source, escaped exactly, in the head and nowhere else. */
+	g_assert_nonnull(g_strstr_len(card, body - card, escaped));
+	g_assert_null(strstr(page, "<script>alert(1)"));
+	g_assert_null(strstr(body, "data-copy-source"));
+
+	/* The body still renders: no syntax for the reader. */
+	description = description_region(page);
+	g_assert_nonnull(strstr(description, "<code>make &amp;&amp; make test</code>"));
+	g_assert_null(strstr(description, "## "));
+}
+
+/*
  * An @mention inside rendered markdown is still a mention: a chip for
  * somebody who may read the ticket, plain text for a name nobody has.
  */
@@ -436,6 +502,7 @@ main(
 
 	ADD("/ticket-markdown/page-renders", test_ticket_page_renders_markdown);
 	ADD("/ticket-markdown/page-is-safe", test_ticket_page_is_safe);
+	ADD("/ticket-markdown/description-copy", test_ticket_description_copy);
 	ADD("/ticket-markdown/mention-survives",
 	    test_ticket_comment_mention_survives);
 	ADD("/ticket-markdown/api-stays-raw", test_ticket_comment_api_stays_raw);
