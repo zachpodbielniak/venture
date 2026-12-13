@@ -1013,12 +1013,97 @@ test_writes_keep_order(void)
 }
 
 /*
+ * Holds the admitted request inside its handler, at a point the test
+ * controls (VENTURE #364). The test used to make that request slow (a
+ * 100 ms statement delay) and wait for the writer turn to be taken, on the
+ * belief that a held turn meant an admitted request. It does not: the
+ * hosted preflight authenticates before admission, and authenticating
+ * records the token's use -- a write, which takes the turn. The second
+ * request, reading the token before that write committed, then wanted the
+ * turn for the same write; when it got it only after the first request's
+ * POST had taken the turn eagerly, it waited out the whole POST, reached
+ * admission after the count had gone back, and was admitted: 200, not
+ * 429. Under load that ordering came up about one run in four.
+ *
+ * So the hold is on the INSERT of the company itself, which only the
+ * handler -- after admission -- sends. By then the first request's token
+ * write has committed, so the second request reads a token used a moment
+ * ago, writes nothing, and goes straight to admission.
+ */
+typedef struct
+{
+	GMutex		 lock;
+	GCond		 cond;
+	gboolean	 armed;
+	gboolean	 reached;	/* the handler's INSERT is held */
+	gboolean	 on_main;	/* it came on the main thread: cannot hold */
+	gboolean	 released;
+} AdmittedHold;
+
+/* Bound on the hold, so a broken run fails instead of hanging. */
+#define ADMITTED_HOLD_US (30 * G_USEC_PER_SEC)
+
+/* Statement hook, on the thread that sends the statement. It never calls
+ * into the database; it parks that thread until the test lets go. */
+static void
+hold_admitted_insert(VentureDatabase *database, const gchar *sql, gpointer data)
+{
+	AdmittedHold *hold = data;
+	gint64 deadline;
+
+	(void)database;
+	if (!g_str_has_prefix(sql, "INSERT INTO \"companies\""))
+		return;
+	g_mutex_lock(&hold->lock);
+	if (!hold->armed)
+	{
+		g_mutex_unlock(&hold->lock);
+		return;
+	}
+	hold->armed = FALSE;
+	if (g_main_context_is_owner(g_main_context_default()))
+	{
+		/* Waiting here would stop the loop the test needs. */
+		hold->on_main = TRUE;
+		g_mutex_unlock(&hold->lock);
+		return;
+	}
+	hold->reached = TRUE;
+	g_cond_broadcast(&hold->cond);
+	deadline = g_get_monotonic_time() + ADMITTED_HOLD_US;
+	while (!hold->released)
+		if (!g_cond_wait_until(&hold->cond, &hold->lock, deadline))
+			break;
+	g_mutex_unlock(&hold->lock);
+}
+
+static gboolean
+admitted_hold_reached(AdmittedHold *hold)
+{
+	gboolean reached;
+
+	g_mutex_lock(&hold->lock);
+	reached = hold->reached;
+	g_mutex_unlock(&hold->lock);
+	return reached;
+}
+
+static void
+admitted_hold_release(AdmittedHold *hold)
+{
+	g_mutex_lock(&hold->lock);
+	hold->released = TRUE;
+	g_cond_broadcast(&hold->cond);
+	g_mutex_unlock(&hold->lock);
+}
+
+/*
  * Breaks if hosted mode lost its isolation or its admission with readers
  * in it. Two workspaces, each a server and a database of its own in this
- * process, are read at once with their writers slow: each list holds only
- * its own twenty customers. With a third workspace's concurrency at one, a
- * second request while a slow one is admitted is refused (429), and once
- * both are answered the next is admitted again: the count went back.
+ * process, are read at once: each list holds only its own twenty
+ * customers. With a third workspace's concurrency at one, a second request
+ * while a first is admitted -- held in its handler -- is refused (429), and
+ * once both are answered the next is admitted again: the count went back.
  */
 static void
 test_hosted(void)
@@ -1057,28 +1142,43 @@ test_hosted(void)
 	/* Admission: one at a time in workspace c. */
 	server_start(&b, "tenant-c", "3b1f2c7e-3a7d-4f6e-9c1a-2d4e8f0a6b13", 1);
 	{
+		AdmittedHold hold;
 		Call *slow;
 		Call *second;
 		Call *third;
 
-		venture_database_set_statement_delay_writer_only(b.database, TRUE);
-		venture_database_set_statement_delay(b.database, 100);
+		memset(&hold, 0, sizeof hold);
+		g_mutex_init(&hold.lock);
+		g_cond_init(&hold.cond);
+		hold.armed = TRUE;
+		venture_database_set_statement_hook(b.database, hold_admitted_insert, &hold);
 		slow = call_start(session, &b, "POST", "/api/v1/company", "{\"name\":\"Slow in b\"}");
 		{
 			gint64 deadline = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
 
-			while (venture_database_get_turn_depth(b.database) == 0 && !slow->done &&
+			while (!admitted_hold_reached(&hold) && !slow->done &&
 			       g_get_monotonic_time() < deadline)
 				g_main_context_iteration(NULL, TRUE);
 		}
+		/* The first request is admitted and inside its handler -- not
+		 * merely holding the turn, which it also does before admission.
+		 * A run that got here any other way fails here, by name, rather
+		 * than as a wrong status below. */
+		g_assert_false(hold.on_main);
+		if (!admitted_hold_reached(&hold))
+			g_error("the admitted request never reached its INSERT (done: %d, status %u)",
+			        slow->done, soup_message_get_status(slow->message));
 		g_assert_false(slow->done);
 		second = call_start(session, &b, "GET", "/api/v1/company?limit=1", NULL);
 		iterate_until(&second->done, 30);
 		g_assert_cmpuint(soup_message_get_status(second->message), ==, 429);
 		g_assert_false(slow->done);
+		admitted_hold_release(&hold);
 		iterate_until(&slow->done, 60);
+		venture_database_set_statement_hook(b.database, NULL, NULL);
+		g_mutex_clear(&hold.lock);
+		g_cond_clear(&hold.cond);
 		g_assert_cmpuint(soup_message_get_status(slow->message), ==, 201);
-		venture_database_set_statement_delay(b.database, 0);
 		third = call_start(session, &b, "GET", "/api/v1/company?limit=1", NULL);
 		iterate_until(&third->done, 30);
 		g_assert_cmpuint(soup_message_get_status(third->message), ==, 200);
