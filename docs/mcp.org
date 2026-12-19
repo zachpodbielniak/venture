@@ -59,7 +59,7 @@ Concretely: register a record type in a plugin, restart both, and it is in the =
 | =venture_update=        | change named fields of one                               |
 | =venture_delete=        | soft-delete one                                          |
 | =venture_reports=       | what reports there are                                   |
-| =venture_report=        | run one; the =aggregate=, market, production, sessions, goals and forms reports' options (=product_id=, =source=, =venture_id=, =price_source=, =category_id=, =group_by=, =category_depth=, =status=, =goal_id=, =include_on_hand=, =form_id=) are arguments |
+| =venture_report=        | run one; every option =GET /api/v1/reports/:name= reads is an argument: the finance statements' (=account_id=, =by=, =compare_to=, =weeks=, =days=, =dimension=, =statement_id=, =from=, =to=), the CRM's (=owner=, =pipeline_id=, =band=, =band_size=, =min_tickets=, =company=, =product=, =details=, =model=) and the =aggregate=, market, production, sessions, goals and forms reports' (=product_id=, =source=, =venture_id=, =price_source=, =category_id=, =group_by=, =category_depth=, =status=, =goal_id=, =include_on_hand=, =form_id=) |
 | =venture_query=         | run an LQL query as the caller: the rows =POST /api/v1/query= answers, as the =venture.query/1= document or CSV; =organization_id= scopes an unqualified fetch; read-only, and annotated so |
 | =venture_confirmations= | list, approve or reject anything waiting for a decision   |
 | =venture_modules=       | which modules the server runs, and why any is off        |

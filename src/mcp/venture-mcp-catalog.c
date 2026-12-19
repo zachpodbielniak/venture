@@ -838,6 +838,26 @@ venture_mcp_catalog_add_tool_extras(
 		venture_mcp_catalog_add_integer_property(builder, "organization_id", "Legal entity to report.");
 		venture_mcp_catalog_add_string_property(builder, "currency", "Book currency to report. recipe_margin, session_performance, goal_materials: only prices observed in this currency count; the book currency is preferred when omitted.");
 		venture_mcp_catalog_add_string_property(builder, "as_of", "Inclusive historical cutoff.");
+		/* The finance statements' and the CRM reports' selectors
+		 * (VENTURE #666), as GET /api/v1/reports/:name reads them. */
+		venture_mcp_catalog_add_integer_property(builder, "account_id", "general_ledger: only this account's lines.");
+		venture_mcp_catalog_add_string_property(builder, "by", "The profit-and-loss cuts (pnl_by_*): what to break profit down by; the report's own schema lists the choices.");
+		venture_mcp_catalog_add_string_property(builder, "compare_to", "Statements (balance_sheet, income_statement, ...): a prior period label to compare with, e.g. 2026-07.");
+		venture_mcp_catalog_add_integer_property(builder, "weeks", "cash_outlook, household forecast: how many weeks ahead.");
+		venture_mcp_catalog_add_integer_property(builder, "days", "Reports with a look-back or look-ahead window in days (billing, headline).");
+		venture_mcp_catalog_add_string_property(builder, "dimension", "Report packs: the dimension to cut by (department, location, project or class).");
+		venture_mcp_catalog_add_integer_property(builder, "statement_id", "bank_reconciliation: the bank statement to reconcile.");
+		venture_mcp_catalog_add_string_property(builder, "from", "money_calendar: first day to show (YYYY-MM-DD).");
+		venture_mcp_catalog_add_string_property(builder, "to", "money_calendar: last day to show (YYYY-MM-DD).");
+		venture_mcp_catalog_add_string_property(builder, "owner", "Pipeline and customer health: only this owner's records (a username).");
+		venture_mcp_catalog_add_integer_property(builder, "pipeline_id", "Pipeline reports: only this pipeline.");
+		venture_mcp_catalog_add_string_property(builder, "band", "customer_health: only customers in this band: green, amber or red.");
+		venture_mcp_catalog_add_integer_property(builder, "band_size", "Lead reports: the width of a score band.");
+		venture_mcp_catalog_add_integer_property(builder, "min_tickets", "Support rollup: only customers with at least this many tickets.");
+		venture_mcp_catalog_add_integer_property(builder, "company", "Support rollup: only this company.");
+		venture_mcp_catalog_add_string_property(builder, "product", "Support rollup: only this product.");
+		venture_mcp_catalog_add_string_property(builder, "details", "Attribution reports: include the touches behind each figure (true or false).");
+		venture_mcp_catalog_add_string_property(builder, "model", "Attribution reports: first (default) or last touch.");
 		/* The aggregate report's question; the report's own schema in
 		 * venture_reports describes each in full. */
 		venture_mcp_catalog_add_string_property(builder, "type", "aggregate: the record type to read.");

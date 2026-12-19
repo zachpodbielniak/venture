@@ -1293,7 +1293,15 @@ venture_mcp_tool_report(
 	}
 
 	{
-		static const gchar *const options[] = { "customer_id", "organization_id", "currency", "as_of", "vendor_id", "type", "measure", "aggregate", "group_by", "category_depth", "date_field", "bucket", "filter", "per", "product_id", "source", "venture_id", "price_source", "category_id", "goal_id", "milestone_id", "status", "include_on_hand", "location_id", "data_source_id", "venue", "group_key", "category_path", "min_value", "max_pct", "top", "watchlist_id", "strategy", "kind", "buy_venues", "sell_venues", "instrument", "sell_basis", "total_stake", "min_profit", "min_roi", "min_sale_rate", "max_capital", "max_buy_pct", "min_confidence", "share", "preset_id", "recipe_id", "recipe_category_id", "units", "buy_sources", "max_age_hours", "sort", "account_key", "place", "expiring_hours", "mail_days", "stale_days", "dead_days", "basis", "login", "form_id", "language", NULL };
+		static const gchar *const options[] = { "customer_id", "organization_id", "currency", "as_of", "vendor_id", "type", "measure", "aggregate", "group_by", "category_depth", "date_field", "bucket", "filter", "per", "product_id", "source", "venture_id", "price_source", "category_id", "goal_id", "milestone_id", "status", "include_on_hand", "location_id", "data_source_id", "venue", "group_key", "category_path", "min_value", "max_pct", "top", "watchlist_id", "strategy", "kind", "buy_venues", "sell_venues", "instrument", "sell_basis", "total_stake", "min_profit", "min_roi", "min_sale_rate", "max_capital", "max_buy_pct", "min_confidence", "share", "preset_id", "recipe_id", "recipe_category_id", "units", "buy_sources", "max_age_hours", "sort", "account_key", "place", "expiring_hours", "mail_days", "stale_days", "dead_days", "basis", "login", "form_id", "language",
+			/* The rest of what GET /api/v1/reports/:name reads
+			 * (VENTURE #666): the finance statements' and the CRM's
+			 * selectors were dropped here, so an MCP answer could be
+			 * for a different question than the CLI's or the web's.
+			 * test-mcp holds this list to the API's. */
+			"account_id", "by", "compare_to", "weeks", "days", "dimension", "statement_id",
+			"from", "to", "owner", "pipeline_id", "band", "band_size", "min_tickets",
+			"company", "product", "details", "model", NULL };
 		guint i;
 		for (i = 0; options[i] != NULL; i++)
 		{

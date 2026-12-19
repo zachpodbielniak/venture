@@ -1887,6 +1887,67 @@ test_confirmations_endpoints(void)
 
 /* --- Entry point --------------------------------------------------------- */
 
+/* --- Report selectors (VENTURE #666) ------------------------------------- */
+
+/*
+ * Each selector GET /api/v1/reports/:name reads reaches the request, and
+ * the tool's schema offers it. These were dropped by venture_report: a
+ * general ledger asked for one account came back for all of them, an
+ * income statement asked to compare with last month did not, and nothing
+ * said so -- the report ran and answered a different question.
+ */
+static void
+test_report_forwards_finance_selectors(void)
+{
+	static const gchar *const selectors[][2] = {
+		{ "account_id", "12" }, { "by", "venture" }, { "compare_to", "2026-07" },
+		{ "weeks", "8" }, { "days", "30" }, { "dimension", "project" },
+		{ "statement_id", "3" }, { "from", "2026-08-01" }, { "to", "2026-08-31" },
+		{ "owner", "alice" }, { "pipeline_id", "2" }, { "band", "red" },
+		{ "band_size", "10" }, { "min_tickets", "3" }, { "company", "5" },
+		{ "product", "Widget" }, { "details", "true" }, { "model", "last" },
+	};
+	g_autoptr(VentureMcpServer) server = NULL;
+	g_autoptr(JsonNode) tools = NULL;
+	MockTransport *mock;
+	JsonObject *properties = NULL;
+	JsonArray *array;
+	guint i;
+
+	server = server_with_fixture("schema.json", &mock);
+	tools = venture_mcp_catalog_get_tools(venture_mcp_server_get_catalog(server));
+	array = json_node_get_array(tools);
+	for (i = 0; i < json_array_get_length(array); i++)
+	{
+		JsonObject *tool = json_array_get_object_element(array, i);
+
+		if (0 == g_strcmp0(json_object_get_string_member(tool, "name"), "venture_report"))
+			properties = json_object_get_object_member(
+				json_object_get_object_member(tool, "inputSchema"), "properties");
+	}
+	g_assert_nonnull(properties);
+
+	for (i = 0; i < G_N_ELEMENTS(selectors); i++)
+	{
+		g_autoptr(JsonNode) params = NULL;
+		g_autoptr(JsonNode) request = NULL;
+		g_autoptr(JsonNode) response = NULL;
+		g_autofree gchar *expected = NULL;
+		gboolean is_error;
+
+		g_assert_true(json_object_has_member(properties, selectors[i][0]));
+		mock_transport_answer(mock, 200, "application/json", "{\"rows\": []}");
+		params = call_params("venture_report", "name", "income_statement",
+		                     "period", "2026-08", selectors[i][0], selectors[i][1], NULL);
+		request = rpc_request("tools/call", g_steal_pointer(&params));
+		response = venture_mcp_server_handle(server, request);
+		(void)result_text(response, &is_error);
+		g_assert_false(is_error);
+		expected = g_strdup_printf("%s=%s", selectors[i][0], selectors[i][1]);
+		g_assert_nonnull(strstr(mock->last_path, expected));
+	}
+}
+
 /* --- Action tools (VENTURE #669) ------------------------------------------ */
 
 /* A tools/call of @tool on record 4 with integer arguments name, value, ... */
@@ -2046,6 +2107,7 @@ main(
 	g_test_init(&argc, &argv, NULL);
 
 	g_test_add_func("/mcp/apply-low-risk-writes", test_apply_low_risk_writes);
+	g_test_add_func("/mcp/report/forwards-finance-selectors", test_report_forwards_finance_selectors);
 	g_test_add_func("/mcp/actions/every-one-listed", test_actions_every_one_listed);
 	g_test_add_func("/mcp/actions/staging-on", test_actions_staging_on);
 	g_test_add_func("/mcp/actions/apply-writes", test_actions_apply_writes);
