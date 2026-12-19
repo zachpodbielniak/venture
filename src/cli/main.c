@@ -541,6 +541,28 @@ venture_cli_send(
 }
 
 /*
+ * Copies a response body into a string, never NULL.
+ *
+ * An empty GBytes may carry a NULL data pointer, and g_strndup(NULL, 0)
+ * returns NULL -- which reached venture_json_parse() and aborted the
+ * client on a 302 with no body (VENTURE #647). An empty body is "".
+ */
+static gchar *
+venture_cli_bytes_text(
+	GBytes	*response
+){
+	gconstpointer data;
+	gsize size;
+
+	data = g_bytes_get_data(response, &size);
+
+	if ((NULL == data) || (0 == size))
+		return g_strdup("");
+
+	return g_strndup((const gchar *)data, size);
+}
+
+/*
  * Turns a JSON error body back into a real #GError with its original code,
  * so a failure deep in the server surfaces here with the same meaning and
  * the same exit status it would have had locally.
@@ -556,7 +578,10 @@ venture_cli_error_from_body(
 	const gchar *message_text;
 	VentureError code;
 
-	node = venture_json_parse(text, NULL);
+	/* An empty error body is still an error, just one with nothing to
+	 * decode; parsing it would only complain. */
+	if ((NULL != text) && ('\0' != text[0]))
+		node = venture_json_parse(text, NULL);
 
 	if ((NULL != node) && JSON_NODE_HOLDS_OBJECT(node))
 		object = json_node_get_object(node);
@@ -595,12 +620,19 @@ venture_cli_request(
 	if (NULL == response)
 		return NULL;
 
-	text = g_strndup(g_bytes_get_data(response, NULL),
-	                 g_bytes_get_size(response));
+	text = venture_cli_bytes_text(response);
 
 	if (status >= 400)
 	{
 		venture_cli_error_from_body(text, error);
+		return NULL;
+	}
+
+	if ('\0' == text[0])
+	{
+		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_SERIALIZATION,
+		            "The server returned an empty response (HTTP %u)",
+		            status);
 		return NULL;
 	}
 
@@ -637,8 +669,7 @@ venture_cli_request_text(
 	if (NULL == response)
 		return NULL;
 
-	text = g_strndup(g_bytes_get_data(response, NULL),
-	                 g_bytes_get_size(response));
+	text = venture_cli_bytes_text(response);
 
 	if (status >= 400)
 	{
@@ -676,8 +707,7 @@ venture_cli_request_bytes(
 	{
 		g_autofree gchar *text = NULL;
 
-		text = g_strndup(g_bytes_get_data(response, NULL),
-		                 g_bytes_get_size(response));
+		text = venture_cli_bytes_text(response);
 		venture_cli_error_from_body(text, error);
 
 		return NULL;
@@ -1267,7 +1297,7 @@ venture_cli_command_query(
 		if (NULL == response)
 			return -1;
 
-		text = g_strndup(g_bytes_get_data(response, NULL), g_bytes_get_size(response));
+		text = venture_cli_bytes_text(response);
 
 		if (status >= 400)
 		{

@@ -10,7 +10,7 @@
 static gchar *client_path;
 static gchar *server_path;
 typedef struct { gboolean done; gboolean ok; gchar *output; gchar *errors; GError *error; } ClientResult;
-typedef struct { guint requests; gboolean redirect; gboolean cookie_seen; } ServerResult;
+typedef struct { guint requests; gboolean redirect; gboolean cookie_seen; guint empty_status; } ServerResult;
 
 static void
 client_done(GObject *source, GAsyncResult *result, gpointer data)
@@ -39,8 +39,12 @@ run_client(const gchar *origin, const gchar *file)
 	gboolean success;
 	guint deadline;
 	g_subprocess_launcher_unsetenv(launcher, "VENTURE_TOKEN");
-	child = g_subprocess_launcher_spawn(launcher, &error, client_path, "--server", origin,
-		"--session-file", file, "--format", "json", "health", NULL);
+	if (file != NULL)
+		child = g_subprocess_launcher_spawn(launcher, &error, client_path, "--server", origin,
+			"--session-file", file, "--format", "json", "health", NULL);
+	else
+		child = g_subprocess_launcher_spawn(launcher, &error, client_path, "--server", origin,
+			"--token", "vk_synthetic_fixture", "--format", "json", "health", NULL);
 	g_assert_no_error(error); g_assert_nonnull(child);
 	deadline = g_timeout_add_seconds(10, client_deadline, child);
 	g_subprocess_communicate_utf8_async(child, NULL, NULL, client_done, &result);
@@ -48,6 +52,10 @@ run_client(const gchar *origin, const gchar *file)
 	g_assert_null(g_object_get_data(G_OBJECT(child), "deadline-exceeded"));
 	g_source_remove(deadline);
 	g_assert_no_error(result.error); g_assert_true(result.ok);
+	/* A refusal must be an exit, never a signal: a client that aborts
+	 * (VENTURE #647, NULL into venture_json_parse) is not "successful"
+	 * either, and used to pass for a refusal here. */
+	g_assert_true(g_subprocess_get_if_exited(child));
 	success = g_subprocess_get_successful(child);
 	g_free(result.output); g_free(result.errors);
 	return success;
@@ -62,6 +70,12 @@ server_request(SoupServer *server, SoupServerMessage *message, const gchar *path
 	(void)server; (void)query;
 	result->requests++;
 	result->cookie_seen = g_strcmp0(cookie, "venture_session=synthetic-fixture") == 0;
+	if (result->empty_status != 0) {
+		/* No body at all: an empty GBytes may hand back a NULL data
+		 * pointer, which is the case the client must survive. */
+		soup_server_message_set_status(message, result->empty_status, NULL);
+		return;
+	}
 	if (result->redirect && g_strcmp0(path, "/api/v1/health") == 0) {
 		soup_server_message_set_status(message, 302, NULL);
 		soup_message_headers_replace(soup_server_message_get_response_headers(message), "Location", "/credential-trap");
@@ -84,7 +98,7 @@ test_session_transport(void)
 	g_autofree gchar *fifo = g_build_filename(directory, "fifo", NULL);
 	g_autofree gchar *origin = NULL, *contents = NULL;
 	GSList *uris;
-	ServerResult result = { 0, FALSE, FALSE };
+	ServerResult result = { 0, FALSE, FALSE, 0 };
 	g_assert_no_error(error);
 	soup_server_add_handler(server, NULL, server_request, &result, NULL);
 	g_assert_true(soup_server_listen_local(server, 0, SOUP_SERVER_LISTEN_IPV4_ONLY, &error)); g_assert_no_error(error);
@@ -110,6 +124,34 @@ test_session_transport(void)
 	g_assert_cmpuint(result.requests, ==, 2);
 	soup_server_disconnect(server);
 	venture_test_remove_tree(directory);
+}
+
+/* A response with no body at all is refused cleanly whatever its status.
+ * venturectl copied the body with g_strndup(), which returns NULL for an
+ * empty GBytes whose data pointer is NULL, and handed that to
+ * venture_json_parse(): the client aborted instead of reporting a
+ * failure (VENTURE #647). run_client() asserts an exit, not a signal. */
+static void
+test_empty_body(void)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(SoupServer) server = soup_server_new(NULL, NULL);
+	g_autofree gchar *origin = NULL;
+	GSList *uris;
+	ServerResult result = { 0, FALSE, FALSE, 0 };
+	static const guint statuses[] = { 200, 204, 302, 404, 500 };
+	guint i;
+	soup_server_add_handler(server, NULL, server_request, &result, NULL);
+	g_assert_true(soup_server_listen_local(server, 0, SOUP_SERVER_LISTEN_IPV4_ONLY, &error)); g_assert_no_error(error);
+	uris = soup_server_get_uris(server);
+	origin = g_strdup_printf("http://127.0.0.1:%d", g_uri_get_port(uris->data));
+	g_slist_free_full(uris, (GDestroyNotify)g_uri_unref);
+	for (i = 0; i < G_N_ELEMENTS(statuses); i++) {
+		result.empty_status = statuses[i];
+		g_assert_false(run_client(origin, NULL));
+	}
+	g_assert_cmpuint(result.requests, ==, G_N_ELEMENTS(statuses));
+	soup_server_disconnect(server);
 }
 
 /* e-acute, a three-byte arrow and a four-byte emoji, spelled as bytes. */
@@ -205,6 +247,7 @@ main(int argc, char **argv)
 	server_path = g_build_filename(parent, "venture", NULL);
 	g_test_add_func("/cli/session-transport", test_session_transport);
 	g_test_add_func("/cli/non-ascii-argv", test_non_ascii_argv);
+	g_test_add_func("/cli/empty-body", test_empty_body);
 	result = g_test_run();
 	g_free(client_path);
 	g_free(server_path);
