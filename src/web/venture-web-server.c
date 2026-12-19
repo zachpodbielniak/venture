@@ -38406,6 +38406,7 @@ venture_web_server_new(
 	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/federation/replicas/:id/:action", VENTURE_DATA_CLASS_PLATFORM, VENTURE_HOSTED_ROUTE_NONE, venture_web_ui_federation_write, self);
 
 	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/reconciliation/suggest", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_api_reconciliation_suggest, self);
+	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/reconciliation/auto", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_api_reconciliation_auto, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/invoices/:id/send", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_mail_invoice_ui, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/invoices/:id/resend", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_mail_invoice_resend_ui, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/mail/:action", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_mail_action, self);
@@ -38452,6 +38453,7 @@ venture_web_server_new(
 	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/mail/preview/:kind/:id/test", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_mail_preview_test, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/api/v1/mail/preview/:kind/:id", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_api_mail_preview, self);
 	venture_web_route_add(self, HTMX_METHOD_POST, "/api/v1/reconciliation/suggest", venture_web_api_reconciliation_suggest, self);
+	venture_web_route_add(self, HTMX_METHOD_POST, "/api/v1/reconciliation/auto", venture_web_api_reconciliation_auto, self);
 	venture_web_route_add(self, HTMX_METHOD_POST, "/invoices/:id/send", venture_web_mail_invoice_ui, self);
 	venture_web_route_add(self, HTMX_METHOD_POST, "/invoices/:id/resend", venture_web_mail_invoice_resend_ui, self);
 	venture_web_route_add(self, HTMX_METHOD_POST, "/api/v1/mail/:action", venture_web_mail_action, self);

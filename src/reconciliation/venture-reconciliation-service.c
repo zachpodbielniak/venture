@@ -254,3 +254,157 @@ venture_reconciliation_service_request(VentureReconciliationService *self, JsonO
 		json_object_get_int_member(input, "id"), venture_json_object_get_string(input, "matcher", NULL),
 		(gint)threshold, actor, via, error);
 }
+
+/* --- The automatic sweep (VENTURE #664) ------------------------------------- */
+
+/* One entry of the sweep's answer. */
+static void
+auto_entry(JsonBuilder *builder, VentureEntity *transaction, VentureEntity *candidate, gint confidence,
+	const gchar *why)
+{
+	json_builder_begin_object(builder);
+	json_builder_set_member_name(builder, "transaction_id");
+	json_builder_add_int_value(builder, venture_entity_get_id(transaction));
+	json_builder_set_member_name(builder, "type");
+	json_builder_add_string_value(builder, venture_entity_get_entity_name(candidate));
+	json_builder_set_member_name(builder, "id");
+	json_builder_add_int_value(builder, venture_entity_get_id(candidate));
+	json_builder_set_member_name(builder, "confidence");
+	json_builder_add_int_value(builder, confidence);
+	json_builder_set_member_name(builder, "rationale");
+	json_builder_add_string_value(builder, NULL != why ? why : "");
+	json_builder_end_object(builder);
+}
+
+JsonNode *
+venture_reconciliation_service_auto(VentureReconciliationService *self, gint64 organization_id,
+	gint auto_threshold, gint review_threshold, guint limit, gboolean dry_run, const VentureActor *actor,
+	GError **error)
+{
+	g_autoptr(VentureContext) context = g_weak_ref_get(&self->context);
+	g_autoptr(VentureQuery) query = NULL;
+	g_autoptr(GPtrArray) lines = NULL;
+	g_autoptr(JsonBuilder) applied = json_builder_new();
+	g_autoptr(JsonBuilder) check = json_builder_new();
+	g_autoptr(JsonBuilder) builder = json_builder_new();
+	g_autoptr(JsonNode) applied_node = NULL;
+	g_autoptr(JsonNode) check_node = NULL;
+	g_autofree gchar *who = NULL;
+	VentureReconciliationRegistry *registry;
+	VentureDatabase *db;
+	VentureActor automatic;
+	guint i;
+	guint skipped = 0;
+
+	if (context == NULL || !venture_context_module_enabled(context, "reconciliation") ||
+	    !venture_context_module_enabled(context, "banking"))
+	{
+		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND,
+			"Automatic matching needs the reconciliation and banking modules");
+		return NULL;
+	}
+	if (organization_id <= 0 || auto_threshold < 0 || auto_threshold > 100 || review_threshold < 0 ||
+	    review_threshold > 100)
+	{
+		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,
+			"An organization and thresholds from 0 through 100 are required");
+		return NULL;
+	}
+	db = venture_context_get_database(context);
+	registry = venture_context_get_reconciliation_registry(context);
+
+	/* A match applied on its own is the automation's, with the person who
+	 * ran the sweep beside it: "nothing is ever recorded as system
+	 * without a person behind it" (#659). */
+	automatic.kind = VENTURE_ACTOR_KIND_AUTOMATION;
+	automatic.name = "matched automatically";
+	automatic.prompt = NULL;
+	automatic.request_id = (NULL != actor) ? actor->request_id : NULL;
+	automatic.approved_by = (NULL != actor) ? actor->name : NULL;
+
+	query = venture_query_new(VENTURE_TYPE_BANK_TRANSACTION);
+	venture_query_set_organization(query, organization_id);
+	venture_query_add_filter_string(query, "state", VENTURE_FILTER_OP_EQ, "unmatched", NULL);
+	venture_query_add_order(query, "id", VENTURE_SORT_ASCENDING, NULL);
+	venture_query_set_limit(query, CLAMP(limit, 1, 500));
+	lines = venture_database_find(db, query, error);
+	if (NULL == lines)
+		return NULL;
+
+	json_builder_begin_array(applied);
+	json_builder_begin_array(check);
+	for (i = 0; i < lines->len; i++)
+	{
+		VentureEntity *transaction = g_ptr_array_index(lines, i);
+		g_autoptr(GPtrArray) candidates = NULL;
+		g_autoptr(GPtrArray) suggestions = NULL;
+		g_autoptr(VentureEntity) top = NULL;
+		g_autofree gchar *why = NULL;
+		gint confidence = 0, kind = VENTURE_MATCH_NONE, runner_up = -1;
+
+		candidates = collect_candidates(context, transaction, error);
+		if (NULL == candidates)
+			return NULL;
+		suggestions = venture_reconciliation_registry_suggest_all(registry, db, transaction, candidates, NULL, error);
+		if (NULL == suggestions)
+			return NULL;
+		if (0 == suggestions->len)
+		{
+			skipped++;
+			continue;
+		}
+		g_object_get(g_ptr_array_index(suggestions, 0), "candidate", &top, "confidence", &confidence,
+			"rationale", &why, "kind", &kind, NULL);
+		if (suggestions->len > 1)
+			g_object_get(g_ptr_array_index(suggestions, 1), "confidence", &runner_up, NULL);
+
+		/* Applied on its own only above the high band, and only when it
+		 * is the one clear answer: a tie with another record is a
+		 * question for a person. */
+		if (auto_threshold > 0 && confidence >= auto_threshold && kind != VENTURE_MATCH_NONE &&
+		    runner_up < confidence)
+		{
+			if (!dry_run)
+			{
+				g_autoptr(JsonObject) args = json_object_new();
+				g_autoptr(VentureEntity) result = NULL;
+				JsonArray *parts = json_array_new();
+				JsonObject *part = json_object_new();
+
+				json_object_set_string_member(part, "type", venture_entity_get_entity_name(top));
+				json_object_set_int_member(part, "id", venture_entity_get_id(top));
+				json_array_add_object_element(parts, part);
+				json_object_set_array_member(args, "parts", parts);
+				result = venture_bank_match_service_execute(venture_database_get_bank_match_service(db), "match",
+					venture_entity_get_id(transaction), args, &automatic, error);
+				if (NULL == result)
+					return NULL;
+			}
+			auto_entry(applied, transaction, top, confidence, why);
+		}
+		else if (confidence >= review_threshold && kind != VENTURE_MATCH_NONE)
+			auto_entry(check, transaction, top, confidence, why);
+		else
+			skipped++;
+	}
+	json_builder_end_array(applied);
+	json_builder_end_array(check);
+	applied_node = json_builder_get_root(applied);
+	check_node = json_builder_get_root(check);
+
+	json_builder_begin_object(builder);
+	json_builder_set_member_name(builder, "applied");
+	json_builder_add_value(builder, g_steal_pointer(&applied_node));
+	json_builder_set_member_name(builder, "check");
+	json_builder_add_value(builder, g_steal_pointer(&check_node));
+	json_builder_set_member_name(builder, "skipped");
+	json_builder_add_int_value(builder, skipped);
+	json_builder_set_member_name(builder, "dry_run");
+	json_builder_add_boolean_value(builder, dry_run);
+	json_builder_set_member_name(builder, "note");
+	who = g_strdup_printf("Applied at %d or above, put on the check list from %d. An applied match is "
+		"recorded as \"matched automatically\" and undone with the unmatch action.", auto_threshold, review_threshold);
+	json_builder_add_string_value(builder, who);
+	json_builder_end_object(builder);
+	return json_builder_get_root(builder);
+}

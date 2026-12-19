@@ -100,7 +100,7 @@ in the repository lists today's.
 | `POST /accounting_cutovers/preview\|csv`, `POST /accounting_cutovers/:id/:action`, `GET /accounting_cutovers/template/:section` | `cutover ...`, `act accounting_cutover` |
 | `POST /accounting_setups/preview`, `POST /accounting_setups/:id/:action` | -- |
 | `GET /accounting/home` | `accounting` |
-| `POST /bank_accounts\|bank_statements\|bank_transactions\|bank_rules/:id/:action`, `POST /reconciliation/suggest` | `bank ...`, `reconcile suggest` |
+| `POST /bank_accounts\|bank_statements\|bank_transactions\|bank_rules/:id/:action`, `POST /reconciliation/suggest`, `POST /reconciliation/auto` (the automatic sweep: apply >= auto band, check list >= review band) | `bank ...`, `reconcile suggest`, `reconcile auto` |
 | `POST /bankfeed/:id/sync` | `bankfeed sync ID` |
 | `POST /capture`, `POST /capture/:id/:action` | `capture ...` |
 | `GET /capture`, `GET`/`POST /capture/file`, `GET /capture/items/:id`, `GET /capture/items/:id/photo`, `POST /capture/items/:id/file-as` (site root, session) | owner snap, preview and file-as |

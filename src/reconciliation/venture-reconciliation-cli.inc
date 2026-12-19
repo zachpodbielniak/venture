@@ -9,6 +9,35 @@ venture_cli_command_reconcile(VentureCli *cli, gchar **args, const gchar *matche
 	gint64 id;
 	JsonArray *suggestions;
 	guint i;
+	/* reconcile auto [organization_id=N] [auto=N] [review=N] [limit=N] [dry_run=true] (#664) */
+	if (g_strv_length(args) >= 2 && g_strcmp0(args[1], "auto") == 0)
+	{
+		guint a;
+		json_builder_begin_object(builder);
+		for (a = 2; args[a] != NULL; a++)
+		{
+			gchar **pair = g_strsplit(args[a], "=", 2);
+			if (pair[0] == NULL || pair[1] == NULL)
+			{
+				g_strfreev(pair);
+				g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,
+					"Usage: venturectl reconcile auto [organization_id=N] [auto=N] [review=N] [limit=N] [dry_run=true]");
+				return -1;
+			}
+			json_builder_set_member_name(builder, pair[0]);
+			if (g_strcmp0(pair[0], "dry_run") == 0)
+				json_builder_add_boolean_value(builder, g_strcmp0(pair[1], "true") == 0 || g_strcmp0(pair[1], "1") == 0);
+			else
+				json_builder_add_int_value(builder, g_ascii_strtoll(pair[1], NULL, 10));
+			g_strfreev(pair);
+		}
+		json_builder_end_object(builder);
+		body = json_builder_get_root(builder);
+		result = venture_cli_request(cli, "POST", "/api/v1/reconciliation/auto", body, error);
+		if (result == NULL) return -1;
+		venture_cli_output(cli, result);
+		return 0;
+	}
 	if (g_strv_length(args) != 4 || g_strcmp0(args[1], "suggest") != 0)
 	{
 		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,

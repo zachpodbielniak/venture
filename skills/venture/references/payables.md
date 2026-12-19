@@ -114,6 +114,11 @@ venturectl bank create 3 '{"type":"receipt","customer_id":1}'   # receipts need 
 venturectl bank transfer 1 '{"counterparty_bank_account_id":2,"amount":"100 USD","date":"2026-01-10"}'
 venturectl bank reconcile 1 ; venturectl bank preview 1 ; venturectl bank bulk 1 '{"mode":"categorize"}'
 venturectl reconcile suggest bank_transaction 14 [--matcher NAME] [--threshold 80]
+- `reconcile auto organization_id=N [dry_run=true]` (#664): every matcher
+  over the unmatched bank lines; one clear answer >= 95 is applied as
+  "matched automatically" (undo: `bank unmatch`), >= 70 or a tie goes on
+  the returned `check` list. With `reconciliation.decider_url` set, the
+  `decisions` matcher (a typed-decision model) joins by default.
 ```
 
 `reconcile suggest TYPE ID` ranks matching book records; scores above the

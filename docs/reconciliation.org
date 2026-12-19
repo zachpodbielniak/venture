@@ -72,6 +72,47 @@ and installations can inject a transport without changing model behavior.
 The tests use a GObject fake provider returning canned responses and actual
 tool calls; they never contact a model.
 
+* Decisions: matching as one typed question
+:PROPERTIES:
+:CUSTOM_ID: decisions
+:END:
+
+The =decisions= matcher (VENTURE #664) asks a typed-decision model -- ai-glib's =AiDecider=: TypeSafe Jev through the Laya client, or a local decision model -- one closed question per bank line: /which of these records is this transaction, or none?/ The record it chooses is suggested with the model's own probability as its confidence (0.91 is 91), so the bands below mean what they say; =none= suggests nothing, and a model that fails is an error, never a guess. At most twelve candidates are offered, each quoted as data (type, date, amount, description, reference), never as instruction.
+
+It is the default wherever a decision model is configured: it joins the exact and ai matchers in every suggestion.
+
+#+begin_src yaml
+reconciliation:
+  decider_url: https://laya.example.test   # a Laya-compatible typed-decision service
+  decider_model: typed-decisions
+  decider_key_env: VENTURE_DECIDER_KEY     # the key, from the environment
+  auto_apply: 95                           # applied on its own at or above this (0: never)
+  review: 70                               # on the check-these list from this
+#+end_src
+
+* Matching automatically
+
+=POST /api/v1/reconciliation/auto= (editor; =venturectl reconcile auto [organization_id=N] [auto=N] [review=N] [limit=N] [dry_run=true]=) runs every matcher over the organization's unmatched bank lines and answers ={applied, check, skipped}=:
+
+- a line with one clear answer at or above =auto= (=reconciliation.auto_apply=, 95) is matched through the banking service at once, recorded as /matched automatically/ with the person who ran the sweep beside it; =unmatch= undoes it like any match;
+- one at or above =review= (70), or a tie between two records, goes on the /check these/ list with its suggested record, one =bank_transaction= =match= away;
+- the rest are skipped. =dry_run= decides and writes nothing.
+
+Run it from a schedule after each bank import, as the dunning sweep is.
+
+** Measured on invented data
+
+=/reconciliation/auto-sweep-measured= replays twenty-five invented bank lines through the sweep with the deterministic matcher (no model): seventeen with one expense of the same amount within the matcher's window, four whose amount and day two expenses share, four with nothing in the books.
+
+| Outcome | Lines | Rate |
+|-------------------------------------+-------+---------------------------------|
+| Matched automatically | 17 | 81% of the 21 with a counterpart |
+| Matched wrongly | 0 | 0% |
+| Put on the check list (ties) | 4 | 19% |
+| Skipped (nothing in the books) | 4 | -- |
+
+A configured decision model adds its suggestions on top: a line it is sure of moves from the check list to matched, and its confidence is its calibrated probability, so the wrong-match rate stays bounded by the auto band. Its own rates depend on the model and the data and are measured against it, not in the suite.
+
 * Extending the matcher registry
 
 Implement =VentureReconciliationMatcher=, a GInterface with a readable

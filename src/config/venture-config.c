@@ -85,6 +85,15 @@ static const VentureConfigSetting venture_config_settings[] = {
 	VC_INT("forms-scanner-timeout-ms", "forms", "scanner_timeout_ms", 10000, "Total upload scanning budget in milliseconds, 1..30000"),
 	VC_BOOL("ocr-enabled", "ocr", "enabled", FALSE, "Enable bounded local OCR explicitly"),
 	VC_STR("ocr-executable", "ocr", "executable", "tesseract", "Local OCR executable, chosen by the operator"),
+	/* The typed-decision model behind the decisions matcher (VENTURE #664):
+	 * a Laya-compatible endpoint (TypeSafe Jev, or a local decision
+	 * model). Empty: no decisions matcher. The key comes from the named
+	 * environment variable, never the file. */
+	VC_STR("reconciliation-decider-url", "reconciliation", "decider_url", "", "Typed-decision service the decisions matcher asks; empty for none"),
+	VC_STR("reconciliation-decider-model", "reconciliation", "decider_model", "typed-decisions", "Decision model name sent to it"),
+	VC_STR("reconciliation-decider-key-env", "reconciliation", "decider_key_env", "", "Environment variable holding its API key"),
+	VC_INT("reconciliation-auto-apply", "reconciliation", "auto_apply", 95, "Confidence at or above which an automatic sweep applies a match (0 is never)"),
+	VC_INT("reconciliation-review", "reconciliation", "review", 70, "Confidence at or above which a suggestion is put on the check-these list"),
 	VC_STR("ocr-language", "ocr", "language", "eng", "Installed OCR languages joined with +"),
 	VC_BOOL("federation-enabled", "federation", "enabled", FALSE,
 	        "Opt in to federation; records remain private without grants"),

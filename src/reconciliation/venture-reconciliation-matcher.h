@@ -171,5 +171,21 @@ G_DECLARE_FINAL_TYPE(VentureAiMatcher, venture_ai_matcher, VENTURE, AI_MATCHER, 
  */
 VentureAiMatcher *venture_ai_matcher_new(VentureAiService *service);
 
+#define VENTURE_TYPE_DECISIONS_MATCHER (venture_decisions_matcher_get_type())
+G_DECLARE_FINAL_TYPE(VentureDecisionsMatcher, venture_decisions_matcher, VENTURE, DECISIONS_MATCHER, GObject)
+/**
+ * venture_decisions_matcher_new: (skip)
+ * @decider: (transfer none): a typed-decision model (ai-glib's AiDecider:
+ *   TypeSafe Jev through the Laya client, a local decision model, or a mock)
+ *
+ * A matcher that asks one typed question per bank line -- "which of these
+ * records is this transaction?" -- and takes the model's calibrated
+ * probability as the suggestion's confidence (VENTURE #664). Named
+ * "decisions"; the default wherever a decider is configured.
+ *
+ * Returns: (transfer full): the matcher
+ */
+VentureDecisionsMatcher *venture_decisions_matcher_new(GObject *decider);
+
 G_END_DECLS
 #endif

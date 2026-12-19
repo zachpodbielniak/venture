@@ -23,6 +23,7 @@ struct _VentureContext
 	VentureVentureTypeRegistry *venture_types;
 	VentureConfirmationStore *confirmations;
 	VentureAiService	*ai;
+	GObject			*decider;	/* AiDecider for the decisions matcher */
 	VentureAiHarness	*harness;
 	VentureAutomation	*automation;
 	VenturePluginManager	*plugins;
@@ -69,6 +70,7 @@ venture_context_finalize(GObject *object)
 	g_clear_object(&self->venture_types);
 	g_clear_object(&self->confirmations);
 	g_clear_object(&self->ai);
+	g_clear_object(&self->decider);
 	g_clear_object(&self->harness);
 	g_clear_object(&self->automation);
 	g_clear_object(&self->plugins);
@@ -722,6 +724,21 @@ venture_context_get_venture_types(VentureContext *self)
 }
 
 void
+venture_context_set_decider(VentureContext *self, GObject *decider)
+{
+	g_return_if_fail(VENTURE_IS_CONTEXT(self));
+
+	g_set_object(&self->decider, decider);
+	if (self->reconciliation_registry != NULL)
+	{
+		venture_reconciliation_registry_remove(self->reconciliation_registry, "decisions");
+		if (decider != NULL)
+			venture_reconciliation_registry_add(self->reconciliation_registry,
+				VENTURE_RECONCILIATION_MATCHER(venture_decisions_matcher_new(decider)));
+	}
+}
+
+void
 venture_context_set_ai_service(
 	VentureContext		*self,
 	VentureAiService	*service
@@ -989,6 +1006,25 @@ venture_context_get_reconciliation_registry(VentureContext *self)
 	{
 		self->reconciliation_registry = venture_reconciliation_registry_new();
 		venture_reconciliation_registry_add(self->reconciliation_registry, VENTURE_RECONCILIATION_MATCHER(venture_exact_matcher_new()));
+		/* The decisions matcher (VENTURE #664) wherever a decision model is
+		 * configured: it is then part of every suggestion by default. */
+		if (self->decider == NULL)
+		{
+			g_autofree gchar *url = NULL, *model = NULL, *key_env = NULL;
+			g_object_get(self->config, "reconciliation-decider-url", &url, "reconciliation-decider-model", &model,
+				"reconciliation-decider-key-env", &key_env, NULL);
+			if (url != NULL && *url != '\0')
+			{
+				const gchar *key = (key_env != NULL && *key_env != '\0') ? g_getenv(key_env) : NULL;
+				self->decider = G_OBJECT(ai_laya_client_new());
+				g_object_set(self->decider, "base-url", url, "model", model, NULL);
+				if (key != NULL)
+					g_object_set(self->decider, "api-key", key, NULL);
+			}
+		}
+		if (self->decider != NULL)
+			venture_reconciliation_registry_add(self->reconciliation_registry,
+				VENTURE_RECONCILIATION_MATCHER(venture_decisions_matcher_new(self->decider)));
 		if (self->ai != NULL)
 			venture_reconciliation_registry_add(self->reconciliation_registry, VENTURE_RECONCILIATION_MATCHER(venture_ai_matcher_new(self->ai)));
 	}

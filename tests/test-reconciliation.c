@@ -1,4 +1,5 @@
 #include <venture.h>
+#include <ai-glib.h>
 #include <libsoup/soup.h>
 #include "venture-test-util.h"
 #include "venture-test-fiber.h"
@@ -258,6 +259,236 @@ bank_records(VentureDatabase *db, VentureEntity **transaction, VentureEntity **c
 		"amount", amount, "occurred-at", date, "description", "coffee", NULL);
 	g_assert_true(venture_database_save(db, *candidate, NULL, &error));
 	g_assert_no_error(error);
+}
+
+/* --- The decisions matcher and the automatic sweep (VENTURE #664) ---------- */
+
+/*
+ * The matcher asks one typed question and takes the chosen record's
+ * probability as its confidence; "none" suggests nothing; a model that
+ * fails is an error, never a guess.
+ */
+static void
+test_decisions_matcher(void)
+{
+	g_autoptr(VentureDatabase) db = venture_database_new("sqlite://:memory:", NULL);
+	g_autoptr(VentureEntity) transaction = record(1, 10000, "USD", 5, "Coffee SUPPLIER");
+	g_autoptr(GPtrArray) candidates = g_ptr_array_new_with_free_func(g_object_unref);
+	g_autoptr(AiMockDecider) picks = ai_mock_decider_new("{\"model\":\"mock\",\"answers\":{\"match\":"
+		"{\"type\":\"choice\",\"choice\":\"c2\",\"probabilities\":{\"c1\":0.05,\"c2\":0.91,\"none\":0.04}}}}");
+	g_autoptr(AiMockDecider) nothing = ai_mock_decider_new("{\"model\":\"mock\",\"answers\":{\"match\":"
+		"{\"type\":\"choice\",\"choice\":\"none\",\"probabilities\":{\"c1\":0.1,\"c2\":0.1,\"none\":0.8}}}}");
+	g_autoptr(VentureDecisionsMatcher) matcher = NULL;
+	g_autoptr(GPtrArray) result = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureEntity) chosen = NULL;
+	g_autofree gchar *name = NULL;
+	gint confidence = 0;
+
+	g_ptr_array_add(candidates, record(2, 10000, "USD", 5, "Tea"));
+	g_ptr_array_add(candidates, record(3, 10000, "USD", 5, "Coffee"));
+	matcher = venture_decisions_matcher_new(G_OBJECT(picks));
+	g_object_get(matcher, "name", &name, NULL);
+	g_assert_cmpstr(name, ==, "decisions");
+	result = venture_reconciliation_matcher_suggest(VENTURE_RECONCILIATION_MATCHER(matcher), db, transaction,
+		candidates, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(result->len, ==, 1);
+	g_object_get(g_ptr_array_index(result, 0), "candidate", &chosen, "confidence", &confidence, NULL);
+	g_assert_cmpint(venture_entity_get_id(chosen), ==, 3);
+	g_assert_cmpint(confidence, ==, 91);
+	g_clear_pointer(&result, g_ptr_array_unref);
+	g_clear_object(&matcher);
+
+	matcher = venture_decisions_matcher_new(G_OBJECT(nothing));
+	result = venture_reconciliation_matcher_suggest(VENTURE_RECONCILIATION_MATCHER(matcher), db, transaction,
+		candidates, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(result->len, ==, 0);
+	g_clear_pointer(&result, g_ptr_array_unref);
+
+	{
+		g_autoptr(GError) down = g_error_new_literal(G_IO_ERROR, G_IO_ERROR_CONNECTION_REFUSED, "refused");
+		ai_mock_decider_set_error(nothing, down);
+	}
+	result = venture_reconciliation_matcher_suggest(VENTURE_RECONCILIATION_MATCHER(matcher), db, transaction,
+		candidates, NULL, &error);
+	g_assert_null(result);
+	g_assert_nonnull(error);
+}
+
+/*
+ * The sweep applies one clear answer above the high band as "matched
+ * automatically", puts a middle-band answer on the check list, and an
+ * applied match is undone with unmatch. A dry run writes nothing.
+ */
+static void
+test_auto_sweep(void)
+{
+	g_autoptr(VentureDatabase) db = venture_database_new("sqlite://:memory:", NULL);
+	g_autoptr(VentureConfig) config = venture_config_new();
+	g_autoptr(VentureContext) context = venture_context_new(config, db);
+	g_autoptr(VentureEntity) transaction = NULL, candidate = NULL;
+	g_autoptr(JsonNode) dry = NULL, check = NULL, applied = NULL;
+	g_autoptr(VentureQuery) matches = venture_query_new(VENTURE_TYPE_BANK_MATCH);
+	g_autoptr(GError) error = NULL;
+	VentureReconciliationService *service;
+	VentureActor person;
+	JsonObject *answer;
+
+	person.kind = VENTURE_ACTOR_KIND_USER;
+	person.name = "operator";
+	person.prompt = NULL;
+	person.request_id = NULL;
+	person.approved_by = NULL;
+	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	bank_records(db, &transaction, &candidate);
+	service = venture_context_get_reconciliation_service(context);
+
+	dry = venture_reconciliation_service_auto(service, 1, 95, 70, 50, TRUE, &person, &error);
+	g_assert_no_error(error);
+	answer = json_node_get_object(dry);
+	g_assert_cmpuint(json_array_get_length(json_object_get_array_member(answer, "applied")), ==, 1);
+	g_assert_cmpint(venture_database_count(db, matches, NULL), ==, 0);
+
+	/* Never auto-apply: the same answer is a line to check. */
+	check = venture_reconciliation_service_auto(service, 1, 0, 70, 50, FALSE, &person, &error);
+	g_assert_no_error(error);
+	answer = json_node_get_object(check);
+	g_assert_cmpuint(json_array_get_length(json_object_get_array_member(answer, "applied")), ==, 0);
+	g_assert_cmpuint(json_array_get_length(json_object_get_array_member(answer, "check")), ==, 1);
+	g_assert_cmpint(venture_database_count(db, matches, NULL), ==, 0);
+
+	applied = venture_reconciliation_service_auto(service, 1, 95, 70, 50, FALSE, &person, &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(json_array_get_length(json_object_get_array_member(json_node_get_object(applied), "applied")), ==, 1);
+	{
+		g_autoptr(VentureEntity) match = venture_database_find_one(db, matches, &error);
+		g_autoptr(VentureEntity) undone = NULL;
+		g_autofree gchar *by = NULL;
+		g_autofree gchar *state = NULL;
+		g_assert_nonnull(match);
+		g_object_get(match, "created-by", &by, NULL);
+		g_assert_cmpstr(by, ==, "matched automatically");
+		/* Undo is the ordinary unmatch. */
+		undone = venture_bank_match_service_execute(venture_database_get_bank_match_service(db), "unmatch",
+			venture_entity_get_id(transaction), NULL, &person, &error);
+		g_assert_no_error(error);
+		g_clear_object(&transaction);
+		transaction = venture_database_get(db, VENTURE_TYPE_BANK_TRANSACTION, venture_entity_get_id(undone), &error);
+		g_object_get(transaction, "state", &state, NULL);
+		g_assert_cmpstr(state, ==, "unmatched");
+	}
+}
+
+/*
+ * The sweep measured on invented data (VENTURE #664; docs/reconciliation.org
+ * quotes these figures). Twenty-five bank lines: fourteen with one expense
+ * of the same amount and day, three three days off, four whose amount and
+ * day two expenses share, and four with nothing in the books. A wrong match is an applied
+ * match to an expense whose description is not the line's memo.
+ */
+static void
+test_auto_sweep_measured(void)
+{
+	g_autoptr(VentureDatabase) db = venture_database_new("sqlite://:memory:", NULL);
+	g_autoptr(VentureConfig) config = venture_config_new();
+	g_autoptr(VentureContext) context = venture_context_new(config, db);
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_ACCOUNT);
+	g_autoptr(VentureEntity) cash = NULL;
+	g_autoptr(VentureEntity) bank = g_object_new(VENTURE_TYPE_BANK_ACCOUNT,
+		"organization-id", (gint64)1, "name", "Measured bank", "currency", "USD",
+		"date-column", "Date", "amount-column", "Amount", "description-column", "Memo",
+		"reference-column", "Ref", "external-id-column", "ID", "date-format", "%Y-%m-%d", "sign-convention", "normal", NULL);
+	g_autoptr(JsonObject) args = json_object_new();
+	g_autoptr(VentureEntity) statement = NULL;
+	g_autoptr(GString) csv = g_string_new("Date,Amount,Memo,Ref,ID\n");
+	g_autoptr(JsonNode) result = NULL;
+	g_autoptr(GError) error = NULL;
+	JsonArray *applied, *check;
+	gint64 total = 0;
+	guint i, wrong = 0, lines = 0;
+
+	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	venture_query_set_organization(query, 1);
+	venture_query_add_filter_string(query, "code", VENTURE_FILTER_OP_EQ, "1000", NULL);
+	cash = venture_database_find_one(db, query, &error);
+	g_object_set(bank, "account-id", venture_entity_get_id(cash), NULL);
+	g_assert_true(venture_database_save(db, bank, NULL, &error));
+
+	/* A line, and the expense (if any) it is, @drift days apart. */
+	for (i = 0; i < 25; i++)
+	{
+		gint64 cents = 1000 + (gint64)i * 137;
+		gint line_day = 2 + (gint)i;
+		gint expense_day = line_day;
+		gboolean books = TRUE, twin = FALSE;
+		g_autofree gchar *memo = g_strdup_printf("vendor-%u", i);
+
+		if (i >= 14 && i < 17) expense_day = line_day - 3;		/* a few days off */
+		else if (i >= 17 && i < 21) twin = TRUE;			/* ties */
+		else if (i >= 21) books = FALSE;				/* nothing in the books */
+		if (line_day > 28) line_day = 28, expense_day = MIN(expense_day, 28);
+		g_string_append_printf(csv, "2026-09-%02d,-%" G_GINT64_FORMAT ".%02" G_GINT64_FORMAT ",%s,%s,line-%u\n",
+			line_day, cents / 100, cents % 100, memo, memo, i);
+		total -= cents;
+		lines++;
+		if (books)
+		{
+			g_autoptr(VentureMoney) amount = venture_money_new_for_currency(cents, "USD");
+			g_autoptr(GDateTime) when = g_date_time_new_utc(2026, 9, expense_day, 0, 0, 0);
+			g_autoptr(VentureEntity) expense = g_object_new(VENTURE_TYPE_EXPENSE, "organization-id", (gint64)1,
+				"amount", amount, "occurred-at", when, "description", memo, NULL);
+			g_assert_true(venture_database_save(db, expense, NULL, &error));
+			g_assert_no_error(error);
+			if (twin)
+			{
+				g_autoptr(VentureEntity) other = g_object_new(VENTURE_TYPE_EXPENSE, "organization-id", (gint64)1,
+					"amount", amount, "occurred-at", when, "description", "same amount, same day", NULL);
+				g_assert_true(venture_database_save(db, other, NULL, &error));
+			}
+		}
+	}
+	json_object_set_string_member(args, "period_start", "2026-09-01");
+	json_object_set_string_member(args, "period_end", "2026-09-30");
+	json_object_set_string_member(args, "opening_balance", "0 USD");
+	{
+		g_autofree gchar *closing = g_strdup_printf("-%" G_GINT64_FORMAT ".%02" G_GINT64_FORMAT " USD", (-total) / 100, (-total) % 100);
+		json_object_set_string_member(args, "closing_balance", closing);
+	}
+	json_object_set_string_member(args, "format", "csv");
+	json_object_set_string_member(args, "data", csv->str);
+	statement = venture_bank_match_service_execute(venture_database_get_bank_match_service(db), "import",
+		venture_entity_get_id(bank), args, NULL, &error);
+	g_assert_no_error(error);
+
+	result = venture_reconciliation_service_auto(venture_context_get_reconciliation_service(context), 1, 95, 70, 100,
+		TRUE, NULL, &error);
+	g_assert_no_error(error);
+	applied = json_object_get_array_member(json_node_get_object(result), "applied");
+	check = json_object_get_array_member(json_node_get_object(result), "check");
+	for (i = 0; i < json_array_get_length(applied); i++)
+	{
+		JsonObject *entry = json_array_get_object_element(applied, i);
+		g_autoptr(VentureEntity) line = venture_database_get(db, VENTURE_TYPE_BANK_TRANSACTION,
+			json_object_get_int_member(entry, "transaction_id"), NULL);
+		g_autoptr(VentureEntity) expense = venture_database_get(db, VENTURE_TYPE_EXPENSE,
+			json_object_get_int_member(entry, "id"), NULL);
+		g_autofree gchar *memo = NULL, *description = NULL;
+		g_object_get(line, "description", &memo, NULL);
+		g_object_get(expense, "description", &description, NULL);
+		if (g_strcmp0(memo, description) != 0)
+			wrong++;
+	}
+	g_test_message("measured: %u lines, %u applied automatically (%u wrong), %u to check, %u skipped",
+		lines, json_array_get_length(applied), wrong, json_array_get_length(check),
+		(guint)json_object_get_int_member(json_node_get_object(result), "skipped"));
+	/* Measured: the seventeen with one counterpart (three days' drift is
+	 * still exact) apply and none wrongly; the four ties are for a person;
+	 * the four with nothing in the books are skipped. */
+	g_assert_cmpuint(json_array_get_length(applied), ==, 17);
+	g_assert_cmpuint(wrong, ==, 0);
+	g_assert_cmpuint(json_array_get_length(check), ==, 4);
 }
 
 static void
@@ -796,6 +1027,9 @@ main(int argc, char **argv)
 	g_test_add_data_func("/reconciliation/http-only", GINT_TO_POINTER(0), test_http);
 	g_test_add_func("/reconciliation/staging", test_staging);
 	g_test_add_func("/reconciliation/deleted-candidate", test_deleted_candidate);
+	g_test_add_func("/reconciliation/decisions", test_decisions_matcher);
+	g_test_add_func("/reconciliation/auto-sweep", test_auto_sweep);
+	g_test_add_func("/reconciliation/auto-sweep-measured", test_auto_sweep_measured);
 	g_test_add_data_func("/reconciliation/http-staged", GINT_TO_POINTER(1), test_http);
 	g_test_add_data_func("/reconciliation/assistant-stages", GINT_TO_POINTER(VENTURE_AI_POLICY_CONFIRM_WRITES), test_assistant_stages);
 	g_test_add_data_func("/reconciliation/assistant-autonomous-stages", GINT_TO_POINTER(VENTURE_AI_POLICY_AUTONOMOUS), test_assistant_stages);

@@ -57,6 +57,28 @@ JsonNode *venture_reconciliation_service_suggest(VentureReconciliationService *s
  *
  * Returns: (transfer full) (nullable): suggestions and confirmations
  */
+/**
+ * venture_reconciliation_service_auto: (skip)
+ * @self: service
+ * @organization_id: one organization
+ * @auto_threshold: confidence at or above which a match is applied (0: never)
+ * @review_threshold: confidence at or above which it goes on the check list
+ * @limit: unmatched bank lines read, at most 500
+ * @dry_run: decide and report without applying anything
+ * @actor: (nullable): who ran the sweep; named beside the automation
+ * @error: (out) (optional): error location
+ *
+ * The automatic matching sweep (VENTURE #664): every matcher is asked about
+ * each unmatched bank line. One clear answer at or above @auto_threshold is
+ * applied through the banking service as "matched automatically" (undone
+ * with unmatch); one from @review_threshold is put on the "check these"
+ * list with its suggested record; the rest are skipped.
+ *
+ * Returns: (transfer full) (nullable): {applied, check, skipped, dry_run, note}
+ */
+JsonNode *venture_reconciliation_service_auto(VentureReconciliationService *self, gint64 organization_id,
+	gint auto_threshold, gint review_threshold, guint limit, gboolean dry_run, const VentureActor *actor,
+	GError **error);
 JsonNode *venture_reconciliation_service_request(VentureReconciliationService *self,
 	JsonObject *input, const VentureActor *actor, const gchar *via, GError **error);
 G_END_DECLS

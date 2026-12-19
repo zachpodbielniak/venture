@@ -229,6 +229,21 @@ VentureConfirmationStore *
 venture_context_get_confirmations(VentureContext *self);
 
 /**
+ * venture_context_set_decider: (skip)
+ * @self: a #VentureContext
+ * @decider: (nullable): an AiDecider for the decisions matcher
+ *
+ * Replaces the typed-decision model the decisions matcher asks (VENTURE
+ * #664); %NULL removes the matcher. Without a call, the matcher is made
+ * from `reconciliation.decider_url` when that is set.
+ */
+void
+venture_context_set_decider(
+	VentureContext	*self,
+	GObject		*decider
+);
+
+/**
  * venture_context_set_ai_service:
  * @self: a #VentureContext
  * @service: (nullable): the AI service

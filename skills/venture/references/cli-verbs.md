@@ -73,7 +73,7 @@ take `organization_id=N` to work outside the default organization.
 | `purchase approve\|send\|receive\|match\|cancel\|return ID`, `sales-order allocate\|ship\|invoice\|cancel ID` | purchasing and fulfilment | [payables.md](payables.md) |
 | `supplier invite company_id= email=`, `supplier revoke ID` | supplier portal | [payables.md](payables.md) |
 | `capture ingest\|convert\|reject`, `claim submit\|approve\|pay ID`, `payroll import\|disburse\|reverse` | inbox, claims, payroll | [payables.md](payables.md) |
-| `bank ACTION ID [JSON\|@FILE]`, `bank match AUTO STATEMENT_ID`, `bankfeed sync ID [JSON]`, `reconcile suggest TYPE ID [--matcher] [--threshold]` | banking | [payables.md](payables.md) |
+| `bank ACTION ID [JSON\|@FILE]`, `bank match AUTO STATEMENT_ID`, `bankfeed sync ID [JSON]`, `reconcile suggest TYPE ID [--matcher] [--threshold]`, `reconcile auto [organization_id=N] [auto=N] [review=N] [dry_run=true]` | banking | [payables.md](payables.md) |
 | `tax-filing prepare\|review\|submit\|acknowledge\|amend`, `contractor-tax prepare\|review\|approve\|export` | returns and 1099-NEC | [payables.md](payables.md) |
 | `journal post ID`, `post backfill [--dry-run]` | posting | [ledger.md](ledger.md) |
 | `close open\|run\|sign\|complete\|reopen\|pack`, `accounting` | close workspace; next actions | [ledger.md](ledger.md) |
