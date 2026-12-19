@@ -14239,6 +14239,42 @@ venture_web_append_invoice_block(
 		}
 	}
 
+	/* A payment plan (VENTURE #663): each part, its due date and what it
+	 * still owes, worked out from the payments. */
+	if (venture_context_module_enabled(self->context, "receivables"))
+	{
+		g_autoptr(GPtrArray) parts = venture_payment_plan_parts(venture_context_get_database(self->context), id, NULL);
+		guint p;
+
+		if (parts != NULL && parts->len > 0)
+		{
+			g_string_append(content, "<div class=\"card-body payment-plan\"><table><caption>Payment plan</caption>"
+				"<thead><tr><th>Part</th><th>Due</th><th>Amount</th><th>Paid</th><th>Still to pay</th></tr></thead><tbody>");
+			for (p = 0; p < parts->len; p++)
+			{
+				VenturePaymentPlanPart *part = g_ptr_array_index(parts, p);
+				g_autoptr(GDateTime) due = NULL;
+				g_autofree gchar *day = NULL, *asked = NULL, *paid = NULL, *left = NULL;
+
+				g_object_get(part->installment, "due-at", &due, NULL);
+				day = venture_time_to_date_string(due, NULL);
+				asked = venture_money_to_display_string(part->amount, TRUE);
+				paid = venture_money_to_display_string(part->paid, TRUE);
+				left = venture_money_to_display_string(part->remaining, TRUE);
+				g_string_append_printf(content, "<tr><td>%" G_GINT64_FORMAT "</td><td>", part->position);
+				venture_html_escape_append(content, day);
+				g_string_append(content, "</td><td>");
+				venture_html_escape_append(content, asked);
+				g_string_append(content, "</td><td>");
+				venture_html_escape_append(content, paid);
+				g_string_append(content, "</td><td>");
+				venture_html_escape_append(content, left);
+				g_string_append(content, "</td></tr>");
+			}
+			g_string_append(content, "</tbody></table></div>");
+		}
+	}
+
 	/* The transitions this status allows, each a form so nothing here
 	 * depends on scripting. */
 	g_string_append(content, "<div class=\"card-body invoice-actions\">");

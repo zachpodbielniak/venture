@@ -252,6 +252,27 @@ venture_payment_plan_parts(VentureDatabase *database, gint64 invoice_id, GError 
 	return g_steal_pointer(&parts);
 }
 
+VentureMoney *
+venture_payment_plan_payable_now(VentureDatabase *database, gint64 invoice_id, const VentureMoney *balance)
+{
+	g_autoptr(GPtrArray) parts = NULL;
+	guint i;
+
+	parts = venture_payment_plan_parts(database, invoice_id, NULL);
+	for (i = 0; NULL != parts && i < parts->len; i++)
+	{
+		VenturePaymentPlanPart *part = g_ptr_array_index(parts, i);
+
+		if (part->remaining->amount <= 0)
+			continue;
+		if ((0 == g_ascii_strcasecmp(part->remaining->currency, balance->currency)) &&
+		    (part->remaining->amount < balance->amount))
+			return venture_money_copy(part->remaining);
+		break;
+	}
+	return venture_money_copy(balance);
+}
+
 /* --- Reminders -------------------------------------------------------------- */
 
 /* The email of the invoice's customer, or NULL. */

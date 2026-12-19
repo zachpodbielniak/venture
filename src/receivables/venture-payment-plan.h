@@ -106,6 +106,23 @@ GPtrArray *venture_payment_plan_create(VentureDatabase *database, VentureEntity 
 GPtrArray *venture_payment_plan_parts(VentureDatabase *database, gint64 invoice_id, GError **error);
 
 /**
+ * venture_payment_plan_payable_now: (skip)
+ * @database: the database
+ * @invoice_id: the invoice
+ * @balance: the invoice's balance now
+ *
+ * What the customer is asked to pay online now: the remainder of the first
+ * part still owed when the invoice has a plan and that is less than the
+ * balance, else the whole balance. Checkout reserves this amount and the
+ * settlement holds a completed payment to it, so a part is paid as a part
+ * and a change to the invoice while it is pending is still caught.
+ *
+ * Returns: (transfer full): the amount, in the balance's currency
+ */
+VentureMoney *venture_payment_plan_payable_now(VentureDatabase *database, gint64 invoice_id,
+	const VentureMoney *balance);
+
+/**
  * venture_payment_plan_remind_due: (skip)
  * @database: the database
  * @organization_id: one organization

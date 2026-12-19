@@ -343,6 +343,51 @@ test_pay_now_without_stripe_closed(Fixture *f, gconstpointer data)
 	pay_now_clear(&p);
 }
 
+/* VENTURE #663: an invoice paid in parts asks Checkout for the part due,
+ * not the whole balance, and a completed payment of that part settles it
+ * -- the settlement's "balance changed while pending" guard compares with
+ * what Checkout asked for. The customer's page shows the plan. */
+static void
+test_pay_now_plan_part(Fixture *f, gconstpointer data)
+{
+	PayNow p;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureWebServer) server = NULL;
+	g_autoptr(VentureEntity) invoice = NULL;
+	g_autoptr(GPtrArray) made = NULL;
+	g_autoptr(GDateTime) first = g_date_time_new_now_utc();
+	g_autofree gchar *state_directory = NULL, *checkout = NULL, *page = NULL, *body = NULL;
+	gint status;
+	(void)data;
+	pay_now_send(f, &p, TRUE, FALSE);
+	g_assert_nonnull(p.token);
+	made = venture_payment_plan_create(f->database, p.invoice, 2, first, 30, NULL, &error);
+	g_assert_no_error(error);
+	checkout = g_strdup_printf("/pay/%s/checkout", p.token);
+	page = g_strdup_printf("/pay/%s", p.token);
+	server = pay_now_server(f, &state_directory, FALSE);
+	g_assert_cmpuint(http_request(server, "GET", page, NULL, NULL, &body), ==, 200);
+	g_assert_nonnull(strstr(body, "Payment plan"));
+	g_assert_nonnull(strstr(body, "Pay now pays the part due now"));
+	g_clear_pointer(&body, g_free);
+	g_assert_cmpuint(http_request(server, "GET", checkout, NULL, NULL, NULL), ==, 303);
+	g_assert_cmpint(((FakeTransport *)p.transport)->checkout_unit_amount, ==, 5000);
+	{
+		const gchar *event = "{\"id\":\"evt_plan_part\",\"livemode\":false,\"type\":\"checkout.session.completed\",\"data\":{\"object\":{\"id\":\"cs_offline\",\"amount_total\":5000,\"currency\":\"usd\",\"payment_status\":\"paid\",\"payment_intent\":\"pi_plan_part\"}}}";
+		g_autofree gchar *sig = binding_signature(event, "whsec_original");
+		g_autoptr(GBytes) raw = g_bytes_new(event, strlen(event));
+		g_assert_true(venture_stripe_service_handle_webhook(p.service, raw, sig, &error));
+		g_assert_no_error(error);
+	}
+	invoice = venture_database_get(f->database, VENTURE_TYPE_INVOICE, venture_entity_get_id(p.invoice), &error);
+	g_assert_no_error(error);
+	g_object_get(invoice, "status", &status, NULL);
+	g_assert_cmpint(status, ==, VENTURE_INVOICE_STATUS_PARTIALLY_PAID);
+	venture_web_server_stop(server);
+	venture_test_remove_tree(state_directory);
+	pay_now_clear(&p);
+}
+
 /* One click: the link opens Checkout for that invoice. Only a verified
  * completion records the payment; after it the link says paid. */
 static void

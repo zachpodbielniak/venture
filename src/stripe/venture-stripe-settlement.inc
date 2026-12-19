@@ -38,8 +38,13 @@ stripe_settle_checkout(VentureStripeService *self, VentureEntity *checkout,
 	{
 		g_autoptr(VentureMoney) balance = venture_settlement_service_invoice_balance(
 			venture_settlement_service_get(self->database), invoice_id, NULL, error);
+		g_autoptr(VentureMoney) payable = NULL;
 		if (!balance) return FALSE;
-		if (!accept_balance_change && !money_equal(balance, expected))
+		/* What Checkout asked for: the balance, or the part due on an
+		 * invoice paid in parts (VENTURE #663). Anything else means the
+		 * invoice moved while the payment was pending. */
+		payable = venture_payment_plan_payable_now(self->database, invoice_id, balance);
+		if (!accept_balance_change && !money_equal(payable, expected))
 		{
 			refuse(error, "Invoice balance changed while payment was pending; reconcile the verified payment before allocating it");
 			return FALSE;

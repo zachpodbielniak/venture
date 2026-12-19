@@ -16,6 +16,8 @@ splits the balance into equal parts (the last takes the odd cent) as
 posts. `act invoice_installment 0 remind_due organization_id=N` emails
 each part due within three days or overdue, once a day per part, then
 `mail deliver`. One plan per invoice: delete its parts to make another.
+With a plan, the customer's Pay now (and Checkout) charges the part due,
+not the whole balance; the invoice and pay pages list the parts.
 
 ## Invoices: financial state comes from settlement
 

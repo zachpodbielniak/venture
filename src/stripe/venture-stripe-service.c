@@ -394,7 +394,9 @@ eligible(VentureStripeService *self, gint64 invoice_id, VentureEntity **invoice_
 	if (invoice_out) *invoice_out = g_steal_pointer(&invoice);
 	if (link_out) *link_out = NULL;
 	if (quantity_out) *quantity_out = 1;
-	if (expected_out) *expected_out = g_steal_pointer(&balance);
+	/* An invoice paid in parts asks for the part due, not the whole
+	 * balance (VENTURE #663). */
+	if (expected_out) *expected_out = venture_payment_plan_payable_now(self->database, invoice_id, balance);
 	return TRUE;
 }
 

@@ -1497,6 +1497,7 @@ main(int argc, char **argv)
 	g_test_add("/stripe/pay-now/email", Fixture, NULL, set_up, test_pay_now_email, tear_down);
 	g_test_add("/stripe/pay-now/without-stripe", Fixture, NULL, set_up, test_pay_now_without_stripe, tear_down);
 	g_test_add("/stripe/pay-now/without-stripe-closed", Fixture, NULL, set_up, test_pay_now_without_stripe_closed, tear_down);
+	g_test_add("/stripe/pay-now/plan-part", Fixture, NULL, set_up, test_pay_now_plan_part, tear_down);
 	g_test_add("/stripe/pay-now/connect-later", Fixture, NULL, set_up, test_pay_now_connect_later, tear_down);
 	g_test_add("/stripe/pay-now/connect-later-production", Fixture, "production", set_up, test_pay_now_connect_later, tear_down);
 	g_test_add("/stripe/pay-now/click", Fixture, NULL, set_up, test_pay_now_click, tear_down);

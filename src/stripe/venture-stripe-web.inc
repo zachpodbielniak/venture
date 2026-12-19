@@ -323,6 +323,42 @@ venture_web_stripe_payment_link(HtmxRequest *request, GHashTable *params, gpoint
 		g_string_append(html, "<p>Amount due: ");
 		venture_html_escape_append(html, amount);
 		g_string_append(html, "</p>");
+		/* An invoice paid in parts (VENTURE #663): each part, what is
+		 * still owed on it, and that Pay now pays the part due. */
+		{
+			g_autoptr(GPtrArray) parts = venture_payment_plan_parts(database, invoice_id, NULL);
+			g_autoptr(VentureMoney) now_due = venture_payment_plan_payable_now(database, invoice_id, balance);
+			guint p;
+
+			if (parts != NULL && parts->len > 0)
+			{
+				g_autofree gchar *due_now = venture_money_to_string(now_due);
+
+				g_string_append(html, "<table class=\"payment-plan\"><caption>Payment plan</caption>"
+					"<thead><tr><th>Part</th><th>Due</th><th>Amount</th><th>Still to pay</th></tr></thead><tbody>");
+				for (p = 0; p < parts->len; p++)
+				{
+					VenturePaymentPlanPart *part = g_ptr_array_index(parts, p);
+					g_autoptr(GDateTime) due = NULL;
+					g_autofree gchar *day = NULL, *asked = NULL, *left = NULL;
+
+					g_object_get(part->installment, "due-at", &due, NULL);
+					day = venture_time_to_date_string(due, NULL);
+					asked = venture_money_to_string(part->amount);
+					left = venture_money_to_string(part->remaining);
+					g_string_append_printf(html, "<tr><td>%" G_GINT64_FORMAT "</td><td>", part->position);
+					venture_html_escape_append(html, day);
+					g_string_append(html, "</td><td>");
+					venture_html_escape_append(html, asked);
+					g_string_append(html, "</td><td>");
+					venture_html_escape_append(html, left);
+					g_string_append(html, "</td></tr>");
+				}
+				g_string_append(html, "</tbody></table><p>Pay now pays the part due now: ");
+				venture_html_escape_append(html, due_now);
+				g_string_append(html, ".</p>");
+			}
+		}
 		/* The token is already in this page's address; the link only adds
 		 * the step. It is a link, not a form, for the same reason as the
 		 * email's: no Origin to be refused. */
