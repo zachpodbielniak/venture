@@ -75,9 +75,11 @@ external replay key, follow-up). *action* `log_call (s)`. `activity_type`.
 
 `sequence` (exit rules, send window, `weekdays`, `tracking`, `goal`),
 `sequence_step` (`channel` [email|call_task|sms_task|wait], delays,
-subject/body), `sequence_enrollment` (`status`
+subject/body, `attachments` JSON `[{"type":"document","id":N}]`, at most
+10, same organization), `sequence_enrollment` (`status`
 [active|paused|completed|exited|failed]; created via `sequence enroll`,
-progress service-owned), `sequence_delivery` (`state`
+progress service-owned; its own `attachments`, sent after the step's, are
+the one field a person may change later), `sequence_delivery` (`state`
 [pending|sent|failed|skipped]), `suppression` (`reason`
 [unsubscribed|bounced|complained|manual]), `sequence_link`,
 `sequence_tracking_event` (`kind` [open|click], `machine_reason`),

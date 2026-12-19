@@ -26,7 +26,9 @@ venturectl sequence status 17
 - `sequence run` processes due steps for one organization (an ISO
   timestamp with zone). Email steps atomically create pending
   `sequence_delivery` and `mail_message` rows. Run `mail deliver` for that
-  organization to submit them. Repeated sweeps recover older pending steps
+  organization to submit them. A step's `attachments` (documents) and the
+  enrollment's own go with it, fixed on the delivery when the step runs
+  (#657). Repeated sweeps recover older pending steps
   and preserve the same outbox identity across restarts. Only committed
   SMTP acceptance marks a sequence delivery sent.
 - Import a contact's reply with `mail sync`; it exits reply-sensitive

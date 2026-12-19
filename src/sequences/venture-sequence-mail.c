@@ -188,6 +188,98 @@ static void free_state(gpointer data)
 	g_free(self);
 }
 
+/* --- Attachments (VENTURE #657) ------------------------------------------ */
+
+/* Adds @list's document ids to @ids, refusing anything that is not one. */
+static gboolean attachments_collect(VentureDatabase *database, gint64 organization, const gchar *list,
+	GArray *ids, GError **error)
+{
+	g_autoptr(JsonNode) parsed = NULL;
+	JsonArray *array;
+	guint i;
+	if (venture_string_is_empty(list))
+		return TRUE;
+	parsed = json_from_string(list, NULL);
+	if (parsed == NULL || !JSON_NODE_HOLDS_ARRAY(parsed))
+		return refuse(error, "Attachments are a JSON array of {\"type\":\"document\",\"id\":N}");
+	array = json_node_get_array(parsed);
+	for (i = 0; i < json_array_get_length(array); i++) {
+		JsonNode *element = json_array_get_element(array, i);
+		JsonObject *ref;
+		g_autoptr(VentureEntity) document = NULL;
+		gint64 id;
+		guint j;
+		gboolean seen = FALSE;
+		if (!JSON_NODE_HOLDS_OBJECT(element))
+			return refuse(error, "Each attachment is {\"type\":\"document\",\"id\":N}");
+		ref = json_node_get_object(element);
+		id = venture_json_object_get_int(ref, "id", 0);
+		if (g_strcmp0(venture_json_object_get_string(ref, "type", "document"), "document") != 0 || id <= 0)
+			return refuse(error, "A sequence email attaches documents only: {\"type\":\"document\",\"id\":N}");
+		for (j = 0; j < ids->len; j++)
+			if (g_array_index(ids, gint64, j) == id)
+				seen = TRUE;
+		if (seen)
+			continue;
+		/* The outbox checks again when it sends; this says so when the
+		 * step is written, not days later when it runs. */
+		document = venture_database_get(database, VENTURE_TYPE_DOCUMENT, id, NULL);
+		if (document == NULL || venture_entity_is_deleted(document) ||
+		    venture_entity_get_organization_id(document) != organization) {
+			g_autofree gchar *message = g_strdup_printf("Attachment document #%" G_GINT64_FORMAT
+				" does not exist in this organization", id);
+			return refuse(error, message);
+		}
+		g_array_append_val(ids, id);
+		if (ids->len > VENTURE_SEQUENCE_MAX_ATTACHMENTS)
+			return refuse(error, "A sequence email carries at most 10 attachments");
+	}
+	return TRUE;
+}
+
+gchar *venture_sequence_attachments_merge(VentureDatabase *database, gint64 organization,
+	const gchar *step, const gchar *enrollment, GError **error)
+{
+	g_autoptr(GArray) ids = g_array_new(FALSE, FALSE, sizeof(gint64));
+	g_autoptr(JsonBuilder) builder = NULL;
+	g_autoptr(JsonNode) root = NULL;
+	guint i;
+	if (!attachments_collect(database, organization, step, ids, error) ||
+	    !attachments_collect(database, organization, enrollment, ids, error))
+		return NULL;
+	if (ids->len == 0)
+		return g_strdup("");
+	builder = json_builder_new();
+	json_builder_begin_array(builder);
+	for (i = 0; i < ids->len; i++) {
+		json_builder_begin_object(builder);
+		json_builder_set_member_name(builder, "type");
+		json_builder_add_string_value(builder, "document");
+		json_builder_set_member_name(builder, "id");
+		json_builder_add_int_value(builder, g_array_index(ids, gint64, i));
+		json_builder_end_object(builder);
+	}
+	json_builder_end_array(builder);
+	root = json_builder_get_root(builder);
+	return json_to_string(root, FALSE);
+}
+
+/* A step's or an enrollment's list is checked when it is written, never
+ * when kept: a document deleted since stays referenced until somebody
+ * edits the list, and the outbox refuses it at sending. */
+static gboolean validate_attachments(VentureDatabase *database, VentureEntity *entity, VentureEntity *previous,
+	gpointer data, GError **error)
+{
+	g_autofree gchar *now = string(entity, "attachments");
+	g_autofree gchar *before = previous != NULL ? string(previous, "attachments") : NULL;
+	g_autofree gchar *merged = NULL;
+	(void)data;
+	if (venture_string_is_empty(now) || g_strcmp0(now, before) == 0)
+		return TRUE;
+	merged = venture_sequence_attachments_merge(database, venture_entity_get_organization_id(entity), now, NULL, error);
+	return merged != NULL;
+}
+
 void venture_sequence_mail_install(VentureSequenceService *service, VentureDatabase *database)
 {
 	SequenceMail *self = g_new0(SequenceMail, 1);
@@ -197,6 +289,8 @@ void venture_sequence_mail_install(VentureSequenceService *service, VentureDatab
 	self->outcomes = g_array_new(FALSE, FALSE, sizeof(gint64));
 	g_object_set_data_full(G_OBJECT(service), STATE_KEY, self, free_state);
 	venture_database_add_save_validator(database, VENTURE_TYPE_MAIL_MESSAGE, validate, self, NULL);
+	venture_database_add_save_validator(database, VENTURE_TYPE_SEQUENCE_STEP, validate_attachments, NULL, NULL);
+	venture_database_add_save_validator(database, VENTURE_TYPE_SEQUENCE_ENROLLMENT, validate_attachments, NULL, NULL);
 	g_signal_connect_object(database, "entity-saved", G_CALLBACK(saved), service, 0);
 	g_signal_connect_object(database, "transaction-finished", G_CALLBACK(finished), service, 0);
 	g_signal_connect_object(outbox, "before-claim", G_CALLBACK(before_claim), service, 0);
@@ -211,6 +305,7 @@ VentureMailMessage *venture_sequence_mail_build(VentureDatabase *database, Ventu
 	g_autofree gchar *key = NULL, *recipient = NULL, *subject = NULL, *body = NULL, *private_body = NULL;
 	g_autofree gchar *text = NULL, *private_text = NULL, *token = NULL, *base = NULL, *url = NULL, *html = NULL;
 	g_autofree gchar *private_html = NULL, *escaped_url = NULL, *footer_text = NULL;
+	g_autofree gchar *attachments = NULL;
 	gboolean markup;
 	enrollment = reference(database, VENTURE_TYPE_SEQUENCE_ENROLLMENT, number(delivery, "enrollment-id"), org, error);
 	if (enrollment == NULL) return NULL;
@@ -221,6 +316,7 @@ VentureMailMessage *venture_sequence_mail_build(VentureDatabase *database, Ventu
 	subject = string(delivery, "subject");
 	body = string(delivery, "body");
 	private_body = string(delivery, "private-body");
+	attachments = string(delivery, "attachments");
 	token = string(delivery, "unsubscribe-token");
 	g_object_get(venture_sequence_service_get(database), "base-url", &base, NULL);
 	if (token == NULL || *token == '\0' || base == NULL || *base == '\0') {
@@ -262,6 +358,7 @@ VentureMailMessage *venture_sequence_mail_build(VentureDatabase *database, Ventu
 		"private-html-body", private_html != NULL ? private_html : private_text != NULL ? private_body : NULL,
 		"private-unsubscribe-url", url,
 		"related-type", "sequence_delivery", "related-id", venture_entity_get_id(delivery),
+		"attachments", venture_string_is_empty(attachments) ? NULL : attachments,
 		"idempotency-key", key, NULL);
 }
 gboolean venture_sequence_mail_enqueue(VentureDatabase *database, VentureEntity *delivery,

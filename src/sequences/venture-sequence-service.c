@@ -619,8 +619,18 @@ process_save(VentureSequenceService *self, VentureEntity *row, const VentureActo
 	}
 	if (type == VENTURE_TYPE_SEQUENCE_ENROLLMENT)
 	{
+		/* The one field a person may change on an enrollment is the
+		 * prospect's own attachments: a mockup made for them after they
+		 * were enrolled (VENTURE #657). Everything else is the service's
+		 * progress. The attachments validator checks the list. */
 		if (previous != NULL)
+		{
+			g_autoptr(JsonNode) diff = venture_entity_diff(previous, row);
+			JsonObject *changed = (diff != NULL && JSON_NODE_HOLDS_OBJECT(diff)) ? json_node_get_object(diff) : NULL;
+			if (changed != NULL && json_object_get_size(changed) == 1 && json_object_has_member(changed, "attachments"))
+				return persist(self, row, actor, error);
 			return refuse(error, VENTURE_ERROR_VALIDATION, "Use VentureSequenceService to change an enrollment");
+		}
 		{
 			g_autoptr(GDateTime) goal = NULL;
 			g_autoptr(GDateTime) next = NULL;
@@ -1066,6 +1076,19 @@ execute_step(VentureSequenceService *self, VentureEntity *row, VentureEntity *se
 		g_autofree gchar *email = normalized_email(contact);
 		if (strchr(email, '@') == NULL)
 			refuse(&render_error, VENTURE_ERROR_VALIDATION, "Email step requires a contact email address");
+	}
+	/* The documents that go with an email, fixed now: the step's, then
+	 * this contact's own (VENTURE #657). A document deleted since the list
+	 * was written fails the step here, with the reason, rather than
+	 * sending the email without it. */
+	if (render_error == NULL && channel == 0)
+	{
+		g_autofree gchar *step_files = string(step, "attachments");
+		g_autofree gchar *own_files = string(row, "attachments");
+		g_autofree gchar *files = venture_sequence_attachments_merge(self->database, org,
+			step_files, own_files, &render_error);
+		if (files != NULL)
+			g_object_set(delivery, "attachments", *files != '\0' ? files : NULL, NULL);
 	}
 	if (render_error == NULL && number(step, "survey-form-id") > 0)
 	{

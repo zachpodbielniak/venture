@@ -73,6 +73,22 @@ copy the private body into a log, activity record or tracking destination.
 The link uses the sequence =base-url= and the sweep's clock. Only email
 steps can carry a survey. See [[file:forms.org][Forms: prefill and personal links]].
 
+** Attachments
+
+An email step can send documents with it (VENTURE #657): a first-touch email that carries one image -- a before/after mockup -- instead of a link, which spam filters score against. Upload the file as a document, then set the step's =attachments= to a JSON list of references:
+
+#+begin_src sh
+venturectl update sequence_step 12 'attachments=[{"type":"document","id":41}]'
+#+end_src
+
+An enrollment carries the prospect's own documents the same way, sent with every email step after the step's own: a mockup made for one prospect. It may be given when enrolling or set later -- the attachments are the one field of an enrollment a person may change; its progress stays the service's. A document named in both goes once.
+
+- Only documents of the step's (or enrollment's) organization, at most ten, and nothing but documents: the list is checked when written, never when kept, so a document deleted since is refused when the step runs.
+- The list is fixed on the =sequence_delivery= (=attachments=) when the step runs, and handed to the outbox, which reads each file then -- an edit to the file afterwards does not change what was queued -- and holds the 20 MiB bound for all of them together ([[file:mail.org][Mail]]).
+- A step whose documents cannot be sent fails with the reason on its delivery, as a rendering error does; it does not go out without them. The [[file:mail.org][mail preview]] builds the same message, so it shows them.
+
+Storage: migration =001086_sequence_attachments=.
+
 * Running and inspecting steps
 
 Call =venture_sequence_service_run_due()=, =venturectl sequence run= or

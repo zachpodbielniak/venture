@@ -503,9 +503,132 @@ static void test_private_body(Fixture *f, gconstpointer unused)
 	g_assert_null(strstr(public_json, "personal="));
 }
 
+/* A document with @contents under @root, filed in @organization. */
+static gint64 attachable(Fixture *f, const gchar *root, gint64 organization, const gchar *name, const gchar *contents)
+{
+	g_autoptr(VentureDocument) document = venture_document_new();
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *path = g_build_filename(root, name, NULL);
+	g_assert_true(g_file_set_contents(path, contents, -1, &error));
+	g_assert_no_error(error);
+	g_object_set(document, "organization-id", organization, "title", name, "path", path,
+		"mime-type", "image/png", NULL);
+	g_assert_true(venture_document_service_save_attachment(venture_document_service_get(f->db),
+		VENTURE_ENTITY(document), root, NULL, &error));
+	g_assert_no_error(error);
+	return venture_entity_get_id(VENTURE_ENTITY(document));
+}
+
+/*
+ * VENTURE #657: a first-touch email sends one image -- a before/after
+ * mockup made for that prospect -- instead of a link. A step had a subject
+ * and a body and nothing else, so that email went out without it or
+ * outside the sequence. A step now carries documents, an enrollment carries
+ * the prospect's own, and the outbox is handed both, step's first, once
+ * each; the delivery keeps what went.
+ */
+static void test_attachments(Fixture *f, gconstpointer unused)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_SEQUENCE_STEP);
+	g_autoptr(VentureEntity) step = NULL;
+	g_autoptr(VentureEntity) delivery = NULL;
+	g_autoptr(GPtrArray) queued = NULL;
+	g_autoptr(VentureOrganization) other = venture_organization_new();
+	g_autofree gchar *root = NULL, *step_refs = NULL, *own_refs = NULL, *expected = NULL;
+	g_autofree gchar *sent = NULL, *kept = NULL;
+	GString *many = g_string_new("[");
+	gint64 brochure, mockup, theirs, delivery_id = 0;
+	guint i;
+	(void)unused;
+
+	root = g_dir_make_tmp("venture-sequence-attach-XXXXXX", &error);
+	g_assert_no_error(error);
+	g_object_set(venture_context_get_mail_outbox(f->context), "attachment-root", root, NULL);
+	brochure = attachable(f, root, 1, "brochure.png", "brochure bytes");
+	mockup = attachable(f, root, 1, "mockup.png", "mockup bytes");
+	g_object_set(other, "name", "Other", "slug", "other", NULL);
+	save(f, VENTURE_ENTITY(other));
+	theirs = attachable(f, root, venture_entity_get_id(VENTURE_ENTITY(other)), "theirs.png", "not ours");
+
+	venture_query_add_order(query, "position", VENTURE_SORT_ASCENDING, NULL);
+	step = venture_database_find_one(f->db, query, &error);
+	g_assert_no_error(error);
+
+	/* Refused when written: another organization's document, something
+	 * that is not a document, and more than ten. */
+	step_refs = g_strdup_printf("[{\"type\":\"document\",\"id\":%" G_GINT64_FORMAT "}]", theirs);
+	g_object_set(step, "attachments", step_refs, NULL);
+	g_assert_false(venture_database_save(f->db, step, NULL, &error));
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
+	g_clear_error(&error);
+	g_clear_object(&step);
+	step = venture_database_find_one(f->db, query, &error);
+	g_object_set(step, "attachments", "[{\"type\":\"inline\",\"name\":\"x\",\"data\":\"eA==\"}]", NULL);
+	g_assert_false(venture_database_save(f->db, step, NULL, &error));
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
+	g_clear_error(&error);
+	for (i = 0; i < 11; i++) {
+		g_autofree gchar *name = g_strdup_printf("page-%u.png", i);
+		g_string_append_printf(many, "%s{\"type\":\"document\",\"id\":%" G_GINT64_FORMAT "}", i ? "," : "",
+			attachable(f, root, 1, name, "page"));
+	}
+	g_string_append_c(many, ']');
+	g_clear_object(&step);
+	step = venture_database_find_one(f->db, query, &error);
+	g_object_set(step, "attachments", many->str, NULL);
+	g_assert_false(venture_database_save(f->db, step, NULL, &error));
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
+	g_clear_error(&error);
+	g_string_free(many, TRUE);
+
+	/* The step's brochure, and this prospect's mockup (and the brochure
+	 * again, which goes once). */
+	g_clear_object(&step);
+	step = venture_database_find_one(f->db, query, &error);
+	g_clear_pointer(&step_refs, g_free);
+	step_refs = g_strdup_printf("[{\"type\":\"document\",\"id\":%" G_GINT64_FORMAT "}]", brochure);
+	g_object_set(step, "attachments", step_refs, NULL);
+	save(f, step);
+	own_refs = g_strdup_printf("[{\"type\":\"document\",\"id\":%" G_GINT64_FORMAT "},{\"type\":\"document\",\"id\":%" G_GINT64_FORMAT "}]",
+		mockup, brochure);
+	/* The attachments are the one thing a person may change on an
+	 * enrollment; with anything else beside them it is still refused. */
+	g_object_set(f->enrollment, "attachments", own_refs, "enrollment-reason", "rewritten", NULL);
+	g_assert_false(venture_database_save(f->db, f->enrollment, NULL, &error));
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
+	g_clear_error(&error);
+	{
+		gint64 enrollment_id = venture_entity_get_id(f->enrollment);
+		g_clear_object(&f->enrollment);
+		f->enrollment = venture_database_get(f->db, VENTURE_TYPE_SEQUENCE_ENROLLMENT, enrollment_id, &error);
+	}
+	g_assert_no_error(error);
+	g_object_set(f->enrollment, "attachments", own_refs, NULL);
+	save(f, f->enrollment);
+
+	run(f, 1);
+	queued = messages(f);
+	g_assert_cmpuint(queued->len, ==, 1);
+	g_object_get(g_ptr_array_index(queued, 0), "attachments", &sent, "related-id", &delivery_id, NULL);
+	expected = g_strdup_printf("[{\"type\":\"document\",\"id\":%" G_GINT64_FORMAT "},{\"type\":\"document\",\"id\":%" G_GINT64_FORMAT "}]",
+		brochure, mockup);
+	g_assert_cmpstr(sent, ==, expected);
+	delivery = venture_database_get(f->db, VENTURE_TYPE_SEQUENCE_DELIVERY, delivery_id, &error);
+	g_assert_no_error(error);
+	g_object_get(delivery, "attachments", &kept, NULL);
+	g_assert_cmpstr(kept, ==, expected);
+
+	/* It goes: the outbox read both documents when it queued them. */
+	g_assert_cmpint(venture_mail_outbox_deliver_due(venture_context_get_mail_outbox(f->context), 1, 10, f->now, NULL, &error), ==, 1);
+	g_assert_no_error(error);
+	venture_test_remove_tree(root);
+}
+
 int main(int argc, char **argv)
 {
 	g_test_init(&argc, &argv, NULL);
+	g_test_add("/sequence-mail/attachments", Fixture, NULL, setup, test_attachments, teardown);
 	g_test_add("/sequence-mail/outbox", Fixture, NULL, setup, test_outbox, teardown);
 	g_test_add("/sequence-mail/unsubscribe-trailing-slash", Fixture, NULL, setup, test_unsubscribe_trailing_slash, teardown);
 	g_test_add("/sequence-mail/missing-public-url", Fixture, NULL, setup, test_missing_public_url, teardown);

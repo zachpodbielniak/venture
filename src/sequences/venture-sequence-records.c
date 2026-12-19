@@ -168,6 +168,9 @@ static const VentureFieldDecl sequence_step_fields[] = {
 	VENTURE_FIELD("no-position", "If no, go to", "Step position when it did not; empty is the next step", VENTURE_FIELD_KIND_INTEGER, VENTURE_COLUMN_FLAG_NONE),
 	VENTURE_FIELD("then-position", "Then go to", "Step position after this one; empty is the next step", VENTURE_FIELD_KIND_INTEGER, VENTURE_COLUMN_FLAG_NONE),
 	VENTURE_FIELD("end-after", "End after this step", "The journey finishes here, for the last step of a path", VENTURE_FIELD_KIND_BOOLEAN, VENTURE_COLUMN_FLAG_NONE),
+	/* Documents sent with an email step (VENTURE #657), as the outbox takes
+	 * them: [{"type":"document","id":N}]. Checked when written. */
+	VENTURE_FIELD("attachments", "Attachments", "Documents sent with this email: a JSON array of {\"type\":\"document\",\"id\":N}, at most 10, 20 MiB in all", VENTURE_FIELD_KIND_JSON, VENTURE_COLUMN_FLAG_NONE),
 };
 VENTURE_DEFINE_ENTITY(VentureSequenceStep, venture_sequence_step, sequence_step_fields)
 static const VentureFieldDecl sequence_enrollment_fields[] = {
@@ -189,6 +192,9 @@ static const VentureFieldDecl sequence_enrollment_fields[] = {
 	 * journey, the event's identity and the contact, deleted rows too. */
 	VENTURE_FIELD("trigger-key", "Trigger identity", "Derived: journey, event and contact", VENTURE_FIELD_KIND_STRING, VENTURE_COLUMN_FLAG_UNIQUE_ORGANIZATION | VENTURE_COLUMN_FLAG_TECHNICAL),
 	VENTURE_FIELD_REF("trigger-id", "Trigger", "The trigger that enrolled this contact", "sequence_trigger", VENTURE_COLUMN_FLAG_INDEXED),
+	/* This prospect's own documents, sent with every email step after the
+	 * step's own: a mockup made for one prospect (VENTURE #657). */
+	VENTURE_FIELD("attachments", "Attachments for this contact", "Documents sent with every email step to this contact, after the step's own: a JSON array of {\"type\":\"document\",\"id\":N}", VENTURE_FIELD_KIND_JSON, VENTURE_COLUMN_FLAG_NONE),
 };
 VENTURE_DEFINE_ENTITY(VentureSequenceEnrollment, venture_sequence_enrollment, sequence_enrollment_fields)
 static const VentureFieldDecl sequence_delivery_fields[] = {
@@ -208,6 +214,9 @@ static const VentureFieldDecl sequence_delivery_fields[] = {
 	VENTURE_FIELD("unsubscribe-token", "Unsubscribe token", "Per-delivery secret for the unsubscribe link", VENTURE_FIELD_KIND_STRING, VENTURE_COLUMN_FLAG_INDEXED | VENTURE_COLUMN_FLAG_SENSITIVE),
 	VENTURE_FIELD("unsubscribe-email", "Unsubscribe email", "Address that received the unsubscribe link", VENTURE_FIELD_KIND_STRING, VENTURE_COLUMN_FLAG_SENSITIVE),
 	VENTURE_FIELD("branch-result", "Branch taken", "For a branch step: yes or no", VENTURE_FIELD_KIND_STRING, VENTURE_COLUMN_FLAG_NONE),
+	/* What went with this email, fixed when the step ran: the step's
+	 * documents then the enrollment's, as the outbox was handed them. */
+	VENTURE_FIELD("attachments", "Attachments", "The documents sent with this email, fixed when the step ran", VENTURE_FIELD_KIND_JSON, VENTURE_COLUMN_FLAG_NONE),
 };
 VENTURE_DEFINE_ENTITY(VentureSequenceDelivery, venture_sequence_delivery, sequence_delivery_fields)
 static const VentureFieldDecl suppression_fields[] = {

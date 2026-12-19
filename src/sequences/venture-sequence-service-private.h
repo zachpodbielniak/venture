@@ -19,6 +19,14 @@ gboolean venture_sequences_save_hook(VentureDatabase *database, VentureEntity *r
 	const VentureActor *actor, VentureSequenceSaveContinuation save, gboolean *handled, GError **error);
 
 void venture_sequence_mail_install(VentureSequenceService *service, VentureDatabase *database);
+/* The attachments an email delivery carries (VENTURE #657): @step's
+ * documents then @enrollment's, duplicates dropped, as the outbox's JSON;
+ * NULL when there are none. Refuses a malformed list, a non-document, a
+ * document of another organization or a deleted one, and more than
+ * VENTURE_SEQUENCE_MAX_ATTACHMENTS; the outbox holds the 20 MiB bound. */
+#define VENTURE_SEQUENCE_MAX_ATTACHMENTS 10
+gchar *venture_sequence_attachments_merge(VentureDatabase *database, gint64 organization,
+	const gchar *step, const gchar *enrollment, GError **error);
 /* The message the outbox would store for an email delivery; writes nothing.
  * The enqueue path and the mail preview both build through it. */
 VentureMailMessage *venture_sequence_mail_build(VentureDatabase *database, VentureEntity *delivery, GError **error);
