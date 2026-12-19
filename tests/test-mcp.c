@@ -1887,6 +1887,157 @@ test_confirmations_endpoints(void)
 
 /* --- Entry point --------------------------------------------------------- */
 
+/* --- Action tools (VENTURE #669) ------------------------------------------ */
+
+/* A tools/call of @tool on record 4 with integer arguments name, value, ... */
+static JsonNode *
+action_call(
+	VentureMcpServer	*server,
+	const gchar		*tool,
+	const gchar		*extra_name,
+	gint64			 extra_value
+){
+	g_autoptr(JsonBuilder) builder = json_builder_new();
+	g_autoptr(JsonNode) request = NULL;
+
+	json_builder_begin_object(builder);
+	json_builder_set_member_name(builder, "name");
+	json_builder_add_string_value(builder, tool);
+	json_builder_set_member_name(builder, "arguments");
+	json_builder_begin_object(builder);
+	json_builder_set_member_name(builder, "id");
+	json_builder_add_int_value(builder, 4);
+	if (NULL != extra_name)
+	{
+		json_builder_set_member_name(builder, extra_name);
+		json_builder_add_int_value(builder, extra_value);
+	}
+	json_builder_end_object(builder);
+	json_builder_end_object(builder);
+	request = rpc_request("tools/call", json_builder_get_root(builder));
+	return venture_mcp_server_handle(server, request);
+}
+
+/*
+ * Every action the schema offers is a tool, not only the stageable ones.
+ * A job's assign was offered and its status moves were not, so an owner's
+ * agent could make a job and never send anybody to it; the same gap hid
+ * marketing delivery and Stripe collection.
+ */
+static void
+test_actions_every_one_listed(void)
+{
+	g_autoptr(VentureMcpServer) server = NULL;
+	g_autoptr(JsonNode) tools = NULL;
+	JsonArray *array;
+	gboolean assign = FALSE, on_the_way = FALSE;
+	guint i;
+
+	server = server_with_fixture_staging("schema-with-actions.json", TRUE, NULL);
+	tools = venture_mcp_catalog_get_tools(venture_mcp_server_get_catalog(server));
+	array = json_node_get_array(tools);
+	for (i = 0; i < json_array_get_length(array); i++)
+	{
+		JsonObject *tool = json_array_get_object_element(array, i);
+		const gchar *name = json_object_get_string_member(tool, "name");
+		const gchar *description = json_object_get_string_member(tool, "description");
+
+		if (0 == g_strcmp0(name, "venture_job_assign"))
+		{
+			assign = TRUE;
+			g_assert_nonnull(strstr(description, "Staged for approval"));
+		}
+		if (0 == g_strcmp0(name, "venture_job_on_the_way"))
+		{
+			on_the_way = TRUE;
+			g_assert_nonnull(strstr(description, "--apply-writes"));
+		}
+	}
+	g_assert_true(assign);
+	g_assert_true(on_the_way);
+}
+
+/*
+ * Staging on: a stageable action is staged and says so; one that cannot be
+ * staged is refused without anything crossing the wire.
+ */
+static void
+test_actions_staging_on(void)
+{
+	g_autoptr(VentureMcpServer) server = NULL;
+	g_autoptr(JsonNode) staged = NULL;
+	g_autoptr(JsonNode) refused = NULL;
+	MockTransport *mock;
+	const gchar *text;
+	gboolean is_error;
+	guint calls;
+
+	server = server_with_fixture_staging("schema-with-actions.json", TRUE, &mock);
+	mock_transport_answer(mock, 202, "application/json",
+		"{\"status\": \"awaiting_approval\", \"staged\": true, "
+		"\"confirmation\": {\"id\": \"b7c2\"}}");
+	staged = action_call(server, "venture_job_assign", "user_id", 9);
+	text = result_text(staged, &is_error);
+	g_assert_false(is_error);
+	g_assert_cmpstr(mock->last_path, ==, "/api/v1/job/4/actions/assign?stage=1");
+	g_assert_nonnull(strstr(mock->last_body, "\"user_id\":9"));
+	g_assert_nonnull(strstr(text, "Not applied yet"));
+
+	calls = mock->calls;
+	refused = action_call(server, "venture_job_on_the_way", NULL, 0);
+	text = result_text(refused, &is_error);
+	g_assert_true(is_error);
+	g_assert_nonnull(strstr(text, "--apply-writes"));
+	g_assert_cmpuint(mock->calls, ==, calls);
+}
+
+/*
+ * --apply-writes: both are applied, with no stage parameter, and the answer
+ * is the action's own result. The old handler hardcoded ?stage=1 and
+ * called every reply staged.
+ */
+static void
+test_actions_apply_writes(void)
+{
+	g_autoptr(VentureMcpServer) server = NULL;
+	g_autoptr(JsonNode) applied = NULL;
+	g_autoptr(JsonNode) moved = NULL;
+	MockTransport *mock;
+	const gchar *text;
+	gboolean is_error;
+
+	server = server_with_fixture_staging("schema-with-actions.json", TRUE, &mock);
+	venture_mcp_server_set_stage_writes(server, FALSE);
+	mock_transport_answer(mock, 200, "application/json",
+		"{\"type\": \"job\", \"id\": 4, \"status\": \"on_the_way\"}");
+	moved = action_call(server, "venture_job_on_the_way", NULL, 0);
+	text = result_text(moved, &is_error);
+	g_assert_false(is_error);
+	g_assert_cmpstr(mock->last_path, ==, "/api/v1/job/4/actions/on_the_way");
+	g_assert_nonnull(strstr(text, "on_the_way"));
+	g_assert_null(strstr(text, "Not applied"));
+
+	applied = action_call(server, "venture_job_assign", "user_id", 9);
+	text = result_text(applied, &is_error);
+	g_assert_false(is_error);
+	g_assert_cmpstr(mock->last_path, ==, "/api/v1/job/4/actions/assign");
+	g_assert_null(strstr(text, "Not applied"));
+
+	/* Accounting work that can wait for a person still does: a generated
+	 * tool is never an unattended posting, even under --apply-writes. */
+	{
+		g_autoptr(JsonNode) posted = NULL;
+
+		mock_transport_answer(mock, 202, "application/json",
+			"{\"status\": \"awaiting_approval\", \"staged\": true, \"confirmation\": {\"id\": \"j1\"}}");
+		posted = action_call(server, "venture_journal_post", NULL, 0);
+		text = result_text(posted, &is_error);
+		g_assert_false(is_error);
+		g_assert_cmpstr(mock->last_path, ==, "/api/v1/journal/4/actions/post?stage=1");
+		g_assert_nonnull(strstr(text, "Not applied yet"));
+	}
+}
+
 int
 main(
 	int	  argc,
@@ -1895,6 +2046,9 @@ main(
 	g_test_init(&argc, &argv, NULL);
 
 	g_test_add_func("/mcp/apply-low-risk-writes", test_apply_low_risk_writes);
+	g_test_add_func("/mcp/actions/every-one-listed", test_actions_every_one_listed);
+	g_test_add_func("/mcp/actions/staging-on", test_actions_staging_on);
+	g_test_add_func("/mcp/actions/apply-writes", test_actions_apply_writes);
 	g_test_add_func("/mcp/catalog/from-schema", test_catalog_from_schema);
 	g_test_add_func("/mcp/catalog/new-type-needs-no-code",
 	                test_catalog_new_type_needs_no_code);

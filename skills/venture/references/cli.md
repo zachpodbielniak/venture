@@ -170,8 +170,8 @@ to `VENTURE_SERVER`); `--server` is fine. Its tools (`venture_schema`,
 `venture_confirmations`, `venture_modules`, `venture_links`,
 `venture_link`, `venture_dashboards`, `venture_dashboard`,
 `venture_dashboard_build`, `venture_factory`, `venture_inbox`,
-`venture_runs`, `venture_desk`, plus `venture_TYPE_ACTION` per stageable
-action) are generated from `/api/v1/schema` at startup.
+`venture_runs`, `venture_desk`, plus `venture_TYPE_ACTION` for every
+action the schema offers) are generated from `/api/v1/schema` at startup.
 
 **Writes are staged** (`?stage=1`) unless started with `--apply-writes`;
 the tool answers with the confirmation id and the routes that decide it,
@@ -181,8 +181,12 @@ the assistant's own. Against a VENTURE too old to stage (no
 prints the request it would have sent, sends nothing, and says nothing is
 queued. Read which one you got -- telling somebody to approve a change that
 was never sent wastes their time and leaves it unmade. Generated action
-tools always stage, even with `--apply-writes`; building a dashboard and
-publishing a release refuse while staging is on.
+tools stage a stageable action while staging is on and apply it under
+`--apply-writes` -- except a `financial` one (posting, settling), which
+always stages; an action that cannot be staged (a job's `on_the_way`,
+marketing delivery) runs only under `--apply-writes` and is refused, with
+nothing sent, otherwise (#669). Building a dashboard and publishing a
+release refuse while staging is on.
 
 **The same tools over HTTPS.** An agent that cannot spawn a process (grok,
 a claude.ai "Remote HTTPS" connector) points at the server's own

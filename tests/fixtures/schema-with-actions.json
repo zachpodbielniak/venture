@@ -1,0 +1,109 @@
+[
+  {
+    "name": "job",
+    "plural": "jobs",
+    "table": "jobs",
+    "fields": [
+      {
+        "name": "id",
+        "label": "Id",
+        "type": "integer",
+        "required": false,
+        "show_in_list": true,
+        "order": 0
+      },
+      {
+        "name": "title",
+        "label": "Title",
+        "type": "string",
+        "required": true,
+        "show_in_list": true,
+        "order": 1
+      }
+    ],
+    "actions": [
+      {
+        "name": "assign",
+        "type_name": "job",
+        "label": "Assign",
+        "description": "Assign the job to a technician.",
+        "stageable": true,
+        "type_level": false,
+        "roles": "editor",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "user_id": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "user_id"
+          ],
+          "additionalProperties": false
+        },
+        "parameters": [],
+        "financial": false
+      },
+      {
+        "name": "on_the_way",
+        "type_name": "job",
+        "label": "On my way",
+        "description": "A technician has set off for the job.",
+        "stageable": false,
+        "type_level": false,
+        "roles": "editor",
+        "input_schema": {
+          "type": "object",
+          "properties": {},
+          "required": [],
+          "additionalProperties": false
+        },
+        "parameters": [],
+        "financial": false
+      }
+    ]
+  },
+  {
+    "name": "journal",
+    "plural": "journals",
+    "table": "journals",
+    "fields": [
+      {
+        "name": "id",
+        "label": "Id",
+        "type": "integer",
+        "required": false,
+        "show_in_list": true,
+        "order": 0
+      },
+      {
+        "name": "memo",
+        "label": "Memo",
+        "type": "string",
+        "required": false,
+        "show_in_list": true,
+        "order": 1
+      }
+    ],
+    "actions": [
+      {
+        "name": "post",
+        "type_name": "journal",
+        "label": "Post",
+        "description": "Post the journal.",
+        "stageable": true,
+        "financial": true,
+        "type_level": false,
+        "roles": "editor",
+        "input_schema": {
+          "type": "object",
+          "properties": {},
+          "required": [],
+          "additionalProperties": false
+        },
+        "parameters": []
+      }
+    ]
+  }
+]

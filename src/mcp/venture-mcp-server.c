@@ -2483,6 +2483,9 @@ venture_mcp_tool_action(VentureMcpServer *self, const gchar *name, JsonObject *a
 			g_autoptr(GList) members = NULL;
 			GList *item;
 			JsonObject *values = json_object_new();
+			gboolean stageable;
+			gboolean financial;
+			gboolean stage;
 			gint64 id;
 			json_node_take_object(body, values);
 			if (!arguments || (!json_object_has_member(arguments, "id") && !json_object_get_boolean_member_with_default(tool, "type_level", FALSE)) ||
@@ -2495,10 +2498,34 @@ venture_mcp_tool_action(VentureMcpServer *self, const gchar *name, JsonObject *a
 			members = json_object_get_members(arguments);
 			for (item = members; item; item = item->next)
 				if (0 != g_strcmp0(item->data, "id")) json_object_set_member(values, item->data, json_node_ref(json_object_get_member(arguments, item->data)));
-			path = g_strdup_printf("/api/v1/%s/%" G_GINT64_FORMAT "/actions/%s?stage=1", type, id, action);
+			/*
+			 * Staged only when it can be and this server stages writes;
+			 * otherwise applied, and only under --apply-writes (VENTURE
+			 * #669). The answer is classified from the reply: a staged
+			 * reply says so, an applied one is shown as it came back --
+			 * the old handler called every reply staged, even the
+			 * record an applied action returned.
+			 */
+			stageable = json_object_get_boolean_member_with_default(tool, "stageable", FALSE);
+			/* Accounting work that can wait for a person always does, even
+			 * under --apply-writes: a generated tool is never an unattended
+			 * financial mutation. */
+			financial = json_object_get_boolean_member_with_default(tool, "financial", FALSE);
+			stage = stageable && (self->stage_writes || financial) && self->server_stages;
+			if (!stageable && !venture_mcp_require_apply_writes(self, "This action",
+				"do it in VENTURE yourself", error))
+				return NULL;
+			path = g_strdup_printf("/api/v1/%s/%" G_GINT64_FORMAT "/actions/%s%s", type, id, action,
+				stage ? "?stage=1" : "");
+			/* A server too old to stage: say it was held, send nothing. */
+			if (stageable && (self->stage_writes || financial) && !self->server_stages)
+				return venture_mcp_held_text("POST", path, body);
 			result = venture_mcp_server_request(self, "POST", path, body, error);
 			if (!result) return NULL;
-			return venture_mcp_staged_text(result);
+			if (JSON_NODE_HOLDS_OBJECT(result) &&
+			    json_object_get_boolean_member_with_default(json_node_get_object(result), "staged", FALSE))
+				return venture_mcp_staged_text(result);
+			return venture_json_to_string(result, TRUE);
 		}
 	}
 	g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND, "Unknown action tool");

@@ -642,6 +642,23 @@ venture_action_registry_describe(VentureActionRegistry *self, const gchar *type_
 		json_object_set_string_member(object, "description", action->description);
 		if (action->subject_parameter) json_object_set_string_member(object, "subject_parameter", action->subject_parameter);
 		json_object_set_boolean_member(object, "stageable", action->stageable);
+		/* Whether the action does accounting work (the approval boundary's
+		 * own test, asked of a blank record of the type). An agent's MCP
+		 * server stages a stageable financial action even under
+		 * --apply-writes: a generated tool is never an unattended posting
+		 * (VENTURE #669). */
+		{
+			GType type = venture_entity_registry_lookup_any(venture_entity_registry_get_default(), action->type_name);
+			gboolean financial = FALSE;
+
+			if (G_TYPE_INVALID != type && !G_TYPE_IS_ABSTRACT(type))
+			{
+				g_autoptr(VentureEntity) probe = g_object_new(type, NULL);
+
+				financial = venture_accounting_operation_is_financial(probe);
+			}
+			json_object_set_boolean_member(object, "financial", financial);
+		}
 		json_object_set_boolean_member(object, "type_level", action->type_level);
 		json_object_set_string_member(object, "roles", venture_enum_to_nick(VENTURE_TYPE_USER_ROLE, action->roles));
 		for (j = 0; j < action->parameters->len; j++)

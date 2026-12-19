@@ -1240,7 +1240,20 @@ venture_mcp_catalog_get_tools(VentureMcpCatalog *self)
 			g_autoptr(JsonNode) schema = NULL;
 			JsonObject *properties;
 			JsonObject *id = json_object_new();
-			if (!json_object_get_boolean_member_with_default(action, "stageable", FALSE)) { json_object_unref(id); continue; }
+			gboolean stageable = json_object_get_boolean_member_with_default(action, "stageable", FALSE);
+			g_autofree gchar *action_description = NULL;
+			/*
+			 * Every action the schema offers, not only the stageable ones
+			 * (VENTURE #669): a job's assign and status, marketing delivery
+			 * and Stripe collection were missing, and an owner's agent
+			 * could create a job but not move it. One that cannot be
+			 * staged says so, and runs only under --apply-writes.
+			 */
+			action_description = g_strdup_printf("%s%s", json_object_get_string_member(action, "description"),
+				stageable ? (json_object_get_boolean_member_with_default(action, "financial", FALSE)
+				             ? " Accounting work: always staged for a person to approve."
+				             : " Staged for approval unless the server applies writes.")
+				          : " Cannot be staged: runs only when venturectl mcp has --apply-writes.");
 			name = g_strdup_printf("venture_%s_%s", type->canonical, json_object_get_string_member(action, "name"));
 			schema_text = venture_json_to_string(json_object_get_member(action, "input_schema"), FALSE);
 			schema = venture_json_parse(schema_text, NULL);
@@ -1254,7 +1267,11 @@ venture_mcp_catalog_get_tools(VentureMcpCatalog *self)
 			json_builder_set_member_name(builder, "name");
 			json_builder_add_string_value(builder, name);
 			json_builder_set_member_name(builder, "description");
-			json_builder_add_string_value(builder, json_object_get_string_member(action, "description"));
+			json_builder_add_string_value(builder, action_description);
+			json_builder_set_member_name(builder, "stageable");
+			json_builder_add_boolean_value(builder, stageable);
+			json_builder_set_member_name(builder, "financial");
+			json_builder_add_boolean_value(builder, json_object_get_boolean_member_with_default(action, "financial", FALSE));
 			json_builder_set_member_name(builder, "type_level");
 			json_builder_add_boolean_value(builder, json_object_get_boolean_member_with_default(action, "type_level", FALSE));
 			json_builder_set_member_name(builder, "action_type");
