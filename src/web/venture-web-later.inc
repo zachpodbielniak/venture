@@ -59,6 +59,7 @@ static const gchar *const venture_web_writing_gets[] = {
 	"/mail/oauth/callback",		/* stores the provider's tokens on the mail account */
 	"/auth/oidc/callback",		/* links the identity, signs in */
 	"/auth/hosted/callback",	/* links the hosted identity, signs in */
+	"/books-import/quickbooks/callback",	/* reads QuickBooks, makes a preview batch */
 	"/account/mfa/enrol",		/* stores a pending enrolment */
 	"/api/v1/account-authority",
 	"/api/v1/calendar",

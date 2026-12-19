@@ -736,6 +736,17 @@ backup:
 # lightsite:
 #   billing_organization_id: 0     # deprecated, VENTURE_LIGHTSITE_BILLING_ORGANIZATION_ID
 
+# QuickBooks Online, read once into a books import (docs/books-import.org,
+# "QuickBooks Online"). Empty client_id turns the Connect button off. The
+# Intuit app's redirect URI is <server.base_url>/books-import/quickbooks/callback.
+# endpoint_override is for a test's stand-in and must be a loopback http
+# origin.
+# quickbooks:
+#   client_id: ""
+#   client_secret_env: VENTURE_QUICKBOOKS_CLIENT_SECRET
+#   environment: production
+#   endpoint_override: ""
+
 # The rendered documentation site served at /docs. The default is the
 # docs-site directory under the install prefix's data directory, so it
 # depends on the build: the value below is the /usr/local prefix's

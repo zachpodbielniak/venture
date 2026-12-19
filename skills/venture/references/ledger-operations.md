@@ -79,6 +79,16 @@ the cutoff, appends to the report and names failing checks with expected,
 ledger and difference. An active batch cannot be rolled back. Sources:
 Zoho Books, QuickBooks, Xero or any mapped ledger (`docs/cutover.org`).
 
+A whole history (not only balances) comes in through `books_import`
+(`docs/books-import.org`): `zoho_books` from a backup's CSVs, or
+`quickbooks_online` from the owner's one-time Connect at
+`/books-import/quickbooks` (Intuit OAuth, every entity and the trial
+balance and aging read once, the token revoked, never stored). Both end in
+the same preview, import, reconcile, activate and rollback; a QuickBooks
+batch also reconciles against QuickBooks' own trial balance (balance-sheet
+accounts) and A/R / A/P aging. Config `quickbooks.client_id`,
+`quickbooks.client_secret_env`, `quickbooks.environment`.
+
 ## Custom values and scheduled output (modules `custom_fields`, `statements`, `backup`)
 
 - `fields value record_type=TYPE record_id=ID name=NAME value=VALUE`

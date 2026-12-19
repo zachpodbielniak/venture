@@ -444,7 +444,7 @@ replay_customer_payment(Replay *replay, Event *event, GError **error)
 		? g_strdup_printf("Zoho payment %s, %s", cell(table, head, "Payment Number"), cell(table, head, "Reference Number"))
 		: g_strdup_printf("Zoho payment %s", cell(table, head, "Payment Number"));
 	g_object_set(payment, "customer-id", customer, "date", when, "amount", amount,
-		"method", *cell(table, head, "Mode") != '\0' ? cell(table, head, "Mode") : "zoho_books",
+		"method", *cell(table, head, "Mode") != '\0' ? cell(table, head, "Mode") : replay->plan->source,
 		"reference", reference, "external-id", external, NULL);
 	venture_entity_set_organization_id(VENTURE_ENTITY(payment), plan->org);
 	/* Money the customer paid long ago: no receipt goes out for it. */
@@ -648,7 +648,7 @@ replay_vendor_payment(Replay *replay, Event *event, GError **error)
 		? g_strdup_printf("Zoho payment %s, %s", cell(table, head, "Payment Number"), cell(table, head, "Reference Number"))
 		: g_strdup_printf("Zoho payment %s", cell(table, head, "Payment Number"));
 	g_object_set(payment, "vendor-id", vendor, "date", when, "amount", amount,
-		"method", *cell(table, head, "Mode") != '\0' ? cell(table, head, "Mode") : "zoho_books",
+		"method", *cell(table, head, "Mode") != '\0' ? cell(table, head, "Mode") : replay->plan->source,
 		"reference", reference, "external-id", external, NULL);
 	venture_entity_set_organization_id(VENTURE_ENTITY(payment), plan->org);
 	if (!venture_payables_service_apply_payment(venture_payables_service_get(plan->self->database),
@@ -686,7 +686,7 @@ save_expense(Replay *replay, Event *event, const gchar *suffix, gint64 cents, gi
 	g_object_set(expense, "description", *description != '\0' ? description : cell(table, row, "Expense Account"),
 		"vendor", cell(table, row, "Vendor"), "amount", amount, "occurred-at", when,
 		"category", cell(table, row, "Expense Account"), "expense-account-id", account, "cash-account-id", cash,
-		"payment-method", "zoho_books", "external-id", external, NULL);
+		"payment-method", replay->plan->source, "external-id", external, NULL);
 	if (*cell(table, row, "Reference#") != '\0')
 		g_object_set(expense, "notes", cell(table, row, "Reference#"), NULL);
 	venture_entity_set_organization_id(VENTURE_ENTITY(expense), plan->org);
@@ -938,7 +938,9 @@ replay_opening(Replay *replay, GError **error)
 		json_array_unref(rows);
 		return TRUE;
 	}
-	json_object_set_string_member(payload, "source", "zoho_books");
+	/* The cutover knows QuickBooks as one source, file or API. */
+	json_object_set_string_member(payload, "source",
+		g_strcmp0(plan->source, "quickbooks_online") == 0 ? "quickbooks" : plan->source);
 	json_object_set_string_member(payload, "cutoff", plan->start_text);
 	json_object_set_string_member(payload, "currency", plan->currency);
 	for (i = 0; i < plan->opening->len; i++)
@@ -1080,7 +1082,7 @@ replay_persons(Replay *replay, GError **error)
 		if (contact == 0)
 		{
 			g_autoptr(VentureContact) made = venture_contact_new();
-			g_object_set(made, "name", person->name, "company-id", person->party->id, "source", "zoho_books", NULL);
+			g_object_set(made, "name", person->name, "company-id", person->party->id, "source", plan->source, NULL);
 			if (person->role != NULL && *person->role != '\0')
 				g_object_set(made, "role", person->role, NULL);
 			if (plan->contact_details && person->email != NULL && *person->email != '\0')

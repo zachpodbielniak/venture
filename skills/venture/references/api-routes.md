@@ -98,6 +98,7 @@ in the repository lists today's.
 | `POST /fixed_assets/:id/:operation` (place-in-service, dispose, write-off), `POST /assets/run-period`, `/assets/run-tax-period` | `asset ...`, `assets run-period` |
 | `POST /close/open`, `POST /close/:id/:action`, `GET /close/:id/pack` | `close ...` |
 | `POST /accounting_cutovers/preview\|csv`, `POST /accounting_cutovers/:id/:action`, `GET /accounting_cutovers/template/:section` | `cutover ...`, `act accounting_cutover` |
+| `POST /books_imports/preview` (`zoho_books` CSVs or a `quickbooks_online` manifest), `POST /books_imports/:id/import\|reconcile\|activate\|rollback_preflight\|rollback`; pages `/books-import/quickbooks` (Connect) and its `/connect`, `/callback` | `books preview\|import\|reconcile\|activate\|rollback` |
 | `POST /accounting_setups/preview`, `POST /accounting_setups/:id/:action` | -- |
 | `GET /accounting/home` | `accounting` |
 | `POST /bank_accounts\|bank_statements\|bank_transactions\|bank_rules/:id/:action`, `POST /reconciliation/suggest`, `POST /reconciliation/auto` (the automatic sweep: apply >= auto band, check list >= review band) | `bank ...`, `reconcile suggest`, `reconcile auto` |

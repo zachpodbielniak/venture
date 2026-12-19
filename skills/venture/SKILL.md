@@ -106,6 +106,12 @@ memberships, which is how an agent is confined to one organization.
 
 ## Skill baseline -- maintained
 
+QuickBooks Online history (VENTURE #655): `books_import` takes
+`source: quickbooks_online`; the owner's path is the Connect button at
+`/books-import/quickbooks` (one read, token revoked and never stored), and
+the batch reconciles against QuickBooks' trial balance and aging too
+(ledger-operations.md, `docs/books-import.org`). Config `quickbooks.*`.
+
 The trusted hosted platform (VENTURE #700): every `/api/v1/lightsite/...`
 route also answers as `/api/v1/hosted/...` (and `/hooks/hosted/...`,
 `/organizations/:id/hosted-areas`), same handler and guard; config
@@ -535,6 +541,7 @@ ids, notes) in words.
 | "Move a deal / log a call / plan a follow-up" | `deal move ID STAGE`, `act contact ID log_call`, `activity complete` | [crm.md](references/crm.md) |
 | "Which customers are at risk? / merge duplicates" | `report customer_health`, `customers health-sweep`; `dedupe scan\|merge` | [crm.md](references/crm.md) |
 | "Migrate from HubSpot/Salesforce/Zoho" | `crm preview\|import\|activate` | [crm.md](references/crm.md) |
+| "Bring in our QuickBooks history" | the Connect button at `/books-import/quickbooks` (needs `quickbooks.client_id`), then the batch's import, reconcile, activate | [ledger-operations.md](references/ledger-operations.md) |
 | "Build / publish / embed a form, read its answers" | `create form`, `form_field`, `act form ID publish`, `report form_summary` | [forms.md](references/forms.md) |
 | "Enroll in a sequence / send a newsletter" | `sequence enroll`, then `mail deliver` for queued email steps; `marketing_send` preview -> approve -> run | [outreach.md](references/outreach.md) |
 | "Send / retry / sync mail" | `mail send\|deliver\|retry\|sync` | [mail.md](references/mail.md) |

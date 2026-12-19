@@ -1,0 +1,156 @@
+{
+  "_comment": "QuickBooks Online Accounting API answers (v3, minorversion 75) for a small invented company, as the importer's fetch records them: each entity's QueryResponse rows under its name, and the reports under reports. Hand-checked books at 2025-03-31 are in tests/test-books-import-qbo.c.",
+  "Account": [
+    { "Id": "1", "Name": "Checking", "FullyQualifiedName": "Checking", "AccountType": "Bank", "AccountSubType": "Checking", "AcctNum": "1010", "Active": true },
+    { "Id": "2", "Name": "Stripe Clearing", "FullyQualifiedName": "Stripe Clearing", "AccountType": "Other Current Asset", "AccountSubType": "OtherCurrentAssets", "Active": true },
+    { "Id": "3", "Name": "Accounts Receivable (A/R)", "FullyQualifiedName": "Accounts Receivable (A/R)", "AccountType": "Accounts Receivable", "AccountSubType": "AccountsReceivable", "Active": true },
+    { "Id": "4", "Name": "Accounts Payable (A/P)", "FullyQualifiedName": "Accounts Payable (A/P)", "AccountType": "Accounts Payable", "AccountSubType": "AccountsPayable", "Active": true },
+    { "Id": "5", "Name": "Opening Balance Adjustments", "FullyQualifiedName": "Opening Balance Adjustments", "AccountType": "Other Current Liability", "AccountSubType": "OtherCurrentLiabilities", "Active": true },
+    { "Id": "6", "Name": "Owner's Equity", "FullyQualifiedName": "Owner's Equity", "AccountType": "Equity", "AccountSubType": "OwnersEquity", "Active": true },
+    { "Id": "7", "Name": "Sales", "FullyQualifiedName": "Sales", "AccountType": "Income", "AccountSubType": "SalesOfProductIncome", "Active": true },
+    { "Id": "8", "Name": "Late Fee Income", "FullyQualifiedName": "Late Fee Income", "AccountType": "Income", "AccountSubType": "OtherPrimaryIncome", "Active": true },
+    { "Id": "9", "Name": "Discount", "FullyQualifiedName": "Discount", "AccountType": "Income", "AccountSubType": "DiscountsRefundsGiven", "Active": true },
+    { "Id": "10", "Name": "Software", "FullyQualifiedName": "Software", "AccountType": "Expense", "AccountSubType": "OfficeGeneralAdministrativeExpenses", "Active": true },
+    { "Id": "11", "Name": "Tax Paid Expense", "FullyQualifiedName": "Tax Paid Expense", "AccountType": "Expense", "AccountSubType": "TaxesPaid", "Active": true },
+    { "Id": "12", "Name": "Other Expenses", "FullyQualifiedName": "Other Expenses", "AccountType": "Expense", "AccountSubType": "OtherMiscellaneousServiceCost", "Active": true },
+    { "Id": "13", "Name": "Card Fees", "FullyQualifiedName": "Card Fees", "AccountType": "Expense", "AccountSubType": "BankCharges", "Active": true },
+    { "Id": "14", "Name": "Undeposited Funds", "FullyQualifiedName": "Undeposited Funds", "AccountType": "Other Current Asset", "AccountSubType": "UndepositedFunds", "Active": true },
+    { "Id": "15", "Name": "Retained Earnings", "FullyQualifiedName": "Retained Earnings", "AccountType": "Equity", "AccountSubType": "RetainedEarnings", "Active": true }
+  ],
+  "Customer": [
+    { "Id": "1", "DisplayName": "Acme Widgets", "CompanyName": "Acme Widgets", "GivenName": "Wanda", "FamilyName": "Ledger", "PrimaryEmailAddr": { "Address": "ap@acme.invalid" }, "PrimaryPhone": { "FreeFormNumber": "555-0100" }, "SalesTermRef": { "value": "3", "name": "Net 15" }, "BillAddr": { "Line1": "1 Gear Lane", "City": "Springfield", "CountrySubDivisionCode": "IL", "PostalCode": "62701", "Country": "US" }, "Active": true },
+    { "Id": "2", "DisplayName": "Bluebird Bakery", "CompanyName": "Bluebird Bakery", "PrimaryEmailAddr": { "Address": "owner@bluebird.invalid" }, "Active": true }
+  ],
+  "Vendor": [
+    { "Id": "50", "DisplayName": "Toolsmith Supply", "CompanyName": "Toolsmith Supply", "PrimaryEmailAddr": { "Address": "sales@toolsmith.invalid" }, "Active": true },
+    { "Id": "51", "DisplayName": "Hosting Hut", "CompanyName": "Hosting Hut", "Active": true }
+  ],
+  "Item": [
+    { "Id": "100", "Name": "Consulting", "Type": "Service", "IncomeAccountRef": { "value": "7", "name": "Sales" } },
+    { "Id": "101", "Name": "Design", "Type": "Service", "IncomeAccountRef": { "value": "7", "name": "Sales" } },
+    { "Id": "102", "Name": "Late fee", "Type": "Service", "IncomeAccountRef": { "value": "8", "name": "Late Fee Income" } }
+  ],
+  "Invoice": [
+    { "Id": "201", "DocNumber": "INV-101", "TxnDate": "2025-01-10", "DueDate": "2025-01-25", "CustomerRef": { "value": "1", "name": "Acme Widgets" }, "SalesTermRef": { "value": "3", "name": "Net 15" },
+      "Line": [
+        { "Id": "1", "LineNum": 1, "Description": "January work", "Amount": 300.0, "DetailType": "SalesItemLineDetail", "SalesItemLineDetail": { "ItemRef": { "value": "100", "name": "Consulting" }, "UnitPrice": 150, "Qty": 2 } },
+        { "Amount": 300.0, "DetailType": "SubTotalLineDetail", "SubTotalLineDetail": {} }
+      ],
+      "TxnTaxDetail": { "TotalTax": 0 }, "TotalAmt": 300.0, "Balance": 0 },
+    { "Id": "202", "DocNumber": "INV-102", "TxnDate": "2025-02-03", "DueDate": "2025-02-03", "CustomerRef": { "value": "2", "name": "Bluebird Bakery" },
+      "Line": [
+        { "Id": "1", "LineNum": 1, "Description": "Menu design", "Amount": 1000.0, "DetailType": "SalesItemLineDetail", "SalesItemLineDetail": { "ItemRef": { "value": "101", "name": "Design" }, "UnitPrice": 1000, "Qty": 1 } },
+        { "Id": "2", "LineNum": 2, "Description": "Late fee", "Amount": 5.0, "DetailType": "SalesItemLineDetail", "SalesItemLineDetail": { "ItemRef": { "value": "102", "name": "Late fee" }, "UnitPrice": 5, "Qty": 1 } },
+        { "Amount": 1005.0, "DetailType": "SubTotalLineDetail", "SubTotalLineDetail": {} },
+        { "Amount": 200.0, "DetailType": "DiscountLineDetail", "DiscountLineDetail": { "PercentBased": false, "DiscountAccountRef": { "value": "9", "name": "Discount" } } }
+      ],
+      "TxnTaxDetail": { "TotalTax": 0 }, "TotalAmt": 805.0, "Balance": 405.0 },
+    { "Id": "203", "DocNumber": "INV-104", "TxnDate": "2025-02-21", "DueDate": "2025-02-21", "CustomerRef": { "value": "2", "name": "Bluebird Bakery" }, "PrivateNote": "Voided",
+      "Line": [
+        { "Id": "1", "LineNum": 1, "Description": "Cancelled", "Amount": 0, "DetailType": "SalesItemLineDetail", "SalesItemLineDetail": { "ItemRef": { "value": "101", "name": "Design" }, "UnitPrice": 0, "Qty": 0 } }
+      ],
+      "TotalAmt": 0, "Balance": 0 }
+  ],
+  "SalesReceipt": [
+    { "Id": "1001", "DocNumber": "1001", "TxnDate": "2025-03-15", "DepositToAccountRef": { "value": "1", "name": "Checking" },
+      "Line": [
+        { "Id": "1", "Description": "Walk-in session", "Amount": 75.0, "DetailType": "SalesItemLineDetail", "SalesItemLineDetail": { "ItemRef": { "value": "100", "name": "Consulting" }, "UnitPrice": 75, "Qty": 1 } }
+      ],
+      "TotalAmt": 75.0, "Balance": 0 }
+  ],
+  "Payment": [
+    { "Id": "301", "TxnDate": "2025-01-20", "CustomerRef": { "value": "1", "name": "Acme Widgets" }, "DepositToAccountRef": { "value": "1", "name": "Checking" }, "PaymentRefNum": "ch_1", "PaymentMethodRef": { "value": "1", "name": "Card" },
+      "Line": [ { "Amount": 300.0, "LinkedTxn": [ { "TxnId": "201", "TxnType": "Invoice" } ] } ],
+      "TotalAmt": 300.0, "UnappliedAmt": 0 },
+    { "Id": "302", "TxnDate": "2025-03-01", "CustomerRef": { "value": "2", "name": "Bluebird Bakery" }, "PaymentRefNum": "ch_2",
+      "Line": [ { "Amount": 400.0, "LinkedTxn": [ { "TxnId": "202", "TxnType": "Invoice" } ] } ],
+      "TotalAmt": 400.0, "UnappliedAmt": 0 }
+  ],
+  "Deposit": [
+    { "Id": "401", "TxnDate": "2025-03-10", "DepositToAccountRef": { "value": "1", "name": "Checking" },
+      "Line": [ { "Amount": 400.0, "LinkedTxn": [ { "TxnId": "302", "TxnType": "Payment", "TxnLineId": "0" } ] } ],
+      "TotalAmt": 400.0 },
+    { "Id": "402", "TxnDate": "2025-01-05", "DepositToAccountRef": { "value": "1", "name": "Checking" },
+      "Line": [ { "Amount": 1000.0, "Description": "Owner money", "DetailType": "DepositLineDetail", "DepositLineDetail": { "AccountRef": { "value": "6", "name": "Owner's Equity" } } } ],
+      "TotalAmt": 1000.0 }
+  ],
+  "Bill": [
+    { "Id": "501", "DocNumber": "TS-77", "TxnDate": "2025-01-15", "DueDate": "2025-01-15", "VendorRef": { "value": "50", "name": "Toolsmith Supply" },
+      "Line": [ { "Id": "1", "Description": "Editor licence", "Amount": 120.0, "DetailType": "AccountBasedExpenseLineDetail", "AccountBasedExpenseLineDetail": { "AccountRef": { "value": "10", "name": "Software" } } } ],
+      "TxnTaxDetail": { "TotalTax": 8.1 }, "TotalAmt": 128.1, "Balance": 0 },
+    { "Id": "502", "TxnDate": "2025-02-15", "DueDate": "2025-03-15", "VendorRef": { "value": "51", "name": "Hosting Hut" },
+      "Line": [ { "Id": "1", "Description": "February hosting", "Amount": 40.0, "DetailType": "AccountBasedExpenseLineDetail", "AccountBasedExpenseLineDetail": { "AccountRef": { "value": "10", "name": "Software" } } } ],
+      "TxnTaxDetail": { "TotalTax": 2.7 }, "TotalAmt": 42.7, "Balance": 42.7 }
+  ],
+  "BillPayment": [
+    { "Id": "601", "TxnDate": "2025-01-25", "VendorRef": { "value": "50", "name": "Toolsmith Supply" }, "PayType": "Check", "CheckPayment": { "BankAccountRef": { "value": "1", "name": "Checking" } },
+      "Line": [ { "Amount": 128.1, "LinkedTxn": [ { "TxnId": "501", "TxnType": "Bill" } ] } ],
+      "TotalAmt": 128.1 }
+  ],
+  "Purchase": [
+    { "Id": "701", "TxnDate": "2025-02-05", "PaymentType": "Check", "AccountRef": { "value": "1", "name": "Checking" }, "EntityRef": { "value": "52", "name": "Typeface Co", "type": "Vendor" },
+      "Line": [ { "Id": "1", "Description": "Font licence", "Amount": 50.0, "DetailType": "AccountBasedExpenseLineDetail", "AccountBasedExpenseLineDetail": { "AccountRef": { "value": "10", "name": "Software" } } } ],
+      "TotalAmt": 50.0 },
+    { "Id": "702", "TxnDate": "2025-03-05", "PaymentType": "Cash", "AccountRef": { "value": "1", "name": "Checking" }, "EntityRef": { "value": "53", "name": "Hardware Hall", "type": "Vendor" },
+      "Line": [
+        { "Id": "1", "Description": "Shelving", "Amount": 60.0, "DetailType": "AccountBasedExpenseLineDetail", "AccountBasedExpenseLineDetail": { "AccountRef": { "value": "12", "name": "Other Expenses" } } },
+        { "Id": "2", "Description": "Card fee", "Amount": 9.0, "DetailType": "AccountBasedExpenseLineDetail", "AccountBasedExpenseLineDetail": { "AccountRef": { "value": "13", "name": "Card Fees" } } }
+      ],
+      "TxnTaxDetail": { "TotalTax": 4.2 }, "TotalAmt": 73.2 }
+  ],
+  "CreditMemo": [
+    { "Id": "1101", "DocNumber": "CM-1", "TxnDate": "2025-03-18", "CustomerRef": { "value": "1", "name": "Acme Widgets" },
+      "Line": [ { "Id": "1", "Description": "Goodwill", "Amount": 25.0, "DetailType": "SalesItemLineDetail", "SalesItemLineDetail": { "ItemRef": { "value": "100", "name": "Consulting" }, "UnitPrice": 25, "Qty": 1 } } ],
+      "TotalAmt": 25.0, "Balance": 25.0, "RemainingCredit": 25.0 }
+  ],
+  "Transfer": [
+    { "Id": "801", "TxnDate": "2025-03-12", "FromAccountRef": { "value": "1", "name": "Checking" }, "ToAccountRef": { "value": "2", "name": "Stripe Clearing" }, "Amount": 100.0, "PrivateNote": "Float for refunds" }
+  ],
+  "JournalEntry": [
+    { "Id": "901", "DocNumber": "JE-1", "TxnDate": "2025-03-20",
+      "Line": [
+        { "Id": "0", "Description": "Petty cash count", "Amount": 10.0, "DetailType": "JournalEntryLineDetail", "JournalEntryLineDetail": { "PostingType": "Debit", "AccountRef": { "value": "12", "name": "Other Expenses" } } },
+        { "Id": "1", "Description": "Petty cash count", "Amount": 10.0, "DetailType": "JournalEntryLineDetail", "JournalEntryLineDetail": { "PostingType": "Credit", "AccountRef": { "value": "1", "name": "Checking" } } }
+      ] }
+  ],
+  "Estimate": [
+    { "Id": "1201", "DocNumber": "EST-1", "TxnDate": "2025-01-02", "CustomerRef": { "value": "1", "name": "Acme Widgets" }, "TotalAmt": 99.0 }
+  ],
+  "reports": {
+    "TrialBalance": {
+      "Header": { "ReportName": "TrialBalance", "StartPeriod": "2025-01-01", "EndPeriod": "2025-03-31", "Currency": "USD" },
+      "Columns": { "Column": [ { "ColTitle": "", "ColType": "Account" }, { "ColTitle": "Debit", "ColType": "Money" }, { "ColTitle": "Credit", "ColType": "Money" } ] },
+      "Rows": { "Row": [
+        { "ColData": [ { "value": "Checking", "id": "1" }, { "value": "1663.70" }, { "value": "" } ] },
+        { "ColData": [ { "value": "Stripe Clearing", "id": "2" }, { "value": "100.00" }, { "value": "" } ] },
+        { "ColData": [ { "value": "Accounts Receivable (A/R)", "id": "3" }, { "value": "380.00" }, { "value": "" } ] },
+        { "ColData": [ { "value": "Accounts Payable (A/P)", "id": "4" }, { "value": "" }, { "value": "42.70" } ] },
+        { "ColData": [ { "value": "Opening Balance Adjustments", "id": "5" }, { "value": "" }, { "value": "250.00" } ] },
+        { "ColData": [ { "value": "Owner's Equity", "id": "6" }, { "value": "" }, { "value": "1000.00" } ] },
+        { "ColData": [ { "value": "Sales", "id": "7" }, { "value": "" }, { "value": "1350.00" } ] },
+        { "ColData": [ { "value": "Late Fee Income", "id": "8" }, { "value": "" }, { "value": "5.00" } ] },
+        { "ColData": [ { "value": "Discount", "id": "9" }, { "value": "200.00" }, { "value": "" } ] },
+        { "ColData": [ { "value": "Software", "id": "10" }, { "value": "210.00" }, { "value": "" } ] },
+        { "ColData": [ { "value": "Tax Paid Expense", "id": "11" }, { "value": "15.00" }, { "value": "" } ] },
+        { "ColData": [ { "value": "Other Expenses", "id": "12" }, { "value": "70.00" }, { "value": "" } ] },
+        { "ColData": [ { "value": "Card Fees", "id": "13" }, { "value": "9.00" }, { "value": "" } ] },
+        { "type": "Section", "group": "GrandTotal", "Summary": { "ColData": [ { "value": "TOTAL" }, { "value": "2647.70" }, { "value": "2647.70" } ] } }
+      ] }
+    },
+    "AgedReceivables": {
+      "Header": { "ReportName": "AgedReceivables", "EndPeriod": "2025-03-31", "Currency": "USD" },
+      "Rows": { "Row": [
+        { "ColData": [ { "value": "Acme Widgets", "id": "1" }, { "value": "-25.00" }, { "value": "" }, { "value": "" }, { "value": "" }, { "value": "" }, { "value": "-25.00" } ] },
+        { "ColData": [ { "value": "Bluebird Bakery", "id": "2" }, { "value": "" }, { "value": "" }, { "value": "405.00" }, { "value": "" }, { "value": "" }, { "value": "405.00" } ] },
+        { "type": "Section", "group": "GrandTotal", "Summary": { "ColData": [ { "value": "TOTAL" }, { "value": "-25.00" }, { "value": "" }, { "value": "405.00" }, { "value": "" }, { "value": "" }, { "value": "380.00" } ] } }
+      ] }
+    },
+    "AgedPayables": {
+      "Header": { "ReportName": "AgedPayables", "EndPeriod": "2025-03-31", "Currency": "USD" },
+      "Rows": { "Row": [
+        { "ColData": [ { "value": "Hosting Hut", "id": "51" }, { "value": "" }, { "value": "42.70" }, { "value": "" }, { "value": "" }, { "value": "" }, { "value": "42.70" } ] },
+        { "type": "Section", "group": "GrandTotal", "Summary": { "ColData": [ { "value": "TOTAL" }, { "value": "" }, { "value": "42.70" }, { "value": "" }, { "value": "" }, { "value": "" }, { "value": "42.70" } ] } }
+      ] }
+    }
+  }
+}

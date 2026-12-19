@@ -169,6 +169,15 @@ static const VentureConfigSetting venture_config_settings[] = {
 	VC_INT("lightsite-billing-organization-id", "lightsite", "billing_organization_id", 0,
 	       "Deprecated spelling of hosted.billing_organization_id, read only when that is 0"),
 
+	VC_STR("quickbooks-client-id", "quickbooks", "client_id", "",
+	       "Intuit app client id for the one-time QuickBooks Online import; empty turns Connect off"),
+	VC_STR("quickbooks-client-secret-env", "quickbooks", "client_secret_env", "VENTURE_QUICKBOOKS_CLIENT_SECRET",
+	       "Environment variable holding the Intuit app's client secret"),
+	VC_STR("quickbooks-environment", "quickbooks", "environment", "production",
+	       "production or sandbox: which QuickBooks API the import reads"),
+	VC_STR("quickbooks-endpoint-override", "quickbooks", "endpoint_override", "",
+	       "Test/dev only: a loopback http origin standing in for every Intuit address; anything else is refused"),
+
 	VC_BOOL("security-require-auth", "security", "require_auth", TRUE,
 	        "Require authentication for every request"),
 	VC_STR ("security-session-secret-env", "security", "session_secret_env",

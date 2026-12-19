@@ -356,8 +356,8 @@ compare_documents(Plan *plan, VentureEntity *batch, GString *block, GPtrArray *f
 			pass = want->count == have->count && want->cents == have->cents;
 			want_total = format_amount(plan, want->cents);
 			have_total = format_amount(plan, have->cents);
-			g_string_append_printf(block, "%s %s %s: Zoho %u for %s, VENTURE %u for %s\n", pass ? "PASS" : "FAIL",
-				kinds[k].label, (const gchar *)m->data, want->count, want_total, have->count, have_total);
+			g_string_append_printf(block, "%s %s %s: %s %u for %s, VENTURE %u for %s\n", pass ? "PASS" : "FAIL",
+				kinds[k].label, (const gchar *)m->data, plan->label, want->count, want_total, have->count, have_total);
 			if (!pass)
 				g_ptr_array_add(failures, g_strdup_printf("%s %s", kinds[k].label, (const gchar *)m->data));
 		}
@@ -539,8 +539,8 @@ compare_ledger(Plan *plan, gint64 batch_id, GString *block, GPtrArray *failures,
 				g_autofree gchar *want_text = format_amount(plan, target);
 				g_autofree gchar *have_text = format_amount(plan, have);
 				g_autofree gchar *diff_text = format_amount(plan, have - target);
-				g_string_append_printf(block, "FAIL account %s at %s: Zoho %s, VENTURE %s, difference %s\n",
-					label, date, want_text, have_text, diff_text);
+				g_string_append_printf(block, "FAIL account %s at %s: %s %s, VENTURE %s, difference %s\n",
+					label, date, plan->label, want_text, have_text, diff_text);
 				if (failed++ == 0)
 					g_ptr_array_add(failures, g_strdup_printf("account %s at %s", label, date));
 			}
@@ -631,8 +631,8 @@ compare_contacts_and_credits(Plan *plan, VentureEntity *batch, GString *block, G
 				linked++;
 		}
 	}
-	g_string_append_printf(block, "%s contacts: Zoho %u people, VENTURE %u contacts linked to their companies\n",
-		linked == plan->persons->len ? "PASS" : "FAIL", plan->persons->len, linked);
+	g_string_append_printf(block, "%s contacts: %s %u people, VENTURE %u contacts linked to their companies\n",
+		linked == plan->persons->len ? "PASS" : "FAIL", plan->label, plan->persons->len, linked);
 	if (linked != plan->persons->len)
 		g_ptr_array_add(failures, g_strdup("contacts"));
 	for (i = 0; payments != NULL && i < payments->rows->len; i++)
@@ -686,17 +686,125 @@ compare_contacts_and_credits(Plan *plan, VentureEntity *batch, GString *block, G
 		{
 			g_autofree gchar *want_text = format_amount(plan, want != NULL ? *want : 0);
 			g_autofree gchar *have_text = format_amount(plan, have);
-			g_string_append_printf(block, "FAIL unapplied credit %s: Zoho %s, VENTURE %s\n", party->name, want_text, have_text);
+			g_string_append_printf(block, "FAIL unapplied credit %s: %s %s, VENTURE %s\n", party->name, plan->label, want_text, have_text);
 			if (wrong++ == 0)
 				g_ptr_array_add(failures, g_strdup_printf("unapplied credit of %s", party->name));
 		}
 	}
 	if (wrong == 0)
-		g_string_append_printf(block, "PASS unapplied credit: every customer's equals Zoho's (%u customers)\n", checked);
+		g_string_append_printf(block, "PASS unapplied credit: every customer's equals %s's (%u customers)\n", plan->label, checked);
 	return TRUE;
 }
 
 /* Runs the comparison, appends it and reports whether everything tied. */
+/* One figure the source reported, against the ledger at @date less what
+ * an earlier, rolled-back batch of the same books still holds there (see
+ * rolled_back_history()). */
+static gboolean
+check_one(Plan *plan, GPtrArray *earlier, const gchar *what, const gchar *key, const gchar *date, gint64 want,
+	GString *block, GPtrArray *failures, GError **error)
+{
+	gint64 account = special_account(plan, key, error);
+	gint64 have;
+	guint e;
+	g_autofree gchar *want_text = NULL, *have_text = NULL;
+	if (account <= 0)
+		return FALSE;
+	have = ledger_balance(plan, account, date, error);
+	if (have == G_MININT64)
+		return FALSE;
+	for (e = 0; e < earlier->len; e++)
+	{
+		Earlier *entry = g_ptr_array_index(earlier, e);
+		if (entry->account == account && strcmp(entry->date, date) <= 0 && strcmp(entry->until, date) > 0)
+			have -= entry->cents;
+	}
+	want_text = format_amount(plan, want);
+	have_text = format_amount(plan, have);
+	g_string_append_printf(block, "%s %s at %s: %s %s, VENTURE %s\n", have == want ? "PASS" : "FAIL", what, date,
+		plan->label, want_text, have_text);
+	if (have != want)
+		g_ptr_array_add(failures, g_strdup_printf("%s at %s", what, date));
+	return TRUE;
+}
+
+/*
+ * The source's own reports (QuickBooks' trial balance and A/R and A/P
+ * aging, read by the importer as "check"): every balance-sheet account at
+ * the report date, then what customers and vendors still owed. Income and
+ * expense accounts are left to the month-end ledger check above: a trial
+ * balance shows them for the current fiscal year only, the earlier years
+ * folded into retained earnings, which VENTURE never does by itself. When
+ * every balance-sheet account ties, what is left -- the profit to date --
+ * ties with it.
+ */
+static gboolean
+compare_source_check(Plan *plan, gint64 batch_id, GString *block, GPtrArray *failures, GError **error)
+{
+	g_autoptr(GPtrArray) earlier = NULL;
+	JsonArray *rows;
+	const gchar *as_of;
+	guint i, checked = 0;
+	if (plan->check == NULL)
+		return TRUE;
+	earlier = rolled_back_history(plan, batch_id, error);
+	if (earlier == NULL)
+		return FALSE;
+	as_of = json_object_get_string_member_with_default(plan->check, "as_of", "");
+	rows = json_object_has_member(plan->check, "trial_balance")
+		? json_object_get_array_member(plan->check, "trial_balance") : NULL;
+	for (i = 0; rows != NULL && *as_of != '\0' && i < json_array_get_length(rows); i++)
+	{
+		JsonObject *row = json_array_get_object_element(rows, i);
+		const gchar *name = json_object_get_string_member_with_default(row, "account", "");
+		Account *account = plan_account(plan, name);
+		gint64 debit = 0, credit = 0;
+		g_autofree gchar *what = NULL;
+		if (account == NULL)
+		{
+			g_string_append_printf(block, "FAIL %s trial balance names account %s, which is not in the chart\n", plan->label, name);
+			g_ptr_array_add(failures, g_strdup_printf("trial balance account %s", name));
+			continue;
+		}
+		if (account->kind == VENTURE_ACCOUNT_KIND_INCOME || account->kind == VENTURE_ACCOUNT_KIND_EXPENSE ||
+			g_strcmp0(json_object_get_string_member_with_default(row, "role", ""), "retained_earnings") == 0)
+			continue;
+		if (!parse_amount(json_object_get_string_member_with_default(row, "debit", ""), plan->exponent, &debit) ||
+			!parse_amount(json_object_get_string_member_with_default(row, "credit", ""), plan->exponent, &credit))
+		{
+			g_string_append_printf(block, "FAIL %s trial balance row for %s is not an amount\n", plan->label, name);
+			g_ptr_array_add(failures, g_strdup_printf("trial balance account %s", name));
+			continue;
+		}
+		what = g_strdup_printf("trial balance %s", name);
+		if (!check_one(plan, earlier, what, g_strcmp0(json_object_get_string_member_with_default(row, "role", ""), "tax") == 0
+			? "@tax" : control_key(plan, name), as_of, debit - credit, block, failures, error))
+			return FALSE;
+		checked++;
+	}
+	if (checked > 0)
+		g_string_append_printf(block, "Checked %u balance-sheet accounts against %s's trial balance at %s\n",
+			checked, plan->label, as_of);
+	{
+		static const struct { const gchar *member; const gchar *date; const gchar *key; const gchar *what; gint sign; } aging[] = {
+			{ "receivables", "receivables_as_of", "@ar", "receivables aging", 1 },
+			{ "payables", "payables_as_of", "@ap", "payables aging", -1 },
+		};
+		for (i = 0; i < G_N_ELEMENTS(aging); i++)
+		{
+			const gchar *date = json_object_get_string_member_with_default(plan->check, aging[i].date, as_of);
+			gint64 total = 0;
+			if (!json_object_has_member(plan->check, aging[i].member) || *date == '\0')
+				continue;
+			if (!parse_amount(json_object_get_string_member(plan->check, aging[i].member), plan->exponent, &total))
+				continue;
+			if (!check_one(plan, earlier, aging[i].what, aging[i].key, date, aging[i].sign * total, block, failures, error))
+				return FALSE;
+		}
+	}
+	return TRUE;
+}
+
 static gboolean
 reconcile_run(VentureBooksImportService *self, VentureEntity *batch, gboolean *passed, gchar **summary,
 	const VentureActor *actor, GError **error)
@@ -734,6 +842,8 @@ reconcile_run(VentureBooksImportService *self, VentureEntity *batch, gboolean *p
 		if (!compare_contacts_and_credits(plan, batch, block, failures, error))
 			return FALSE;
 	}
+	if (!compare_source_check(plan, venture_entity_get_id(batch), block, failures, error))
+		return FALSE;
 	*passed = failures->len == 0;
 	g_string_append_printf(block, "Result: %s\n", *passed ? "reconciled" : "FAILED");
 	if (summary != NULL)

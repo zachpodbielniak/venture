@@ -1,5 +1,5 @@
 #+title: Books migration
-#+description: A whole Zoho Books backup with its history, replayed through VENTURE's services and reconciled
+#+description: A whole Zoho Books backup or QuickBooks Online company with its history, replayed through VENTURE's services and reconciled
 
 * What it brings
 
@@ -20,8 +20,10 @@ through the service that owns it, so the ledger is built by VENTURE, not
 summarised into journals, and aging, statements, customer history and the
 operational reports all show the business as it ran.
 
-Source: =zoho_books=, the standard backup (Settings > Data Backup, a zip of
-one CSV per object). QuickBooks and Xero are not covered yet.
+Sources: =zoho_books=, the standard backup (Settings > Data Backup, a zip
+of one CSV per object), and =quickbooks_online=, read once through Intuit's
+Accounting API ([[#quickbooks][QuickBooks Online]] below). Xero is not
+covered yet.
 
 * The manifest
 
@@ -149,6 +151,106 @@ Turn collections back on per customer when the owner decides. Email and
 phone come over only with =contact_details=: prove the installation's mail
 goes somewhere safe first.
 
+* QuickBooks Online
+:PROPERTIES:
+:CUSTOM_ID: quickbooks
+:END:
+
+A one-time import, not a sync (VENTURE #655). The owner presses one button
+and VENTURE does the rest:
+
+1. =/books-import/quickbooks= (an editor of the selected business) asks for
+   an optional first and last day and sends the browser to Intuit's sign-in
+   for the =com.intuit.quickbooks.accounting= scope. Intuit has no
+   read-only scope; nothing here writes.
+2. Intuit sends the owner back to =/books-import/quickbooks/callback= with
+   a one-time code and the company's id. The callback exchanges the code
+   for a token, reads every entity a page at a time (=Account=, =Customer=,
+   =Vendor=, =Item=, =Invoice=, =SalesReceipt=, =Payment=, =Bill=,
+   =BillPayment=, =Purchase=, =CreditMemo=, =RefundReceipt=,
+   =VendorCredit=, =Deposit=, =Transfer=, =JournalEntry=, and =Estimate= and
+   =PurchaseOrder= to count what stays behind), =CompanyInfo=, and the
+   =TrialBalance=, =AgedReceivables= and =AgedPayables= reports at the last
+   day; then it revokes the token.
+3. The answers become the batch's manifest and its preview, and the owner
+   lands on the batch: import, reconcile, activate and rollback are the
+   ordinary ones below.
+
+The token is never stored. It lives for one read, in one worker thread's
+memory, is revoked at Intuit when the read ends (read or not) and is wiped;
+a second read is a second Connect. The state Intuit hands back is one-use,
+good for ten minutes and only for the person who began it. The read runs
+on a worker and the request yields while Intuit answers, so a slow company
+does not hold the server. Past 500 000 rows the read is refused: a history
+that size goes in as a file.
+
+** Configuration
+
+#+begin_src yaml
+quickbooks:
+  client_id: ABcd...              # the Intuit app's client id; empty turns Connect off
+  client_secret_env: VENTURE_QUICKBOOKS_CLIENT_SECRET
+  environment: production         # or sandbox, Intuit's free test company
+  endpoint_override: ""           # test/dev only: a loopback http stand-in for Intuit
+#+end_src
+
+The Intuit app's redirect URI is =<server.base_url>/books-import/quickbooks/callback=.
+Intuit must approve the app before real customers can connect (production
+keys); until then only sandbox companies can. =endpoint_override= is
+refused unless it is a loopback http origin, so no setting can send the
+client secret or a token to another host.
+
+** How QuickBooks maps
+
+The company is translated into the tables a Zoho backup holds
+(=src/books-import/venture-books-import-qbo.inc=), so one planner, replay
+and reconcile serve both sources. Accounts are named by
+=FullyQualifiedName= (sub-accounts of one name under two parents stay two
+accounts) and every reference is resolved through the account's id.
+
+| QuickBooks | Becomes |
+|-----------------------------+-----------------------------------------------------------------------------|
+| Account | the chart; =AccountType= is the kind (=Cost of Goods Sold= an expense) |
+| Customer, Vendor | contacts and vendors; a person's name gives the company a contact |
+| Invoice | an invoice; a discount line comes off the lines' totals to its discount account |
+| SalesReceipt | an invoice (=SR-<number>=) paid the same day into its deposit account |
+| Payment | a payment per invoice it settles; credit memos it applies become credit applications |
+| Payment with no deposit account | deposited to Undeposited Funds, QuickBooks' own default |
+| Deposit | money moved: a linked payment out of the account it waited in, any other line from its account |
+| Bill, BillPayment | a bill; a payment per bill, from the bank or the card it names |
+| Purchase | an expense per line (=qb-<id>= or =qb-<id>-<n>=); a credit (a card refund) is a journal |
+| CreditMemo, RefundReceipt | credit notes; a refund receipt is a credit note refunded the same day |
+| VendorCredit | a vendor credit |
+| Transfer, JournalEntry | a transfer; a journal |
+| Estimate, PurchaseOrder, TimeActivity, ... | counted under "NOT IMPORTED" |
+
+Tax is a document total in QuickBooks and rides on the document's first
+line. A voided invoice comes back from QuickBooks with its amounts zeroed;
+it posted nothing, has nothing to void from, and is named in the preview
+rather than imported. Cash back on a deposit is named, not imported.
+Contacts carry =qbo-c-<id>= / =qbo-v-<id>=, so a QuickBooks customer never
+takes over a Zoho contact with the same number.
+
+** Reconciled against QuickBooks itself
+
+Besides the checks every import runs, a QuickBooks batch is held to the
+reports Intuit returned: every balance-sheet account's balance at the
+trial balance's date, and the A/R and A/P aging totals against the
+receivables and payables controls. Income and expense accounts are left to
+the month-end ledger check: a trial balance shows them for the current
+fiscal year only, earlier years folded into retained earnings, which
+VENTURE does not do by itself -- and when every balance-sheet account
+ties, the profit to date ties with it. A sales-tax liability account is
+compared with VENTURE's tax control. A failing line reads
+=FAIL trial balance Checking at 2025-03-31: QuickBooks 1663.71 USD, VENTURE 1663.70 USD=.
+
+** Not proven yet
+
+The fixtures are recorded Accounting API answers, and the read is tested
+against a fake Intuit (=test-books-import-qbo=). Running Connect against
+an Intuit sandbox company end to end needs an Intuit developer app and its
+keys; it is the remaining step before offering Connect to customers.
+
 * Surfaces
 
 | Surface | Call |
@@ -157,6 +259,8 @@ goes somewhere safe first.
 | REST | =POST /api/v1/books_imports/:id/import=, =/reconcile=, =/activate=, =/rollback_preflight=, =/rollback= |
 | CLI | =venturectl books preview DIR start=YYYY-MM-DD [export_date=...] [opening=@FILE] [name=value ...]= reads every CSV in DIR |
 | CLI | =venturectl books import ID=, =books reconcile ID=, =books activate ID=, =books rollback ID= |
+| Web | =/books-import/quickbooks=: the Connect button; =/books-import/quickbooks/connect= and =/callback= are its sign-in |
+| REST | a =quickbooks_online= manifest (={"source": "quickbooks_online", "start", "export_date", "currency", "quickbooks": {...}}=) to =/api/v1/books_imports/preview= |
 
 All require an editor and the module and answer 401 unauthenticated
 (=test-auth=). Reconcile on a large history takes minutes; the action keeps

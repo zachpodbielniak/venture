@@ -260,6 +260,7 @@ CORE_SRCS += src/crm-import/venture-crm-import-records.c
 SERVER_ONLY_SRCS += src/crm-import/venture-crm-import-service.c
 CORE_SRCS += src/books-import/venture-books-import-records.c
 SERVER_ONLY_SRCS += src/books-import/venture-books-import-service.c
+SERVER_ONLY_SRCS += src/books-import/venture-books-import-quickbooks.c
 # The documentation site generator is core: venturectl renders the site.
 CORE_SRCS += src/docs/venture-org-html.c src/docs/venture-docs-site.c
 CORE_SRCS += src/orgaccess/venture-mfa-records.c

@@ -13,6 +13,7 @@
  */
 #include "venture.h"
 #include "db/venture-database-context-private.h"
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -171,6 +172,7 @@ stamp_now(void)
 	return g_date_time_format_iso8601(now);
 }
 
+#include "venture-books-import-qbo.inc"
 #include "venture-books-import-zoho.inc"
 
 /* --- Rows ------------------------------------------------------------------------------ */
@@ -528,12 +530,15 @@ companies_load(VentureBooksImportService *self, gint64 org, GError **error)
 	return g_steal_pointer(&companies);
 }
 
-/* The external id a Zoho contact is known by: the same one the opening
- * cutover converter uses, so a company an earlier cutover made is found. */
+/* The external id a contact is known by: for Zoho the same one the opening
+ * cutover converter uses, so a company an earlier cutover made is found;
+ * for QuickBooks its own prefix, so a QuickBooks customer never takes over
+ * a Zoho contact that happens to share its number. */
 static gchar *
-party_external(Party *party)
+party_external(Plan *plan, Party *party)
 {
-	return g_strdup_printf("%s%s", party->vendor ? "zoho-v-" : "zoho-c-", party->source_id);
+	const gchar *prefix = g_strcmp0(plan->source, "quickbooks_online") == 0 ? "qbo" : "zoho";
+	return g_strdup_printf("%s-%s-%s", prefix, party->vendor ? "v" : "c", party->source_id);
 }
 
 /*
@@ -548,7 +553,7 @@ resolve_party(Plan *plan, Companies *companies, Party *party, gboolean create, g
 	const VentureActor *actor, GError **error)
 {
 	VentureBooksImportService *self = plan->self;
-	g_autofree gchar *external = party_external(party);
+	g_autofree gchar *external = party_external(plan, party);
 	g_autofree gchar *key = fold_name(party->name);
 	gpointer found = g_hash_table_lookup(companies->by_external, external);
 	GArray *ids;
@@ -570,8 +575,9 @@ resolve_party(Plan *plan, Companies *companies, Party *party, gboolean create, g
 		g_autoptr(VentureCompany) company = venture_company_new();
 		g_autoptr(GString) notes = g_string_new(party->notes != NULL ? party->notes : "");
 		if (party->terms != NULL && *party->terms != '\0')
-			g_string_append_printf(notes, "%sPayment terms (Zoho Books): %s", notes->len > 0 ? "\n" : "", party->terms);
-		g_object_set(company, "name", party->name, "external-id", external, "active", TRUE, "source", "zoho_books",
+			g_string_append_printf(notes, "%sPayment terms (%s): %s", notes->len > 0 ? "\n" : "",
+				g_strcmp0(plan->source, "quickbooks_online") == 0 ? "QuickBooks Online" : "Zoho Books", party->terms);
+		g_object_set(company, "name", party->name, "external-id", external, "active", TRUE, "source", plan->source,
 			"kind", party->vendor ? VENTURE_COMPANY_KIND_SUPPLIER : VENTURE_COMPANY_KIND_CUSTOMER,
 			"address", party->address, "notes", notes->len > 0 ? notes->str : NULL, NULL);
 		if (party->website != NULL && *party->website != '\0')
@@ -731,7 +737,7 @@ venture_books_import_service_preview(VentureBooksImportService *self, gint64 org
 	report_plan(plan, block);
 	g_string_append_printf(block, "Result: %s\n", plan->problems->len == 0 ? "ready to import" : "fix the problems first");
 	batch = venture_books_import_new();
-	g_object_set(batch, "source", "zoho_books", "state", "preview", "start", plan->start,
+	g_object_set(batch, "source", plan->source, "state", "preview", "start", plan->start,
 		"export-date", plan->export_date, "manifest", text, "report", block->str, NULL);
 	venture_entity_set_organization_id(VENTURE_ENTITY(batch), organization_id);
 	if (!save_owned(self, VENTURE_ENTITY(batch), actor, error))

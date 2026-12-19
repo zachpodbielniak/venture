@@ -9579,6 +9579,11 @@ test_auth_sales_routes(ServerFixture *fixture, gconstpointer unused)
 	g_assert_cmpuint(server_fixture_request(fixture, "POST", "/api/v1/lead_score_proposals/1/dismiss", NULL, "{}", NULL, NULL), ==, SOUP_STATUS_UNAUTHORIZED);
 	g_assert_cmpuint(server_fixture_get_anonymous(fixture, "/mail_accounts/1/oauth/start"), ==, SOUP_STATUS_FOUND);
 	g_assert_cmpuint(server_fixture_get_anonymous(fixture, "/mail/oauth/callback?state=x&code=y"), ==, SOUP_STATUS_FOUND);
+	/* QuickBooks Connect (VENTURE #655): the page and both halves of the
+	 * sign-in want a session before anything is read or sent to Intuit. */
+	g_assert_cmpuint(server_fixture_get_anonymous(fixture, "/books-import/quickbooks"), ==, SOUP_STATUS_FOUND);
+	g_assert_cmpuint(server_fixture_get_anonymous(fixture, "/books-import/quickbooks/connect"), ==, SOUP_STATUS_FOUND);
+	g_assert_cmpuint(server_fixture_get_anonymous(fixture, "/books-import/quickbooks/callback?state=x&code=y&realmId=1"), ==, SOUP_STATUS_FOUND);
 	g_assert_cmpuint(server_fixture_request(fixture, "POST", "/mail_oauth_providers/1/client", NULL, "client_id=a&client_secret=b", NULL, NULL), ==, SOUP_STATUS_FOUND);
 	g_assert_cmpuint(server_fixture_request(fixture, "POST", "/interactions/1/reply", NULL, "body=hi", NULL, NULL), ==, SOUP_STATUS_FOUND);
 	g_assert_cmpuint(server_fixture_request(fixture, "POST", "/api/v1/interactions/1/reply", NULL, "{\"body\":\"hi\"}", NULL, NULL), ==, SOUP_STATUS_UNAUTHORIZED);
@@ -9617,6 +9622,11 @@ test_auth_sales_routes(ServerFixture *fixture, gconstpointer unused)
 	g_assert_cmpuint(server_fixture_request(fixture, "POST", "/api/v1/leads/1/ai_score", viewer, "{}", NULL, NULL), ==, SOUP_STATUS_FORBIDDEN);
 	g_assert_cmpuint(server_fixture_request(fixture, "POST", "/api/v1/interactions/1/reply", viewer, "{\"body\":\"hi\"}", NULL, NULL), ==, SOUP_STATUS_FORBIDDEN);
 	g_assert_cmpuint(server_fixture_request(fixture, "GET", "/mail/oauth/callback?state=unknown&code=y", editor, NULL, NULL, NULL), ==, SOUP_STATUS_NOT_FOUND);
+	/* A viewer is never sent on to Intuit, and an unknown QuickBooks state
+	 * reads nothing: both stop here rather than redirecting onward. */
+	g_assert_cmpuint(server_fixture_request(fixture, "GET", "/books-import/quickbooks/connect", viewer, NULL, NULL, NULL), !=, SOUP_STATUS_FOUND);
+	g_assert_cmpuint(server_fixture_request(fixture, "GET", "/books-import/quickbooks/callback?state=unknown&code=y&realmId=1", editor, NULL, NULL, NULL), !=, SOUP_STATUS_FOUND);
+	g_assert_cmpuint(server_fixture_request(fixture, "GET", "/books-import/quickbooks/callback?state=unknown&code=y&realmId=1", editor, NULL, NULL, NULL), !=, SOUP_STATUS_OK);
 }
 
 /* Lane 6, phone and text: every route refuses the anonymous, a viewer can

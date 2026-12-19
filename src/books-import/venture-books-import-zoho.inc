@@ -348,6 +348,10 @@ typedef struct
 	GHashTable *invoice_numbers;	/* Zoho invoice number -> Event */
 	GHashTable *bill_ids;		/* Zoho bill id -> Event */
 	GHashTable *credit_numbers;	/* Zoho credit note number -> Event */
+	gchar *source;		/* zoho_books or quickbooks_online */
+	const gchar *label;	/* what the report calls the source: Zoho, QuickBooks */
+	JsonObject *translated;	/* a QuickBooks company as the planner's manifest */
+	JsonObject *check;	/* the source's own trial balance and aging, or NULL */
 } Plan;
 
 static void
@@ -380,6 +384,9 @@ plan_free(Plan *plan)
 	g_clear_pointer(&plan->invoice_numbers, g_hash_table_unref);
 	g_clear_pointer(&plan->bill_ids, g_hash_table_unref);
 	g_clear_pointer(&plan->credit_numbers, g_hash_table_unref);
+	g_free(plan->source);
+	g_clear_pointer(&plan->check, json_object_unref);
+	g_clear_pointer(&plan->translated, json_object_unref);
 	g_free(plan);
 }
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(Plan, plan_free)
@@ -1407,17 +1414,30 @@ plan_build(VentureBooksImportService *self, gint64 org, JsonObject *manifest, GE
 	JsonObject *map = NULL;
 	GList *names, *l;
 	const gchar *source = setting(manifest, "source", "");
-	if (g_strcmp0(source, "zoho_books") != 0)
+	if (g_strcmp0(source, "zoho_books") != 0 && g_strcmp0(source, "quickbooks_online") != 0)
 	{
 		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION,
-			"VentureBooksImportService: source must be zoho_books, not \"%s\"", source);
+			"VentureBooksImportService: source must be zoho_books or quickbooks_online, not \"%s\"", source);
 		return NULL;
 	}
 	plan->self = self;
 	plan->org = org;
+	plan->source = g_strdup(source);
+	plan->label = g_strcmp0(source, "quickbooks_online") == 0 ? "QuickBooks" : "Zoho";
 	plan->currency = g_strdup(setting(manifest, "currency", venture_money_get_default_currency()));
 	unit = venture_money_new_zero(plan->currency);
 	plan->exponent = venture_money_get_exponent(unit);
+	/* A QuickBooks company is read as the tables a Zoho backup holds
+	 * (venture-books-import-qbo.inc); everything after is one planner. */
+	if (g_strcmp0(source, "quickbooks_online") == 0)
+	{
+		plan->translated = qbo_translate(manifest, plan->exponent, error);
+		if (plan->translated == NULL)
+			return NULL;
+		manifest = plan->translated;
+	}
+	if (json_object_has_member(manifest, "check") && JSON_NODE_HOLDS_OBJECT(json_object_get_member(manifest, "check")))
+		plan->check = json_object_ref(json_object_get_object_member(manifest, "check"));
 	plan->start_text = g_strdup(setting(manifest, "start", ""));
 	plan->start = parse_date(plan->start_text);
 	if (plan->start == NULL)
