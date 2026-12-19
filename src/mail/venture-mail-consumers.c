@@ -445,6 +445,129 @@ venture_mail_invoice_resend_due(VentureContext *context, VentureEntity *invoice,
 	return any_email && !current;
 }
 
+/*
+ * What changed on @invoice since @since, in words, from the audit log
+ * (VENTURE #661): the invoice's own fields by their labels, and its lines
+ * as one item. The letter that goes after an edit says what is new rather
+ * than leaving the customer to compare two PDFs.
+ */
+static gchar *
+invoice_changes_since(VentureDatabase *db, VentureEntity *invoice, GDateTime *since)
+{
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_AUDIT_ENTRY);
+	g_autoptr(VentureQuery) lines = venture_query_new(VENTURE_TYPE_INVOICE_LINE);
+	g_autoptr(GPtrArray) entries = NULL;
+	g_autoptr(GPtrArray) line_rows = NULL;
+	g_autoptr(GPtrArray) names = g_ptr_array_new_with_free_func(g_free);
+	g_autofree gchar *after = since != NULL ? venture_time_to_string(since) : NULL;
+	gboolean lines_changed = FALSE;
+	guint i;
+
+	venture_query_add_filter_string(query, "target-type", VENTURE_FILTER_OP_EQ, "invoice", NULL);
+	venture_query_add_filter_int(query, "target-id", VENTURE_FILTER_OP_EQ, venture_entity_get_id(invoice), NULL);
+	if (after != NULL)
+		venture_query_add_filter_string(query, "occurred-at", VENTURE_FILTER_OP_GT, after, NULL);
+	venture_query_set_limit(query, 200);
+	entries = venture_database_find(db, query, NULL);
+	for (i = 0; entries != NULL && i < entries->len; i++)
+	{
+		g_autofree gchar *diff_text = NULL;
+		g_autoptr(JsonNode) diff = NULL;
+		GList *member;
+		g_autoptr(GList) members = NULL;
+		g_object_get(g_ptr_array_index(entries, i), "diff", &diff_text, NULL);
+		diff = diff_text != NULL ? venture_json_parse(diff_text, NULL) : NULL;
+		if (diff == NULL || !JSON_NODE_HOLDS_OBJECT(diff))
+			continue;
+		members = json_object_get_members(json_node_get_object(diff));
+		for (member = members; member != NULL; member = member->next)
+		{
+			GParamSpec *spec = g_object_class_find_property(G_OBJECT_GET_CLASS(invoice), member->data);
+			const gchar *label = spec != NULL ? g_param_spec_get_nick(spec) : member->data;
+			guint j;
+			gboolean seen = FALSE;
+			/* Bookkeeping the customer never sees is not news to them. */
+			if (g_str_has_suffix(member->data, "-at") && g_strcmp0(member->data, "due-at") != 0 &&
+				g_strcmp0(member->data, "issued-at") != 0)
+				continue;
+			if (g_strcmp0(member->data, "status") == 0 || g_strcmp0(member->data, "version") == 0)
+				continue;
+			for (j = 0; j < names->len; j++)
+				seen = seen || g_ascii_strcasecmp(g_ptr_array_index(names, j), label) == 0;
+			if (!seen)
+				g_ptr_array_add(names, g_ascii_strdown(label, -1));
+		}
+	}
+
+	/* A line added, changed or removed after the last letter. */
+	venture_query_add_filter_int(lines, "invoice-id", VENTURE_FILTER_OP_EQ, venture_entity_get_id(invoice), NULL);
+	venture_query_set_include_deleted(lines, TRUE);
+	venture_query_set_limit(lines, 0);
+	line_rows = venture_database_find(db, lines, NULL);
+	for (i = 0; line_rows != NULL && i < line_rows->len && !lines_changed; i++)
+	{
+		g_autoptr(GDateTime) updated = NULL;
+		g_object_get(g_ptr_array_index(line_rows, i), "updated-at", &updated, NULL);
+		lines_changed = since == NULL || (updated != NULL && g_date_time_compare(updated, since) > 0);
+	}
+	if (lines_changed)
+		g_ptr_array_add(names, g_strdup("the lines"));
+	if (names->len == 0)
+		return NULL;
+	g_ptr_array_add(names, NULL);
+	return g_strjoinv(", ", (gchar **)names->pdata);
+}
+
+/*
+ * The resend letter opens by saying it is an update: what changed and
+ * the total now. Subject "Your invoice N was updated".
+ */
+static void
+invoice_mark_updated(VentureContext *context, VentureMailMessage *message, VentureEntity *invoice,
+	VentureEntity *previous_letter)
+{
+	VentureDatabase *db = venture_context_get_database(context);
+	g_autoptr(GDateTime) since = NULL;
+	g_autoptr(VentureMoney) balance = NULL;
+	g_autofree gchar *number = NULL, *changes = NULL, *total = NULL, *lead = NULL;
+	g_autofree gchar *subject = NULL, *text = NULL, *html = NULL, *private_text = NULL, *private_html = NULL;
+	g_autofree gchar *escaped = NULL;
+	g_autofree gchar *new_text = NULL, *new_html = NULL, *new_private_text = NULL, *new_private_html = NULL;
+
+	if (previous_letter != NULL)
+		g_object_get(previous_letter, "created-at", &since, NULL);
+	g_object_get(invoice, "number", &number, NULL);
+	changes = invoice_changes_since(db, invoice, since);
+	balance = venture_settlement_service_invoice_balance(venture_settlement_service_get(db),
+		venture_entity_get_id(invoice), NULL, NULL);
+	total = balance != NULL ? venture_money_to_display_string(balance, TRUE) : NULL;
+	lead = g_strdup_printf("This is an updated version of invoice %s.%s%s%s",
+		number != NULL ? number : "",
+		changes != NULL ? " What changed since we first sent it: " : "", changes != NULL ? changes : "",
+		changes != NULL ? "." : "");
+	if (total != NULL)
+	{
+		gchar *with_total = g_strdup_printf("%s Amount due now: %s.", lead, total);
+		g_free(lead);
+		lead = with_total;
+	}
+	subject = g_strdup_printf("Your invoice %s was updated", number != NULL ? number : "");
+	g_object_get(message, "text-body", &text, "html-body", &html,
+		"private-text-body", &private_text, "private-html-body", &private_html, NULL);
+	escaped = g_markup_escape_text(lead, -1);
+	new_text = g_strdup_printf("%s\n\n%s", lead, text != NULL ? text : "");
+	new_html = html != NULL && *html != '\0' ? g_strdup_printf("<p>%s</p>%s", escaped, html) : NULL;
+	new_private_text = private_text != NULL ? g_strdup_printf("%s\n\n%s", lead, private_text) : NULL;
+	new_private_html = private_html != NULL ? g_strdup_printf("<p>%s</p>%s", escaped, private_html) : NULL;
+	g_object_set(message, "subject", subject, "text-body", new_text, NULL);
+	if (new_html != NULL)
+		g_object_set(message, "html-body", new_html, NULL);
+	if (new_private_text != NULL)
+		g_object_set(message, "private-text-body", new_private_text, NULL);
+	if (new_private_html != NULL)
+		g_object_set(message, "private-html-body", new_private_html, NULL);
+}
+
 VentureMailMessage *
 venture_mail_resend_invoice(VentureContext *context, gint64 org, gint64 invoice_id,
 	const VentureActor *actor, GError **error)
@@ -518,6 +641,7 @@ venture_mail_resend_invoice(VentureContext *context, gint64 org, gint64 invoice_
 	message = invoice_message_build(context, invoice, pay_url, pay, error);
 	if (!message)
 		goto fail;
+	invoice_mark_updated(context, message, invoice, prior);
 	g_object_set(message, "idempotency-key", versioned, NULL);
 	queued = venture_mail_outbox_enqueue(outbox, message, actor, error);
 	if (!queued || !venture_settlement_service_record_mail(settlement, VENTURE_INVOICE(invoice), actor, error))

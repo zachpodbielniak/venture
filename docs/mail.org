@@ -228,7 +228,11 @@ records. A second Send of the same invoice queues nothing. After the
 invoice changes, *Send again (invoice changed)* on the invoice page (and
 =POST /api/v1/invoices/:id/resend=) queues one new message for that
 version, with a Pay now button (or View invoice link) for the invoice as
-it is now. See "Pay now" and "The invoice link without an account" in
+it is now. That letter says it is an update (VENTURE #661): the subject is
+=Your invoice N was updated=, and it opens with what changed since the
+invoice was first sent -- the invoice's own fields by name, read from the
+audit log, and "the lines" when a line was added, changed or removed --
+and the amount due now. See "Pay now" and "The invoice link without an account" in
 =docs/stripe.org=.
 
 A recorded customer payment is answered with a receipt. Once the

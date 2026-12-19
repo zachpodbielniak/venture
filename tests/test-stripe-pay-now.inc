@@ -307,6 +307,18 @@ test_pay_now_without_stripe_closed(Fixture *f, gconstpointer data)
 	g_object_get(again, "private-html-body", &private_html, NULL);
 	g_assert_nonnull(strstr(private_html, "https://venture.example/pay/"));
 	g_assert_null(strstr(private_html, p.token));
+	/* VENTURE #661: the letter after an edit says it is an update, what
+	 * changed since the first letter, and the amount due now. */
+	{
+		g_autofree gchar *subject = NULL, *text = NULL;
+		g_object_get(again, "subject", &subject, "text-body", &text, NULL);
+		g_assert_true(g_str_has_prefix(subject, "Your invoice "));
+		g_assert_true(g_str_has_suffix(subject, " was updated"));
+		g_assert_nonnull(strstr(text, "This is an updated version of invoice"));
+		g_assert_nonnull(strstr(text, "What changed since we first sent it: notes"));
+		g_assert_nonnull(strstr(text, "Amount due now:"));
+		g_assert_nonnull(strstr(private_html, "This is an updated version of invoice"));
+	}
 	g_assert_null(strstr(private_html, "Pay now"));
 	g_assert_cmpuint(http_request(server, "GET", page, NULL, NULL, &body), ==, 200);
 	g_assert_nonnull(strstr(body, "This invoice has changed since this email was sent"));
