@@ -109,10 +109,12 @@ One shape: `{"error": "validation", "message": "Description: is required", "code
 | `not_found` (2) | 404 | 3 | no such record, route, or a module that is off; also "not yours" |
 | `already_exists` (3), `conflict` (4) | 409 | 4 | uniqueness, stale version, stale approval, queue full |
 | `validation` (5), `balance` (19) | 422 | 8 | refused by a validator, reference check or service |
+| `not_configured` (26) | 409 | 4 | the organization has not set this up (no payment processor connected); tell the person, do not retry |
+| `endpoint_not_allowed` (27) | 422 | 8 | a mail server or calendar address the operator's allowlist does not name |
 | `ai_confirmation_required` | 202 | 0 | staged, awaiting approval |
 | `unsupported` | 501 | 6 | not in this build |
 | `network`, `timeout` | 502, 504 | 7 | a far end did not answer |
-| anything else | 500 | 1 | -- |
+| anything else (`config` included: the operator's file) | 500 | 1 | -- |
 
 A 409 on a write means somebody changed the record since you read it:
 re-read, re-apply, retry -- never force it. Transport limits answer before

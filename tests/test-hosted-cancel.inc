@@ -139,9 +139,11 @@ static void test_cancel_published_prepaid(Fixture *f, gconstpointer unused)
 	gint64 subscription = json_object_get_int_member(json_node_get_object(enrolled), "subscription_id");
 	gint state = 0;
 	(void)unused;
-	/* No Stripe connection: publication still commits go_live_at, then collection fails. */
-	published = call(f, "/api/v1/lightsite/billing/publish", body, 500);
-	g_assert_cmpstr(json_object_get_string_member(json_node_get_object(published), "error"), ==, "config");
+	/* No Stripe connection: publication still commits go_live_at, then
+	 * collection is refused as the business's missing setup -- 409
+	 * not_configured since VENTURE #646, which was a 500 "config". */
+	published = call(f, "/api/v1/lightsite/billing/publish", body, 409);
+	g_assert_cmpstr(json_object_get_string_member(json_node_get_object(published), "error"), ==, "not_configured");
 	{
 		g_autoptr(OrmResult) rows = venture_database_query_raw(f->db,
 			"SELECT outcome FROM lightsite_billing_receipts WHERE outcome='publish'", NULL, &error);

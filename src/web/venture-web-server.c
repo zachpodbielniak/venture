@@ -5593,6 +5593,10 @@ venture_web_error_title(const GError *error)
 		return "Those figures don\xe2\x80\x99t balance";
 	case VENTURE_ERROR_BUSY:
 		return "Busy right now \xe2\x80\x94 try again in a moment";
+	case VENTURE_ERROR_NOT_CONFIGURED:
+		return "That isn\xe2\x80\x99t set up yet";
+	case VENTURE_ERROR_ENDPOINT_NOT_ALLOWED:
+		return "That address isn\xe2\x80\x99t allowed here";
 	default:
 		return "Something went wrong";
 	}

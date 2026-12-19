@@ -678,7 +678,7 @@ test_organization_credentials(Fixture *f, gconstpointer data)
 	g_assert_true(venture_integration_service_set_key(venture_integration_service_get(f->db), key, &error));
 	service = venture_bankfeed_service_new(f->db, f->org, VENTURE_BANK_FEED_TRANSPORT(transport), &error);
 	g_assert_cmpint(venture_bankfeed_service_sync(service, id, NULL, NULL, NULL, &error), ==, -1);
-	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_CONFIG);
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_NOT_CONFIGURED);
 	g_assert_cmpuint(transport->calls, ==, 0);
 	g_clear_error(&error);
 	json_object_set_string_member(values, "access_token", "organization-token");
@@ -700,7 +700,7 @@ test_organization_credentials(Fixture *f, gconstpointer data)
 	g_assert_true(venture_integration_service_disable(venture_integration_service_get(f->db), f->org,
 		venture_entity_get_id(VENTURE_ENTITY(rotated)), venture_entity_get_version(VENTURE_ENTITY(rotated)), NULL, &error));
 	g_assert_cmpint(venture_bankfeed_service_sync(service, id, NULL, NULL, NULL, &error), ==, -1);
-	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_CONFIG);
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_NOT_CONFIGURED);
 	g_assert_cmpuint(transport->calls, ==, 2);
 	g_object_unref(transport);
 }

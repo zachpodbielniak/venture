@@ -413,7 +413,7 @@ venture_webhook_token(
 
 	if (NULL == binding)
 	{
-		if ((NULL != lookup_error) && !g_error_matches(lookup_error, VENTURE_ERROR, VENTURE_ERROR_CONFIG))
+		if ((NULL != lookup_error) && !venture_error_is_unconfigured(lookup_error))
 		{
 			g_propagate_error(error, g_steal_pointer(&lookup_error));
 			return FALSE;
@@ -1278,7 +1278,7 @@ venture_webhook_set_token(
 	                                           &lookup_error);
 
 	if ((NULL == binding) && (NULL != lookup_error) &&
-	    !g_error_matches(lookup_error, VENTURE_ERROR, VENTURE_ERROR_CONFIG))
+	    !venture_error_is_unconfigured(lookup_error))
 	{
 		g_propagate_error(error, g_steal_pointer(&lookup_error));
 		return FALSE;

@@ -277,7 +277,7 @@ venture_integration_service_find(VentureIntegrationService *self, gint64 organiz
 	rows = active_rows(self, organization_id, provider, error);
 	if (!rows) return NULL;
 	if (rows->len != 1)
-	{ refuse(error, VENTURE_ERROR_CONFIG, "Organization integration is unconfigured or ambiguous"); return NULL; }
+	{ refuse(error, VENTURE_ERROR_NOT_CONFIGURED, "Organization integration is unconfigured or ambiguous"); return NULL; }
 	return g_object_ref(g_ptr_array_index(rows, 0));
 }
 

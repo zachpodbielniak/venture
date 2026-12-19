@@ -258,7 +258,7 @@ gchar *venture_deliverability_set_feed_secret(VentureDatabase *database, gint64 
 	integrations = venture_integration_service_get(database);
 	if (!venture_database_begin(database, error)) return NULL;
 	current = venture_integration_service_find(integrations, organization_id, FEED_PROVIDER, &local);
-	if (!current && local && !g_error_matches(local, VENTURE_ERROR, VENTURE_ERROR_CONFIG)) {
+	if (!current && local && !venture_error_is_unconfigured(local)) {
 		g_propagate_error(error, g_steal_pointer(&local)); goto fail;
 	}
 	json_builder_begin_object(builder);

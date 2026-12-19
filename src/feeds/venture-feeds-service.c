@@ -1084,7 +1084,7 @@ feeds_freeze(
 				secrets = json_object_ref(json_node_get_object(values));
 		}
 		else if ((NULL != lookup_error) &&
-		         !g_error_matches(lookup_error, VENTURE_ERROR, VENTURE_ERROR_CONFIG))
+		         !venture_error_is_unconfigured(lookup_error))
 		{
 			g_propagate_error(error, g_steal_pointer(&lookup_error));
 			return NULL;

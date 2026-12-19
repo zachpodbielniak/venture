@@ -1270,6 +1270,8 @@ static gboolean error_is_transient(const GError *error)
 	case VENTURE_ERROR_MAIL_TRANSIENT:
 	case VENTURE_ERROR_CONFLICT:
 	case VENTURE_ERROR_CONFIG:
+	case VENTURE_ERROR_NOT_CONFIGURED:
+	case VENTURE_ERROR_ENDPOINT_NOT_ALLOWED:
 		return TRUE;
 	case VENTURE_ERROR_DATABASE:
 		/* A constraint the row breaks fails identically every time. */

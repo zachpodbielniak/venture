@@ -150,11 +150,11 @@ NAME` returns the server's own CSV. `-q` prints only the data (drops notes).
 | 1 | anything else (a failed run with `--wait`, a refused books mode...) |
 | 2 | usage, unknown field, option or parameter, malformed value (400) |
 | 3 | not found -- including a record you may not read, an action the schema does not offer, a module that is off |
-| 4 | conflict -- uniqueness, stale version, stale approval, a push queue full |
+| 4 | conflict -- uniqueness, stale version, stale approval, a push queue full; `not_configured` (the organization has not connected what this needs) |
 | 5 | auth -- token missing, wrong, or the wrong role (401/403) |
 | 6 | unsupported in this build |
 | 7 | network or timeout -- no server, or `--wait` gave up (the work stays queued) |
-| 8 | validation -- the record was refused (422) |
+| 8 | validation -- the record was refused (422); `endpoint_not_allowed` |
 
 Branch on these, not on message text: messages are written for people and
 change.

@@ -164,7 +164,7 @@ static void test_organization_selection(void)
 	json_object_set_int_member(values, "retries", 0);
 	connection = venture_organization_mailer_configure(selector, org, values, 0, 0, NULL, &error);
 	g_assert_null(connection);
-	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_CONFIG);
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_ENDPOINT_NOT_ALLOWED);
 	g_clear_error(&error);
 	g_object_set(config, "mail-allowed-endpoints", "smtp.example.invalid:587", NULL);
 	connection = venture_organization_mailer_configure(selector, org, values, 0, 0, NULL, &error);
@@ -225,7 +225,7 @@ static void test_organization_selection(void)
 	g_assert_cmpstr(json_object_get_string_member(json_node_get_object(status), "state"), ==, "unavailable");
 	g_clear_pointer(&status, json_node_unref);
 	g_assert_null(venture_mailer_prepare(VENTURE_MAILER(selector), message, &error));
-	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_CONFIG);
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_ENDPOINT_NOT_ALLOWED);
 	g_clear_error(&error);
 	g_object_set(config, "mail-allowed-endpoints", "smtp.example.invalid:587", NULL);
 	g_assert_true(venture_integration_service_disable(venture_integration_service_get(db), org,

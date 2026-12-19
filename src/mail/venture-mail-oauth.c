@@ -169,7 +169,7 @@ venture_mail_oauth_configure_client(VentureDatabase *database, VentureConfig *co
 	vault = venture_integration_service_get(database);
 	key = oauth_client_key(provider);
 	existing = venture_integration_service_find(vault, venture_entity_get_organization_id(provider), key, &lookup);
-	if (existing == NULL && lookup != NULL && !g_error_matches(lookup, VENTURE_ERROR, VENTURE_ERROR_CONFIG))
+	if (existing == NULL && lookup != NULL && !venture_error_is_unconfigured(lookup))
 	{
 		g_propagate_error(error, g_steal_pointer(&lookup));
 		return FALSE;

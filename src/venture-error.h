@@ -59,6 +59,13 @@ G_BEGIN_DECLS
  * @VENTURE_ERROR_BUSY: the server is at capacity for this work right now
  *   (every query worker a caller may have is taken); nothing was done, and
  *   the same request later can succeed. HTTP 503 with Retry-After
+ * @VENTURE_ERROR_NOT_CONFIGURED: the organization has not set up what this
+ *   needs -- no payment processor connected, two bindings where one is
+ *   expected. The business must fix it, not the operator; HTTP 409.
+ *   venture_error_is_unconfigured() also accepts %VENTURE_ERROR_CONFIG
+ * @VENTURE_ERROR_ENDPOINT_NOT_ALLOWED: an address the organization chose is
+ *   not on the operator's allowlist for it, for example a mail server; HTTP
+ *   422
  *
  * Error codes in the %VENTURE_ERROR domain.
  */
@@ -89,7 +96,9 @@ typedef enum
 	VENTURE_ERROR_MAIL_PERMANENT,
 	VENTURE_ERROR_DOCS_BROKEN_LINK,
 	VENTURE_ERROR_DOCS_UNLINKED,
-	VENTURE_ERROR_BUSY
+	VENTURE_ERROR_BUSY,
+	VENTURE_ERROR_NOT_CONFIGURED,
+	VENTURE_ERROR_ENDPOINT_NOT_ALLOWED
 } VentureError;
 
 #define VENTURE_TYPE_ERROR (venture_error_get_type())
@@ -106,6 +115,22 @@ venture_error_get_type(void) G_GNUC_CONST;
  */
 GQuark
 venture_error_quark(void);
+
+/**
+ * venture_error_is_unconfigured:
+ * @error: (nullable): an error, or %NULL
+ *
+ * Whether @error says something has not been set up: %VENTURE_ERROR_CONFIG
+ * (the operator's configuration, or a credential store with nothing in it)
+ * or %VENTURE_ERROR_NOT_CONFIGURED (the organization's own setup). Callers
+ * that treat "nothing configured" as "nothing to do" ask this rather than
+ * matching one code, so the two kinds stay interchangeable for them while
+ * a client is told which one it was.
+ *
+ * Returns: %TRUE for either code in the %VENTURE_ERROR domain
+ */
+gboolean
+venture_error_is_unconfigured(const GError *error);
 
 /**
  * venture_error_to_http_status:

@@ -82,6 +82,9 @@ source already remarks on at =src/web/venture-web-server.c:17072=. The refusal
 itself and its message ("Organization integration is unconfigured or
 ambiguous") are correct; only the status class is coarse.
 
+Since 0.13.0 (VENTURE #646) both answer 409 =not_configured=; the script
+already accepts 409.
+
 * The exact command
 
 #+begin_example

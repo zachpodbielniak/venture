@@ -113,7 +113,7 @@ test_matches_find(Fixture *f, gconstpointer data)
 			g_assert_cmpint(venture_entity_get_id(VENTURE_ENTITY(batch)), ==, venture_entity_get_id(VENTURE_ENTITY(alone)));
 			found++;
 		} else {
-			g_assert_error(local, VENTURE_ERROR, VENTURE_ERROR_CONFIG);
+			g_assert_error(local, VENTURE_ERROR, VENTURE_ERROR_NOT_CONFIGURED);
 			g_assert_null(batch);
 		}
 	}

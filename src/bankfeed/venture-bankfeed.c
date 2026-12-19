@@ -707,7 +707,7 @@ VentureIntegrationConnection *venture_bankfeed_service_configure(VentureBankFeed
 	key = bankfeed_binding_key(connection);
 	identity = bankfeed_account_identity(connection);
 	active = venture_integration_service_find(integrations, org, key, &lookup_error);
-	if (lookup_error != NULL && !g_error_matches(lookup_error, VENTURE_ERROR, VENTURE_ERROR_CONFIG))
+	if (lookup_error != NULL && !venture_error_is_unconfigured(lookup_error))
 	{
 		g_propagate_error(error, g_steal_pointer(&lookup_error));
 		goto fail;

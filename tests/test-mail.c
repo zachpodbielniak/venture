@@ -265,7 +265,7 @@ static void test_staging_smtp(Fixture *fixture, gconstpointer data)
 	json_object_remove_member(values, "password");
 	g_object_set(config, "mail-allowed-endpoints", "other.invalid:1025", NULL);
 	g_assert_null(venture_organization_mailer_configure(selector, fixture->org, values, 0, 0, NULL, &error));
-	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_CONFIG); g_clear_error(&error);
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_ENDPOINT_NOT_ALLOWED); g_clear_error(&error);
 	g_object_set(config, "mail-allowed-endpoints", endpoint, NULL);
 	outbox = venture_mail_outbox_new(fixture->db, VENTURE_MAILER(selector));
 	row = enqueue(fixture, "staging-smtp");

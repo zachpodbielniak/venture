@@ -1111,7 +1111,7 @@ venture_feeds_web_credentials(
 	key = g_strconcat("feed-", venture_entity_get_uuid(source), NULL);
 	binding = venture_integration_service_find(integrations, org, key, &error);
 
-	if ((NULL != error) && !g_error_matches(error, VENTURE_ERROR, VENTURE_ERROR_CONFIG))
+	if ((NULL != error) && !venture_error_is_unconfigured(error))
 		return venture_web_error_response(error);
 
 	g_clear_error(&error);

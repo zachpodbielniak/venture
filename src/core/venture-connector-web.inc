@@ -47,7 +47,7 @@ static HtmxResponse *venture_web_connector_settings(HtmxRequest *request, GHashT
 	schema = venture_connector_settings_schema();
 	key = venture_connector_binding_key(account);
 	binding = venture_integration_service_find(venture_integration_service_get(database), venture_entity_get_organization_id(account), key, &error);
-	if (error && !g_error_matches(error, VENTURE_ERROR, VENTURE_ERROR_CONFIG)) return venture_web_error_response(error);
+	if (error && !venture_error_is_unconfigured(error)) return venture_web_error_response(error);
 	g_clear_error(&error);
 	binding_id = binding ? venture_entity_get_id(VENTURE_ENTITY(binding)) : 0;
 	version = binding ? venture_entity_get_version(VENTURE_ENTITY(binding)) : 0;

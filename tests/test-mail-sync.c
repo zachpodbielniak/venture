@@ -573,7 +573,7 @@ static void test_missing_secret(Fixture *f, gconstpointer data)
 	g_autoptr(GError) error = NULL;
 	(void)data;
 	g_assert_cmpint(venture_mail_sync_service_sync(f->service, a, NULL, &error), ==, -1);
-	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_CONFIG);
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_NOT_CONFIGURED);
 	g_assert_nonnull(strstr(error->message, "unconfigured"));
 	g_assert_cmpint(venture_fake_imap_client_get_connects(f->imap), ==, 0);
 }
@@ -585,7 +585,7 @@ static void test_secret_env_prefix(Fixture *f, gconstpointer data)
 	g_autoptr(VentureEntity) a = account(f, "VENTURE_SMTP_PASSWORD");
 	g_autoptr(GError) error = NULL;
 	g_assert_cmpint(venture_mail_sync_service_sync(f->service, a, NULL, &error), ==, -1);
-	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_CONFIG);
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_NOT_CONFIGURED);
 	g_assert_nonnull(strstr(error->message, "unconfigured"));
 	g_assert_null(strstr(error->message, "not-for-imap"));
 	g_assert_cmpint(venture_fake_imap_client_get_connects(f->imap), ==, 0);

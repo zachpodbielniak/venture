@@ -35,7 +35,7 @@ VentureIntegrationConnection *venture_attribution_settings_configure(VentureData
 	if (!administrative(self, org, error) || !signing_settings(settings, error)) return NULL;
 	if (!venture_database_begin(database, error)) return NULL;
 	current = venture_integration_service_find(integrations, org, "lightsite_capture", &local);
-	if (!current && local && !g_error_matches(local, VENTURE_ERROR, VENTURE_ERROR_CONFIG)) {
+	if (!current && local && !venture_error_is_unconfigured(local)) {
 		g_propagate_error(error, g_steal_pointer(&local)); goto fail;
 	}
 	if ((current ? venture_entity_get_id(VENTURE_ENTITY(current)) : 0) != expected_connection) {

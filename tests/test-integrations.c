@@ -153,7 +153,7 @@ test_disconnect_replacement(Fixture *f, gconstpointer data)
 	g_clear_error(&error);
 	active = venture_integration_service_find(f->service, f->a, "stripe", &error);
 	g_assert_null(active);
-	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_CONFIG);
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_NOT_CONFIGURED);
 	g_clear_error(&error);
 	next = venture_integration_service_configure(f->service, f->a, "stripe", "acct_next", "live", node, 0, NULL, &error);
 	g_assert_no_error(error);
@@ -191,7 +191,7 @@ test_refusals(Fixture *f, gconstpointer data)
 	g_clear_error(&error);
 	connection = venture_integration_service_find(f->service, f->b, "stripe", &error);
 	g_assert_null(connection);
-	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_CONFIG);
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_NOT_CONFIGURED);
 	g_clear_error(&error);
 	connection = venture_integration_service_configure(f->service, 0, "stripe", "acct", "test", node, 0, NULL, &error);
 	g_assert_null(connection);

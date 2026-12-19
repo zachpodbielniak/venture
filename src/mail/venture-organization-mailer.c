@@ -135,7 +135,11 @@ static gboolean endpoint_allowed(VentureOrganizationMailer *self, JsonObject *va
 	endpoints = g_strsplit(allowed != NULL ? allowed : "", ",", -1);
 	for (i = 0; endpoints[i] != NULL; i++)
 		if (g_ascii_strcasecmp(g_strstrip(endpoints[i]), endpoint) == 0) return TRUE;
-	return refuse(error, "SMTP endpoint is not permitted by the operator");
+	/* The organization chose the address and the operator did not allow
+	 * it: something to tell the business, not a server fault (#646). */
+	g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_ENDPOINT_NOT_ALLOWED,
+		"SMTP endpoint is not permitted by the operator");
+	return FALSE;
 }
 /* The sender can change without changing the operator's SMTP account.
  * Keep its stable binding ID only when the transport identity is unchanged. */
@@ -280,7 +284,7 @@ VentureIntegrationConnection *venture_organization_mailer_configure(VentureOrgan
 	if (!venture_database_begin(self->database, error)) return NULL;
 	service = venture_integration_service_get(self->database);
 	active = venture_integration_service_find(service, organization_id, "smtp", &lookup_error);
-	if (lookup_error != NULL && !g_error_matches(lookup_error, VENTURE_ERROR, VENTURE_ERROR_CONFIG))
+	if (lookup_error != NULL && !venture_error_is_unconfigured(lookup_error))
 	{
 		g_propagate_error(error, g_steal_pointer(&lookup_error));
 		goto fail;
@@ -339,7 +343,7 @@ JsonNode *venture_organization_mailer_status(VentureOrganizationMailer *self,
 	connection = venture_integration_service_find(venture_integration_service_get(self->database), organization_id, "smtp", &local);
 	if (connection == NULL)
 	{
-		if (!g_error_matches(local, VENTURE_ERROR, VENTURE_ERROR_CONFIG))
+		if (!venture_error_is_unconfigured(local))
 		{
 			g_propagate_error(error, g_steal_pointer(&local));
 			return NULL;

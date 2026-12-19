@@ -1616,7 +1616,7 @@ campaign_queue(VentureDatabase *database, VentureEntity *recipient, VentureEntit
 	if (message != NULL)
 		return TRUE;
 	if (refused != NULL && refused->domain == VENTURE_ERROR &&
-		(refused->code == VENTURE_ERROR_PERMISSION_DENIED || refused->code == VENTURE_ERROR_VALIDATION || refused->code == VENTURE_ERROR_CONFIG))
+		(refused->code == VENTURE_ERROR_PERMISSION_DENIED || refused->code == VENTURE_ERROR_VALIDATION || venture_error_is_unconfigured(refused)))
 		return FALSE;
 	g_propagate_error(error, g_steal_pointer(&refused));
 	return FALSE;

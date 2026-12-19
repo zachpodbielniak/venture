@@ -139,7 +139,7 @@ venture_web_stripe_connect_webhook(HtmxRequest *request, GHashTable *params, gpo
 	else
 	{
 		guint status = g_error_matches(error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND) ||
-			g_error_matches(error, VENTURE_ERROR, VENTURE_ERROR_CONFIG) ? 503 : 400;
+			venture_error_is_unconfigured(error) ? 503 : 400;
 		htmx_response_set_status(response, status);
 		venture_web_stripe_webhook_refused(status, "Connect", error ? error->message : "refused without a reason");
 	}

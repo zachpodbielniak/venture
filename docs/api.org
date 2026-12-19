@@ -785,8 +785,12 @@ One shape for every failure:
 | =not_found=                |  404 | no such record or route              |
 | =already_exists=, =conflict= | 409 | uniqueness, or a stale version       |
 | =validation=, =balance=    |  422 | semantically wrong                   |
+| =not_configured=           |  409 | the organization has not set this up |
+| =endpoint_not_allowed=     |  422 | an address the operator does not allow |
 | =ai_confirmation_required= |  202 | staged, awaiting approval            |
 | =unsupported=              |  501 | not in this build                    |
+
+=not_configured= and =endpoint_not_allowed= (since 0.13.0) are refusals the business can act on, not server faults: paying an invoice when the organization has connected no payment processor (or two of a kind where one is expected), or binding a mail server or calendar the operator's allowlist does not name. Tell the person what to connect or which address to use; do not retry them as an outage. Before 0.13.0 both answered 500 =config=, which still means the operator's own configuration (a module or capability switched off in the file).
 
 A =409= from a write means someone else changed the record since you loaded
 it (=conflict=), or that a value which must be unique is already taken

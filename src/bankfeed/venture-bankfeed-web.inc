@@ -234,7 +234,7 @@ bankfeed_settings_perform(HtmxRequest *request, GHashTable *params, gpointer dat
 	if (schema == NULL) return venture_web_error_response(error);
 	key = g_strconcat("bankfeed-", venture_entity_get_uuid(connection), NULL);
 	binding = venture_integration_service_find(integrations, org, key, &error);
-	if (error != NULL && !g_error_matches(error, VENTURE_ERROR, VENTURE_ERROR_CONFIG)) return venture_web_error_response(error);
+	if (error != NULL && !venture_error_is_unconfigured(error)) return venture_web_error_response(error);
 	g_clear_error(&error);
 	binding_id = binding ? venture_entity_get_id(VENTURE_ENTITY(binding)) : 0;
 	version = binding ? venture_entity_get_version(VENTURE_ENTITY(binding)) : 0;

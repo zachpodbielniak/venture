@@ -244,7 +244,7 @@ connect_current(VentureDatabase *database, gint64 organization_id,
 	*settings = NULL;
 	if (!*connection)
 	{
-		if (lookup && !g_error_matches(lookup, VENTURE_ERROR, VENTURE_ERROR_CONFIG))
+		if (lookup && !venture_error_is_unconfigured(lookup))
 		{
 			g_propagate_error(error, g_steal_pointer(&lookup));
 			return FALSE;

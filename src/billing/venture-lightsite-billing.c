@@ -256,7 +256,7 @@ stripe_connected(VentureDatabase *database, const gint64 *businesses, guint n, G
 	GHashTable *connected = venture_integration_service_find_each(venture_integration_service_get(database),
 		businesses, n, "stripe", &local);
 	if (connected) return connected;
-	if (!g_error_matches(local, VENTURE_ERROR, VENTURE_ERROR_CONFIG) &&
+	if (!venture_error_is_unconfigured(local) &&
 	    !g_error_matches(local, VENTURE_ERROR, VENTURE_ERROR_PERMISSION_DENIED) &&
 	    !g_error_matches(local, VENTURE_ERROR, VENTURE_ERROR_VALIDATION)) {
 		g_propagate_error(error, g_steal_pointer(&local));

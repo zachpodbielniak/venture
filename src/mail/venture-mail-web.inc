@@ -170,7 +170,7 @@ static HtmxResponse *venture_web_mail_action(HtmxRequest *request, GHashTable *p
 			venture_context_get_config(self->context));
 		connection = venture_integration_service_find(venture_integration_service_get(
 			venture_context_get_database(self->context)), org, "smtp", &error);
-		if (error != NULL && !g_error_matches(error, VENTURE_ERROR, VENTURE_ERROR_CONFIG))
+		if (error != NULL && !venture_error_is_unconfigured(error))
 			return venture_web_error_response(error);
 		g_clear_error(&error);
 		{
@@ -396,7 +396,7 @@ static HtmxResponse *venture_web_mail_account_connector(HtmxRequest *request, GH
 	key = venture_connector_binding_key(account);
 	binding = venture_integration_service_find(venture_integration_service_get(database),
 		venture_entity_get_organization_id(account), key, &error);
-	if (error && !g_error_matches(error, VENTURE_ERROR, VENTURE_ERROR_CONFIG)) return venture_web_error_response(error);
+	if (error && !venture_error_is_unconfigured(error)) return venture_web_error_response(error);
 	g_clear_error(&error);
 	if (binding) {
 		binding_id = venture_entity_get_id(VENTURE_ENTITY(binding));

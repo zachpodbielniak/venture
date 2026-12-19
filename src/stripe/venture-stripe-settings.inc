@@ -317,7 +317,7 @@ venture_stripe_settings_configure(VentureDatabase *database, gint64 organization
 	 * caller's intent to both identity and version, after the network read. */
 	if (!venture_database_begin(database, error)) return NULL;
 	current = venture_integration_service_find(venture_integration_service_get(database), organization_id, "stripe", &lookup_error);
-	if (!current && lookup_error && !g_error_matches(lookup_error, VENTURE_ERROR, VENTURE_ERROR_CONFIG))
+	if (!current && lookup_error && !venture_error_is_unconfigured(lookup_error))
 	{
 		g_propagate_error(error, g_steal_pointer(&lookup_error));
 		goto fail;

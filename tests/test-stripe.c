@@ -361,7 +361,7 @@ test_missing_key(void)
 	g_assert_no_error(error);
 	service = venture_stripe_service_new(db, 1, NULL, &error);
 	g_assert_null(service);
-	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_CONFIG);
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_NOT_CONFIGURED);
 	g_assert_nonnull(error);
 	g_setenv("VENTURE_STRIPE_SECRET_KEY", "offline", TRUE);
 }

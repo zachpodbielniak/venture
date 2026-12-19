@@ -42,6 +42,8 @@ static const gchar *const venture_error_slugs[] = {
 	"docs_broken_link",
 	"docs_unlinked",
 	"busy",
+	"not_configured",
+	"endpoint_not_allowed",
 	NULL
 };
 
@@ -72,6 +74,8 @@ static const GEnumValue venture_error_values[] = {
 	{ VENTURE_ERROR_DOCS_BROKEN_LINK, "VENTURE_ERROR_DOCS_BROKEN_LINK", "docs_broken_link" },
 	{ VENTURE_ERROR_DOCS_UNLINKED, "VENTURE_ERROR_DOCS_UNLINKED", "docs_unlinked" },
 	{ VENTURE_ERROR_BUSY,                     "VENTURE_ERROR_BUSY",                     "busy" },
+	{ VENTURE_ERROR_NOT_CONFIGURED,           "VENTURE_ERROR_NOT_CONFIGURED",           "not_configured" },
+	{ VENTURE_ERROR_ENDPOINT_NOT_ALLOWED,     "VENTURE_ERROR_ENDPOINT_NOT_ALLOWED",     "endpoint_not_allowed" },
 	{ 0, NULL, NULL }
 };
 
@@ -116,6 +120,13 @@ venture_error_to_http_status(VentureError code)
 	case VENTURE_ERROR_CONFLICT:
 		return 409;
 
+	/* The business's own setup is missing: something the caller can tell
+	 * a person to fix ("connect a payment processor"), and must not retry
+	 * as if the server were down (VENTURE #646). The operator's
+	 * configuration (VENTURE_ERROR_CONFIG) stays a 500. */
+	case VENTURE_ERROR_NOT_CONFIGURED:
+		return 409;
+
 	/* 422 is the right answer for a well-formed request whose contents
 	 * are semantically wrong -- a ledger that does not balance, a date
 	 * range that runs backwards, a required field left blank. */
@@ -123,6 +134,7 @@ venture_error_to_http_status(VentureError code)
 	case VENTURE_ERROR_BALANCE:
 	case VENTURE_ERROR_DOCS_BROKEN_LINK:
 	case VENTURE_ERROR_DOCS_UNLINKED:
+	case VENTURE_ERROR_ENDPOINT_NOT_ALLOWED:
 		return 422;
 
 	/* A staged AI write is not an error the client did anything wrong to
@@ -156,6 +168,14 @@ venture_error_to_http_status(VentureError code)
 	}
 }
 
+gboolean
+venture_error_is_unconfigured(const GError *error)
+{
+	return (NULL != error) && (VENTURE_ERROR == error->domain) &&
+	       ((VENTURE_ERROR_CONFIG == error->code) ||
+	        (VENTURE_ERROR_NOT_CONFIGURED == error->code));
+}
+
 gint
 venture_error_to_exit_code(VentureError code)
 {
@@ -173,6 +193,7 @@ venture_error_to_exit_code(VentureError code)
 
 	case VENTURE_ERROR_ALREADY_EXISTS:
 	case VENTURE_ERROR_CONFLICT:
+	case VENTURE_ERROR_NOT_CONFIGURED:
 		return 4;
 
 	case VENTURE_ERROR_UNAUTHENTICATED:
@@ -191,6 +212,7 @@ venture_error_to_exit_code(VentureError code)
 	case VENTURE_ERROR_BALANCE:
 	case VENTURE_ERROR_DOCS_BROKEN_LINK:
 	case VENTURE_ERROR_DOCS_UNLINKED:
+	case VENTURE_ERROR_ENDPOINT_NOT_ALLOWED:
 		return 8;
 
 	default:

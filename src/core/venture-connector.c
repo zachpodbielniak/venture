@@ -224,7 +224,7 @@ static gboolean endpoint_allowed(VentureConfig *config, VentureEntity *account, 
 			port == 443 ? -1 : port, "", NULL, NULL);
 	}
 	if (!listed(allowed, endpoint))
-		return refuse(error, VENTURE_ERROR_CONFIG, "Connector endpoint is not in the operator allowlist");
+		return refuse(error, VENTURE_ERROR_ENDPOINT_NOT_ALLOWED, "Connector endpoint is not in the operator allowlist");
 	return TRUE;
 }
 JsonNode *venture_connector_settings_schema(void)
@@ -314,7 +314,7 @@ VentureIntegrationConnection *venture_connector_configure(VentureDatabase *datab
 	current = current_account(database, account, error);
 	if (!current || !owner_active(database, current, error) || !venture_connector_can_manage(database, current, error) || !endpoint_allowed(config, current, error)) goto fail;
 	binding = binding_for(database, current, &lookup_error);
-	if (lookup_error && !g_error_matches(lookup_error, VENTURE_ERROR, VENTURE_ERROR_CONFIG)) {
+	if (lookup_error && !venture_error_is_unconfigured(lookup_error)) {
 		g_propagate_error(error, g_steal_pointer(&lookup_error)); goto fail;
 	}
 	if (!exact_binding(binding, expected_binding, expected_version, error)) goto fail;

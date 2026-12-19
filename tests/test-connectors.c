@@ -60,7 +60,7 @@ static void test_lifecycle(Fixture *f, gconstpointer data)
 	g_autoptr(GError) error = NULL;
 	session = venture_connector_open(f->database, f->config, record, &error);
 	g_assert_null(session);
-	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_CONFIG);
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_NOT_CONFIGURED);
 	g_clear_error(&error);
 	json_object_set_string_member(values, "password", "synthetic-first-password");
 	binding = venture_connector_configure(f->database, f->config, record, values, 0, 0, NULL, &error);
