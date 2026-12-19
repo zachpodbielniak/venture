@@ -164,12 +164,19 @@ venture_stripe_service_resolve_payment_link(VentureDatabase *database,
 	link = found;
 	g_object_get(link, "connection-id", &connection_id, "invoice-version", &version, NULL);
 	organization = venture_entity_get_organization_id(VENTURE_ENTITY(link));
-	connection = venture_database_get(database, VENTURE_TYPE_INTEGRATION_CONNECTION, connection_id, error);
-	if (!connection) return NULL;
+	/* An unbound link (connection 0) was sent before any account was
+	 * connected: it is the invoice page, and pays through whatever account
+	 * the organization has when it is clicked. A bound one needs its own. */
+	if (connection_id)
+	{
+		connection = venture_database_get(database, VENTURE_TYPE_INTEGRATION_CONNECTION, connection_id, error);
+		if (!connection) return NULL;
+		g_object_get(connection, "enabled", &connected, "provider", &provider, NULL);
+		if (!connected || g_strcmp0(provider, "stripe") || venture_entity_is_deleted(connection) ||
+			venture_entity_get_organization_id(connection) != organization) goto unavailable;
+	}
 	g_object_get(invoice, "status", &status, NULL);
-	g_object_get(connection, "enabled", &connected, "provider", &provider, NULL);
-	if (!connected || g_strcmp0(provider, "stripe") || venture_entity_is_deleted(connection) ||
-		venture_entity_get_organization_id(connection) != organization || venture_entity_get_version(invoice) != version ||
+	if (venture_entity_get_version(invoice) != version ||
 		(status != VENTURE_INVOICE_STATUS_SENT && status != VENTURE_INVOICE_STATUS_PARTIALLY_PAID)) goto unavailable;
 	return VENTURE_STRIPE_PAYMENT_LINK(g_steal_pointer(&found));
 unavailable:
@@ -234,22 +241,23 @@ link_terms_valid(const gchar *base_url, GDateTime *now, GDateTime *expires)
  * of the same origin; the bearer URL exists only in the returned object's
  * transient url property. */
 static VentureStripePaymentLink *
-link_mint(VentureStripeService *self, VentureEntity *invoice, const gchar *base_url,
-	GDateTime *expires, VentureStripePaymentLinkOrigin origin, const VentureActor *actor, GError **error)
+link_mint(VentureDatabase *database, gint64 organization_id, gint64 connection_id,
+	VentureEntity *invoice, const gchar *base_url, GDateTime *expires,
+	VentureStripePaymentLinkOrigin origin, const VentureActor *actor, GError **error)
 {
 	g_autoptr(VentureStripePaymentLink) link = NULL;
 	g_autofree gchar *nonce = NULL, *token = NULL, *digest = NULL, *url = NULL;
 	nonce = stripe_link_nonce(error);
 	if (!nonce) return NULL;
 	link = venture_stripe_payment_link_new();
-	venture_entity_set_organization_id(VENTURE_ENTITY(link), self->organization_id);
+	venture_entity_set_organization_id(VENTURE_ENTITY(link), organization_id);
 	token = g_strdup_printf("%s.%s", venture_entity_get_uuid(VENTURE_ENTITY(link)), nonce);
 	digest = g_compute_checksum_for_string(G_CHECKSUM_SHA256, token, -1);
 	url = g_strdup_printf("%.*s/pay/%s", (gint)(strlen(base_url) - (g_str_has_suffix(base_url, "/") ? 1 : 0)), base_url, token);
-	g_object_set(link, "connection-id", self->connection_id, "invoice-id", venture_entity_get_id(invoice),
+	g_object_set(link, "connection-id", connection_id, "invoice-id", venture_entity_get_id(invoice),
 		"invoice-version", venture_entity_get_version(invoice), "token-hash", digest,
 		"expires-at", expires, "enabled", TRUE, "origin", origin, "url", url, NULL);
-	if (!venture_stripe_save_owned(self->database, VENTURE_ENTITY(link), actor, error)) return NULL;
+	if (!venture_stripe_save_owned(database, VENTURE_ENTITY(link), actor, error)) return NULL;
 	return g_steal_pointer(&link);
 }
 
@@ -261,17 +269,17 @@ link_mint(VentureStripeService *self, VentureEntity *invoice, const gchar *base_
  * (stripe_checkout_retire_stale(), VENTURE #39). Its payment is recorded
  * either way. Shared links are not touched. */
 static gboolean
-link_retire_email(VentureStripeService *self, VentureEntity *invoice,
+link_retire_email(VentureDatabase *database, gint64 organization_id, VentureEntity *invoice,
 	const VentureActor *actor, GError **error)
 {
 	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_STRIPE_PAYMENT_LINK);
 	g_autoptr(GPtrArray) previous = NULL;
 	guint i;
 	venture_query_set_limit(query, 0);
-	if (!venture_query_add_filter_int(query, "organization-id", VENTURE_FILTER_OP_EQ, self->organization_id, error) ||
+	if (!venture_query_add_filter_int(query, "organization-id", VENTURE_FILTER_OP_EQ, organization_id, error) ||
 		!venture_query_add_filter_int(query, "invoice-id", VENTURE_FILTER_OP_EQ, venture_entity_get_id(invoice), error))
 		return FALSE;
-	previous = venture_database_find(self->database, query, error);
+	previous = venture_database_find(database, query, error);
 	if (!previous) return FALSE;
 	for (i = 0; i < previous->len; i++)
 	{
@@ -281,7 +289,7 @@ link_retire_email(VentureStripeService *self, VentureEntity *invoice,
 		g_object_get(old, "origin", &origin, "enabled", &enabled, NULL);
 		if (!enabled || origin != VENTURE_STRIPE_PAYMENT_LINK_ORIGIN_EMAIL) continue;
 		g_object_set(old, "enabled", FALSE, NULL);
-		if (!venture_stripe_save_owned(self->database, old, actor, error)) return FALSE;
+		if (!venture_stripe_save_owned(database, old, actor, error)) return FALSE;
 	}
 	return TRUE;
 }
@@ -321,8 +329,9 @@ venture_stripe_service_invoice_pay_url(VentureStripeService *self, VentureEntity
 	 * Send's transaction, or in one of our own when called outside one. */
 	own_transaction = !venture_database_has_transaction(self->database);
 	if (own_transaction && !venture_database_begin(self->database, error)) return NULL;
-	if (!link_retire_email(self, current, actor, error) ||
-		!(link = link_mint(self, current, base_url, expires, VENTURE_STRIPE_PAYMENT_LINK_ORIGIN_EMAIL, actor, error)))
+	if (!link_retire_email(self->database, self->organization_id, current, actor, error) ||
+		!(link = link_mint(self->database, self->organization_id, self->connection_id, current, base_url, expires,
+			VENTURE_STRIPE_PAYMENT_LINK_ORIGIN_EMAIL, actor, error)))
 	{
 		if (own_transaction) venture_database_rollback(self->database);
 		return NULL;
@@ -330,6 +339,55 @@ venture_stripe_service_invoice_pay_url(VentureStripeService *self, VentureEntity
 	if (own_transaction && !venture_database_commit(self->database, error)) return NULL;
 	g_object_get(link, "url", &url, NULL);
 	return g_strconcat(url, "/checkout", NULL);
+}
+
+gchar *
+venture_stripe_service_invoice_page_url(VentureDatabase *database, VentureEntity *invoice,
+	const gchar *base_url, const VentureActor *actor, GError **error)
+{
+	g_autoptr(VentureEntity) current = NULL;
+	g_autoptr(VentureStripePaymentLink) link = NULL;
+	g_autoptr(VentureMoney) balance = NULL;
+	g_autoptr(GDateTime) now = venture_time_now();
+	g_autoptr(GDateTime) expires = g_date_time_add_days(now, VENTURE_STRIPE_INVOICE_PAY_DAYS);
+	g_autofree gchar *url = NULL;
+	gint64 organization_id;
+	gboolean own_transaction;
+	gint status;
+	g_return_val_if_fail(VENTURE_IS_DATABASE(database), NULL);
+	g_return_val_if_fail(VENTURE_IS_ENTITY(invoice), NULL);
+	/* The capability lives in the payment link table, so the module that
+	 * owns it must be on; with no public origin there is no address. */
+	if (venture_entity_registry_lookup(venture_entity_registry_get_default(), "stripe_payment_link") == G_TYPE_INVALID ||
+		!link_terms_valid(base_url, now, expires))
+		return NULL;
+	organization_id = venture_entity_get_organization_id(invoice);
+	current = venture_database_get(database, VENTURE_TYPE_INVOICE, venture_entity_get_id(invoice), error);
+	if (!current) return NULL;
+	if (venture_entity_is_deleted(current) || venture_entity_get_organization_id(current) != organization_id)
+		return NULL;
+	/* Only an issued invoice with something to pay has a page to show. */
+	g_object_get(current, "status", &status, NULL);
+	if (status != VENTURE_INVOICE_STATUS_SENT && status != VENTURE_INVOICE_STATUS_PARTIALLY_PAID)
+		return NULL;
+	balance = venture_settlement_service_invoice_balance(venture_settlement_service_get(database),
+		venture_entity_get_id(current), NULL, error);
+	if (!balance) return NULL;
+	if (venture_money_get_amount(balance) <= 0) return NULL;
+	if (!venture_access_policy_check_write(venture_database_get_access_policy(database), current, "write", error))
+		return NULL;
+	own_transaction = !venture_database_has_transaction(database);
+	if (own_transaction && !venture_database_begin(database, error)) return NULL;
+	if (!link_retire_email(database, organization_id, current, actor, error) ||
+		!(link = link_mint(database, organization_id, 0, current, base_url, expires,
+			VENTURE_STRIPE_PAYMENT_LINK_ORIGIN_EMAIL, actor, error)))
+	{
+		if (own_transaction) venture_database_rollback(database);
+		return NULL;
+	}
+	if (own_transaction && !venture_database_commit(database, error)) return NULL;
+	g_object_get(link, "url", &url, NULL);
+	return g_steal_pointer(&url);
 }
 
 VentureStripePaymentLink *
@@ -382,7 +440,8 @@ venture_stripe_service_create_payment_link(VentureStripeService *self,
 		{ refuse(error, "Revoke the historical account's payment link before replacement"); return NULL; }
 		if (!venture_stripe_service_revoke_payment_link(self, venture_entity_get_id(old), actor, error)) return NULL;
 	}
-	return link_mint(self, invoice, base_url, expires, VENTURE_STRIPE_PAYMENT_LINK_ORIGIN_SHARED, actor, error);
+	return link_mint(self->database, self->organization_id, self->connection_id, invoice, base_url, expires,
+		VENTURE_STRIPE_PAYMENT_LINK_ORIGIN_SHARED, actor, error);
 }
 
 VentureStripeCheckout *
@@ -411,7 +470,10 @@ venture_stripe_service_pay_link(VentureStripeService *self,
 		if (!link) return NULL;
 	}
 	g_object_get(link, "connection-id", &binding, "invoice-id", &invoice_id, "expires-at", &expires, NULL);
-	if (binding != self->connection_id || venture_entity_get_organization_id(VENTURE_ENTITY(link)) != self->organization_id)
+	/* An unbound link (sent before any account was connected) pays through
+	 * the organization's account now; a bound one only through its own. */
+	if ((binding && binding != self->connection_id) ||
+		venture_entity_get_organization_id(VENTURE_ENTITY(link)) != self->organization_id)
 	{ refuse(error, "Payment link belongs to another Stripe account"); return NULL; }
 	checkout = stripe_checkout_create(self, invoice_id,
 		g_date_time_compare(expires, maximum) < 0 ? expires : maximum, link, FALSE, NULL, error);

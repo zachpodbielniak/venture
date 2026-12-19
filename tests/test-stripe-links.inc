@@ -284,7 +284,8 @@ test_payment_link(Fixture *f, gconstpointer data)
 		}
 		g_assert_cmpuint(http_request(server, "GET", path, NULL, NULL, &body), ==, 200);
 		g_assert_nonnull(strstr(body, "100.00 USD"));
-		g_assert_null(strstr(body, "LINK-1"));
+		/* The page shows the invoice's number and lines, never its customer. */
+		g_assert_nonnull(strstr(body, "Invoice LINK-1"));
 		g_assert_null(strstr(body, "Customer"));
 		g_assert_cmpuint(http_request(server, "POST", path, "application/x-www-form-urlencoded", "invoice_id=999999", NULL), ==, 303);
 		g_assert_cmpuint(http_request(server, "GET", "/pay/invalid", NULL, NULL, NULL), ==, 404);

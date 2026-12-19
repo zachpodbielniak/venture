@@ -219,11 +219,17 @@ When the business has Stripe connected and =server.base_url= is set, the
 email also carries a big *Pay now* button. It opens Stripe Checkout for that
 one invoice in one click, with no sign-in. The link lives only in the
 private bodies the transport sends; the stored public copy has no button.
-An invoice Checkout cannot take is sent without one. A second Send of the
-same invoice queues nothing. After the invoice changes, *Send again
-(invoice changed)* on the invoice page (and =POST /api/v1/invoices/:id/resend=)
-queues one new message for that version, with a Pay now button for the
-invoice as it is now. See "Pay now" in =docs/stripe.org=.
+Without a connected account, or for an invoice Checkout cannot take, the
+email carries a *View invoice* link instead, to the same customer page,
+which shows the invoice (number, lines, amount due) and no Pay control.
+Once the business connects Stripe, that same page offers Pay. The Stripe
+module must be on for either link, since both live in its payment link
+records. A second Send of the same invoice queues nothing. After the
+invoice changes, *Send again (invoice changed)* on the invoice page (and
+=POST /api/v1/invoices/:id/resend=) queues one new message for that
+version, with a Pay now button (or View invoice link) for the invoice as
+it is now. See "Pay now" and "The invoice link without an account" in
+=docs/stripe.org=.
 
 A recorded customer payment is answered with a receipt. Once the
 transaction that saved the payment and its allocations commits, the

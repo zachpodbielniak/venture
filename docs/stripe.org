@@ -204,9 +204,10 @@ be one hour through thirty days from creation.
 The public =/pay/<opaque-capability>= path binds a cryptographically random
 256-bit secret to a record UUID. Only SHA256 of the complete capability is
 stored, compared in constant time. The record fixes organization, account,
-invoice ID and revision, expiry and revocation state. GET reveals only the
-outstanding amount and payment continuation (see "Pay now" for the
-one-click address and the paid and voided answers). POST accepts the capability's
+invoice ID and revision, expiry and revocation state. GET shows the
+invoice's number, its lines with their amounts, the amount due and the
+payment continuation, and nothing else (see "Pay now" for the one-click
+address and the paid and voided answers). POST accepts the capability's
 invoice only, irrespective of submitted invoice selectors. Responses disable
 caching and cross-origin referrer forwarding. The same-origin referrer policy
 keeps the anonymous browser form compatible with hosted workspace Origin
@@ -294,8 +295,30 @@ for the invoice as it is now, and queues a new message keyed
 message. A second Send with no edit still queues nothing.
 =venture_stripe_service_invoice_pay_url()= is what that resend calls;
 calling it directly still replaces the emailed button. Sending makes no
-Stripe call. An invoice Checkout cannot take, no account or no public
-origin sends the email without a button.
+Stripe call. No public origin, or the Stripe module off, sends the email
+with no link at all.
+
+** The invoice link without an account
+
+An invoice sent while the business has no Stripe account connected, or
+one Checkout cannot take (a currency defined here, say), still carries a
+link: *View invoice*, to =GET /pay/<capability>=, in the private bodies
+only, as the button is. It is the same emailed capability, minted by
+=venture_stripe_service_invoice_page_url()= in the same place and the same
+way (thirty days, write access to the invoice, an =email= link that retires
+the invoice's earlier one), except that it is bound to no account: its
+=connection_id= is 0. No table, column or migration was added for it.
+
+Its page shows the invoice as above, and offers *Pay now* only when the
+organization has a Stripe account now and Checkout can take the invoice.
+Until then it has no Pay control, and its =/checkout= address answers the
+same page. Once the business connects an account, the same link offers
+Pay, and Pay goes to Checkout by the same path as the button, through the
+account the organization has at the click. A link bound to an account
+still pays only through that account. Paid, voided, changed and retired
+answers are the button's (below), and *Send again (invoice changed)* works
+the same, minting a Pay now button if an account can take the invoice by
+then, else a new View invoice link.
 
 The button is =GET /pay/<capability>/checkout=. It goes straight to
 Checkout for the outstanding balance, cards always and ACH debit where the

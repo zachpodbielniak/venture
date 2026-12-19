@@ -412,6 +412,30 @@ VentureStripePaymentLink *venture_stripe_service_resolve_payment_link(VentureDat
 gchar *venture_stripe_service_invoice_pay_url(VentureStripeService *self, VentureEntity *invoice,
 	const gchar *base_url, const VentureActor *actor, GError **error);
 /**
+ * venture_stripe_service_invoice_page_url:
+ * @database: repository
+ * @invoice: the invoice being sent, as it will be sent
+ * @base_url: (nullable): trusted installation HTTPS origin
+ * @actor: (nullable): attribution for the link record
+ * @error: (out) (optional): a failed read or write
+ *
+ * The customer's invoice page for an invoice email when no payment account
+ * can take the invoice: the same emailed capability as
+ * venture_stripe_service_invoice_pay_url(), valid for
+ * %VENTURE_STRIPE_INVOICE_PAY_DAYS days, but bound to no account
+ * (connection-id 0). Its =/pay/<token>= page shows the invoice, and offers
+ * Pay once the organization has an account that can take it. It retires
+ * the invoice's earlier emailed link and writes inside the caller's
+ * transaction. @actor needs write access to @invoice.
+ *
+ * Returns: (transfer full) (nullable): the bearer URL, shown only to the
+ *   mail transport; %NULL with no error when the payment link module is
+ *   off, no public origin is set, or the invoice is not open with a
+ *   positive balance
+ */
+gchar *venture_stripe_service_invoice_page_url(VentureDatabase *database, VentureEntity *invoice,
+	const gchar *base_url, const VentureActor *actor, GError **error);
+/**
  * venture_stripe_service_payment_link_closed:
  * @database: repository
  * @token: complete opaque path capability

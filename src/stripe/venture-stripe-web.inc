@@ -165,11 +165,54 @@ venture_stripe_web_settings_link(VentureWebServer *self, GString *content,
 	g_string_append_printf(content, "<p><a class=\"btn\" href=\"/organizations/%" G_GINT64_FORMAT "/settings/stripe\">Stripe settings</a></p>", id);
 }
 
+/* The invoice a customer link shows: its number and its lines, each with
+ * its amount. FALSE with @error when they cannot be read. */
+static gboolean
+stripe_payment_page_invoice(VentureDatabase *database, gint64 invoice_id, GString *html, GError **error)
+{
+	g_autoptr(VentureEntity) invoice = venture_database_get(database, VENTURE_TYPE_INVOICE, invoice_id, error);
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_INVOICE_LINE);
+	g_autoptr(GPtrArray) lines = NULL;
+	g_autofree gchar *number = NULL;
+	guint i;
+	if (!invoice) return FALSE;
+	g_object_get(invoice, "number", &number, NULL);
+	venture_query_set_limit(query, 0);
+	venture_query_set_organization(query, venture_entity_get_organization_id(invoice));
+	if (!venture_query_add_filter_int(query, "invoice-id", VENTURE_FILTER_OP_EQ, invoice_id, error) ||
+		!venture_query_add_order(query, "position", VENTURE_SORT_ASCENDING, error))
+		return FALSE;
+	lines = venture_database_find(database, query, error);
+	if (!lines) return FALSE;
+	g_string_append(html, "<h2>Invoice ");
+	venture_html_escape_append(html, number ? number : "");
+	g_string_append(html, "</h2><table style=\"width:100%;border-collapse:collapse\"><tbody>");
+	for (i = 0; i < lines->len; i++)
+	{
+		VentureInvoiceLine *line = g_ptr_array_index(lines, i);
+		g_autoptr(VentureMoney) amount = venture_invoice_line_get_amount(line, error);
+		g_autofree gchar *description = NULL, *formatted = NULL;
+		if (!amount) return FALSE;
+		g_object_get(line, "description", &description, NULL);
+		formatted = venture_money_to_display_string(amount, TRUE);
+		g_string_append(html, "<tr><td>");
+		venture_html_escape_append(html, description ? description : "");
+		g_string_append(html, "</td><td style=\"text-align:right\">");
+		venture_html_escape_append(html, formatted);
+		g_string_append(html, "</td></tr>");
+	}
+	g_string_append(html, "</tbody></table>");
+	return TRUE;
+}
+
 /* A payment capability authenticates itself before any invoice is read.
  * GET /pay/<token> is the customer's invoice page; GET /pay/<token>/checkout
  * is its Pay now button, and the one in the invoice email: a plain link a
  * mail client opens with no Origin, so it must not depend on one. A POST
- * to /pay/<token> is the older form and does the same. */
+ * to /pay/<token> is the older form and does the same. A link sent before
+ * the business connected an account is bound to none: its page shows the
+ * invoice, and offers Pay only once the organization has an account that
+ * can take it; until then its checkout address is the same page. */
 static HtmxResponse *
 venture_web_stripe_payment_link(HtmxRequest *request, GHashTable *params, gpointer user_data)
 {
@@ -189,7 +232,8 @@ venture_web_stripe_payment_link(HtmxRequest *request, GHashTable *params, gpoint
 	const gchar *closed;
 	gboolean pay = htmx_request_get_method(request) == HTMX_METHOD_POST ||
 		g_str_has_suffix(htmx_request_get_path(request), "/checkout");
-	gint64 invoice_id, connection_id;
+	gboolean payable = TRUE;
+	gint64 invoice_id, connection_id, organization;
 	HtmxResponse *response;
 	link = venture_stripe_service_resolve_payment_link(database, token, NULL, &error);
 	if (!link)
@@ -217,12 +261,26 @@ venture_web_stripe_payment_link(HtmxRequest *request, GHashTable *params, gpoint
 		goto headers;
 	}
 	g_object_get(link, "invoice-id", &invoice_id, "connection-id", &connection_id, NULL);
+	organization = venture_entity_get_organization_id(VENTURE_ENTITY(link));
+	if (!connection_id)
+	{
+		gint64 owner = 0;
+		if (service) g_object_get(service, "organization-id", &owner, NULL);
+		if (!service || owner != organization)
+		{
+			configured = venture_stripe_service_for_organization(database, organization,
+				venture_context_get_stripe_transport(self->context), NULL);
+			service = configured;
+		}
+		payable = service && venture_stripe_service_can_checkout(service, invoice_id, NULL);
+		if (!payable) pay = FALSE;
+	}
 	if (pay)
 	{
 		if (!service)
 		{
 			configured = venture_stripe_service_for_connection(database,
-				venture_entity_get_organization_id(VENTURE_ENTITY(link)), connection_id, FALSE,
+				organization, connection_id, FALSE,
 				venture_context_get_stripe_transport(self->context), &error);
 			service = configured;
 		}
@@ -260,16 +318,21 @@ venture_web_stripe_payment_link(HtmxRequest *request, GHashTable *params, gpoint
 	{
 		balance = venture_settlement_service_invoice_balance(venture_settlement_service_get(database), invoice_id, NULL, &error);
 		if (!balance || venture_money_get_amount(balance) <= 0) goto unavailable;
+		if (!stripe_payment_page_invoice(database, invoice_id, html, &error)) goto unavailable;
 		amount = venture_money_to_string(balance);
-		g_string_append(html, "<p>Outstanding amount: ");
+		g_string_append(html, "<p>Amount due: ");
 		venture_html_escape_append(html, amount);
+		g_string_append(html, "</p>");
 		/* The token is already in this page's address; the link only adds
 		 * the step. It is a link, not a form, for the same reason as the
 		 * email's: no Origin to be refused. */
-		g_string_append_printf(html, "</p><p><a href=\"/pay/%s/checkout\" style=\"display:inline-block;padding:16px 32px;"
-			"background:#1a56db;color:#ffffff;font-size:20px;font-weight:bold;text-decoration:none;border-radius:6px\">"
-			"Pay now</a></p><p>Card", token);
-		g_string_append(html, ", or bank account where offered, on a secure payment page.</p>");
+		if (payable)
+		{
+			g_string_append_printf(html, "<p><a href=\"/pay/%s/checkout\" style=\"display:inline-block;padding:16px 32px;"
+				"background:#1a56db;color:#ffffff;font-size:20px;font-weight:bold;text-decoration:none;border-radius:6px\">"
+				"Pay now</a></p><p>Card", token);
+			g_string_append(html, ", or bank account where offered, on a secure payment page.</p>");
+		}
 	}
 	g_string_append(html, "</body></html>");
 	response = htmx_response_new_with_content(html->str);

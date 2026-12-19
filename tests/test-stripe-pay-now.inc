@@ -25,6 +25,27 @@ pay_now_clear(PayNow *p)
 	g_clear_pointer(&p->token, g_free);
 }
 
+/* Connects the organization's Stripe account (ACH on when @ach). The
+ * provider is handed to the context only when @inject. */
+static void
+pay_now_connect(Fixture *f, PayNow *p, gboolean ach, gboolean inject)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GBytes) key = g_bytes_new_static("01234567890123456789012345678901", 32);
+	g_autoptr(JsonNode) settings = binding_settings("whsec_original");
+	g_autoptr(VentureIntegrationConnection) connection = NULL;
+	json_object_set_boolean_member(json_node_get_object(settings), "ach_enabled", ach);
+	g_assert_true(venture_integration_service_set_key(venture_integration_service_get(f->database), key, &error));
+	connection = venture_stripe_settings_configure(f->database, f->organization_id, settings, 0, 0,
+		STRIPE_TRANSPORT(p->transport), NULL, &error);
+	g_assert_no_error(error);
+	p->service = venture_stripe_service_for_organization(f->database, f->organization_id,
+		STRIPE_TRANSPORT(p->transport), &error);
+	g_assert_no_error(error);
+	if (inject)
+		venture_context_set_stripe_service(f->context, p->service);
+}
+
 /* A draft invoice with Stripe connected (ACH on when @ach) and a public
  * origin configured. The provider is handed to the context only when
  * @inject: without it the send finds its own, as production does. */
@@ -32,7 +53,6 @@ static void
 pay_now_prepare(Fixture *f, PayNow *p, gboolean connect, gboolean ach, gboolean inject)
 {
 	g_autoptr(GError) error = NULL;
-	g_autoptr(GBytes) key = g_bytes_new_static("01234567890123456789012345678901", 32);
 	g_autoptr(VentureEntity) customer = NULL;
 	memset(p, 0, sizeof(*p));
 	p->transport = g_object_new(fake_transport_get_type(), NULL);
@@ -42,20 +62,7 @@ pay_now_prepare(Fixture *f, PayNow *p, gboolean connect, gboolean ach, gboolean 
 	g_object_set(customer, "email", "customer@example.test", NULL);
 	save(f, customer);
 	if (connect)
-	{
-		g_autoptr(JsonNode) settings = binding_settings("whsec_original");
-		g_autoptr(VentureIntegrationConnection) connection = NULL;
-		json_object_set_boolean_member(json_node_get_object(settings), "ach_enabled", ach);
-		g_assert_true(venture_integration_service_set_key(venture_integration_service_get(f->database), key, &error));
-		connection = venture_stripe_settings_configure(f->database, f->organization_id, settings, 0, 0,
-			STRIPE_TRANSPORT(p->transport), NULL, &error);
-		g_assert_no_error(error);
-		p->service = venture_stripe_service_for_organization(f->database, f->organization_id,
-			STRIPE_TRANSPORT(p->transport), &error);
-		g_assert_no_error(error);
-		if (inject)
-			venture_context_set_stripe_service(f->context, p->service);
-	}
+		pay_now_connect(f, p, ach, inject);
 	/* A draft: Send issues it, exactly as the button on the invoice does. */
 	p->invoice = record_new(f, "invoice");
 	g_object_set(p->invoice, "number", "PAYNOW-1", "company-id", f->customer_id, NULL);
@@ -154,18 +161,173 @@ test_pay_now_email(Fixture *f, gconstpointer data)
 	pay_now_clear(&p);
 }
 
-/* Without Stripe the invoice still goes out, without a button. */
+static void pay_now_webhook(PayNow *p, const gchar *event, gboolean expect);
+static void pay_now_assert_checkout(Fixture *f, const gchar *session, const gchar *status, gboolean active);
+
+/* Without a connected account the invoice still goes out, with no Pay now
+ * button but with a link to the customer's invoice page. That page shows
+ * the invoice and no Pay control. The link is in the private bodies only. */
 static void
 test_pay_now_without_stripe(Fixture *f, gconstpointer data)
 {
 	PayNow p;
-	g_autofree gchar *html = NULL, *private_html = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GPtrArray) links = NULL;
+	g_autoptr(VentureWebServer) server = NULL;
+	g_autofree gchar *html = NULL, *text = NULL, *private_html = NULL, *private_text = NULL;
+	g_autofree gchar *page = NULL, *address = NULL, *checkout = NULL, *body = NULL, *state_directory = NULL;
+	gint64 connection_id = -1;
 	(void)data;
 	pay_now_send(f, &p, FALSE, FALSE);
-	g_object_get(p.message, "html-body", &html, "private-html-body", &private_html, NULL);
-	g_assert_null(p.token);
+	g_object_get(p.message, "html-body", &html, "text-body", &text,
+		"private-html-body", &private_html, "private-text-body", &private_text, NULL);
+	g_assert_nonnull(p.token);
+	page = g_strdup_printf("/pay/%s", p.token);
+	address = g_strdup_printf("https://venture.example%s", page);
+	checkout = g_strdup_printf("%s/checkout", page);
 	g_assert_null(strstr(html, "Pay now"));
-	g_assert_true(!private_html || !strstr(private_html, "Pay now"));
+	g_assert_null(strstr(private_html, "Pay now"));
+	g_assert_nonnull(strstr(private_html, "View invoice"));
+	g_assert_nonnull(strstr(private_html, address));
+	g_assert_null(strstr(private_html, checkout));
+	g_assert_nonnull(private_text);
+	g_assert_nonnull(strstr(private_text, address));
+	g_assert_null(strstr(private_text, checkout));
+	g_assert_null(strstr(html, "/pay/"));
+	g_assert_null(strstr(text ? text : "", "/pay/"));
+	/* The same capability as the button, bound to no account yet. */
+	links = rows(f, "stripe_payment_link");
+	g_assert_cmpuint(links->len, ==, 1);
+	g_object_get(g_ptr_array_index(links, 0), "connection-id", &connection_id, NULL);
+	g_assert_cmpint(connection_id, ==, 0);
+	server = pay_now_server(f, &state_directory, FALSE);
+	g_assert_cmpuint(http_request(server, "GET", page, NULL, NULL, &body), ==, 200);
+	g_assert_nonnull(strstr(body, "PAYNOW-1"));
+	g_assert_nonnull(strstr(body, "Work"));
+	g_assert_nonnull(strstr(body, "100.00"));
+	g_assert_null(strstr(body, "Pay now"));
+	g_assert_null(strstr(body, "/checkout"));
+	g_clear_pointer(&body, g_free);
+	/* Nothing to pay with: the checkout address is the same page. */
+	g_assert_cmpuint(http_request(server, "GET", checkout, NULL, NULL, &body), ==, 200);
+	g_assert_null(strstr(body, "Pay now"));
+	g_assert_cmpuint(((FakeTransport *)p.transport)->checkouts, ==, 0);
+	g_assert_no_error(error);
+	venture_web_server_stop(server);
+	venture_test_remove_tree(state_directory);
+	pay_now_clear(&p);
+}
+
+/* The link from an email sent before any account was connected: once the
+ * business connects one, the same page offers Pay now, which opens Checkout
+ * by the ordinary path; a signed completion pays the invoice and the page
+ * says so. With @data the provider is not handed to the context, so the
+ * click finds the organization's own, as in production. */
+static void
+test_pay_now_connect_later(Fixture *f, gconstpointer data)
+{
+	PayNow p;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureWebServer) server = NULL;
+	g_autoptr(VentureEntity) invoice = NULL;
+	g_autofree gchar *page = NULL, *checkout = NULL, *body = NULL, *state_directory = NULL;
+	gboolean production = data != NULL;
+	gint status;
+	pay_now_send(f, &p, FALSE, FALSE);
+	g_assert_nonnull(p.token);
+	page = g_strdup_printf("/pay/%s", p.token);
+	checkout = g_strdup_printf("%s/checkout", page);
+	server = pay_now_server(f, &state_directory, FALSE);
+	g_assert_cmpuint(http_request(server, "GET", page, NULL, NULL, &body), ==, 200);
+	g_assert_null(strstr(body, "Pay now"));
+	g_clear_pointer(&body, g_free);
+	pay_now_connect(f, &p, FALSE, !production);
+	if (production)
+		venture_context_set_stripe_transport(f->context, STRIPE_TRANSPORT(p.transport));
+	g_assert_cmpuint(http_request(server, "GET", page, NULL, NULL, &body), ==, 200);
+	g_assert_nonnull(strstr(body, "PAYNOW-1"));
+	g_assert_nonnull(strstr(body, "Pay now"));
+	g_assert_nonnull(strstr(body, checkout));
+	g_clear_pointer(&body, g_free);
+	g_assert_cmpuint(http_request(server, "GET", checkout, NULL, NULL, NULL), ==, 303);
+	g_assert_cmpuint(((FakeTransport *)p.transport)->checkouts, ==, 1);
+	pay_now_assert_checkout(f, "cs_offline", "open", TRUE);
+	/* A second click reuses the open session. */
+	g_assert_cmpuint(http_request(server, "GET", checkout, NULL, NULL, NULL), ==, 303);
+	g_assert_cmpuint(((FakeTransport *)p.transport)->checkouts, ==, 1);
+	pay_now_webhook(&p, "{\"id\":\"evt_connect_later\",\"livemode\":false,\"type\":\"checkout.session.completed\",\"data\":{\"object\":{\"id\":\"cs_offline\",\"amount_total\":10000,\"currency\":\"usd\",\"payment_status\":\"paid\",\"payment_intent\":\"pi_connect_later\"}}}", TRUE);
+	invoice = venture_database_get(f->database, VENTURE_TYPE_INVOICE, venture_entity_get_id(p.invoice), &error);
+	g_assert_no_error(error);
+	g_object_get(invoice, "status", &status, NULL);
+	g_assert_cmpint(status, ==, VENTURE_INVOICE_STATUS_PAID);
+	g_assert_cmpuint(http_request(server, "GET", page, NULL, NULL, &body), ==, 200);
+	g_assert_nonnull(strstr(body, "This invoice is paid"));
+	g_assert_null(strstr(body, "Pay now"));
+	g_clear_pointer(&body, g_free);
+	g_assert_cmpuint(http_request(server, "GET", checkout, NULL, NULL, &body), ==, 200);
+	g_assert_nonnull(strstr(body, "This invoice is paid"));
+	g_assert_cmpuint(((FakeTransport *)p.transport)->checkouts, ==, 1);
+	venture_context_set_stripe_transport(f->context, NULL);
+	venture_web_server_stop(server);
+	venture_test_remove_tree(state_directory);
+	pay_now_clear(&p);
+}
+
+/* A link sent without an account answers voided and changed invoices as
+ * the button does: voided says so, and an edit makes it unavailable until
+ * Send again retires it, after which it says the invoice changed and the
+ * new email carries a new link. */
+static void
+test_pay_now_without_stripe_closed(Fixture *f, gconstpointer data)
+{
+	PayNow p;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureWebServer) server = NULL;
+	g_autoptr(VentureEntity) invoice = NULL;
+	g_autoptr(VentureMailMessage) again = NULL;
+	g_autoptr(GDateTime) now = NULL;
+	g_autofree gchar *page = NULL, *body = NULL, *state_directory = NULL, *private_html = NULL;
+	(void)data;
+	pay_now_send(f, &p, FALSE, FALSE);
+	g_assert_nonnull(p.token);
+	page = g_strdup_printf("/pay/%s", p.token);
+	server = pay_now_server(f, &state_directory, FALSE);
+	/* Edited after the email: the enabled link is unavailable. */
+	invoice = venture_database_get(f->database, VENTURE_TYPE_INVOICE, venture_entity_get_id(p.invoice), &error);
+	g_assert_no_error(error);
+	g_object_set(invoice, "notes", "Edited after sending", NULL);
+	save(f, invoice);
+	g_assert_cmpuint(http_request(server, "GET", page, NULL, NULL, NULL), ==, 404);
+	g_assert_true(venture_mail_invoice_resend_due(f->context, invoice, &error));
+	g_assert_no_error(error);
+	again = venture_mail_resend_invoice(f->context, f->organization_id,
+		venture_entity_get_id(invoice), NULL, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(again);
+	g_object_get(again, "private-html-body", &private_html, NULL);
+	g_assert_nonnull(strstr(private_html, "https://venture.example/pay/"));
+	g_assert_null(strstr(private_html, p.token));
+	g_assert_null(strstr(private_html, "Pay now"));
+	g_assert_cmpuint(http_request(server, "GET", page, NULL, NULL, &body), ==, 200);
+	g_assert_nonnull(strstr(body, "This invoice has changed since this email was sent"));
+	g_clear_pointer(&body, g_free);
+	/* Voided: the new link says so. */
+	{
+		const gchar *at = strstr(private_html, "https://venture.example/pay/");
+		g_autofree gchar *token = g_strndup(at + strlen("https://venture.example/pay/"), 101);
+		g_autofree gchar *fresh = g_strdup_printf("/pay/%s", token);
+		g_clear_object(&invoice);
+		invoice = venture_database_get(f->database, VENTURE_TYPE_INVOICE, venture_entity_get_id(p.invoice), &error);
+		g_assert_no_error(error);
+		now = venture_time_now();
+		g_assert_true(venture_settlement_service_transition(venture_settlement_service_get(f->database),
+			VENTURE_INVOICE(invoice), "void", now, NULL, &error));
+		g_assert_no_error(error);
+		g_assert_cmpuint(http_request(server, "GET", fresh, NULL, NULL, &body), ==, 200);
+		g_assert_nonnull(strstr(body, "This invoice was voided"));
+	}
+	venture_web_server_stop(server);
+	venture_test_remove_tree(state_directory);
 	pay_now_clear(&p);
 }
 

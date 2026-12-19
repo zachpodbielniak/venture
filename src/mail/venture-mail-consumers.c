@@ -198,45 +198,57 @@ static VentureMailTemplate *invoice_template(VentureDatabase *db, gint64 org, gb
 		"text-body", "Please find invoice {number} below. {terms}", "html-body", "", NULL);
 	return template;
 }
-/* The Pay now URL for @invoice, or NULL when Stripe cannot take it. The
- * context's provider serves its own organization; another organization's
- * invoice is offered through that organization's own account. */
-static gchar *invoice_pay_url(VentureContext *context, VentureEntity *invoice, const VentureActor *actor, GError **error)
+/* The link for @invoice's email, or NULL when there is none. With an
+ * account that can take the invoice it is the Pay now URL and *@pay is
+ * TRUE. Otherwise it is the customer's invoice page, bound to no account,
+ * which offers Pay once one is connected. The context's provider serves its
+ * own organization; another organization's invoice is offered through that
+ * organization's own account. */
+static gchar *invoice_pay_url(VentureContext *context, VentureEntity *invoice, const VentureActor *actor,
+	gboolean *pay, GError **error)
 {
 	VentureDatabase *db = venture_context_get_database(context);
 	VentureStripeService *stripe = venture_context_get_stripe_service(context);
 	g_autoptr(VentureStripeService) own = NULL;
 	g_autofree gchar *base = NULL;
 	gchar *url = NULL;
+	*pay = FALSE;
 	if (!venture_context_module_enabled(context, "stripe")) return NULL;
 	g_object_get(venture_context_get_config(context), "server-base-url", &base, NULL);
 	if (stripe) {
 		url = venture_stripe_service_invoice_pay_url(stripe, invoice, base, actor, error);
-		if (url || (error && *error)) return url;
+		if (url || (error && *error)) { *pay = url != NULL; return url; }
 	}
 	own = venture_stripe_service_for_organization(db, venture_entity_get_organization_id(invoice),
 		venture_context_get_stripe_transport(context), NULL);
-	return own ? venture_stripe_service_invoice_pay_url(own, invoice, base, actor, error) : NULL;
+	if (own) {
+		url = venture_stripe_service_invoice_pay_url(own, invoice, base, actor, error);
+		if (url || (error && *error)) { *pay = url != NULL; return url; }
+	}
+	return venture_stripe_service_invoice_page_url(db, invoice, base, actor, error);
 }
 /* A big button the customer cannot miss. Inline styles, because mail
  * clients drop style sheets. */
-static gchar *pay_button_html(const gchar *url)
+static gchar *pay_button_html(const gchar *url, const gchar *label)
 {
 	g_autoptr(GString) html = g_string_new("<p style=\"margin:24px 0\"><a href=\"");
 	venture_html_escape_append(html, url);
 	g_string_append(html, "\" style=\"display:inline-block;padding:16px 32px;background:#1a56db;color:#ffffff;"
-		"font-size:20px;font-weight:bold;text-decoration:none;border-radius:6px\">Pay now</a></p>");
+		"font-size:20px;font-weight:bold;text-decoration:none;border-radius:6px\">");
+	venture_html_escape_append(html, label);
+	g_string_append(html, "</a></p>");
 	return g_string_free(g_steal_pointer(&html), FALSE);
 }
 /* With @pay_url the button goes into the private bodies only: the stored
  * public copy is readable through the API and must not carry the bearer
- * link. The transport sends the private bodies. */
-static VentureMailMessage *invoice_message_build(VentureContext *context, VentureEntity *invoice, const gchar *pay_url, GError **error);
+ * link. The transport sends the private bodies. With @pay it reads Pay
+ * now; otherwise it is the invoice page and reads View invoice. */
+static VentureMailMessage *invoice_message_build(VentureContext *context, VentureEntity *invoice, const gchar *pay_url, gboolean pay, GError **error);
 VentureMailMessage *venture_mail_invoice_message(VentureContext *context, VentureEntity *invoice, GError **error)
 {
-	return invoice_message_build(context, invoice, NULL, error);
+	return invoice_message_build(context, invoice, NULL, FALSE, error);
 }
-static VentureMailMessage *invoice_message_build(VentureContext *context, VentureEntity *invoice, const gchar *pay_url, GError **error)
+static VentureMailMessage *invoice_message_build(VentureContext *context, VentureEntity *invoice, const gchar *pay_url, gboolean pay, GError **error)
 {
 	VentureDatabase *db = venture_context_get_database(context);
 	g_autoptr(VentureMailTemplate) template = NULL;
@@ -265,7 +277,8 @@ static VentureMailMessage *invoice_message_build(VentureContext *context, Ventur
 		g_object_set(message, "to", email, "html-body", body, "idempotency-key", key,
 			"related-type", "invoice", "related-id", venture_entity_get_id(invoice), NULL);
 		if (pay_url) {
-			g_autofree gchar *button = pay_button_html(pay_url), *text = NULL, *private_text = NULL;
+			const gchar *label = pay ? "Pay now" : "View invoice";
+			g_autofree gchar *button = pay_button_html(pay_url, label), *text = NULL, *private_text = NULL;
 			g_autoptr(GString) private_html = g_string_new(html);
 			const gchar *start = strstr(html, "<body>");
 			gsize at = start ? (gsize)(start - html) + 6 : 0;
@@ -273,7 +286,7 @@ static VentureMailMessage *invoice_message_build(VentureContext *context, Ventur
 			g_string_insert(private_html, at, button);
 			g_string_insert(private_html, at, intro ? intro : "");
 			g_object_get(message, "text-body", &text, NULL);
-			private_text = g_strdup_printf("%s\n\nPay now: %s\n", text ? text : "", pay_url);
+			private_text = g_strdup_printf("%s\n\n%s: %s\n", text ? text : "", label, pay_url);
 			g_object_set(message, "private-html-body", private_html->str, "private-text-body", private_text, NULL);
 		}
 	}
@@ -314,7 +327,7 @@ VentureMailMessage *venture_mail_send_invoice(VentureContext *context, gint64 or
 	g_autoptr(VentureQuery) keys = NULL;
 	g_autoptr(GDateTime) now = venture_time_now();
 	g_autofree gchar *email = NULL, *key = NULL, *pay_url = NULL;
-	gboolean stored = FALSE;
+	gboolean stored = FALSE, pay = FALSE;
 	gint status;
 	if (!outbox || !venture_context_module_enabled(context, "invoicing")) {
 		venture_set_error_validation(error, "mail", "Mail and invoicing modules must be enabled"); return NULL;
@@ -345,9 +358,9 @@ VentureMailMessage *venture_mail_send_invoice(VentureContext *context, gint64 or
 	if (!template) goto fail;
 	if (!stored && !venture_database_save(db, VENTURE_ENTITY(template), actor, error)) goto fail;
 	/* After the transition, so the link is bound to the invoice as sent. */
-	pay_url = invoice_pay_url(context, invoice, actor, error);
+	pay_url = invoice_pay_url(context, invoice, actor, &pay, error);
 	if (!pay_url && error && *error) goto fail;
-	message = invoice_message_build(context, invoice, pay_url, error);
+	message = invoice_message_build(context, invoice, pay_url, pay, error);
 	if (!message) goto fail;
 	queued = venture_mail_outbox_enqueue(outbox, message, actor, error);
 	if (!queued || !venture_settlement_service_record_mail(settlement, VENTURE_INVOICE(invoice), actor, error)) goto fail;
@@ -442,6 +455,7 @@ venture_mail_resend_invoice(VentureContext *context, gint64 org, gint64 invoice_
 	g_autoptr(VentureEntity) invoice = NULL, prior = NULL, existing = NULL;
 	g_autoptr(VentureMailMessage) message = NULL, queued = NULL;
 	g_autofree gchar *plain = NULL, *versioned = NULL, *pay_url = NULL;
+	gboolean pay = FALSE;
 	gint64 version;
 	gint status;
 	if (!outbox || !venture_context_module_enabled(context, "invoicing"))
@@ -495,12 +509,13 @@ venture_mail_resend_invoice(VentureContext *context, gint64 org, gint64 invoice_
 		goto fail;
 	}
 	/* Same retire-and-mint as a first Send, inside this transaction, so a
-	 * failed enqueue puts the old button back. No error and no URL means
-	 * Checkout cannot take it: the email still goes, without a button. */
-	pay_url = invoice_pay_url(context, invoice, actor, error);
+	 * failed enqueue puts the old button back. Without an account that can
+	 * take it the new email links the invoice page instead; with no link
+	 * at all the email still goes, without one. */
+	pay_url = invoice_pay_url(context, invoice, actor, &pay, error);
 	if (!pay_url && error && *error)
 		goto fail;
-	message = invoice_message_build(context, invoice, pay_url, error);
+	message = invoice_message_build(context, invoice, pay_url, pay, error);
 	if (!message)
 		goto fail;
 	g_object_set(message, "idempotency-key", versioned, NULL);
