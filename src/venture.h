@@ -206,6 +206,7 @@
 
 #include "report/venture-report.h"
 #include "receivables/venture-settlement-service.h"
+#include "receivables/venture-payment-plan.h"
 #include "stripe/venture-stripe-service.h"
 #include "mail/venture-mailer.h"
 #include "mail/venture-mailer-registry.h"

@@ -121,6 +121,24 @@ deleted to change history. Dates cannot precede their source; invoice
 events must be entered in chronological order, so a later refund cannot
 fund an allocation in an earlier statement.
 
+** Payment plans
+
+An invoice can be paid in agreed parts (VENTURE #663): "three parts, a month apart", each with its due date and its own reminder. One payment split across several invoices, partial payments and a deposit kept as credit were already there; the plan is the agreement on top of them.
+
+#+begin_src sh
+venturectl act invoice 42 payment_plan parts=3 first_due=2026-03-01 every_days=30
+venturectl list invoice_installment invoice_id=42
+venturectl act invoice_installment 0 remind_due organization_id=1 dry_run=true
+#+end_src
+
+- =payment_plan= splits what is left to pay into equal parts; the last takes the minor units the division leaves, so the parts add up to the balance to the cent. 2 to 24 parts, 1 to 366 days apart, the first on =first_due= (else the invoice's due date). A sent or part-paid invoice only, one plan at a time: delete its parts to make another. Stageable.
+- Each part is an =invoice_installment= (=position=, =due_at=, =amount= in the invoice's currency). A part made by hand is held to the same rules when written.
+- A plan is a schedule and nothing else. It posts nothing and stores no balance: what each part still owes is worked out from the invoice's balance every time (=venture_payment_plan_parts()=) -- the plan's total less the balance has been paid, and it covers the parts in order. The books, the customer's balance and every report are the invoice's as they always were.
+- =remind_due= (type-level, on =invoice_installment=) emails the invoice's customer for each part still owed that is due within three days or overdue, once per part per day (outbox key =installment:<uuid>:<day>=); a part the payments covered is skipped, and so is a customer with no email address. Run it from a schedule like the dunning sweep, then =mail deliver=. =dry_run= counts without writing.
+- Not yet: a customer paying online a deposit amount the owner allowed (Checkout still takes the whole balance), and the plan drawn on the invoice and customer pages.
+
+Storage: migration =001087_invoice_installments=.
+
 * Lifecycle and extensions
 
 Create a draft, add lines, then send it. A draft that has never been dated takes thirty days from the issue date when it is first sent, so an estimate billed after the work ages once that invoice is sent. A draft that already has an issue date and no due date stays undated, including =due_days= of zero. An opening invoice keeps the date its migration recorded, including none. Sending freezes its amount, due date, and per-line income, discount, shipping

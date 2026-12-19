@@ -27,6 +27,22 @@ static const VentureFieldDecl allocation_fields[] = {
 };
 VENTURE_DEFINE_ENTITY(VenturePaymentAllocation, venture_payment_allocation, allocation_fields)
 
+/*
+ * One part of an invoice's payment plan (VENTURE #663): what is due by
+ * when. A schedule, not money: nothing here posts, and what each part
+ * still owes is worked out from the invoice's balance, first part first
+ * (venture_payment_plan_parts()), so payments and the books stay the
+ * single truth.
+ */
+static const VentureFieldDecl installment_fields[] = {
+	VENTURE_FIELD_REF("invoice-id", "Invoice", NULL, "invoice", VENTURE_COLUMN_FLAG_NOT_NULL),
+	VENTURE_FIELD("position", "Part", "1 for the first part", VENTURE_FIELD_KIND_INTEGER, VENTURE_COLUMN_FLAG_NONE),
+	VENTURE_FIELD("due-at", "Due", NULL, VENTURE_FIELD_KIND_DATETIME, VENTURE_COLUMN_FLAG_NOT_NULL | VENTURE_COLUMN_FLAG_INDEXED),
+	VENTURE_FIELD_MONEY("amount", "Amount", "In the invoice's currency"),
+	VENTURE_FIELD("reminded-on", "Last reminded", "The day the last reminder for this part was queued", VENTURE_FIELD_KIND_STRING, VENTURE_COLUMN_FLAG_TECHNICAL)
+};
+VENTURE_DEFINE_ENTITY(VentureInvoiceInstallment, venture_invoice_installment, installment_fields)
+
 static const VentureFieldDecl credit_fields[] = {
 	VENTURE_FIELD_REF("customer-id", "Customer", NULL, "company", VENTURE_COLUMN_FLAG_NOT_NULL),
 	VENTURE_FIELD("date", "Date", NULL, VENTURE_FIELD_KIND_DATETIME, VENTURE_COLUMN_FLAG_NOT_NULL | VENTURE_COLUMN_FLAG_INDEXED),

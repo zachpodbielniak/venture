@@ -403,6 +403,7 @@ venture_database_init(VentureDatabase *self)
 	venture_sequence_journeys_install(self);
 	venture_jobs_install(self);
 	venture_company_roles_install(self);
+	venture_payment_plan_install(self);
 }
 
 VentureQuoteService *
@@ -5417,6 +5418,7 @@ venture_database_get_action_registry(VentureDatabase *self)
 		venture_backup_actions_register(self);
 		venture_tax_filing_actions_register(self);
 		venture_dunning_actions_register(self);
+		venture_payment_plan_actions_register(self);
 		venture_late_fee_actions_register(self);
 		venture_backup_schedule_actions_register(self);
 		venture_crm_import_actions_register(self);

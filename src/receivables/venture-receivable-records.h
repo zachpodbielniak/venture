@@ -13,6 +13,9 @@ G_BEGIN_DECLS
 VENTURE_DECLARE_ENTITY(VenturePayment, venture_payment, PAYMENT)
 #define VENTURE_TYPE_PAYMENT_ALLOCATION (venture_payment_allocation_get_type())
 VENTURE_DECLARE_ENTITY(VenturePaymentAllocation, venture_payment_allocation, PAYMENT_ALLOCATION)
+
+#define VENTURE_TYPE_INVOICE_INSTALLMENT (venture_invoice_installment_get_type())
+VENTURE_DECLARE_ENTITY(VentureInvoiceInstallment, venture_invoice_installment, INVOICE_INSTALLMENT)
 #define VENTURE_TYPE_CUSTOMER_CREDIT (venture_customer_credit_get_type())
 VENTURE_DECLARE_ENTITY(VentureCustomerCredit, venture_customer_credit, CUSTOMER_CREDIT)
 #define VENTURE_TYPE_REFUND (venture_refund_get_type())

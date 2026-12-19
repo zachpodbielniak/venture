@@ -50,7 +50,11 @@ headline metrics, Stripe and commerce connectors. Conventions are in
   `payment_allocation` (payment or credit -> invoice), `customer_credit`
   (`kind` e.g. `credit_note`, `remaining`), `refund` (names an
   `allocation_id` or unused `credit_id`), `customer_portal_access`
-  (tokenised portal link; *action* `revoke`). Reports `receivables`,
+  (tokenised portal link; *action* `revoke`), `invoice_installment` (a
+  payment-plan part: `invoice_id`, `position`, `due_at`, `amount`; a
+  schedule only -- what each part owes is derived from the invoice's
+  balance; *action* on invoice `payment_plan parts= first_due=
+  every_days=`, type-level `remind_due`). Reports `receivables`,
   `customer_statement`, `cash_vs_booked`, `open_invoices` (sent and
   partially paid with a positive balance; refuses past the row bound).
 

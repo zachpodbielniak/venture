@@ -8,6 +8,15 @@ does this customer owe". Subscriptions, reminders and Stripe are in
 `docs/project-delivery.org`, `docs/progress.org`, `docs/sales-tax.org`,
 `docs/commerce.org`, `docs/portal.org`.
 
+## Payment plans (#663)
+
+`act invoice ID payment_plan parts=3 first_due=2026-03-01 every_days=30`
+splits the balance into equal parts (the last takes the odd cent) as
+`invoice_installment` rows; payments cover the parts in order and nothing
+posts. `act invoice_installment 0 remind_due organization_id=N` emails
+each part due within three days or overdue, once a day per part, then
+`mail deliver`. One plan per invoice: delete its parts to make another.
+
 ## Invoices: financial state comes from settlement
 
 Create an invoice as a draft, add its lines, then send it. A direct

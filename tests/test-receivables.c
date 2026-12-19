@@ -2576,6 +2576,131 @@ test_midnight_instant(Fixture *f, gconstpointer data)
 	recv_pay_text(f, invoice, day, FALSE, "A financial event cannot be dated in the future");
 }
 
+/* The amounts of an invoice's plan parts: asked, paid, remaining. */
+static void
+assert_part(GPtrArray *parts, guint index, gint64 asked, gint64 paid, gint64 remaining)
+{
+	VenturePaymentPlanPart *part = g_ptr_array_index(parts, index);
+
+	g_assert_cmpint(part->amount->amount, ==, asked);
+	g_assert_cmpint(part->paid->amount, ==, paid);
+	g_assert_cmpint(part->remaining->amount, ==, remaining);
+}
+
+/*
+ * VENTURE #663: an invoice paid in three parts. Partial payments and split
+ * receipts already worked; a plan -- each part's amount and due date, what
+ * it still owes -- did not exist. The parts add up to the balance to the
+ * cent (the last takes the odd cent), payments cover them in order, and a
+ * plan never touches the books: the invoice's balance stays the one truth.
+ */
+static void
+test_payment_plan(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureEntity) invoice = NULL;
+	g_autoptr(VentureEntity) payment = NULL;
+	g_autoptr(VentureEntity) foreign = NULL;
+	g_autoptr(GPtrArray) made = NULL;
+	g_autoptr(GPtrArray) parts = NULL;
+	g_autoptr(GDateTime) first = g_date_time_new_utc(2026, 3, 1, 0, 0, 0);
+	g_autoptr(VentureMoney) balance = NULL;
+	g_autoptr(GError) error = NULL;
+	gint64 total = 0;
+	guint i;
+
+	(void)data;
+	invoice = invoice_new(f, "INV-PLAN", "2026-02-01", "100.01 USD");
+	g_assert_null(venture_payment_plan_create(f->database, invoice, 1, first, 30, NULL, &error));
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
+	g_clear_error(&error);
+
+	made = venture_payment_plan_create(f->database, invoice, 3, first, 30, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(made->len, ==, 3);
+	parts = venture_payment_plan_parts(f->database, venture_entity_get_id(invoice), &error);
+	g_assert_no_error(error);
+	assert_part(parts, 0, 3333, 0, 3333);
+	assert_part(parts, 1, 3333, 0, 3333);
+	assert_part(parts, 2, 3335, 0, 3335);
+	for (i = 0; i < parts->len; i++)
+		total += ((VenturePaymentPlanPart *)g_ptr_array_index(parts, i))->amount->amount;
+	g_assert_cmpint(total, ==, 10001);
+
+	/* One plan per invoice; a part in another currency is refused. */
+	g_assert_null(venture_payment_plan_create(f->database, invoice, 2, first, 30, NULL, &error));
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
+	g_clear_error(&error);
+	foreign = record_new(f, "invoice_installment");
+	g_object_set(foreign, "invoice-id", venture_entity_get_id(invoice), "position", (gint64)4, "due-at", first, NULL);
+	money_field(foreign, "amount", "10 EUR");
+	g_assert_false(venture_database_save(f->database, foreign, NULL, &error));
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
+	g_clear_error(&error);
+
+	/* 40.00 paid: the first part is covered, the second partly. */
+	payment = payment_new(f, venture_entity_get_id(invoice), "40.00 USD", "2026-03-02");
+	save(f, payment);
+	g_clear_pointer(&parts, g_ptr_array_unref);
+	parts = venture_payment_plan_parts(f->database, venture_entity_get_id(invoice), &error);
+	g_assert_no_error(error);
+	assert_part(parts, 0, 3333, 3333, 0);
+	assert_part(parts, 1, 3333, 667, 2666);
+	assert_part(parts, 2, 3335, 0, 3335);
+
+	/* The books are untouched: the balance is still the invoice's own. */
+	balance = venture_settlement_service_invoice_balance(venture_settlement_service_get(f->database),
+		venture_entity_get_id(invoice), NULL, &error);
+	g_assert_no_error(error);
+	g_assert_cmpint(balance->amount, ==, 6001);
+}
+
+/*
+ * Each part still owed is reminded once a day from three days before it
+ * falls due; a part the payments covered is not.
+ */
+static void
+test_payment_plan_reminders(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureEntity) invoice = NULL;
+	g_autoptr(VentureEntity) customer = NULL;
+	g_autoptr(VentureEntity) payment = NULL;
+	g_autoptr(GPtrArray) made = NULL;
+	g_autoptr(GDateTime) first = g_date_time_new_utc(2026, 3, 10, 0, 0, 0);
+	g_autoptr(GDateTime) before = g_date_time_new_utc(2026, 3, 8, 9, 0, 0);
+	g_autoptr(GDateTime) next_day = g_date_time_new_utc(2026, 3, 9, 9, 0, 0);
+	g_autoptr(GError) error = NULL;
+	guint queued = 99;
+
+	(void)data;
+	customer = venture_database_get(f->database, VENTURE_TYPE_COMPANY, f->customer_id, &error);
+	g_assert_no_error(error);
+	g_object_set(customer, "email", "payer@example.test", NULL);
+	save(f, customer);
+	invoice = invoice_new(f, "INV-PARTS", "2026-02-01", "90 USD");
+	made = venture_payment_plan_create(f->database, invoice, 3, first, 30, NULL, &error);
+	g_assert_no_error(error);
+
+	/* Two days before the first part: only it is reminded. */
+	g_assert_true(venture_payment_plan_remind_due(f->database, f->organization_id, before, TRUE, NULL, &queued, &error));
+	g_assert_no_error(error);
+	g_assert_cmpuint(queued, ==, 1);
+	g_assert_cmpuint(rows(f, "mail_message")->len, ==, 0);
+	g_assert_true(venture_payment_plan_remind_due(f->database, f->organization_id, before, FALSE, NULL, &queued, &error));
+	g_assert_no_error(error);
+	g_assert_cmpuint(queued, ==, 1);
+	g_assert_cmpuint(rows(f, "mail_message")->len, ==, 1);
+	/* Once a day. */
+	g_assert_true(venture_payment_plan_remind_due(f->database, f->organization_id, before, FALSE, NULL, &queued, &error));
+	g_assert_cmpuint(queued, ==, 0);
+
+	/* Paid in full, the first part asks for nothing the next day. */
+	payment = payment_new(f, venture_entity_get_id(invoice), "30 USD", "2026-03-08");
+	save(f, payment);
+	g_assert_true(venture_payment_plan_remind_due(f->database, f->organization_id, next_day, FALSE, NULL, &queued, &error));
+	g_assert_no_error(error);
+	g_assert_cmpuint(queued, ==, 0);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2647,6 +2772,8 @@ main(int argc, char **argv)
 		path = g_strconcat("/receivables/rollback/", operations[i], NULL);
 		g_test_add(path, Fixture, operations[i], set_up, test_operation_rollback, tear_down);
 	}
+	g_test_add("/receivables/payment-plan", Fixture, NULL, set_up, test_payment_plan, tear_down);
+	g_test_add("/receivables/payment-plan-reminders", Fixture, NULL, set_up, test_payment_plan_reminders, tear_down);
 	g_test_add("/receivables/zero", Fixture, "0 USD", set_up, test_invalid_amount, tear_down);
 	g_test_add("/receivables/negative", Fixture, "-10 USD", set_up, test_invalid_amount, tear_down);
 	g_test_add("/receivables/wrong-currency", Fixture, "100 EUR", set_up, test_invalid_amount, tear_down);

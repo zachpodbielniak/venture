@@ -733,6 +733,7 @@ venture_entity_registry_register_builtins(VentureEntityRegistry *self)
 		{ venture_processor_exception_get_type, VENTURE_DATA_CLASS_TENANT },
 		{ venture_payment_get_type, VENTURE_DATA_CLASS_TENANT },
 		{ venture_payment_allocation_get_type, VENTURE_DATA_CLASS_TENANT },
+		{ venture_invoice_installment_get_type, VENTURE_DATA_CLASS_TENANT },
 		{ venture_customer_credit_get_type, VENTURE_DATA_CLASS_TENANT },
 		{ venture_refund_get_type, VENTURE_DATA_CLASS_TENANT },
 		{ venture_invoice_event_get_type, VENTURE_DATA_CLASS_TENANT },

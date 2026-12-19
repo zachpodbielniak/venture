@@ -122,6 +122,7 @@ SERVER_ONLY_SRCS := \
 	$(filter-out src/ledger/venture-journal.c,$(wildcard src/ledger/*.c)) \
 	src/receivables/venture-settlement-service.c \
 	src/receivables/venture-receivable-reports.c \
+	src/receivables/venture-payment-plan.c \
 	$(wildcard src/core/*.c) \
 	$(wildcard src/db/*.c) \
 	$(filter-out src/report/venture-report-records.c,$(wildcard src/report/*.c)) \

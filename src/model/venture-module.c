@@ -541,7 +541,7 @@ static const gchar *const venture_module_requires_receivables[] = {
 static GType (*const venture_module_receivables_types[]) (void) = {
 	venture_payment_get_type, venture_payment_allocation_get_type,
 	venture_customer_credit_get_type, venture_refund_get_type,
-	venture_customer_portal_access_get_type, NULL
+	venture_customer_portal_access_get_type, venture_invoice_installment_get_type, NULL
 };
 static const gchar *const venture_module_reports_outreach[] = {
 	"campaigns", NULL
