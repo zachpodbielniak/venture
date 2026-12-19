@@ -1,0 +1,444 @@
+/*
+ * venture-transactions-report.c - Every money movement in one list (VENTURE #662)
+ *
+ * Copyright (C) 2026 Zach Podbielniak
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * Money moved in five places with five lists: customer payments, refunds,
+ * expenses, supplier bill payments and bank lines. "Every transaction" was
+ * five pages and arithmetic. This report reads them all for the period and
+ * puts them in one list, newest first: what each is, who, how much (in, as
+ * a positive amount; out, as a negative one), the account, whether it is
+ * matched, and who recorded it.
+ *
+ * It is a report, so the page, GET /api/v1/reports/transactions, CSV export,
+ * venturectl report and the MCP tool are one definition. It never adds two
+ * currencies: each row keeps its own, and the totals are per currency.
+ */
+
+#include "venture.h"
+
+#include <string.h>
+
+/* How many ids go into one IN (...) when reading who recorded them. */
+#define TRANSACTIONS_IN_BATCH 500
+
+typedef struct
+{
+	const gchar	*kind;		/* payment, refund, expense, bill_payment, bank */
+	const gchar	*type;		/* the record type */
+	gint64		 id;
+	GDateTime	*at;
+	gchar		*party;
+	gchar		*description;
+	VentureMoney	*amount;	/* signed: in positive, out negative */
+	gchar		*account;
+	const gchar	*matched;	/* matched, unmatched, or "" when it does not apply */
+	gchar		*recorded_by;
+} TransactionRow;
+
+static void
+transaction_row_free(TransactionRow *row)
+{
+	if (NULL == row)
+		return;
+	g_clear_pointer(&row->at, g_date_time_unref);
+	g_free(row->party);
+	g_free(row->description);
+	g_clear_pointer(&row->amount, venture_money_free);
+	g_free(row->account);
+	g_free(row->recorded_by);
+	g_free(row);
+}
+
+/* Newest first; the same instant by kind and then id, so the order is stable. */
+static gint
+transaction_row_compare(gconstpointer a, gconstpointer b)
+{
+	const TransactionRow *x = *(const TransactionRow *const *)a;
+	const TransactionRow *y = *(const TransactionRow *const *)b;
+	gint order = g_date_time_compare(y->at, x->at);
+
+	if (0 != order)
+		return order;
+	order = g_strcmp0(x->kind, y->kind);
+	if (0 != order)
+		return order;
+	return (y->id > x->id) - (y->id < x->id);
+}
+
+static gint64
+tx_option_int(JsonObject *options, const gchar *name)
+{
+	return (NULL != options) ? venture_json_object_get_int(options, name, 0) : 0;
+}
+
+static const gchar *
+tx_option_string(JsonObject *options, const gchar *name)
+{
+	return (NULL != options) ? venture_json_object_get_string(options, name, NULL) : NULL;
+}
+
+static gint64
+tx_number(VentureEntity *row, const gchar *field)
+{
+	gint64 value = 0;
+
+	g_object_get(row, field, &value, NULL);
+	return value;
+}
+
+static gchar *
+tx_text(VentureEntity *row, const gchar *field)
+{
+	gchar *value = NULL;
+
+	g_object_get(row, field, &value, NULL);
+	return value;
+}
+
+/* A record's display name by type and id, cached per report. */
+static gchar *
+tx_name(VentureDatabase *database, GHashTable *cache, GType type, gint64 id)
+{
+	g_autofree gchar *key = NULL;
+	g_autoptr(VentureEntity) record = NULL;
+	const gchar *known;
+	gchar *name;
+
+	if (id <= 0)
+		return g_strdup("");
+	key = g_strdup_printf("%s:%" G_GINT64_FORMAT, g_type_name(type), id);
+	known = g_hash_table_lookup(cache, key);
+	if (NULL != known)
+		return g_strdup(known);
+	record = venture_database_get(database, type, id, NULL);
+	name = (NULL != record) ? venture_entity_get_display_name(record) : g_strdup("");
+	g_hash_table_insert(cache, g_steal_pointer(&key), g_strdup(name));
+	return name;
+}
+
+/* Whether a kind is asked for: none named is every kind. */
+static gboolean
+tx_wanted(const gchar *asked, const gchar *kind)
+{
+	return venture_string_is_empty(asked) || (0 == g_strcmp0(asked, kind));
+}
+
+/*
+ * The rows of one type in the period and organization, newest first is
+ * decided later. A type whose module is off is no rows, not an error.
+ */
+static GPtrArray *
+tx_find(VentureDatabase *database, const gchar *type_name, gint64 organization, const gchar *date_field,
+	VentureDateRange *period, guint bound, GError **error)
+{
+	g_autoptr(VentureQuery) query = NULL;
+	GType type = venture_entity_registry_lookup(venture_entity_registry_get_default(), type_name);
+
+	if (G_TYPE_INVALID == type)
+		return g_ptr_array_new_with_free_func(g_object_unref);
+	query = venture_query_new(type);
+	venture_query_set_organization(query, organization);
+	if (NULL != period)
+	{
+		g_autofree gchar *start = venture_time_to_string(venture_date_range_get_start(period));
+		g_autofree gchar *end = venture_time_to_string(venture_date_range_get_end(period));
+
+		if (!venture_query_add_filter_string(query, date_field, VENTURE_FILTER_OP_GTE, start, error) ||
+		    !venture_query_add_filter_string(query, date_field, VENTURE_FILTER_OP_LT, end, error))
+			return NULL;
+	}
+	venture_query_set_limit(query, bound + 1);
+	return venture_database_find(database, query, error);
+}
+
+/*
+ * Who recorded each row: the actor of its create entry in the audit log,
+ * read a batch of ids per statement for each type.
+ */
+static gboolean
+tx_recorded_by(VentureDatabase *database, GPtrArray *rows, GError **error)
+{
+	g_autoptr(GHashTable) by_type = g_hash_table_new_full(g_str_hash, g_str_equal, NULL, (GDestroyNotify)g_ptr_array_unref);
+	GHashTableIter iter;
+	gpointer key, value;
+	guint i;
+
+	for (i = 0; i < rows->len; i++)
+	{
+		TransactionRow *row = g_ptr_array_index(rows, i);
+		GPtrArray *list = g_hash_table_lookup(by_type, row->type);
+
+		if (NULL == list)
+		{
+			list = g_ptr_array_new();
+			g_hash_table_insert(by_type, (gpointer)row->type, list);
+		}
+		g_ptr_array_add(list, row);
+	}
+	g_hash_table_iter_init(&iter, by_type);
+	while (g_hash_table_iter_next(&iter, &key, &value))
+	{
+		GPtrArray *list = value;
+		guint start;
+
+		for (start = 0; start < list->len; start += TRANSACTIONS_IN_BATCH)
+		{
+			g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_AUDIT_ENTRY);
+			g_autoptr(GPtrArray) ids = g_ptr_array_new_with_free_func(g_free);
+			g_autoptr(GPtrArray) entries = NULL;
+			g_autoptr(GHashTable) actors = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, g_free);
+			guint j;
+
+			for (j = start; j < list->len && j < start + TRANSACTIONS_IN_BATCH; j++)
+				g_ptr_array_add(ids, g_strdup_printf("%" G_GINT64_FORMAT,
+					((TransactionRow *)g_ptr_array_index(list, j))->id));
+			venture_query_add_filter_string(query, "target-type", VENTURE_FILTER_OP_EQ, key, NULL);
+			venture_query_add_filter_string(query, "action", VENTURE_FILTER_OP_EQ, "create", NULL);
+			if (!venture_query_add_filter(query, "target-id", VENTURE_FILTER_OP_IN, ids, error))
+				return FALSE;
+			venture_query_set_limit(query, 0);
+			entries = venture_database_find(database, query, error);
+			if (NULL == entries)
+				return FALSE;
+			for (j = 0; j < entries->len; j++)
+			{
+				VentureEntity *entry = g_ptr_array_index(entries, j);
+				gint64 target = tx_number(entry, "target-id");
+
+				g_hash_table_insert(actors, g_memdup2(&target, sizeof(target)), tx_text(entry, "actor"));
+			}
+			for (j = start; j < list->len && j < start + TRANSACTIONS_IN_BATCH; j++)
+			{
+				TransactionRow *row = g_ptr_array_index(list, j);
+				const gchar *actor = g_hash_table_lookup(actors, &row->id);
+
+				row->recorded_by = g_strdup((NULL != actor) ? actor : "");
+			}
+		}
+	}
+	return TRUE;
+}
+
+/* Adds @amount (signed) to the per-currency total of @totals. */
+static void
+tx_total(GHashTable *totals, const VentureMoney *amount)
+{
+	VentureMoney *sum = g_hash_table_lookup(totals, amount->currency);
+
+	if (NULL == sum)
+		g_hash_table_insert(totals, g_strdup(amount->currency), venture_money_copy(amount));
+	else
+		sum->amount += amount->amount;
+}
+
+static VentureReportResult *
+transactions_report(VentureContext *context, VentureDateRange *period, JsonObject *options, GError **error)
+{
+	VentureDatabase *database = venture_context_get_database(context);
+	g_autoptr(GPtrArray) rows = g_ptr_array_new_with_free_func((GDestroyNotify)transaction_row_free);
+	g_autoptr(GHashTable) names = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+	g_autoptr(GHashTable) totals = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)venture_money_free);
+	g_autoptr(VentureReportResult) result = NULL;
+	gint64 organization = tx_option_int(options, "organization_id");
+	gint64 account_filter = tx_option_int(options, "account_id");
+	gint64 party_filter = tx_option_int(options, "company");
+	const gchar *kind = tx_option_string(options, "kind");
+	const gchar *matched = tx_option_string(options, "status");
+	const gchar *search = tx_option_string(options, "filter");
+	guint bound = (guint)venture_aggregate_get_max_rows();
+	static const struct {
+		const gchar *kind;
+		const gchar *type;
+		const gchar *date_field;
+		const gchar *party_field;	/* a reference to company */
+		const gchar *account_field;	/* a reference to account or bank_account */
+		gint sign;			/* +1 in, -1 out, 0 as stored */
+	} sources[] = {
+		{ "payment", "payment", "date", "customer-id", "cash-account-id", 1 },
+		{ "refund", "refund", "date", "customer-id", NULL, -1 },
+		{ "expense", "expense", "occurred-at", "supplier-id", "cash-account-id", -1 },
+		{ "bill_payment", "bill_payment", "date", "vendor-id", "cash-account-id", -1 },
+		{ "bank", "bank_transaction", "date", NULL, "bank-account-id", 0 },
+	};
+	guint s;
+	guint i;
+
+	if (organization <= 0)
+		organization = venture_context_get_default_organization_id(context);
+	if (!venture_string_is_empty(kind))
+	{
+		gboolean known = FALSE;
+
+		for (s = 0; s < G_N_ELEMENTS(sources); s++)
+			known = known || (0 == g_strcmp0(kind, sources[s].kind));
+		if (!known)
+		{
+			g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,
+			            "kind is payment, refund, expense, bill_payment or bank, not %s", kind);
+			return NULL;
+		}
+	}
+	if (!venture_string_is_empty(matched) && (0 != g_strcmp0(matched, "matched")) &&
+	    (0 != g_strcmp0(matched, "unmatched")))
+	{
+		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,
+		                    "status is matched or unmatched");
+		return NULL;
+	}
+
+	for (s = 0; s < G_N_ELEMENTS(sources); s++)
+	{
+		g_autoptr(GPtrArray) found = NULL;
+
+		if (!tx_wanted(kind, sources[s].kind))
+			continue;
+		found = tx_find(database, sources[s].type, organization, sources[s].date_field, period, bound, error);
+		if (NULL == found)
+			return NULL;
+		for (i = 0; i < found->len; i++)
+		{
+			VentureEntity *record = g_ptr_array_index(found, i);
+			TransactionRow *row;
+			g_autoptr(VentureMoney) amount = NULL;
+			g_autoptr(GDateTime) at = NULL;
+			gint64 account = (NULL != sources[s].account_field) ? tx_number(record, sources[s].account_field) : 0;
+			gint64 party = (NULL != sources[s].party_field) ? tx_number(record, sources[s].party_field) : 0;
+			const gchar *match_state = "";
+
+			g_object_get(record, "amount", &amount, sources[s].date_field, &at, NULL);
+			if ((NULL == amount) || (NULL == at))
+				continue;
+			if ((account_filter > 0) && (account != account_filter))
+				continue;
+			if ((party_filter > 0) && (party != party_filter))
+				continue;
+			if (0 == g_strcmp0(sources[s].kind, "bank"))
+				match_state = (tx_number(record, "match-id") > 0) ? "matched" : "unmatched";
+			if (!venture_string_is_empty(matched) && (0 != g_strcmp0(matched, match_state)))
+				continue;
+
+			row = g_new0(TransactionRow, 1);
+			row->kind = sources[s].kind;
+			row->type = sources[s].type;
+			row->id = venture_entity_get_id(record);
+			row->at = g_steal_pointer(&at);
+			row->amount = venture_money_copy(amount);
+			if (sources[s].sign < 0)
+				row->amount->amount = -ABS(row->amount->amount);
+			else if (sources[s].sign > 0)
+				row->amount->amount = ABS(row->amount->amount);
+			row->matched = match_state;
+			if (party > 0)
+				row->party = tx_name(database, names, VENTURE_TYPE_COMPANY, party);
+			else if (0 == g_strcmp0(sources[s].kind, "expense"))
+				row->party = tx_text(record, "vendor");
+			if (NULL == row->party)
+				row->party = g_strdup("");
+			if ((0 == g_strcmp0(sources[s].kind, "expense")) || (0 == g_strcmp0(sources[s].kind, "bank")))
+				row->description = tx_text(record, "description");
+			else
+				row->description = tx_text(record, "reference");
+			if (NULL == row->description)
+				row->description = g_strdup("");
+			if (account > 0)
+			{
+				GType account_type = (0 == g_strcmp0(sources[s].kind, "bank"))
+					? venture_entity_registry_lookup(venture_entity_registry_get_default(), "bank_account")
+					: VENTURE_TYPE_ACCOUNT;
+
+				row->account = (G_TYPE_INVALID != account_type)
+					? tx_name(database, names, account_type, account) : g_strdup("");
+			}
+			else
+				row->account = g_strdup("");
+
+			/* Words the person typed: the party or the description. */
+			if (!venture_string_is_empty(search))
+			{
+				g_autofree gchar *needle = g_utf8_casefold(search, -1);
+				g_autofree gchar *haystack = g_strconcat(row->party, " ", row->description, NULL);
+				g_autofree gchar *folded = g_utf8_casefold(haystack, -1);
+
+				if (NULL == strstr(folded, needle))
+				{
+					transaction_row_free(row);
+					continue;
+				}
+			}
+			g_ptr_array_add(rows, row);
+		}
+		/* Past the bound in all is a refusal, never a short list. */
+		if (rows->len > bound)
+		{
+			g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,
+			            "More than %u money movements; narrow the period, kind or account", bound);
+			return NULL;
+		}
+	}
+
+	if (!tx_recorded_by(database, rows, error))
+		return NULL;
+	g_ptr_array_sort(rows, transaction_row_compare);
+
+	result = venture_report_result_new("Transactions", period);
+	venture_report_result_set_ordered(result, TRUE);
+	venture_report_result_add_column(result, "date", "Date", VENTURE_REPORT_COLUMN_DATE);
+	venture_report_result_add_column(result, "kind", "What", VENTURE_REPORT_COLUMN_TEXT);
+	venture_report_result_add_column(result, "party", "Who", VENTURE_REPORT_COLUMN_TEXT);
+	venture_report_result_add_column(result, "description", "Details", VENTURE_REPORT_COLUMN_TEXT);
+	venture_report_result_add_column(result, "amount", "Amount", VENTURE_REPORT_COLUMN_MONEY);
+	venture_report_result_add_column(result, "account", "Account", VENTURE_REPORT_COLUMN_TEXT);
+	venture_report_result_add_column(result, "matched", "Matched", VENTURE_REPORT_COLUMN_TEXT);
+	venture_report_result_add_column(result, "recorded_by", "Recorded by", VENTURE_REPORT_COLUMN_TEXT);
+	venture_report_result_add_column(result, "record_type", "Record", VENTURE_REPORT_COLUMN_TEXT);
+	venture_report_result_add_column(result, "record_id", "ID", VENTURE_REPORT_COLUMN_NUMBER);
+	for (i = 0; i < rows->len; i++)
+	{
+		TransactionRow *row = g_ptr_array_index(rows, i);
+		g_autofree gchar *day = venture_time_to_date_string(row->at, NULL);
+
+		venture_report_result_begin_row(result);
+		venture_report_result_set_text(result, "date", day);
+		venture_report_result_set_text(result, "kind", row->kind);
+		venture_report_result_set_text(result, "party", row->party);
+		venture_report_result_set_text(result, "description", row->description);
+		venture_report_result_set_money(result, "amount", row->amount);
+		venture_report_result_set_text(result, "account", row->account);
+		venture_report_result_set_text(result, "matched", row->matched);
+		venture_report_result_set_text(result, "recorded_by", row->recorded_by);
+		venture_report_result_set_text(result, "record_type", row->type);
+		venture_report_result_set_number(result, "record_id", (gdouble)row->id);
+		tx_total(totals, row->amount);
+	}
+
+	/* One net figure per currency; never two currencies added. */
+	{
+		g_autoptr(GList) codes = g_list_sort(g_hash_table_get_keys(totals), (GCompareFunc)g_strcmp0);
+		GList *code;
+
+		for (code = codes; NULL != code; code = code->next)
+		{
+			g_autofree gchar *key = g_strdup_printf("net_%s", (const gchar *)code->data);
+
+			venture_report_result_add_metric(result, venture_metric_new_money(key, "Net",
+				g_hash_table_lookup(totals, code->data)));
+		}
+	}
+	venture_report_result_add_metric(result, venture_metric_new_count("count", "Movements", rows->len));
+	return g_steal_pointer(&result);
+}
+
+void
+venture_transactions_register_report(VentureReportRegistry *registry)
+{
+	venture_report_registry_add(registry, VENTURE_REPORT(venture_func_report_new_classified(VENTURE_DATA_CLASS_TENANT,
+		"transactions", "Transactions",
+		"Every money movement in one list, newest first: customer payments, refunds, expenses, supplier bill "
+		"payments and bank lines, with who, how much (in positive, out negative), the account, whether a bank "
+		"line is matched and who recorded it. Options: kind (payment, refund, expense, bill_payment, bank), "
+		"account_id, company (the customer or supplier), status (matched or unmatched), filter (words in who or "
+		"the details).",
+		transactions_report)));
+}

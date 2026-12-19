@@ -31,6 +31,7 @@ about it.
 | =ideas=      | ideas ranked by opportunity and confidence against effort    |
 | =receivables= | outstanding invoices bucketed by how far past due           |
 | =open_invoices= | every sent or partially paid invoice with a positive balance, including those not yet due; refuses past the aggregate row bound |
+| =transactions= | every money movement in one list, newest first: customer payments, refunds, expenses, supplier bill payments and bank lines -- who, how much (in positive, out negative), the account, whether a bank line is matched, who recorded it, and its record type and id; =kind=, =account_id=, =company=, =status= (matched or unmatched) and =filter= (words in who or the details) narrow it; one net figure per currency; refuses past the aggregate row bound |
 | =people=     | every contact, then customer companies with no linked contact or shared email; refuses past the aggregate row bound |
 | =releases=   | releases out in the period, with tickets, builds, deployments |
 | =lead_time=  | days from a ticket being raised to its release going out     |

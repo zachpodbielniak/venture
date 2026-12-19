@@ -3886,6 +3886,7 @@ venture_report_registry_register_builtins(VentureReportRegistry *self)
 	}
 
 	venture_receivables_register_reports(self);
+	venture_transactions_register_report(self);
 	venture_quotes_register_reports(self);
 	venture_payables_register_reports(self);
 	venture_bank_register_reports(self);

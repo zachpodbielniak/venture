@@ -230,6 +230,14 @@ gboolean venture_receivables_check_removal(VentureDatabase *database,
  * Registers aging and customer statements over the same dated subledger.
  */
 void venture_receivables_register_reports(VentureReportRegistry *registry);
+
+/**
+ * venture_transactions_register_report: (skip)
+ * @registry: the report registry
+ *
+ * Registers `transactions`, every money movement in one list (VENTURE #662).
+ */
+void venture_transactions_register_report(VentureReportRegistry *registry);
 /**
  * venture_receivables_is_projection_write: (skip)
  * @database: the owning database

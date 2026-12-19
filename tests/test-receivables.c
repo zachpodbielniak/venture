@@ -2701,6 +2701,76 @@ test_payment_plan_reminders(Fixture *f, gconstpointer data)
 	g_assert_cmpuint(queued, ==, 0);
 }
 
+/* A transactions report run with @options (JSON object text). */
+static VentureReportResult *
+transactions_run(Fixture *f, const gchar *options_json, GError **error)
+{
+	g_autoptr(JsonNode) options = venture_json_parse(options_json, NULL);
+	VentureReport *report = venture_report_registry_lookup(venture_context_get_report_registry(f->context), "transactions");
+
+	g_assert_nonnull(report);
+	return venture_report_generate(report, f->context, NULL, json_node_get_object(options), error);
+}
+
+/*
+ * VENTURE #662: every money movement in one list. Payments, refunds,
+ * expenses, bill payments and bank lines were five pages; the report reads
+ * them all, newest first, money in positive and money out negative, with
+ * who recorded each, one net figure per currency, and the filters the page
+ * offers.
+ */
+static void
+test_transactions_report(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureEntity) invoice = NULL;
+	g_autoptr(VentureEntity) early = NULL;
+	g_autoptr(VentureEntity) late = NULL;
+	g_autoptr(VentureEntity) expense = NULL;
+	g_autoptr(VentureReportResult) all = NULL;
+	g_autoptr(VentureReportResult) only = NULL;
+	g_autoptr(VentureReportResult) searched = NULL;
+	g_autoptr(JsonNode) json = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *text = NULL;
+	gchar *first_kind;
+
+	(void)data;
+	invoice = invoice_new(f, "INV-TX", "2026-01-05", "300 USD");
+	early = payment_new(f, venture_entity_get_id(invoice), "100 USD", "2026-01-10");
+	save(f, early);
+	late = payment_new(f, venture_entity_get_id(invoice), "50 USD", "2026-01-20");
+	save(f, late);
+	expense = record_new(f, "expense");
+	g_object_set(expense, "description", "Printer paper", "vendor", "Paper Co", NULL);
+	money_field(expense, "amount", "20 USD");
+	money_field(expense, "occurred-at", "2026-01-15");
+	save(f, expense);
+
+	all = transactions_run(f, "{}", &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(venture_report_result_get_row_count(all), ==, 3);
+	/* Newest first: the late payment, the expense, the early payment. */
+	first_kind = venture_report_result_format_cell(all, 0, "kind");
+	g_assert_cmpstr(first_kind, ==, "payment");
+	g_free(first_kind);
+	json = venture_report_result_to_json(all);
+	text = venture_json_to_string(json, FALSE);
+	g_assert_nonnull(strstr(text, "Paper Co"));
+	g_assert_nonnull(strstr(text, "net_USD"));
+	/* 100 + 50 in, 20 out: 130.00 net. */
+	g_assert_nonnull(strstr(text, "13000"));
+
+	only = transactions_run(f, "{\"kind\": \"expense\"}", &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(venture_report_result_get_row_count(only), ==, 1);
+	searched = transactions_run(f, "{\"filter\": \"paper\"}", &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(venture_report_result_get_row_count(searched), ==, 1);
+
+	g_assert_null(transactions_run(f, "{\"kind\": \"wire\"}", &error));
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2773,6 +2843,7 @@ main(int argc, char **argv)
 		g_test_add(path, Fixture, operations[i], set_up, test_operation_rollback, tear_down);
 	}
 	g_test_add("/receivables/payment-plan", Fixture, NULL, set_up, test_payment_plan, tear_down);
+	g_test_add("/receivables/transactions-report", Fixture, NULL, set_up, test_transactions_report, tear_down);
 	g_test_add("/receivables/payment-plan-reminders", Fixture, NULL, set_up, test_payment_plan_reminders, tear_down);
 	g_test_add("/receivables/zero", Fixture, "0 USD", set_up, test_invalid_amount, tear_down);
 	g_test_add("/receivables/negative", Fixture, "-10 USD", set_up, test_invalid_amount, tear_down);

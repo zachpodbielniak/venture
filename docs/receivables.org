@@ -121,6 +121,10 @@ deleted to change history. Dates cannot precede their source; invoice
 events must be entered in chronological order, so a later refund cannot
 fund an allocation in an earlier statement.
 
+** Every transaction in one list
+
+=GET /api/v1/reports/transactions?period=this_year= (the page at =/reports/transactions=, =venturectl report transactions this_year=, CSV with =format=csv=) lists every money movement of the organization in the period, newest first (VENTURE #662): customer payments and refunds, expenses, supplier bill payments and bank lines. Each row says what it is, who (the customer or supplier, or an expense's vendor), the amount -- money in positive, money out negative, each in its own currency --, the account, whether a bank line is matched, who recorded it (the audit log's creator) and the record's type and id to open it. Narrow it with =kind= (payment, refund, expense, bill_payment, bank), =account_id=, =company=, =status= (matched or unmatched) and =filter= (words in who or the details). The net is one figure per currency, never added across currencies, and past the aggregate row bound the report refuses rather than cut the list. Not yet in it: Stripe payouts and fees, transfers between accounts and owner draws, which live in the books (=general_ledger=).
+
 ** Payment plans
 
 An invoice can be paid in agreed parts (VENTURE #663): "three parts, a month apart", each with its due date and its own reminder. One payment split across several invoices, partial payments and a deposit kept as credit were already there; the plan is the agreement on top of them.
