@@ -885,6 +885,38 @@ venture_quote_service_execute_impl(VentureQuoteService *self, VentureEntity *req
 	{
 		if (!revise(self, q, request, actor, error)) goto done;
 	}
+	/* An accepted quote changed afterwards goes back to the customer to
+	 * accept again (VENTURE #661): the revision is a new draft to send,
+	 * and the invoice the acceptance issued is voided with it -- but only
+	 * while nothing has been paid on it and no subscription started. Money
+	 * received is corrected with a credit note, never a silent edit. */
+	else if (g_strcmp0(verb, "revise") == 0 && state(q) == VENTURE_QUOTE_ACCEPTED)
+	{
+		gint64 invoice_id = integer(q, "invoice-id");
+		if (integer(q, "subscription-id") != 0)
+		{
+			refuse(error, VENTURE_ERROR_VALIDATION, "this accepted quote started a subscription; change the subscription instead");
+			goto done;
+		}
+		if (invoice_id != 0)
+		{
+			g_autoptr(VentureEntity) invoice = get(self, VENTURE_TYPE_INVOICE, org, invoice_id, error);
+			gint invoice_status = 0;
+			if (invoice == NULL) goto done;
+			g_object_get(invoice, "status", &invoice_status, NULL);
+			if (invoice_status == VENTURE_INVOICE_STATUS_PAID || invoice_status == VENTURE_INVOICE_STATUS_PARTIALLY_PAID)
+			{
+				refuse(error, VENTURE_ERROR_VALIDATION,
+					"the invoice from this acceptance has been paid; correct it with a credit note rather than revising the quote");
+				goto done;
+			}
+			if (invoice_status != VENTURE_INVOICE_STATUS_VOID &&
+			    !venture_settlement_service_transition(venture_settlement_service_get(self->database),
+			        VENTURE_INVOICE(invoice), "void", now, actor, error))
+				goto done;
+		}
+		if (!revise(self, q, request, actor, error)) goto done;
+	}
 	else if (g_strcmp0(verb, "expire") == 0 && state(q) == VENTURE_QUOTE_SENT && until != NULL && g_date_time_compare(until, now) <= 0)
 	{
 		if (!event(self, q, verb, request, method, ip, now, actor, error)) goto done;

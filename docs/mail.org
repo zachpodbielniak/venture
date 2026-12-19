@@ -232,7 +232,9 @@ it is now. That letter says it is an update (VENTURE #661): the subject is
 =Your invoice N was updated=, and it opens with what changed since the
 invoice was first sent -- the invoice's own fields by name, read from the
 audit log, and "the lines" when a line was added, changed or removed --
-and the amount due now. See "Pay now" and "The invoice link without an account" in
+and the amount due now.
+
+Editing an invoice the customer already has asks the question for you: the invoice's edit form offers /Send the updated version to the customer/, ticked by default, and saving with it ticked queues that letter at once (unticked, the change is saved and nothing goes). A resend is due whenever the invoice changed since its latest letter -- a field the customer sees, per the audit log, or a line -- as well as when the emailed Pay link fell behind. The invoice page lists every letter the customer was sent (/Sent to the customer/: version, day, subject, state); what changed between them and who changed it is the record's activity list. The customer's old link always shows the invoice as it is now. See "Pay now" and "The invoice link without an account" in
 =docs/stripe.org=.
 
 A recorded customer payment is answered with a receipt. Once the

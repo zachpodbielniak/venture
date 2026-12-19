@@ -11275,6 +11275,20 @@ venture_web_ui_form(
 			"Saving records money already received; it does not charge a card. "
 			"A part payment leaves the rest due; any overpayment becomes customer credit.</p>");
 
+	/* Editing an invoice the customer already has (VENTURE #661): send
+	 * them the updated version, ticked unless the person unticks it. */
+	if (id != 0 && VENTURE_IS_INVOICE(record) && venture_context_module_enabled(self->context, "mail"))
+	{
+		gint invoice_status = 0;
+
+		g_object_get(record, "status", &invoice_status, NULL);
+		if (VENTURE_INVOICE_STATUS_SENT == invoice_status ||
+		    VENTURE_INVOICE_STATUS_PARTIALLY_PAID == invoice_status)
+			g_string_append(content,
+				"<label class=\"field checkbox\"><input type=\"checkbox\" name=\"_send_update\" value=\"1\" checked> "
+				"Send the updated version to the customer</label>");
+	}
+
 	g_string_append_printf(content,
 		"<div class=\"form-actions\">"
 		"<button class=\"btn btn-primary\" type=\"submit\">Save</button>"
@@ -11539,6 +11553,25 @@ venture_web_ui_save(
 	if (!venture_database_save(venture_context_get_database(self->context),
 	                           record, &actor, &error))
 		return venture_web_error_response(error);
+
+	/* "Send the updated version to the customer?" -- ticked by default on
+	 * the form (VENTURE #661). Only when the letter the customer has is
+	 * behind the invoice now; a failed send never undoes the save. */
+	if (0 != id && VENTURE_IS_INVOICE(record) && venture_context_module_enabled(self->context, "mail") &&
+	    0 == g_strcmp0(htmx_request_get_form_value(request, "_send_update"), "1") &&
+	    venture_mail_invoice_resend_due(self->context, record, NULL))
+	{
+		g_autoptr(VentureMailMessage) letter = NULL;
+		g_autoptr(GError) send_error = NULL;
+
+		letter = venture_mail_resend_invoice(self->context, venture_entity_get_organization_id(record),
+			venture_entity_get_id(record), &actor, &send_error);
+		if (NULL == letter)
+			g_message("venture_web: updated invoice %" G_GINT64_FORMAT " saved but not sent: %s",
+			          venture_entity_get_id(record), send_error != NULL ? send_error->message : "unknown");
+		destination = g_strdup_printf("/e/invoice/%" G_GINT64_FORMAT, venture_entity_get_id(record));
+		return venture_web_redirect_to(destination);
+	}
 
 	/* A new record opens, so the next step -- a property for the customer
 	 * just added -- starts from it; an edit goes back to the list. */
@@ -14238,6 +14271,45 @@ venture_web_append_invoice_block(
 				venture_html_escape_append(content, reason);
 			}
 			g_string_append(content, "</p>");
+		}
+	}
+
+	/* The versions the customer was sent (VENTURE #661): each letter, when
+	 * and what it said. What changed between them, and who changed it, is
+	 * the activity list below. */
+	if (venture_context_module_enabled(self->context, "mail"))
+	{
+		g_autoptr(VentureQuery) letters = venture_query_new(VENTURE_TYPE_MAIL_MESSAGE);
+		g_autoptr(GPtrArray) sent = NULL;
+		guint v;
+
+		venture_query_set_organization(letters, venture_entity_get_organization_id(record));
+		venture_query_add_filter_string(letters, "related-type", VENTURE_FILTER_OP_EQ, "invoice", NULL);
+		venture_query_add_filter_int(letters, "related-id", VENTURE_FILTER_OP_EQ, id, NULL);
+		venture_query_add_order(letters, "id", VENTURE_SORT_ASCENDING, NULL);
+		venture_query_set_limit(letters, 50);
+		sent = venture_database_find(venture_context_get_database(self->context), letters, NULL);
+		if (sent != NULL && sent->len > 0)
+		{
+			g_string_append(content, "<div class=\"card-body invoice-versions\"><table><caption>Sent to the customer</caption>"
+				"<thead><tr><th>Version</th><th>When</th><th>Subject</th><th>State</th></tr></thead><tbody>");
+			for (v = 0; v < sent->len; v++)
+			{
+				VentureEntity *letter = g_ptr_array_index(sent, v);
+				g_autoptr(GDateTime) when = NULL;
+				g_autofree gchar *day = NULL, *subject = NULL, *state = NULL;
+
+				g_object_get(letter, "created-at", &when, "subject", &subject, "state", &state, NULL);
+				day = venture_time_to_date_string(when, NULL);
+				g_string_append_printf(content, "<tr><td>%u</td><td>", v + 1);
+				venture_html_escape_append(content, day);
+				g_string_append(content, "</td><td>");
+				venture_html_escape_append(content, subject != NULL ? subject : "");
+				g_string_append(content, "</td><td>");
+				venture_html_escape_append(content, state != NULL ? state : "");
+				g_string_append(content, "</td></tr>");
+			}
+			g_string_append(content, "</tbody></table></div>");
 		}
 	}
 

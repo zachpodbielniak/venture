@@ -8,6 +8,16 @@ does this customer owe". Subscriptions, reminders and Stripe are in
 `docs/project-delivery.org`, `docs/progress.org`, `docs/sales-tax.org`,
 `docs/commerce.org`, `docs/portal.org`.
 
+## Changing a sent invoice or an accepted quote (#661)
+
+Saving a sent invoice's edit form sends the customer the update by
+default (the form's tick box); `POST /api/v1/invoices/:id/resend` does it
+over the API. The letter is "Your invoice N was updated" and says what
+changed and the amount due now. A paid invoice is corrected with a credit
+note. `quote revise ID` on an accepted quote whose invoice is unpaid voids
+that invoice and makes a draft revision the customer must accept again;
+once money was paid it is refused (credit note).
+
 ## Payment plans (#663)
 
 `act invoice ID payment_plan parts=3 first_due=2026-03-01 every_days=30`

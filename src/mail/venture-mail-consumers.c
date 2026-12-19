@@ -421,6 +421,8 @@ invoice_email_link_state(VentureDatabase *db, VentureEntity *invoice,
 	return TRUE;
 }
 
+static gchar *invoice_changes_since(VentureDatabase *db, VentureEntity *invoice, GDateTime *since);
+
 gboolean
 venture_mail_invoice_resend_due(VentureContext *context, VentureEntity *invoice, GError **error)
 {
@@ -440,9 +442,34 @@ venture_mail_invoice_resend_due(VentureContext *context, VentureEntity *invoice,
 	prior = invoice_mail_by_key(db, venture_entity_get_organization_id(invoice), key, error);
 	if ((error && *error) || !prior)
 		return FALSE;
-	if (!invoice_email_link_state(db, invoice, &any_email, &current, error))
-		return FALSE;
-	return any_email && !current;
+	/* Without the Stripe module there are no emailed links to be stale:
+	 * only the invoice's own changes can make a resend due. */
+	if (venture_entity_registry_lookup(venture_entity_registry_get_default(), "stripe_payment_link") != G_TYPE_INVALID)
+	{
+		if (!invoice_email_link_state(db, invoice, &any_email, &current, error))
+			return FALSE;
+		if (any_email && !current)
+			return TRUE;
+	}
+	/* Or the invoice itself changed since its latest letter, whether or
+	 * not that letter carried a Pay link (VENTURE #661): the customer has
+	 * a version that is no longer the invoice. */
+	{
+		g_autoptr(VentureQuery) letters = venture_query_new(VENTURE_TYPE_MAIL_MESSAGE);
+		g_autoptr(VentureEntity) latest = NULL;
+		g_autoptr(GDateTime) sent = NULL;
+		g_autofree gchar *changes = NULL;
+		venture_query_set_organization(letters, venture_entity_get_organization_id(invoice));
+		venture_query_add_filter_string(letters, "related-type", VENTURE_FILTER_OP_EQ, "invoice", NULL);
+		venture_query_add_filter_int(letters, "related-id", VENTURE_FILTER_OP_EQ, venture_entity_get_id(invoice), NULL);
+		venture_query_add_order(letters, "id", VENTURE_SORT_DESCENDING, NULL);
+		latest = venture_database_find_one(db, letters, error);
+		if (latest == NULL)
+			return FALSE;
+		g_object_get(latest, "created-at", &sent, NULL);
+		changes = invoice_changes_since(db, invoice, sent);
+		return changes != NULL;
+	}
 }
 
 /*

@@ -121,6 +121,10 @@ deleted to change history. Dates cannot precede their source; invoice
 events must be entered in chronological order, so a later refund cannot
 fund an allocation in an earlier statement.
 
+** Changing an accepted quote
+
+An accepted quote that has to change goes back to the customer to accept again (VENTURE #661). =quote revise ID= on an accepted quote voids the invoice its acceptance issued and makes a new draft revision (=-R1=, =-R2=...) to edit, send and have accepted; the original is superseded. It is refused once money has been paid on that invoice -- correct that with a credit note -- and for a quote that started a subscription (change the subscription).
+
 ** Every transaction in one list
 
 =GET /api/v1/reports/transactions?period=this_year= -- the page at =/reports/transactions=, under /Money/ in the sidebar as /Transactions/; =venturectl report transactions this_year=; CSV with =format=csv= -- lists every money movement of the organization in the period, newest first (VENTURE #662):

@@ -1552,6 +1552,70 @@ test_discount_upgrade(void)
 	venture_test_remove_tree(dir);
 }
 
+/*
+ * VENTURE #661: an accepted estimate changed afterwards asks the customer
+ * to accept again. Revise was refused for an accepted quote, so a change
+ * could not reach the customer at all. While the invoice the acceptance
+ * issued is unpaid, revising voids it and makes a new draft revision that
+ * has to be sent and accepted again; once money was paid on it the change
+ * is a credit note, and revising is refused.
+ */
+static void
+test_revise_accepted(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureEntity) q = quote(f, "Q-REACCEPT");
+	g_autoptr(VentureEntity) paid_quote = quote(f, "Q-PAID");
+	g_autoptr(VentureEntity) l1 = line(f, q);
+	g_autoptr(VentureEntity) l2 = line(f, paid_quote);
+	g_autoptr(VentureEntity) after = NULL;
+	g_autoptr(VentureEntity) invoice = NULL;
+	g_autoptr(VentureEntity) payment = NULL;
+	g_autoptr(GError) error = NULL;
+	gint64 invoice_id = 0;
+	gint status = 0, invoice_status = 0;
+	(void)data;
+	action(f, q, "send");
+	action(f, q, "accept");
+	after = fresh(f, "quote", venture_entity_get_id(q));
+	g_object_get(after, "invoice-id", &invoice_id, NULL);
+	g_assert_cmpint(invoice_id, >, 0);
+	action(f, q, "revise");
+	g_clear_object(&after);
+	after = fresh(f, "quote", venture_entity_get_id(q));
+	g_object_get(after, "status", &status, NULL);
+	g_assert_cmpint(status, ==, VENTURE_QUOTE_SUPERSEDED);
+	invoice = fresh(f, "invoice", invoice_id);
+	g_object_get(invoice, "status", &invoice_status, NULL);
+	g_assert_cmpint(invoice_status, ==, VENTURE_INVOICE_STATUS_VOID);
+	/* The revision is a draft the customer has not accepted. */
+	{
+		g_autoptr(VentureQuery) query = venture_query_new(type("quote"));
+		g_autoptr(VentureEntity) revision = NULL;
+		gint revision_status = -1;
+		venture_query_add_filter_int(query, "parent-id", VENTURE_FILTER_OP_EQ, venture_entity_get_id(q), NULL);
+		revision = venture_database_find_one(f->db, query, &error);
+		g_assert_no_error(error);
+		g_assert_nonnull(revision);
+		g_object_get(revision, "status", &revision_status, NULL);
+		g_assert_cmpint(revision_status, ==, VENTURE_QUOTE_DRAFT);
+	}
+
+	/* Paid: the change is a credit note, not a revision. */
+	action(f, paid_quote, "send");
+	action(f, paid_quote, "accept");
+	g_clear_object(&after);
+	after = fresh(f, "quote", venture_entity_get_id(paid_quote));
+	g_object_get(after, "invoice-id", &invoice_id, NULL);
+	payment = record(f, "payment");
+	g_object_set(payment, "customer-id", f->company, "invoice-id", invoice_id, "method", "manual", NULL);
+	field(payment, "amount", "10 USD");
+	field(payment, "date", "today");
+	save(f, payment);
+	g_assert_false(try_action(f, paid_quote, "revise", &error));
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
+	g_assert_nonnull(strstr(error->message, "credit note"));
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1559,6 +1623,7 @@ main(int argc, char **argv)
 	venture_entity_registry_get_default();
 	g_test_add_func("/quotes/discount-upgrade", test_discount_upgrade);
 	g_test_add("/quotes/discount-http", Fixture, NULL, setup, test_discount_http, teardown);
+	g_test_add("/quotes/revise-accepted", Fixture, NULL, setup, test_revise_accepted, teardown);
 	g_test_add("/quotes/discount-approval", Fixture, NULL, setup, test_discount_approval, teardown);
 	g_test_add("/quotes/discount-stale", Fixture, GINT_TO_POINTER(1), setup, test_discount_approval, teardown);
 	g_test_add("/quotes/discount-stale-description", Fixture, GINT_TO_POINTER(6), setup, test_discount_approval, teardown);
