@@ -106,6 +106,14 @@ memberships, which is how an agent is confined to one organization.
 
 ## Skill baseline -- maintained
 
+0.14.0 (2026-12-19): every record carries `recorded_by`, `changed_by`
+and `assigned_to`, filterable with `me` (records.md); invoice payment
+plans are paid online part by part; `transactions` covers payouts, fees,
+transfers and the owner's money (Money > Transactions); a sent invoice's
+edit form sends the update, an accepted quote can be revised back to the
+customer (receivables.md); `reconcile auto` and the `decisions` matcher
+(payables.md).
+
 0.13.0 (2026-12-18): setup refusals answer 409 `not_configured` / 422
 `endpoint_not_allowed` instead of 500 (api.md, cli.md); pushed commits
 close tickets (`close_tickets_on_push`, `ticket_commit`; factory.md);
