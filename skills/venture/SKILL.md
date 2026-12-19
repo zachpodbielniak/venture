@@ -522,6 +522,7 @@ ids, notes) in words.
 | "Search the knowledge base" | `kb search QUERY` (meaning), `list kb_article search=` (words) | [desk.md](references/desk.md) |
 | "What should I do next (software)?" | `factory actions`; `release readiness ID` | [factory.md](references/factory.md) |
 | "Ship / deploy / roll back a release" | `release changelog\|publish\|deploy`, `environment ID rollback` | [factory.md](references/factory.md) |
+| "Close tickets from commit messages" | `update forge_repo ID close_tickets_on_push=true`, Push trigger on the forge webhook; `Closes T-12` on the default branch; `list ticket_commit ticket_id=12` | [factory.md](references/factory.md) |
 | "Connect a forge / let an agent work bugs" | `create forge` + `forge settings` + `forge_repo` + `forge_rule` | [factory.md](references/factory.md) |
 | "What are the coding runs costing?" | `runs`, `budgets` | [factory.md](references/factory.md) |
 | "Set up a price feed / push account data" | `create data_source`, `feeds sync\|push --wait` | [feeds.md](references/feeds.md) |

@@ -283,7 +283,7 @@ Repository → Settings → Webhooks → Add Webhook → Forgejo.
 
 - *Target URL*: the address shown on the forge's page in VENTURE.
 - *Secret*: the one you set or generated.
-- *Trigger*: Issues, and Issue Comment if you want comments to come across. With the [[file:factory.org][factory]] module on, add Workflow Run to record every CI run as a build, and Release to record releases cut on the forge.
+- *Trigger*: Issues, and Issue Comment if you want comments to come across. With the [[file:factory.org][factory]] module on, add Workflow Run to record every CI run as a build, and Release to record releases cut on the forge. Add Push for [[#push-closes-tickets][commits that close tickets]].
 
 Anything else you send is acknowledged and ignored rather than rejected, because a forge disables a webhook that keeps erroring.
 
@@ -336,6 +336,42 @@ It also needs the forge's credential binding: a forge with no usable binding is 
 *Shutdown* with a call in flight does not wait for the forge: the sync stops, the call finishes on its worker, and its answer is dropped (=/forge-issue-sync/shutdown-mid-call-is-bounded=).
 
 *Storage.* Migration =001084_forge_issue_state_sync= (SQLite and PostgreSQL) checks the columns reconciliation adds: on =forge_repos=, =sync_issue_state= and =leave_open_on_cancel=; on =ticket_links=, =sync_state=, =sync_transition=, =sync_pending=, =sync_comment_key=, =sync_error=, =sync_attempts= and =sync_retry_at=, beside the existing =synced_at=.
+
+* Commits that close tickets
+:PROPERTIES:
+:CUSTOM_ID: push-closes-tickets
+:END:
+
+Since VENTURE #649 a pushed commit can close the ticket it finishes, for a team that tracks its code work in VENTURE tickets rather than forge issues. It is per repository and off by default, like accepting issues.
+
+*Turn it on.* On the repository, tick /Pushed commits close tickets/ (=close_tickets_on_push=), and add the /Push/ trigger to the forge's webhook. A repository that has not opted in acknowledges its pushes and ignores them.
+
+*What a message says.* A ticket is named by the organization's prefix and its number, =T-12= by default. A closing keyword just before it closes the ticket; anything else only links the commit:
+
+| Message | Ticket 12 |
+|-----------------------------------+------------------------------------------|
+| =Closes T-12: the crash= | the commit is recorded, the ticket is /Done/ |
+| =fix: t-12= | the same: case does not matter, a colon may follow the keyword |
+| =refs T-12= or =see T-12= | the commit is recorded, the ticket stays open |
+| =Fixes #12= | nothing: =#12= is always the forge's own issue number |
+| =closes XT-12= or =closes T-12a= | nothing: the reference must stand on its own |
+
+The keywords are =close=, =closes=, =closed=, =fix=, =fixes=, =fixed=, =resolve=, =resolves= and =resolved=. Both the prefix (=forge.ticket-prefix=) and the keywords (=forge.closing-keywords=) are [[file:settings.org][workflow settings]] of the organization, under /Code/. A ticket named twice in one message is one reference, closing if either mention closes.
+
+*Which branches close.* By default only the repository's default branch (=default_branch=, else the default the forge reports in the delivery). /Branches that close tickets/ (=closing_branches=, comma-separated) replaces that with a list of its own. A commit with a closing keyword on any other branch -- a feature branch -- is recorded on the ticket and leaves it open; the push of that commit to the default branch later closes it. A tag push touches nothing.
+
+*What is recorded.* Each commit is a =ticket_commit= on the ticket: the repository, the full hash, the branch, the commit's address, the first line of its message, its author and whether it closed the ticket. It is evidence, like a run record: written only by the webhook, refused through the generic routes and to the assistant.
+
+*What it never does.*
+
+- It never touches another organization's ticket. Ticket numbers are ids, shared across organizations, so =closes T-12= where ticket 12 is somebody else's records nothing and closes nothing, and says nothing to the pusher about which it was.
+- It never applies a commit twice. A commit already recorded on a ticket is skipped whole: a redelivered push (the forge retries one it thinks failed), or the same commit pushed to a second branch, neither links again nor closes a ticket somebody has reopened since.
+- It never reopens or overrides a closed ticket. A /Done/ or /Cancelled/ ticket is linked and left as it is.
+- A push made by VENTURE's own forge account is ignored, by the same loop guard as an issue event.
+
+A ticket a push closes is saved as the forge automation, so the audit log says so, and its forge issue (if it has one) is told like any other close: [[#issue-state-sync][issue state, both ways]].
+
+*Storage.* Migration =001085_forge_push_closes_tickets= checks =forge_repos.close_tickets_on_push= and =closing_branches=; reconciliation also adds =organizations.forge_ticket_prefix= and =forge_closing_keywords= and the new =ticket_commits= table. Tests: =test-forge-push=.
 
 * The ticket page's buttons
 :PROPERTIES:

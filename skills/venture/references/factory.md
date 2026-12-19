@@ -134,6 +134,17 @@ HMAC-checked; a forge with no secret is refused).
 - Tickets gain `repo_id`; `ticket_link` carries the issue, branch and pull
   request. Web routes: `/tickets/:id/link|branch|work`, `/tickets/:id/runs`,
   `/runs/:id/cancel`.
+- **Commits close tickets (#649), opt-in per repository.**
+  `update forge_repo ID close_tickets_on_push=true` and add the Push trigger
+  to the forge's webhook. A commit message `Closes T-12` (keywords close,
+  fix, resolve and their -s/-d forms; prefix `T-`) pushed to the default
+  branch (or `closing_branches`) closes ticket 12 as the forge automation;
+  `refs T-12`, or a closing keyword on a feature branch, only records the
+  commit (`list ticket_commit ticket_id=12`). `#12` is the forge's issue
+  number, never a ticket. Another organization's ticket is never touched;
+  a commit already recorded is never applied twice; a done or cancelled
+  ticket is left as it is. Prefix and keywords are workflow settings:
+  `settings set forge.ticket-prefix VEN-`, `forge.closing-keywords`.
 
 ## Runs, budgets, mission control
 

@@ -314,6 +314,9 @@ VENTURE_DECLARE_ENTITY(VentureForgeRule, venture_forge_rule, FORGE_RULE)
 #define VENTURE_TYPE_TICKET_LINK (venture_ticket_link_get_type())
 VENTURE_DECLARE_ENTITY(VentureTicketLink, venture_ticket_link, TICKET_LINK)
 
+#define VENTURE_TYPE_TICKET_COMMIT (venture_ticket_commit_get_type())
+VENTURE_DECLARE_ENTITY(VentureTicketCommit, venture_ticket_commit, TICKET_COMMIT)
+
 #define VENTURE_TYPE_FORGE_RUN (venture_forge_run_get_type())
 VENTURE_DECLARE_ENTITY(VentureForgeRun, venture_forge_run, FORGE_RUN)
 

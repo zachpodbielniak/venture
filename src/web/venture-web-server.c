@@ -1419,6 +1419,17 @@ venture_web_type_accepts_writes(
 		return FALSE;
 	}
 
+	/* A commit recorded on a ticket is what the forge said was pushed
+	 * (VENTURE #649): only the push webhook writes one. */
+	if (VENTURE_TYPE_TICKET_COMMIT == entity_type)
+	{
+		g_set_error_literal(error, VENTURE_ERROR,
+		                    VENTURE_ERROR_PERMISSION_DENIED,
+		                    "A commit is recorded on a ticket when it is "
+		                    "pushed; it cannot be edited");
+		return FALSE;
+	}
+
 	/* And a delivery is what went out and what came back, written as it
 	 * happened. Same argument again; reading stays open. */
 	if (VENTURE_TYPE_WEBHOOK_DELIVERY == entity_type)
@@ -27027,6 +27038,79 @@ venture_web_forge_webhook_release(
 	JsonNode		*payload
 );
 
+/*
+ * A push (VENTURE #649): the commits that name tickets are recorded on them,
+ * and a closing keyword on a closing branch closes the ticket. Only for an
+ * enrolled repository that opted in; everything else is acknowledged and
+ * dropped, as every event the factory does not use is.
+ */
+static HtmxResponse *
+venture_web_forge_webhook_push(
+	VentureWebServer	*self,
+	VentureForge		*forge,
+	const gchar		*bot,
+	SoupMessageHeaders	*headers,
+	JsonNode		*payload
+){
+	g_autoptr(VentureForgeRepo) repo = NULL;
+	g_autoptr(GError) error = NULL;
+	VentureForgePushResult result;
+	JsonObject *root;
+	JsonObject *repository = NULL;
+	JsonObject *sender = NULL;
+	const gchar *full_name;
+	const gchar *who = NULL;
+	const gchar *delivery;
+	gboolean opted_in = FALSE;
+
+	if (!JSON_NODE_HOLDS_OBJECT(payload))
+		return venture_web_forge_ack(SOUP_STATUS_BAD_REQUEST);
+	root = json_node_get_object(payload);
+	if (json_object_has_member(root, "repository") &&
+	    JSON_NODE_HOLDS_OBJECT(json_object_get_member(root, "repository")))
+		repository = json_object_get_object_member(root, "repository");
+	if (json_object_has_member(root, "sender") &&
+	    JSON_NODE_HOLDS_OBJECT(json_object_get_member(root, "sender")))
+		sender = json_object_get_object_member(root, "sender");
+	full_name = (NULL != repository)
+		? venture_json_object_get_string(repository, "full_name", NULL) : NULL;
+	if (venture_string_is_empty(full_name))
+		return venture_web_forge_ack(SOUP_STATUS_BAD_REQUEST);
+
+	/* The same loop guard as an issue event: a push VENTURE's own forge
+	 * account made is not news to VENTURE. */
+	if (NULL != sender)
+	{
+		who = venture_json_object_get_string(sender, "login", NULL);
+		if (venture_string_is_empty(who))
+			who = venture_json_object_get_string(sender, "username", NULL);
+	}
+	if (!venture_string_is_empty(bot) && (0 == g_strcmp0(bot, who)))
+		return venture_web_forge_ack(SOUP_STATUS_NO_CONTENT);
+
+	repo = venture_web_forge_repo_by_name(self,
+		venture_entity_get_id(VENTURE_ENTITY(forge)), full_name);
+	if (NULL != repo)
+		g_object_get(repo, "close-tickets-on-push", &opted_in, NULL);
+	if ((NULL == repo) || !opted_in || !venture_web_module_enabled(self, "tickets"))
+		return venture_web_forge_ack(SOUP_STATUS_NO_CONTENT);
+
+	delivery = soup_message_headers_get_one(headers, "X-Forgejo-Delivery");
+	if (venture_string_is_empty(delivery))
+		delivery = soup_message_headers_get_one(headers, "X-Gitea-Delivery");
+	if (!venture_forge_push_apply(self->context, repo, payload, delivery, &result, &error))
+	{
+		/* A failure is retried by the forge, and a retry is safe: a commit
+		 * recorded on a ticket is never recorded or applied twice. */
+		g_message("venture_forge: push for %s not applied: %s", full_name,
+		          (NULL != error) ? error->message : "unknown");
+		return venture_web_forge_ack(SOUP_STATUS_INTERNAL_SERVER_ERROR);
+	}
+	g_debug("venture_forge: push for %s: %u linked, %u closed, %u ignored",
+	        full_name, result.linked, result.closed, result.ignored);
+	return venture_web_forge_ack(SOUP_STATUS_NO_CONTENT);
+}
+
 static HtmxResponse *
 venture_web_forge_webhook_apply(
 	HtmxRequest	*request,
@@ -27170,8 +27254,20 @@ venture_web_forge_webhook_apply(
 			json_parser_get_root(parser));
 	}
 
+	if (0 == g_strcmp0(event_name, "push"))
+	{
+		parser = json_parser_new();
+
+		if ((NULL == data) ||
+		    !json_parser_load_from_data(parser, data, (gssize)length, NULL))
+			return venture_web_forge_ack(SOUP_STATUS_BAD_REQUEST);
+
+		return venture_web_forge_webhook_push(self, forge, bot, headers,
+			json_parser_get_root(parser));
+	}
+
 	/*
-	 * Anything that is not an issue is acknowledged and dropped, not
+	 * Anything else that is not an issue is acknowledged and dropped, not
 	 * rejected. A forge disables a webhook that keeps erroring, so a
 	 * repository configured to send every event would switch itself off.
 	 */

@@ -89,6 +89,11 @@ static const VentureFieldDecl venture_organization_fields[] = {
 	VENTURE_FIELD("quote-discount-approval", "Require discount approval", NULL, VENTURE_FIELD_KIND_BOOLEAN, VENTURE_COLUMN_FLAG_NONE),
 	VENTURE_FIELD("quote-max-line-discount-percent", "Maximum unapproved line discount", NULL, VENTURE_FIELD_KIND_INTEGER, VENTURE_COLUMN_FLAG_NONE),
 	VENTURE_FIELD("quote-discount-approver", "Discount approver role", NULL, VENTURE_FIELD_KIND_STRING, VENTURE_COLUMN_FLAG_NONE),
+	/* What a pushed commit's message names a ticket by, and the words that
+	 * close it (VENTURE #649, docs/settings.org). Empty is the default:
+	 * T- and close/fix/resolve with their -s and -d forms. */
+	VENTURE_FIELD("forge-ticket-prefix", "Ticket reference prefix", "What a commit message writes before a ticket number, for example T- in closes T-12; empty is T-", VENTURE_FIELD_KIND_STRING, VENTURE_COLUMN_FLAG_NONE),
+	VENTURE_FIELD("forge-closing-keywords", "Closing keywords", "Words before a ticket reference that close it, comma-separated; empty is close, closes, closed, fix, fixes, fixed, resolve, resolves, resolved", VENTURE_FIELD_KIND_STRING, VENTURE_COLUMN_FLAG_NONE),
 	/* Leaving Lightsite (docs/api.org, the departure routes). Only the
 	 * trusted service moves these; see venture-lightsite-departure.h. */
 	VENTURE_FIELD_ENUM("departure-state", "Leaving state", "active, closing, closed or purged; set by Lightsite through Venture's rules",
@@ -3007,6 +3012,19 @@ static const VentureFieldDecl venture_forge_repo_fields[] = {
 	 * before the column existed needs no backfill. Off makes no forge
 	 * call at all.
 	 */
+	/*
+	 * A pushed commit that names a ticket links to it, and one with a
+	 * closing keyword closes it (VENTURE #649). Off by default, like
+	 * accept-issues: a repository nobody opted in ignores its pushes.
+	 */
+	VENTURE_FIELD("close-tickets-on-push", "Pushed commits close tickets",
+	              "A commit message naming a ticket (closes T-12) links the "
+	              "commit, and closes the ticket on a closing branch",
+	              VENTURE_FIELD_KIND_BOOLEAN, VENTURE_COLUMN_FLAG_NONE),
+	VENTURE_FIELD("closing-branches", "Branches that close tickets",
+	              "Comma-separated branch names; empty is the default branch. "
+	              "A commit on any other branch links but does not close",
+	              VENTURE_FIELD_KIND_STRING, VENTURE_COLUMN_FLAG_NONE),
 	VENTURE_FIELD_ENUM("sync-issue-state", "Send ticket state upstream",
 	                   "Follow: on when accepting issues. On: done, "
 	                   "cancelled and reopen close or reopen the issue. "
@@ -3193,6 +3211,43 @@ static const VentureFieldDecl venture_ticket_link_fields[] = {
 
 VENTURE_DEFINE_ENTITY(VentureTicketLink, venture_ticket_link,
                       venture_ticket_link_fields)
+
+/*
+ * A pushed commit that names a ticket (VENTURE #649).
+ *
+ * Evidence, like a run record: what the forge said was pushed, written by
+ * the webhook as it arrives and refused writes through the generic
+ * surfaces. One row per ticket, repository and commit is also what makes a
+ * redelivered push change nothing: a commit already recorded on a ticket
+ * neither links again nor closes the ticket again after somebody reopened
+ * it.
+ */
+static const VentureFieldDecl venture_ticket_commit_fields[] = {
+	VENTURE_FIELD_REF("ticket-id", "Ticket", NULL, "ticket",
+	                  VENTURE_COLUMN_FLAG_NOT_NULL),
+	VENTURE_FIELD_REF("repo-id", "Repository", NULL, "forge_repo",
+	                  VENTURE_COLUMN_FLAG_NOT_NULL),
+	VENTURE_FIELD("sha", "Commit", "The commit's full hash",
+	              VENTURE_FIELD_KIND_STRING, VENTURE_COLUMN_FLAG_INDEXED),
+	VENTURE_FIELD("branch", "Branch", "The branch it was pushed to",
+	              VENTURE_FIELD_KIND_STRING, VENTURE_COLUMN_FLAG_NONE),
+	/* Stored and shown, never fetched. A URL out of a payload is data. */
+	VENTURE_FIELD("url", "Commit URL", NULL, VENTURE_FIELD_KIND_STRING,
+	              VENTURE_COLUMN_FLAG_NONE),
+	VENTURE_FIELD("summary", "Message", "The first line of the commit message",
+	              VENTURE_FIELD_KIND_STRING, VENTURE_COLUMN_FLAG_NONE),
+	VENTURE_FIELD("author", "Author", "Who wrote the commit, as the forge names them",
+	              VENTURE_FIELD_KIND_STRING, VENTURE_COLUMN_FLAG_NONE),
+	VENTURE_FIELD("closes", "Closed the ticket", "The message closed the "
+	              "ticket on a closing branch, not only referred to it",
+	              VENTURE_FIELD_KIND_BOOLEAN, VENTURE_COLUMN_FLAG_NONE),
+	VENTURE_FIELD("delivery-id", "Delivery", "The webhook delivery that "
+	              "brought it", VENTURE_FIELD_KIND_STRING,
+	              VENTURE_COLUMN_FLAG_NONE)
+};
+
+VENTURE_DEFINE_ENTITY(VentureTicketCommit, venture_ticket_commit,
+                      venture_ticket_commit_fields)
 
 /*
  * One attempt by a runner at one ticket.

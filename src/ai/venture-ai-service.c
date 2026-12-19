@@ -237,6 +237,8 @@ venture_ai_type_is_writable(GType entity_type)
 	        * and keeps the record of what happened out of its reach.
 	        */
 	       (VENTURE_TYPE_FORGE_RUN != entity_type) &&
+	       /* A pushed commit on a ticket is evidence too (#649). */
+	       (VENTURE_TYPE_TICKET_COMMIT != entity_type) &&
 	       /*
 	        * A comment says who wrote it, and the save takes that from
 	        * the principal. Staged, it would be approved -- and posted --
@@ -2594,7 +2596,8 @@ venture_ai_tool_desk(
 			return venture_ai_tool_error("bulk needs a \"type\" that exists");
 
 		if ((VENTURE_TYPE_AUDIT_ENTRY == entity_type) ||
-		    (VENTURE_TYPE_FORGE_RUN == entity_type))
+		    (VENTURE_TYPE_FORGE_RUN == entity_type) ||
+		    (VENTURE_TYPE_TICKET_COMMIT == entity_type))
 			return venture_ai_tool_type_refused(type_name);
 
 		id_array = json_object_has_member(input, "ids")

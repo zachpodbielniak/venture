@@ -134,6 +134,22 @@ takes no new messages; conversations already started stay in the inbox.
 - *Send without asking*: one setting per auto-reply rule. Off, the rule's
   reply waits as a draft for a person to approve.
 
+** Code
+
+| Setting | Key | Default | Limit | Stored |
+|---------+-----+---------+-------+--------|
+| Ticket reference prefix | =forge.ticket-prefix= | =T-= | 1 to 16 letters, digits, =-= or =_=, with a letter | organization |
+| Closing keywords | =forge.closing-keywords= | =close,closes,closed,fix,fixes,fixed,resolve,resolves,resolved= | up to 32 words of letters, comma-separated | organization |
+
+- *Ticket reference prefix*: what a pushed commit's message writes before
+  a ticket's number to name it, =T-12= by default. A bare =#12= is always
+  the forge's own issue number ([[file:forge.org::#push-closes-tickets][Commits that close tickets]]).
+- *Closing keywords*: the words that close the ticket they stand before.
+  A reference without one only records the commit on the ticket.
+
+Both apply only to repositories that turned on /Pushed commits close
+tickets/, and are offered while the forge module is on.
+
 * How to change one
 
 ** On the screen

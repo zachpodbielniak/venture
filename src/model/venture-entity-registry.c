@@ -708,6 +708,7 @@ venture_entity_registry_register_builtins(VentureEntityRegistry *self)
 		{ venture_forge_repo_get_type, VENTURE_DATA_CLASS_PLATFORM },
 		{ venture_forge_rule_get_type, VENTURE_DATA_CLASS_PLATFORM },
 		{ venture_ticket_link_get_type, VENTURE_DATA_CLASS_TENANT },
+		{ venture_ticket_commit_get_type, VENTURE_DATA_CLASS_TENANT },
 		{ venture_agent_session_get_type, VENTURE_DATA_CLASS_PLATFORM },
 		{ venture_agent_turn_get_type, VENTURE_DATA_CLASS_PLATFORM },
 		{ venture_forge_run_get_type, VENTURE_DATA_CLASS_PLATFORM },

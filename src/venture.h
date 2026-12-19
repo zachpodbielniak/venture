@@ -339,6 +339,7 @@
 #include "forge/venture-work-tools.h"
 #include "forge/venture-external-runs.h"
 #include "forge/venture-work-service.h"
+#include "forge/venture-forge-push.h"
 
 #include "web/venture-web-server.h"
 #include "web/venture-web-chart.h"

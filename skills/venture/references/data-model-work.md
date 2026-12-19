@@ -96,6 +96,9 @@ hidden from the related-records walk).
   `sync_issue_state` [follow|on|off] (follow = on when `accept_issues`)
   sends a linked ticket's done/cancelled/reopen to its issue;
   `leave_open_on_cancel` makes cancel comment without closing (#271).
+  `close_tickets_on_push` (off) lets a pushed commit naming `T-12` link to
+  ticket 12 and, with a closing keyword on a `closing_branches` branch
+  (empty = the default branch), close it (#649).
 - `forge_rule` -- what may happen automatically: scope (`repo_id` or
   `forge_id`), `issue_type` or `all_issue_types`, `enabled`, `trigger`
   [manual|on_create|on_todo|on_in_progress], `runner` [agent|cli],
@@ -108,6 +111,11 @@ hidden from the related-records walk).
   (last sent, `done@7`), `sync_pending` (queued or failing),
   `sync_comment_key`, `sync_error` (shown on the ticket), `sync_attempts`,
   `sync_retry_at`.
+- `ticket_commit` -- a pushed commit naming a ticket (read-only evidence,
+  written only by the push webhook): `ticket_id`, `repo_id`, `sha`,
+  `branch`, `url`, `summary` (first line), `author`, `closes`,
+  `delivery_id`. One per ticket, repository and commit, so a redelivered
+  push changes nothing.
 - `forge_run` -- one attempt by a runner (read-only evidence): `state`
   [queued|running|succeeded|failed|cancelled|refused|interrupted], tokens,
   `cost`, `summary`, `log`, `failure_reason`.

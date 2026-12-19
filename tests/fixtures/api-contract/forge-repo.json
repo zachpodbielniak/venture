@@ -3,6 +3,8 @@
   "active" : "bool",
   "branch_prefix" : "null",
   "clone_url" : "null",
+  "close_tickets_on_push" : "bool",
+  "closing_branches" : "null",
   "created_at" : "string",
   "default_branch" : "null",
   "deleted_at" : "null",
