@@ -42,6 +42,10 @@ static const gchar *const venture_entity_identity_properties[] = {
 	"created-at",
 	"updated-at",
 	"version",
+	/* Who made the record and who last changed it (VENTURE #659), stamped
+	 * by the save from its actor like the timestamps beside them. */
+	"recorded-by",
+	"changed-by",
 	NULL
 };
 
@@ -71,6 +75,9 @@ typedef struct
 	GDateTime	*updated_at;
 	GDateTime	*deleted_at;
 	gint64		 version;
+	gchar		*recorded_by;
+	gchar		*changed_by;
+	gchar		*assigned_to;
 
 	/* Free-form attributes, kept as a string table and materialised to
 	 * JSON only when the record is serialised or saved. */
@@ -138,6 +145,9 @@ enum
 	PROP_DELETED_AT,
 	PROP_VERSION,
 	PROP_ATTRIBUTES,
+	PROP_RECORDED_BY,
+	PROP_CHANGED_BY,
+	PROP_ASSIGNED_TO,
 	N_PROPERTIES
 };
 
@@ -1745,6 +1755,25 @@ venture_entity_real_get_field_specs(VentureEntity *self)
 		g_ptr_array_add(specs, spec);
 	}
 
+	/*
+	 * The spine's assigned-to (VENTURE #659) comes last, after everything
+	 * the type declared: it is on every record, so leading with it would
+	 * put the same field first on every form and list of every type. It
+	 * is filtered on rather than shown as a list column.
+	 */
+	for (i = 0; i < specs->len; i++)
+	{
+		VentureFieldSpec *spec = g_ptr_array_index(specs, i);
+
+		if (0 != g_strcmp0(venture_field_spec_get_name(spec), "assigned-to"))
+			continue;
+		spec = g_ptr_array_steal_index(specs, i);
+		spec->display_order = G_MAXINT32;
+		spec->show_in_list = FALSE;
+		g_ptr_array_add(specs, spec);
+		break;
+	}
+
 	return g_steal_pointer(&specs);
 }
 
@@ -2199,6 +2228,18 @@ venture_entity_get_property(
 		g_value_set_int64(value, priv->version);
 		break;
 
+	case PROP_RECORDED_BY:
+		g_value_set_string(value, priv->recorded_by);
+		break;
+
+	case PROP_CHANGED_BY:
+		g_value_set_string(value, priv->changed_by);
+		break;
+
+	case PROP_ASSIGNED_TO:
+		g_value_set_string(value, priv->assigned_to);
+		break;
+
 	case PROP_ATTRIBUTES:
 		g_value_take_string(value, venture_entity_attributes_to_string(self));
 		break;
@@ -2272,6 +2313,21 @@ venture_entity_set_property(
 
 	case PROP_VERSION:
 		priv->version = g_value_get_int64(value);
+		break;
+
+	case PROP_RECORDED_BY:
+		g_free(priv->recorded_by);
+		priv->recorded_by = g_value_dup_string(value);
+		break;
+
+	case PROP_CHANGED_BY:
+		g_free(priv->changed_by);
+		priv->changed_by = g_value_dup_string(value);
+		break;
+
+	case PROP_ASSIGNED_TO:
+		g_free(priv->assigned_to);
+		priv->assigned_to = g_value_dup_string(value);
 		break;
 
 	case PROP_ATTRIBUTES:
@@ -2602,6 +2658,9 @@ venture_entity_finalize(GObject *object)
 	g_clear_pointer(&priv->created_at, g_date_time_unref);
 	g_clear_pointer(&priv->updated_at, g_date_time_unref);
 	g_clear_pointer(&priv->deleted_at, g_date_time_unref);
+	g_clear_pointer(&priv->recorded_by, g_free);
+	g_clear_pointer(&priv->changed_by, g_free);
+	g_clear_pointer(&priv->assigned_to, g_free);
 	g_clear_pointer(&priv->attributes, g_hash_table_unref);
 	g_clear_pointer(&priv->fields, g_hash_table_unref);
 	g_clear_pointer(&priv->bare_money, g_hash_table_unref);
@@ -2707,6 +2766,38 @@ venture_entity_class_init(VentureEntityClass *klass)
 		                    NULL,
 		                    G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
 
+	/**
+	 * VentureEntity:recorded-by:
+	 *
+	 * Who made the record: the actor of the save that inserted it, as the
+	 * audit log names them. Stamped by the database, never typed
+	 * (VENTURE #659).
+	 */
+	venture_entity_properties[PROP_RECORDED_BY] =
+		g_param_spec_string("recorded-by", "Recorded by", "Who made the record",
+		                    NULL, G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
+
+	/**
+	 * VentureEntity:changed-by:
+	 *
+	 * Who last changed the record, stamped by every save and delete.
+	 */
+	venture_entity_properties[PROP_CHANGED_BY] =
+		g_param_spec_string("changed-by", "Changed by", "Who last changed the record",
+		                    NULL, G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
+
+	/**
+	 * VentureEntity:assigned-to:
+	 *
+	 * The person the record belongs to: a member's username, held to the
+	 * organization's active members when written (VENTURE #659). Every
+	 * record has one; an empty one is nobody yet.
+	 */
+	venture_entity_properties[PROP_ASSIGNED_TO] =
+		g_param_spec_string("assigned-to", "Assigned to",
+		                    "The member this record belongs to",
+		                    NULL, G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
+
 	g_object_class_install_properties(object_class, N_PROPERTIES,
 	                                  venture_entity_properties);
 
@@ -2723,6 +2814,12 @@ venture_entity_class_init(VentureEntityClass *klass)
 		VENTURE_COLUMN_FLAG_INDEXED | VENTURE_COLUMN_FLAG_IMMUTABLE);
 	venture_entity_class_set_column_flags(klass, "deleted-at",
 		VENTURE_COLUMN_FLAG_INDEXED);
+	venture_entity_class_set_column_flags(klass, "recorded-by",
+		VENTURE_COLUMN_FLAG_INDEXED | VENTURE_COLUMN_FLAG_IMMUTABLE);
+	venture_entity_class_set_column_flags(klass, "changed-by",
+		VENTURE_COLUMN_FLAG_INDEXED);
+	venture_entity_class_set_column_flags(klass, "assigned-to",
+		VENTURE_COLUMN_FLAG_INDEXED | VENTURE_COLUMN_FLAG_MEMBER_USERNAME);
 	venture_entity_class_set_reference(klass, "organization-id", "organization");
 
 	/**

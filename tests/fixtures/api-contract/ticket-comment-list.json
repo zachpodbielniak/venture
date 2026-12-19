@@ -2,8 +2,10 @@
   "count" : "int",
   "records" : [
     {
+      "assigned_to" : "null",
       "author" : "string",
       "body" : "string",
+      "changed_by" : "string",
       "created_at" : "string",
       "deleted_at" : "null",
       "display_name" : "string",
@@ -12,6 +14,7 @@
       "internal" : "bool",
       "occurred_at" : "null",
       "organization_id" : "int",
+      "recorded_by" : "string",
       "ticket_id" : "int",
       "type" : "string",
       "updated_at" : "string",

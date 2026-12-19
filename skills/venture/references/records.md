@@ -17,10 +17,14 @@ Every record carries these besides its declared fields:
 | `version` | optimistic-concurrency counter, bumped on every save |
 | `deleted_at` | soft deletion stamp; `null` while live |
 | `attributes` | a JSON bag: venture-type fields and custom fields live here |
+| `recorded_by`, `changed_by` | who made and who last changed the record, as the audit log names the actor (`alice`, `API token #3`, `assistant (approved by carol)`, `system`); stamped by the save, never typed; empty on a row made before 0.14.0 |
+| `assigned_to` | the member the record belongs to: a username, held to the organization's active members when written; empty is nobody yet |
 
 Responses add `type` and `display_name`. No field may be named `id`,
-`uuid`, `created_at`, `updated_at` or `version` -- that is why a release's
-version is `number`.
+`uuid`, `created_at`, `updated_at`, `version`, `recorded_by`, `changed_by`
+or `assigned_to` -- that is why a release's version is `number`. Lists
+filter on all three accountability fields, and `me` is the caller:
+`list contact assigned_to=me`, `?recorded_by=me` (#659).
 
 ## Field kinds and how to write them
 

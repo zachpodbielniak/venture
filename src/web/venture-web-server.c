@@ -4023,6 +4023,30 @@ venture_web_build_query_full(
 	if (!venture_web_list_resolve_lookups(self, request, entity_type, url_params, error))
 		return NULL;
 
+	/* Mine (VENTURE #659): "me" in assigned_to, recorded_by or
+	 * changed_by is the caller, as the save names them. */
+	{
+		static const gchar *const mine[] = { "assigned_to", "recorded_by", "changed_by", NULL };
+		g_autoptr(VentureAuthPrincipal) principal = NULL;
+		VentureActor actor;
+		guint m;
+
+		for (m = 0; NULL != mine[m]; m++)
+		{
+			const gchar *value = g_hash_table_lookup(url_params, mine[m]);
+
+			if (0 != g_strcmp0(value, "me"))
+				continue;
+			if (NULL == principal)
+			{
+				principal = venture_auth_authenticate(self->auth, request);
+				venture_auth_to_actor(principal, &actor);
+			}
+			g_hash_table_insert(url_params, g_strdup(mine[m]),
+			                    g_strdup(NULL != actor.name ? actor.name : ""));
+		}
+	}
+
 	/* As read, so a NULL legacy column that reads as a value matches
 	 * that value here, in the record's GET and in the LQL bar alike. */
 	if (!venture_query_apply_query_string_as_read(query, url_params, error))

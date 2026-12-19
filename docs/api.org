@@ -715,7 +715,7 @@ A filter compares the value a record reads back as, which is what its =GET= show
 
 So =GET /api/v1/ticket?priority=low= lists a ticket whose priority column is NULL, =?priority=high= does not, and =?priority__is_null=1= lists nothing. This holds alike on the list API, the record list pages =/e/<type>= and their CSV export (=/e/<type>/export=), and the ticket board and list (=/tickets=), and it is the rule the =q= filter (below) and the LQL bar follow, so a URL filter and the bar's filter for the same question select the same rows. What a NULL reads as is taken from one source: a freshly constructed record of the type, the same across two of them ([[file:lql.org::*Columns that are NULL but read as a value][LQL's rule]]). Plugin types and columns added later are covered without anything to declare.
 
-Where the database cannot answer a filter as read, that one filter compares the stored column, as it did before, and the request is not refused: a field whose NULL value is not fixed (a time; two fresh records that disagree), =like= and =ilike=, an ordering of text (=__lt= on an enum), and an empty value on a text field that reads a value. On those a NULL row is left out, though the bar's filter may keep it. The identity spine (=id=, =uuid=, =organization_id=, =created_at=, =updated_at=, =deleted_at=, =version=) always compares as stored: every save writes it, so it holds no legacy NULL. An empty value on a text field keeps meaning "null or blank" (=?assignee== is nobody's), since a text field reads NULL there.
+Where the database cannot answer a filter as read, that one filter compares the stored column, as it did before, and the request is not refused: a field whose NULL value is not fixed (a time; two fresh records that disagree), =like= and =ilike=, an ordering of text (=__lt= on an enum), and an empty value on a text field that reads a value. On those a NULL row is left out, though the bar's filter may keep it. The identity spine (=id=, =uuid=, =organization_id=, =created_at=, =updated_at=, =deleted_at=, =version=, =recorded_by=, =changed_by=) always compares as stored: every save writes it, so it holds no legacy NULL. An empty value on a text field keeps meaning "null or blank" (=?assignee== is nobody's), since a text field reads NULL there.
 
 Rows VENTURE writes hold no such NULL, so this changes nothing for them; it only stops an older row disappearing from a filter its own record says it passes. A backfill migration is not the fix: it could not reach a plugin's types, nor a column added after it ran.
 
@@ -1168,3 +1168,12 @@ ordinary authenticated organization access. =POST
 /hooks/lightsite/:site/:connection/forms= accepts a bounded, signed daemon relay
 with a stable submission ID, using the paired site's stored origin and the
 ordinary form validator/receipt service. See [[file:forms.org::*Native Lightsite forms and signed daemon relay][the exact schema, signing and retry contract]].
+
+* Who made a record, and whose it is
+
+Every record carries three accountability fields beside its own (VENTURE #659):
+
+- =recorded_by= and =changed_by=: who made the record and who last changed it, as the audit log names the actor -- a person's username, =API token #N=, an automation's name, =system= for the server's own work. A change approved by somebody else names both: =assistant (approved by carol)=. The save stamps them from its actor; a value a client sends is replaced. A record made before 0.14.0 has them empty: its history is in the audit log, which still lists every change with its person (=venturectl activity TYPE ID=).
+- =assigned_to=: the member the record belongs to, a username held to the organization's active members when it is written (the same check as a ticket's assignee); empty is nobody yet. It is the last field on every form and is filtered on rather than shown as a list column.
+
+A list filters on any of them, and =me= is the caller: =GET /api/v1/contact?assigned_to=me=, =?recorded_by=me=. The record's page says "Recorded by X on DAY, last changed by Y on DAY, assigned to Z". Storage: migration =001088_record_accountability= (no backfill).

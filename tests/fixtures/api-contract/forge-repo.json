@@ -1,7 +1,9 @@
 {
   "accept_issues" : "bool",
   "active" : "bool",
+  "assigned_to" : "null",
   "branch_prefix" : "null",
+  "changed_by" : "string",
   "clone_url" : "null",
   "close_tickets_on_push" : "bool",
   "closing_branches" : "null",
@@ -18,6 +20,7 @@
   "organization_id" : "int",
   "product_id" : "int",
   "push_issues" : "bool",
+  "recorded_by" : "string",
   "sync_issue_state" : "string",
   "type" : "string",
   "updated_at" : "string",

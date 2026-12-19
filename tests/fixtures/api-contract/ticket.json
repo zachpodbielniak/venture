@@ -1,6 +1,8 @@
 {
+  "assigned_to" : "null",
   "assignee" : "string",
   "board_order" : "double",
+  "changed_by" : "string",
   "company_id" : "int",
   "contact_id" : "int",
   "created_at" : "string",
@@ -24,6 +26,7 @@
   "owner_user_id" : "int",
   "parent_id" : "int",
   "priority" : "string",
+  "recorded_by" : "string",
   "release_id" : "int",
   "repo_id" : "int",
   "requester_email" : "null",

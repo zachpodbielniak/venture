@@ -1,5 +1,7 @@
 {
+  "assigned_to" : "null",
   "branch" : "string",
+  "changed_by" : "string",
   "connection_id" : "int",
   "cost" : "null",
   "created_at" : "string",
@@ -19,6 +21,7 @@
   "prompt" : "null",
   "provider" : "string",
   "pull_request_number" : "int",
+  "recorded_by" : "string",
   "rule_id" : "int",
   "runner" : "string",
   "started_at" : "string",

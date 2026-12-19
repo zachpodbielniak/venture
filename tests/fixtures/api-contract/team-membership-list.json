@@ -3,11 +3,14 @@
   "records" : [
     {
       "active" : "bool",
+      "assigned_to" : "null",
+      "changed_by" : "string",
       "created_at" : "string",
       "deleted_at" : "null",
       "display_name" : "string",
       "id" : "int",
       "organization_id" : "int",
+      "recorded_by" : "string",
       "team_id" : "int",
       "type" : "string",
       "updated_at" : "string",

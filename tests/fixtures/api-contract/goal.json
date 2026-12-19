@@ -1,6 +1,8 @@
 {
   "achieved_at" : "null",
+  "assigned_to" : "null",
   "category_id" : "int",
+  "changed_by" : "string",
   "created_at" : "string",
   "current_value" : "double",
   "deleted_at" : "null",
@@ -12,6 +14,7 @@
   "notes" : "null",
   "organization_id" : "int",
   "parent_id" : "int",
+  "recorded_by" : "string",
   "savings_account_id" : "int",
   "savings_envelope_id" : "int",
   "savings_monthly" : "null",

@@ -3914,6 +3914,30 @@ reclassify_unique_violation(VentureEntity *entity, GError **error)
 	g_error_free(refused);
 }
 
+/*
+ * Who made and who last changed a record (VENTURE #659), as the audit log
+ * names the actor: a person's username, "API token #N", an automation's
+ * name. An approved change names its approver beside the proposer, so an
+ * automatic or proposed write always shows the person behind it. With no
+ * actor at all the work is the server's own: "system".
+ */
+static void
+venture_database_stamp_actor(VentureEntity *entity, const VentureActor *actor, gboolean inserting)
+{
+	g_autofree gchar *who = NULL;
+
+	if (NULL == actor || NULL == actor->name || '\0' == actor->name[0])
+		who = g_strdup("system");
+	else if (NULL != actor->approved_by && '\0' != actor->approved_by[0] &&
+	         0 != g_strcmp0(actor->approved_by, actor->name))
+		who = g_strdup_printf("%s (approved by %s)", actor->name, actor->approved_by);
+	else
+		who = g_strdup(actor->name);
+	if (inserting)
+		g_object_set(entity, "recorded-by", who, NULL);
+	g_object_set(entity, "changed-by", who, NULL);
+}
+
 gboolean
 venture_database_save(VentureDatabase *self, VentureEntity *entity,
 	const VentureActor *actor, GError **error)
@@ -4151,6 +4175,7 @@ database_save_unwrapped(VentureDatabase *self, VentureEntity *entity,
 	}
 
 	expected_version = venture_entity_get_version(entity);
+	venture_database_stamp_actor(entity, actor, !venture_entity_is_persisted(entity));
 	venture_entity_touch(entity);
 
 	{
@@ -4616,6 +4641,7 @@ venture_database_delete(
 	 * object one ahead of the row and make the next save look like a
 	 * conflict with itself. */
 	expected_version = venture_entity_get_version(entity);
+	venture_database_stamp_actor(entity, actor, FALSE);
 	venture_entity_touch(entity);
 
 	if (!venture_database_update(self, entity, expected_version, error))

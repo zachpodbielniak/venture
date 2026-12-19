@@ -1,4 +1,6 @@
 {
+  "assigned_to" : "null",
+  "changed_by" : "string",
   "completed_at" : "null",
   "created_at" : "string",
   "deleted_at" : "null",
@@ -11,6 +13,7 @@
   "notes" : "null",
   "organization_id" : "int",
   "product_id" : "int",
+  "recorded_by" : "string",
   "status" : "string",
   "type" : "string",
   "updated_at" : "string",

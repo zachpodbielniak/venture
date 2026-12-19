@@ -1039,6 +1039,52 @@ venture_web_append_avatar(
  * The top of a record page: where it lives, its name, its status, and the
  * one or two things you do to it.
  */
+/*
+ * Who made the record and when, who last changed it and when, and whose it
+ * is (VENTURE #659). Every record carries the three; a record made before
+ * they existed says only what it knows.
+ */
+static void
+venture_web_append_accountability(GString *html, VentureEntity *record)
+{
+	g_autofree gchar *recorded_by = NULL, *changed_by = NULL, *assigned_to = NULL;
+	g_autofree gchar *created_day = NULL, *updated_day = NULL;
+	g_autoptr(GDateTime) created = NULL, updated = NULL;
+	gboolean any = FALSE;
+
+	g_object_get(record, "recorded-by", &recorded_by, "changed-by", &changed_by,
+	             "assigned-to", &assigned_to, "created-at", &created, "updated-at", &updated, NULL);
+	created_day = created != NULL ? venture_time_to_date_string(created, NULL) : NULL;
+	updated_day = updated != NULL ? venture_time_to_date_string(updated, NULL) : NULL;
+	g_string_append(html, "<p class=\"muted record-accountability\">");
+	if (!venture_string_is_empty(recorded_by))
+	{
+		g_string_append(html, "Recorded by ");
+		venture_html_escape_append(html, recorded_by);
+		if (created_day != NULL)
+		{
+			g_string_append(html, " on ");
+			venture_html_escape_append(html, created_day);
+		}
+		any = TRUE;
+	}
+	if (!venture_string_is_empty(changed_by))
+	{
+		g_string_append(html, any ? " \xc2\xb7 last changed by " : "Last changed by ");
+		venture_html_escape_append(html, changed_by);
+		if (updated_day != NULL)
+		{
+			g_string_append(html, " on ");
+			venture_html_escape_append(html, updated_day);
+		}
+		any = TRUE;
+	}
+	g_string_append(html, any ? " \xc2\xb7 " : "");
+	g_string_append(html, "assigned to ");
+	venture_html_escape_append(html, venture_string_is_empty(assigned_to) ? "nobody yet" : assigned_to);
+	g_string_append(html, "</p>");
+}
+
 static void
 venture_web_append_record_head(
 	GString		*html,
@@ -1065,7 +1111,9 @@ venture_web_append_record_head(
 	                                venture_web_status_spec(specs));
 	g_string_append(html, "</div><span class=\"subtitle\">");
 	venture_html_escape_append(html, singular);
-	g_string_append(html, "</span></div><div class=\"page-actions\">");
+	g_string_append(html, "</span>");
+	venture_web_append_accountability(html, record);
+	g_string_append(html, "</div><div class=\"page-actions\">");
 	g_string_append(html, actions);
 	g_string_append(html, "</div></div>");
 }
