@@ -16,7 +16,11 @@ is; what forge rules key on) answer different questions; an external bug
 is both. `status` triage -> todo -> in_progress -> blocked/review -> done
 (or cancelled, an outcome rather than a column). Moving into done/cancelled
 stamps `resolved_at`; moving back clears it. `/tickets` is the kanban
-board; `?view=list`, filters `kind`, `assignee`, `venture_id`.
+board; `?view=list`, filters `kind`, `issue_type`, `repo_id`,
+`assignee`, `venture_id`. A card with a `repo_id` shows the repository's
+short name (after the last `/`) as a chip linking to `?repo_id=N`; none
+for no repository or one the viewer cannot read (one `forge_repo` read
+per board, never per card).
 
 ```bash
 venturectl create ticket title="Checkout returns 500" kind=external issue_type=bug priority=high company_id=4

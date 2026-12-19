@@ -555,7 +555,32 @@ venture_web_append_assign_form(
 	g_object_get(ticket, "assignee", &assignee, NULL);
 	lines = venture_web_member_lines(self, cache,
 		venture_entity_get_organization_id(ticket), &owned);
-	me = venture_web_member_me(self);
+
+	/*
+	 * Who "me" is, once per board: with @cache it is kept under a key no
+	 * type:id lookup can spell, "" for nobody. Read per card it cost the
+	 * board one user read per card, which VENTURE #722's statement count
+	 * (/auth/ticket-board-repo-chips) caught.
+	 */
+	if (NULL != cache)
+	{
+		const gchar *known;
+
+		known = g_hash_table_lookup(cache, "\001me");
+
+		if (NULL == known)
+		{
+			gchar *found = venture_web_member_me(self);
+
+			g_hash_table_insert(cache, g_strdup("\001me"),
+			                    (NULL != found) ? found : g_strdup(""));
+			known = g_hash_table_lookup(cache, "\001me");
+		}
+
+		me = ('\0' != *known) ? g_strdup(known) : NULL;
+	}
+	else
+		me = venture_web_member_me(self);
 
 	g_string_append_printf(content,
 		"<form method=\"post\" action=\"/tickets/%" G_GINT64_FORMAT "/assign\" "

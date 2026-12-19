@@ -4888,6 +4888,22 @@ input:not([type="hidden"]):focus-visible {
 }
 
 .ticket-top .badge { margin-left: auto; }
+
+/* Which repository the ticket is in: a label in the top line's micro
+ * register, boxed so it reads as a chip, linked to the board filtered
+ * by it. The full owner/repo is its title. */
+.ticket-repo {
+	padding: 0 5px;
+	border: 1px solid var(--border);
+	color: var(--text-muted);
+	text-decoration: none;
+	max-width: 14ch;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.ticket-repo:hover, .ticket-repo:focus-visible { color: var(--accent); border-color: currentColor; }
 .priority-urgent .ticket-priority { color: var(--negative); font-weight: 700; }
 .priority-high .ticket-priority { color: var(--warning); font-weight: 700; }
 

@@ -4971,6 +4971,166 @@ test_auth_ticket_board_filters_compose(
 }
 
 
+/* Saves an internal ticket titled @title in @organization, in @repo (0: none). */
+static void
+auth_board_ticket(
+	ServerFixture	*fixture,
+	gint64		 organization,
+	const gchar	*title,
+	gint64		 repo
+){
+	g_autoptr(VentureTicket) ticket = NULL;
+
+	ticket = venture_ticket_new();
+	g_object_set(ticket, "title", title, "repo-id", repo, NULL);
+	venture_entity_set_organization_id(VENTURE_ENTITY(ticket), organization);
+	g_assert_true(venture_database_save(fixture->database, VENTURE_ENTITY(ticket),
+	                                    NULL, NULL));
+}
+
+/* How many times @needle appears in @haystack. */
+static guint
+auth_count_substring(
+	const gchar	*haystack,
+	const gchar	*needle
+){
+	const gchar *at;
+	guint n = 0;
+
+	for (at = strstr(haystack, needle); NULL != at; at = strstr(at + 1, needle))
+		n++;
+
+	return n;
+}
+
+/*
+ * VENTURE #722: a board card names its repository. A board mixing a dozen
+ * codebases read as one undifferentiated queue. What breaks if this
+ * regresses: the chip disappears or names the wrong repository; a ticket
+ * with no repository grows an empty chip; a repository in an organization
+ * the viewer cannot read leaks its name onto a card or the menu; the
+ * Repository filter is dropped by the other controls; or the board starts
+ * reading forge_repo once per card instead of once per page.
+ */
+static void
+test_auth_ticket_board_repo_chips(
+	ServerFixture	*fixture,
+	gconstpointer	 user_data
+){
+	g_autofree gchar *cookie = NULL;
+	g_autofree gchar *board = NULL;
+	g_autofree gchar *filtered = NULL;
+	g_autofree gchar *filtered_path = NULL;
+	g_autofree gchar *expect = NULL;
+	g_autofree gchar *warm = NULL;
+	g_autofree gchar *again = NULL;
+	g_autoptr(VentureEntity) other = NULL;
+	gint64 home;
+	gint64 forge;
+	gint64 clawtilla;
+	gint64 venture;
+	gint64 libreclaw;
+	gint64 secret;
+	gint64 editor_id = 0;
+	guint64 before;
+	guint64 one_card;
+	guint64 five_cards;
+
+	(void)user_data;
+
+	home = venture_context_get_default_organization_id(fixture->context);
+	forge = auth_forge_create(fixture, home, "Our forge", "https://git.example.test");
+	clawtilla = auth_repo_create(fixture, home, forge, "acme/clawtilla", NULL);
+	venture = auth_repo_create(fixture, home, forge, "acme/venture", NULL);
+	/* A name with no owner part is shown whole. */
+	libreclaw = auth_repo_create(fixture, home, forge, "libreclaw", NULL);
+
+	/* A repository in an organization the viewer is not a member of. */
+	other = VENTURE_ENTITY(venture_organization_new());
+	g_object_set(other, "name", "Elsewhere", "slug", "elsewhere", NULL);
+	g_assert_true(venture_database_save(fixture->database, other, NULL, NULL));
+	secret = auth_repo_create(fixture, venture_entity_get_id(other),
+		auth_forge_create(fixture, venture_entity_get_id(other), "Their forge",
+		                  "https://git.elsewhere.test"),
+		"acme/hushhush", NULL);
+
+	auth_board_ticket(fixture, home, "Mirror drops a ticket", clawtilla);
+	auth_board_ticket(fixture, home, "Card shows its repo", venture);
+	auth_board_ticket(fixture, home, "Matrix channel stalls", libreclaw);
+	auth_board_ticket(fixture, home, "Water the plants", 0);
+	auth_board_ticket(fixture, home, "Points at a stranger", secret);
+
+	server_fixture_create_member(fixture, "boardy", "b-long-password",
+	                             VENTURE_USER_ROLE_EDITOR, &editor_id);
+	server_fixture_set_organization_role(fixture, editor_id,
+	                                     VENTURE_ORGANIZATION_ROLE_EDITOR);
+	cookie = server_fixture_login(fixture, "boardy", "b-long-password");
+	g_assert_nonnull(cookie);
+
+	g_assert_cmpuint(server_fixture_request(fixture, "GET", "/tickets?view=board",
+		cookie, NULL, &board, NULL), ==, SOUP_STATUS_OK);
+	g_assert_nonnull(strstr(board, "Points at a stranger"));
+
+	/* The short name, the full one in the title, words for a screen reader. */
+	expect = g_strdup_printf("<a class=\"ticket-repo\" "
+		"href=\"/tickets?view=board&kind=all&issue_type=all&repo_id=%" G_GINT64_FORMAT
+		"\" title=\"acme/clawtilla\"><span class=\"visually-hidden\">, in repository "
+		"</span>clawtilla</a>", clawtilla);
+	g_assert_nonnull(strstr(board, expect));
+	g_assert_nonnull(strstr(board, "</span>venture</a>"));
+	g_assert_nonnull(strstr(board, "title=\"libreclaw\"><span class=\"visually-hidden\">"
+		", in repository </span>libreclaw</a>"));
+
+	/* Three chips: none for the ticket with no repository, none for the
+	 * one whose repository the viewer may not read -- and that name is
+	 * nowhere on the page, menu included. */
+	g_assert_cmpuint(auth_count_substring(board, "class=\"ticket-repo\""), ==, 3);
+	g_assert_null(strstr(board, "hushhush"));
+
+	/* The menu offers each readable repository, and keeps the rest. */
+	g_assert_nonnull(strstr(board, "Repository: Any repository"));
+	g_assert_nonnull(strstr(board, ">acme/venture</a>"));
+
+	/* Picking one narrows the board, and every other control keeps it. */
+	filtered_path = g_strdup_printf("/tickets?view=board&repo_id=%" G_GINT64_FORMAT,
+	                                venture);
+	g_assert_cmpuint(server_fixture_request(fixture, "GET", filtered_path,
+		cookie, NULL, &filtered, NULL), ==, SOUP_STATUS_OK);
+	g_assert_nonnull(strstr(filtered, "Card shows its repo"));
+	g_assert_null(strstr(filtered, "Mirror drops a ticket"));
+	g_assert_null(strstr(filtered, "Water the plants"));
+	g_assert_nonnull(strstr(filtered, "Repository: venture"));
+	g_free(expect);
+	expect = g_strdup_printf("/tickets?view=board&kind=internal&issue_type=all&repo_id=%"
+		G_GINT64_FORMAT, venture);
+	g_assert_nonnull(strstr(filtered, expect));
+	g_free(expect);
+	expect = g_strdup_printf("/tickets?view=list&kind=all&issue_type=all&repo_id=%"
+		G_GINT64_FORMAT, venture);
+	g_assert_nonnull(strstr(filtered, expect));
+
+	/*
+	 * The cost: one card and five cards (three repositories) send the
+	 * same number of statements. A warm-up first, so the lazy sweeps
+	 * have nothing left to write on either measured request.
+	 */
+	g_assert_cmpuint(server_fixture_request(fixture, "GET", "/tickets?view=board",
+		cookie, NULL, &warm, NULL), ==, SOUP_STATUS_OK);
+
+	before = venture_database_get_statement_count(fixture->database);
+	g_assert_cmpuint(server_fixture_request(fixture, "GET", filtered_path,
+		cookie, NULL, &again, NULL), ==, SOUP_STATUS_OK);
+	one_card = venture_database_get_statement_count(fixture->database) - before;
+
+	g_clear_pointer(&again, g_free);
+	before = venture_database_get_statement_count(fixture->database);
+	g_assert_cmpuint(server_fixture_request(fixture, "GET", "/tickets?view=board",
+		cookie, NULL, &again, NULL), ==, SOUP_STATUS_OK);
+	five_cards = venture_database_get_statement_count(fixture->database) - before;
+
+	g_assert_cmpuint(five_cards, ==, one_card);
+}
+
 /* --- API tokens in the browser -------------------------------------------- */
 
 /*
@@ -9903,6 +10063,9 @@ main(
 	           server_fixture_tear_down);
 	g_test_add("/auth/ticket-board-filters-compose", ServerFixture, NULL,
 	           server_fixture_set_up, test_auth_ticket_board_filters_compose,
+	           server_fixture_tear_down);
+	g_test_add("/auth/ticket-board-repo-chips", ServerFixture, NULL,
+	           server_fixture_set_up, test_auth_ticket_board_repo_chips,
 	           server_fixture_tear_down);
 	g_test_add("/auth/staged-write-changes-nothing", ServerFixture, NULL,
 	           server_fixture_set_up, test_auth_staged_write_changes_nothing,

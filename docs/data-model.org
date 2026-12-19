@@ -420,11 +420,13 @@ clears it — a ticket that was reopened was not resolved.
 Priority reads off the left edge of each card, so the urgent ones are
 findable without reading a word.
 
+A ticket filed under a repository (=repo_id=) shows it as a chip after its number: the part of the =forge_repo= name after the last slash (=clawtilla= for =zachpodbielniak/clawtilla=, a name with no slash shown whole), with the full name as its title and ", in repository clawtilla" for a screen reader. The chip links to the board filtered by that repository. A ticket with no repository has no chip and no gap for one, and neither does a ticket whose repository the viewer may not read: the board reads the repositories its cards name once per page (one =forge_repo= query, whatever the number of cards), under the viewer's own access scope, so a repository in an organization they are not a member of is simply absent. With the forge module off nothing is read and no chip is drawn. =/auth/ticket-board-repo-chips= pins the chips, the scoping, the filter and that the board's statement count does not grow with its cards.
+
 ** Views and filters
 
-=/tickets?view=board= and =?view=list=, filtered by =kind=, =assignee= and
-=venture_id=. The filters are links rather than a form, so any view you want
-to keep is a URL you can bookmark.
+=/tickets?view=board= and =?view=list=, filtered by =kind=, =issue_type=, =repo_id=, =assignee= and =venture_id=. The filters are links rather than a form, so any view you want to keep is a URL you can bookmark.
+
+The *Repository* menu, beside *Type*, lists every repository the viewer may read in the organization the board is scoped to, by name (the first 100; =repo_id == N= in the bar filters any other), and is drawn only when there is one. Picking one adds =repo_id=N= to the URL, and every other control (whose, type, board, list, chart) keeps it; *Any repository* drops it. =repo_id= is an ordinary ticket field filter, so =/tickets?repo_id=14= is the same board.
 
 Everything is scoped to the selected entity, like the rest of the UI.
 

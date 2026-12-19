@@ -15446,10 +15446,319 @@ venture_web_ticket_customer(
 	return ('\0' != *known) ? known : NULL;
 }
 
+static gchar *
+venture_web_ticket_url(
+	const gchar	*kind,
+	const gchar	*issue_type,
+	const gchar	*mode,
+	const gchar	*lql,
+	const gchar	*repo
+);
+
+/* The most repositories the board's Repository menu lists. A forge holds
+ * a few dozen; past this the bar's `repo_id == N` still filters. */
+#define VENTURE_WEB_BOARD_REPO_MENU_MAX (100)
+
+/*
+ * One repository as the board shows it: the full owner/repo for a title,
+ * the part after the last slash for the chip, and the board URL that
+ * filters by it with the page's other filters kept.
+ */
+typedef struct
+{
+	gchar	*full_name;
+	gchar	*short_name;
+	gchar	*url;
+} VentureWebTicketRepo;
+
+static void
+venture_web_ticket_repo_free(gpointer data)
+{
+	VentureWebTicketRepo *repo;
+
+	repo = (VentureWebTicketRepo *)data;
+	if (NULL == repo)
+		return;
+
+	g_free(repo->full_name);
+	g_free(repo->short_name);
+	g_free(repo->url);
+	g_free(repo);
+}
+
+/*
+ * "zachpodbielniak/clawtilla" reads "clawtilla"; a name with no slash, or
+ * one that ends in a slash, is shown whole rather than as nothing.
+ */
+static gchar *
+venture_web_repo_short_name(const gchar *full_name)
+{
+	const gchar *slash;
+
+	if (NULL == full_name)
+		return g_strdup("");
+
+	slash = strrchr(full_name, '/');
+
+	if ((NULL == slash) || ('\0' == slash[1]))
+		return g_strdup(full_name);
+
+	return g_strdup(slash + 1);
+}
+
+/*
+ * The repositories the cards on this page name, read once for the whole
+ * board: id -> VentureWebTicketRepo. One query whatever the number of
+ * cards, read in the request's fiber under the viewer's access scope like
+ * the tickets themselves, so a repository the viewer may not read is
+ * simply absent and its card draws no chip. With the forge module off
+ * the type is masked and nothing is asked. A failed read draws no chips
+ * rather than refusing the board: a chip is a label, the board is the
+ * work.
+ */
+static GHashTable *
+venture_web_ticket_repos_load(
+	VentureWebServer	*self,
+	GPtrArray		*tickets,
+	const gchar		*kind,
+	const gchar		*issue_type,
+	const gchar		*mode,
+	const gchar		*lql
+){
+	g_autoptr(GHashTable) wanted = NULL;
+	g_autoptr(GPtrArray) values = NULL;
+	g_autoptr(VentureQuery) query = NULL;
+	g_autoptr(GPtrArray) repos = NULL;
+	g_autoptr(GError) error = NULL;
+	GHashTable *found;
+	GHashTableIter iter;
+	gpointer key;
+	guint i;
+
+	found = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free,
+	                              venture_web_ticket_repo_free);
+
+	if (!venture_entity_registry_is_type_enabled(
+		venture_entity_registry_get_default(), "forge_repo"))
+		return found;
+
+	/* The distinct repositories named, so fifty cards in one repository
+	 * are one operand, not fifty. */
+	wanted = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, NULL);
+
+	for (i = 0; i < tickets->len; i++)
+	{
+		gint64 repo_id = 0;
+
+		g_object_get(g_ptr_array_index(tickets, i), "repo-id", &repo_id, NULL);
+
+		if (repo_id > 0)
+			g_hash_table_add(wanted, g_memdup2(&repo_id, sizeof(repo_id)));
+	}
+
+	if (0 == g_hash_table_size(wanted))
+		return found;
+
+	values = g_ptr_array_new_with_free_func(g_free);
+	g_hash_table_iter_init(&iter, wanted);
+	while (g_hash_table_iter_next(&iter, &key, NULL))
+		g_ptr_array_add(values, g_strdup_printf("%" G_GINT64_FORMAT,
+		                                        *(gint64 *)key));
+
+	query = venture_query_new(VENTURE_TYPE_FORGE_REPO);
+	venture_query_set_limit(query, 0);
+
+	if (!venture_query_add_filter(query, "id", VENTURE_FILTER_OP_IN, values, &error))
+	{
+		g_message("ticket board: repository chips skipped: %s", error->message);
+		return found;
+	}
+
+	repos = venture_database_find(venture_context_get_database(self->context),
+	                              query, &error);
+
+	if (NULL == repos)
+	{
+		g_message("ticket board: repository chips skipped: %s", error->message);
+		return found;
+	}
+
+	for (i = 0; i < repos->len; i++)
+	{
+		VentureEntity *record;
+		VentureWebTicketRepo *repo;
+		g_autofree gchar *id_text = NULL;
+		gint64 id;
+
+		record = g_ptr_array_index(repos, i);
+		id = venture_entity_get_id(record);
+		id_text = g_strdup_printf("%" G_GINT64_FORMAT, id);
+
+		repo = g_new0(VentureWebTicketRepo, 1);
+		g_object_get(record, "name", &repo->full_name, NULL);
+		repo->short_name = venture_web_repo_short_name(repo->full_name);
+		repo->url = venture_web_ticket_url(kind, issue_type, mode, lql, id_text);
+
+		g_hash_table_insert(found, g_memdup2(&id, sizeof(id)), repo);
+	}
+
+	return found;
+}
+
+/*
+ * The Repository menu beside Type: every repository the viewer may read
+ * in the organization the board is scoped to, by name, each a link that
+ * keeps the page's other filters. Drawn only when there is one to pick
+ * or one is picked; nothing at all with the forge module off.
+ */
+static void
+venture_web_append_ticket_repo_menu(
+	VentureWebServer	*self,
+	HtmxRequest		*request,
+	GString			*content,
+	const gchar		*kind,
+	const gchar		*issue_type,
+	const gchar		*mode,
+	const gchar		*lql,
+	const gchar		*repo
+){
+	g_autoptr(VentureQuery) query = NULL;
+	g_autoptr(GPtrArray) repos = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *all_url = NULL;
+	g_autofree gchar *current = NULL;
+	gboolean any;
+	guint shown;
+	guint i;
+
+	if (!venture_entity_registry_is_type_enabled(
+		venture_entity_registry_get_default(), "forge_repo"))
+		return;
+
+	query = venture_query_new(VENTURE_TYPE_FORGE_REPO);
+	venture_web_scope_to_active_organization(self, request, query);
+	venture_query_add_order(query, "name", VENTURE_SORT_ASCENDING, NULL);
+	venture_query_set_limit(query, VENTURE_WEB_BOARD_REPO_MENU_MAX + 1);
+
+	repos = venture_database_find(venture_context_get_database(self->context),
+	                              query, &error);
+
+	if (NULL == repos)
+	{
+		g_message("ticket board: repository menu skipped: %s", error->message);
+		return;
+	}
+
+	any = venture_string_is_empty(repo) || (0 == g_strcmp0(repo, "all"));
+
+	if ((0 == repos->len) && any)
+		return;
+
+	/* The menu's button names the pick, by the chip's own short name
+	 * when the picked repository is in the list. */
+	current = g_strdup(any ? "Any repository" : repo);
+	for (i = 0; !any && (i < repos->len); i++)
+	{
+		VentureEntity *record = g_ptr_array_index(repos, i);
+		g_autofree gchar *id_text = NULL;
+
+		id_text = g_strdup_printf("%" G_GINT64_FORMAT,
+		                          venture_entity_get_id(record));
+
+		if (0 == g_strcmp0(id_text, repo))
+		{
+			g_autofree gchar *full_name = NULL;
+
+			g_object_get(record, "name", &full_name, NULL);
+			g_free(current);
+			current = venture_web_repo_short_name(full_name);
+		}
+	}
+
+	all_url = venture_web_ticket_url(kind, issue_type, mode, lql, NULL);
+
+	g_string_append(content, "<details class=\"filter-menu\">"
+	                         "<summary class=\"btn\">Repository: ");
+	venture_html_escape_append(content, current);
+	g_string_append_printf(content,
+		"</summary><div class=\"filter-menu-panel\">"
+		"<a href=\"%s\"%s>Any repository</a>", all_url,
+		any ? " aria-current=\"true\"" : "");
+
+	shown = MIN(repos->len, (guint)VENTURE_WEB_BOARD_REPO_MENU_MAX);
+
+	for (i = 0; i < shown; i++)
+	{
+		VentureEntity *record = g_ptr_array_index(repos, i);
+		g_autofree gchar *full_name = NULL;
+		g_autofree gchar *id_text = NULL;
+		g_autofree gchar *url = NULL;
+
+		g_object_get(record, "name", &full_name, NULL);
+		id_text = g_strdup_printf("%" G_GINT64_FORMAT,
+		                          venture_entity_get_id(record));
+		url = venture_web_ticket_url(kind, issue_type, mode, lql, id_text);
+
+		g_string_append_printf(content, "<a href=\"%s\"%s>", url,
+			(0 == g_strcmp0(repo, id_text)) ? " aria-current=\"true\"" : "");
+		venture_html_escape_append(content, full_name);
+		g_string_append(content, "</a>");
+	}
+
+	/* Said rather than cut silently: a menu that stopped short looks
+	 * like the whole list. */
+	if (repos->len > VENTURE_WEB_BOARD_REPO_MENU_MAX)
+		g_string_append_printf(content,
+			"<p class=\"muted\">The first %d by name; filter any other "
+			"with <code>repo_id == N</code>.</p>",
+			VENTURE_WEB_BOARD_REPO_MENU_MAX);
+
+	g_string_append(content, "</div></details>");
+}
+
+/*
+ * The repository chip in a card's top line: which codebase this is, at a
+ * glance, linked to the board filtered by it. Nothing at all -- no empty
+ * chip, no space -- for a ticket with no repository or one the viewer
+ * may not read (absent from @repos).
+ */
+static void
+venture_web_append_ticket_repo_chip(
+	GString		*content,
+	VentureEntity	*ticket,
+	GHashTable	*repos
+){
+	VentureWebTicketRepo *repo;
+	gint64 repo_id = 0;
+
+	if (NULL == repos)
+		return;
+
+	g_object_get(ticket, "repo-id", &repo_id, NULL);
+
+	if (repo_id <= 0)
+		return;
+
+	repo = g_hash_table_lookup(repos, &repo_id);
+
+	if (NULL == repo)
+		return;
+
+	g_string_append_printf(content, "<a class=\"ticket-repo\" href=\"%s\" title=\"",
+	                       repo->url);
+	venture_html_escape_append(content, repo->full_name);
+	g_string_append(content, "\"><span class=\"visually-hidden\">, in repository </span>");
+	venture_html_escape_append(content, repo->short_name);
+	g_string_append(content, "</a>");
+}
+
 /*
  * Renders one card. Everything on it answers a question you would otherwise
- * open the ticket to ask: what it is, whose it is, who has it, how long it
- * has waited and whether a promise is running out.
+ * open the ticket to ask: what it is, whose it is, which codebase, who has
+ * it, how long it has waited and whether a promise is running out.
+ *
+ * @repos is the board's repository map (venture_web_ticket_repos_load());
+ * %NULL draws no repository chip.
  */
 static void
 venture_web_append_ticket_card(
@@ -15457,6 +15766,7 @@ venture_web_append_ticket_card(
 	GString			*content,
 	VentureEntity		*ticket,
 	GHashTable		*names,
+	GHashTable		*repos,
 	VentureActorNames	*viewer
 ){
 	g_autofree gchar *title = NULL;
@@ -15487,6 +15797,10 @@ venture_web_append_ticket_card(
 	g_string_append_printf(content,
 		"<div class=\"ticket-top\"><span class=\"ticket-ref\">#%" G_GINT64_FORMAT
 		"</span>", id);
+
+	/* Which codebase, right after the number, so a board mixing a dozen
+	 * repositories reads by project without opening anything. */
+	venture_web_append_ticket_repo_chip(content, ticket, repos);
 
 	if ((VENTURE_PRIORITY_URGENT == priority) || (VENTURE_PRIORITY_HIGH == priority))
 		g_string_append_printf(content, "<span class=\"ticket-priority\">%s</span>",
@@ -15655,7 +15969,8 @@ venture_web_ticket_url(
 	const gchar	*kind,
 	const gchar	*issue_type,
 	const gchar	*mode,
-	const gchar	*lql
+	const gchar	*lql,
+	const gchar	*repo
 ){
 	g_autoptr(GString) url = NULL;
 
@@ -15670,6 +15985,16 @@ venture_web_ticket_url(
 	g_string_append_uri_escaped(url,
 		venture_string_is_empty(issue_type) ? "all" : issue_type, NULL,
 		FALSE);
+
+	/* The repository only when one is picked, so every link that never
+	 * had one reads exactly as it always did. It is an ordinary field
+	 * filter (venture_web_ticket_url_filters() reads repo_id like any
+	 * other ticket field); this only keeps it across the controls. */
+	if (!venture_string_is_empty(repo) && (0 != g_strcmp0(repo, "all")))
+	{
+		g_string_append(url, "&repo_id=");
+		g_string_append_uri_escaped(url, repo, NULL, FALSE);
+	}
 
 	/* The query bar's filter goes along too, or picking a kind would
 	 * silently drop what was typed. */
@@ -15706,6 +16031,7 @@ venture_web_ui_tickets(
 	const gchar *issue_type;
 	const gchar *lql;
 	const gchar *mode;
+	const gchar *repo;
 	gboolean board;
 	gboolean chart;
 
@@ -15807,6 +16133,7 @@ venture_web_ui_tickets(
 	view = htmx_request_get_query_param(request, "view");
 	kind = htmx_request_get_query_param(request, "kind");
 	issue_type = htmx_request_get_query_param(request, "issue_type");
+	repo = htmx_request_get_query_param(request, "repo_id");
 	board = !chart && (0 != g_strcmp0(view, "list"));
 	mode = chart ? VENTURE_WEB_LIST_CHART_VIEW : board ? "board" : "list";
 
@@ -15925,7 +16252,7 @@ venture_web_ui_tickets(
 				? (venture_string_is_empty(kind) ||
 				   (0 == g_strcmp0(kind, "all")))
 				: (0 == g_strcmp0(kind, kinds[i].value));
-			url = venture_web_ticket_url(kinds[i].value, issue_type, mode, lql);
+			url = venture_web_ticket_url(kinds[i].value, issue_type, mode, lql, repo);
 
 			g_string_append_printf(content,
 				"<a class=\"seg%s\" href=\"%s\"%s>%s</a>",
@@ -15951,7 +16278,7 @@ venture_web_ui_tickets(
 		guint i;
 
 		types = g_type_class_ref(VENTURE_TYPE_ISSUE_TYPE);
-		all_url = venture_web_ticket_url(kind, "all", mode, lql);
+		all_url = venture_web_ticket_url(kind, "all", mode, lql, repo);
 		any = venture_string_is_empty(issue_type) ||
 		      (0 == g_strcmp0(issue_type, "all"));
 		current = any ? g_strdup("Any type")
@@ -15972,7 +16299,7 @@ venture_web_ui_tickets(
 			const gchar *nick;
 
 			nick = types->values[i].value_nick;
-			url = venture_web_ticket_url(kind, nick, mode, lql);
+			url = venture_web_ticket_url(kind, nick, mode, lql, repo);
 			label = venture_web_label_from_name(nick);
 
 			g_string_append_printf(content, "<a href=\"%s\"%s>", url,
@@ -15984,15 +16311,19 @@ venture_web_ui_tickets(
 		g_string_append(content, "</div></details>");
 	}
 
+	/* Which codebase: a third axis beside whose and what shape. */
+	venture_web_append_ticket_repo_menu(self, request, content, kind, issue_type, mode,
+	                                    lql, repo);
+
 	{
 		g_autofree gchar *board_url = NULL;
 		g_autofree gchar *list_url = NULL;
 		g_autofree gchar *chart_url = NULL;
 		gboolean listed = !board && !chart;
 
-		board_url = venture_web_ticket_url(kind, issue_type, "board", lql);
-		list_url = venture_web_ticket_url(kind, issue_type, "list", lql);
-		chart_url = venture_web_ticket_url(kind, issue_type, VENTURE_WEB_LIST_CHART_VIEW, lql);
+		board_url = venture_web_ticket_url(kind, issue_type, "board", lql, repo);
+		list_url = venture_web_ticket_url(kind, issue_type, "list", lql, repo);
+		chart_url = venture_web_ticket_url(kind, issue_type, VENTURE_WEB_LIST_CHART_VIEW, lql, repo);
 
 		g_string_append_printf(content,
 			"<div class=\"segmented\" role=\"group\" aria-label=\"Show as\">"
@@ -16039,9 +16370,14 @@ venture_web_ui_tickets(
 	if (board)
 	{
 		g_autoptr(GHashTable) names = NULL;
+		g_autoptr(GHashTable) repos = NULL;
 		gsize column;
 
 		names = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+
+		/* Every repository the cards name, in one read for the board,
+		 * never one per card. */
+		repos = venture_web_ticket_repos_load(self, tickets, kind, issue_type, mode, lql);
 
 		/* A region a keyboard can scroll sideways, and a screen reader
 		 * can name: six columns do not fit a laptop, let alone a phone. */
@@ -16097,7 +16433,7 @@ venture_web_ui_tickets(
 					continue;
 
 				venture_web_append_ticket_card(self, content, ticket, names,
-				                               viewer);
+				                               repos, viewer);
 			}
 
 			g_string_append(content, "</div></section>");
