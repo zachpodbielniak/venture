@@ -1352,6 +1352,162 @@ fail:
 	return NULL;
 }
 
+/* How many journal ids go into one IN (...) when reading their lines. Far
+ * under SQLite's bound-parameter limit and PostgreSQL's; large enough that a
+ * year of a small business is a handful of statements. */
+#define POSTING_BALANCES_IN_BATCH 500
+
+/*
+ * Every account's balance in one pass (VENTURE #682).
+ *
+ * venture_posting_service_account_balance() reads every journal of the
+ * organization and every journal's lines for one account, so a report that
+ * asked it once per account cost accounts x journals line queries: sixty
+ * accounts and 1,500 journals ran past five minutes on PostgreSQL. This
+ * reads the journals once and their lines in batches, and nets each
+ * account exactly as the single-account call does -- same journals (posted
+ * or reversed, dated on or before @as_of, in @currency), same book
+ * amounts, in the same order, through the same kernel -- so the two never
+ * disagree; test-ledger holds them to equal figures.
+ */
+GHashTable *
+venture_posting_service_account_balances(VenturePostingService *self,
+	gint64 org, const gchar *currency, GDateTime *as_of, GError **error)
+{
+	g_autoptr(VentureDatabase) db = g_weak_ref_get(&self->database);
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_JOURNAL);
+	g_autoptr(GPtrArray) journals = NULL;
+	g_autoptr(GArray) wanted = g_array_new(FALSE, FALSE, sizeof(gint64));
+	g_autoptr(GHashTable) by_journal = g_hash_table_new_full(g_int64_hash, g_int64_equal,
+		g_free, (GDestroyNotify)g_ptr_array_unref);
+	/* account id -> GPtrArray of kernel lines, in posting order */
+	g_autoptr(GHashTable) lines = g_hash_table_new_full(g_int64_hash, g_int64_equal,
+		g_free, (GDestroyNotify)g_ptr_array_unref);
+	g_autoptr(GHashTable) balances = g_hash_table_new_full(g_int64_hash, g_int64_equal,
+		g_free, (GDestroyNotify)venture_money_free);
+	g_autoptr(VentureMoney) zero = NULL;
+	GHashTableIter iter;
+	gpointer key, value;
+	guint i;
+
+	g_return_val_if_fail(VENTURE_IS_POSTING_SERVICE(self), NULL);
+
+	if (!ledger_enabled(error) || NULL == db)
+		return NULL;
+	if (org <= 0 || !venture_currency_is_valid(currency) || NULL == as_of)
+	{
+		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT, "Balances require legal entity, currency and as-of date");
+		return NULL;
+	}
+	if (!venture_database_begin(db, error))
+		return NULL;
+
+	/* The journals that count, exactly as the single-account balance picks
+	 * them. */
+	venture_query_set_limit(query, 0);
+	venture_query_set_include_deleted(query, TRUE);
+	venture_query_set_organization(query, org);
+	journals = venture_database_find(db, query, error);
+	if (NULL == journals)
+		goto fail;
+	for (i = 0; i < journals->len; i++)
+	{
+		VentureEntity *journal = g_ptr_array_index(journals, i);
+		g_autoptr(GDateTime) when = NULL;
+		g_autofree gchar *book_currency = NULL;
+		VentureJournalState state;
+		gint64 id;
+
+		g_object_get(journal, "state", &state, "occurred-at", &when, "currency", &book_currency, NULL);
+		if ((state != VENTURE_JOURNAL_POSTED && state != VENTURE_JOURNAL_REVERSED) ||
+			NULL == when || g_date_time_compare(when, as_of) > 0 || g_strcmp0(currency, book_currency) != 0)
+			continue;
+		id = venture_entity_get_id(journal);
+		g_array_append_val(wanted, id);
+	}
+
+	/* Their lines, a batch of journals per statement, filed by journal. */
+	for (i = 0; i < wanted->len; i += POSTING_BALANCES_IN_BATCH)
+	{
+		g_autoptr(VentureQuery) line_query = venture_query_new(VENTURE_TYPE_JOURNAL_LINE);
+		g_autoptr(GPtrArray) values = g_ptr_array_new_with_free_func(g_free);
+		g_autoptr(GPtrArray) rows = NULL;
+		guint j;
+
+		for (j = i; j < wanted->len && j < i + POSTING_BALANCES_IN_BATCH; j++)
+			g_ptr_array_add(values, g_strdup_printf("%" G_GINT64_FORMAT, g_array_index(wanted, gint64, j)));
+		venture_query_set_limit(line_query, 0);
+		if (!venture_query_add_filter(line_query, "journal-id", VENTURE_FILTER_OP_IN, values, error))
+			goto fail;
+		venture_query_add_order(line_query, "id", VENTURE_SORT_ASCENDING, NULL);
+		rows = venture_database_find(db, line_query, error);
+		if (NULL == rows)
+			goto fail;
+		for (j = 0; j < rows->len; j++)
+		{
+			VentureEntity *row = g_ptr_array_index(rows, j);
+			gint64 journal_id;
+			GPtrArray *filed;
+
+			g_object_get(row, "journal-id", &journal_id, NULL);
+			filed = g_hash_table_lookup(by_journal, &journal_id);
+			if (NULL == filed)
+			{
+				filed = g_ptr_array_new_with_free_func(g_object_unref);
+				g_hash_table_insert(by_journal, g_memdup2(&journal_id, sizeof(journal_id)), filed);
+			}
+			g_ptr_array_add(filed, g_object_ref(row));
+		}
+	}
+
+	/* Each account's lines in posting order: journal by journal as the
+	 * journals came back, each journal's lines by id. */
+	zero = venture_money_new_zero(currency);
+	for (i = 0; i < wanted->len; i++)
+	{
+		gint64 journal_id = g_array_index(wanted, gint64, i);
+		GPtrArray *rows = g_hash_table_lookup(by_journal, &journal_id);
+		guint j;
+
+		for (j = 0; NULL != rows && j < rows->len; j++)
+		{
+			VentureEntity *row = g_ptr_array_index(rows, j);
+			gint64 acct;
+			VentureLedgerSide side;
+			g_autoptr(VentureMoney) amount = NULL;
+			GPtrArray *account_lines;
+
+			g_object_get(row, "account-id", &acct, "side", &side, "book-amount", &amount, NULL);
+			account_lines = g_hash_table_lookup(lines, &acct);
+			if (NULL == account_lines)
+			{
+				account_lines = kernel_lines_new();
+				g_hash_table_insert(lines, g_memdup2(&acct, sizeof(acct)), account_lines);
+			}
+			if (!kernel_lines_add_checked(account_lines, zero->currency, amount, side == VENTURE_LEDGER_SIDE_DEBIT, error))
+				goto fail;
+		}
+	}
+
+	/* Net each account's lines as the single-account balance does. */
+	g_hash_table_iter_init(&iter, lines);
+	while (g_hash_table_iter_next(&iter, &key, &value))
+	{
+		g_autoptr(VkLedgerTotal) total = vk_ledger_net(value, (gint64)zero->exponent);
+		VentureMoney *balance = kernel_total_money(total, zero->currency, error);
+
+		if (NULL == balance)
+			goto fail;
+		g_hash_table_insert(balances, g_memdup2(key, sizeof(gint64)), balance);
+	}
+	if (!venture_database_commit(db, error))
+		return NULL;
+	return g_steal_pointer(&balances);
+fail:
+	venture_database_rollback(db);
+	return NULL;
+}
+
 /* --- One rule for every currency ---------------------------------------------
  *
  * Every journal a document, the inventory service or create_and_post makes

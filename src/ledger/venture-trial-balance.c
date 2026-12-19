@@ -123,15 +123,25 @@ trial_balance(VentureContext *context, VentureDateRange *period, JsonObject *opt
 		g_autofree gchar *credit_key = g_strdup_printf("credits_%s", currency);
 		g_autofree gchar *difference_key = g_strdup_printf("difference_%s", currency);
 
+		/* Every account's balance in one pass over the journals: asking the
+		 * posting service once per account read every journal again for
+		 * each, and a two-year organization ran past five minutes (#682). */
+		g_autoptr(GHashTable) balances = NULL;
+
 		if (NULL == label)
 			goto fail;
 		g_string_append_printf(sections, "%s%s", sections->len > 0 ? "; " : "", label);
+		balances = venture_posting_service_account_balances(service, org, currency, as_of, error);
+		if (NULL == balances)
+			goto fail;
 
 		for (i = 0; i < accounts->len; i++)
 		{
 			VentureEntity *account = g_ptr_array_index(accounts, i);
-			g_autoptr(VentureMoney) balance = venture_posting_service_account_balance(
-				service, venture_entity_get_id(account), org, currency, as_of, error);
+			gint64 account_id = venture_entity_get_id(account);
+			const VentureMoney *found = g_hash_table_lookup(balances, &account_id);
+			g_autoptr(VentureMoney) balance = (NULL != found)
+				? venture_money_copy(found) : venture_money_new_zero(currency);
 			g_autoptr(VentureMoney) magnitude = NULL;
 			g_autoptr(VkLedgerColumn) column = NULL;
 			g_autofree gchar *code = NULL;

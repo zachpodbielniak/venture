@@ -1262,6 +1262,100 @@ test_posted_account_ownership(Fixture *f, gconstpointer data)
 	g_assert_nonnull(result);
 }
 
+/*
+ * The trial balance reads the journals once, not once per account (#682).
+ *
+ * It asked venture_posting_service_account_balance() for every account, and
+ * each call read every journal of the organization and every journal's
+ * lines: sixty accounts and 1,500 journals ran past five minutes on
+ * PostgreSQL behind a proxy that answered 504. The report now asks
+ * venture_posting_service_account_balances() once per currency.
+ *
+ * Two things are held here: the one-pass figures equal the per-account call
+ * for every account (posted, reversed, dated after the cut-off -- the cases
+ * the single call filters), and the report's statement count does not grow
+ * with the chart. Before the fix this report sent accounts x journals
+ * statements: several thousand for this fixture.
+ */
+static void
+test_balances_one_pass(Fixture *f, gconstpointer data)
+{
+	VenturePostingService *service = venture_database_get_posting_service(f->db);
+	g_autoptr(GDateTime) as_of = date("2026-06-30T00:00:00Z");
+	g_autoptr(GHashTable) balances = NULL;
+	g_autoptr(GPtrArray) accounts = NULL;
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_ACCOUNT);
+	g_autoptr(VentureReportResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	VentureReport *report;
+	const gchar *codes[] = { "1000", "4000" };
+	guint64 before_statements;
+	guint64 statements;
+	guint i;
+
+	(void)data;
+	/* Forty journals across the half year, one of them reversed and one
+	 * dated after the cut-off, so both filters are exercised. */
+	for (i = 0; i < 40; i++)
+	{
+		g_autoptr(VentureJournal) draft = header(f);
+		g_autoptr(VentureJournal) posted = NULL;
+		g_autoptr(GPtrArray) rows = g_ptr_array_new_with_free_func(g_object_unref);
+		g_autofree gchar *when_text = g_strdup_printf("2026-%02u-%02uT00:00:00Z", 1 + (i % 7), 1 + (i % 27));
+		g_autoptr(GDateTime) when = date(when_text);
+
+		g_object_set(draft, "occurred-at", when, NULL);
+		g_ptr_array_add(rows, line(f, codes[i % 2], VENTURE_LEDGER_SIDE_DEBIT, 100 + i, "USD"));
+		g_ptr_array_add(rows, line(f, codes[(i + 1) % 2], VENTURE_LEDGER_SIDE_CREDIT, 100 + i, "USD"));
+		posted = venture_posting_service_post(service, draft, rows, NULL, NULL, &error);
+		g_assert_no_error(error);
+		if (i == 5)
+		{
+			g_autoptr(VentureJournal) reversal = NULL;
+			g_autoptr(GDateTime) later = date("2026-06-20T00:00:00Z");
+
+			reversal = venture_posting_service_reverse(service,
+				venture_entity_get_id(VENTURE_ENTITY(posted)), later, "test", NULL, &error);
+			g_assert_no_error(error);
+		}
+	}
+
+	/* Every account: the map says what the single call says. */
+	balances = venture_posting_service_account_balances(service, f->org, "USD", as_of, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(balances);
+	venture_query_set_limit(query, 0);
+	venture_query_set_include_deleted(query, TRUE);
+	venture_query_set_organization(query, f->org);
+	accounts = venture_database_find(f->db, query, &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(accounts->len, >, 10);
+	for (i = 0; i < accounts->len; i++)
+	{
+		gint64 id = venture_entity_get_id(g_ptr_array_index(accounts, i));
+		g_autoptr(VentureMoney) single = venture_posting_service_account_balance(service, id, f->org, "USD", as_of, &error);
+		const VentureMoney *mapped = g_hash_table_lookup(balances, &id);
+
+		g_assert_no_error(error);
+		g_assert_cmpint(NULL != mapped ? mapped->amount : 0, ==, single->amount);
+		if (NULL != mapped)
+			g_assert_cmpstr(mapped->currency, ==, single->currency);
+	}
+	g_assert_cmpint(((const VentureMoney *)g_hash_table_lookup(balances,
+		&(gint64){ account(f, "1000") }))->amount, !=, 0);
+
+	/* The report's cost is a handful of statements, not accounts x journals. */
+	report = venture_report_registry_lookup(venture_context_get_report_registry(f->context), "trial_balance");
+	g_assert_nonnull(report);
+	before_statements = venture_database_get_statement_count(f->db);
+	result = venture_report_generate(report, f->context, NULL, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(result);
+	statements = venture_database_get_statement_count(f->db) - before_statements;
+	g_test_message("trial balance: %" G_GUINT64_FORMAT " statements over %u accounts", statements, accounts->len);
+	g_assert_cmpuint(statements, <, 60);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1289,6 +1383,7 @@ main(int argc, char **argv)
 	ADD("generic-validator-state", test_generic_validator_state);
 	ADD("identity-integrity", test_identity_integrity);
 	ADD("balance-scope", test_balance_scope);
+	ADD("balances-one-pass", test_balances_one_pass);
 #define CASE(group, name, fn) g_test_add("/ledger/" group "/" name, Fixture, name, setup, fn, teardown)
 	CASE("refuse", "unbalanced", test_refusals);
 	CASE("refuse", "currency", test_refusals);

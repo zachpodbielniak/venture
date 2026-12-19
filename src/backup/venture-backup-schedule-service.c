@@ -506,6 +506,17 @@ compare_ledger(Comparison *c, VentureDatabase *live, gint64 live_org, VentureDat
 		g_autoptr(VentureMoney) other_debits = venture_money_new_zero(currency);
 		g_autoptr(VentureMoney) other_credits = venture_money_new_zero(currency);
 		g_autofree gchar *ld = NULL, *lc = NULL, *od = NULL, *oc = NULL;
+		/* Both books' balances in one pass each, not one pass per account
+		 * (#682): the per-account call rereads every journal. */
+		g_autoptr(GHashTable) live_balances = venture_posting_service_account_balances(
+			venture_database_get_posting_service(live), live_org, currency, cutoff, error);
+		g_autoptr(GHashTable) other_balances = NULL;
+		if (live_balances == NULL)
+			return FALSE;
+		other_balances = venture_posting_service_account_balances(
+			venture_database_get_posting_service(other), other_org, currency, cutoff, error);
+		if (other_balances == NULL)
+			return FALSE;
 		for (i = 0; i < accounts->len; i++)
 		{
 			VentureEntity *account = g_ptr_array_index(accounts, i);
@@ -513,19 +524,11 @@ compare_ledger(Comparison *c, VentureDatabase *live, gint64 live_org, VentureDat
 			g_autoptr(VentureMoney) before = NULL, after = NULL, before_abs = NULL, after_abs = NULL;
 			g_autofree gchar *before_text = NULL, *after_text = NULL;
 			gint64 mapped = account_by_code(other, other_org, code);
-			before = venture_posting_service_account_balance(venture_database_get_posting_service(live),
-				venture_entity_get_id(account), live_org, currency, cutoff, error);
-			if (before == NULL)
-				return FALSE;
-			if (mapped != 0)
-			{
-				after = venture_posting_service_account_balance(venture_database_get_posting_service(other),
-					mapped, other_org, currency, cutoff, error);
-				if (after == NULL)
-					return FALSE;
-			}
-			else
-				after = venture_money_new_zero(currency);
+			gint64 live_id = venture_entity_get_id(account);
+			const VentureMoney *found = g_hash_table_lookup(live_balances, &live_id);
+			before = found != NULL ? venture_money_copy(found) : venture_money_new_zero(currency);
+			found = mapped != 0 ? g_hash_table_lookup(other_balances, &mapped) : NULL;
+			after = found != NULL ? venture_money_copy(found) : venture_money_new_zero(currency);
 			if (venture_money_is_zero(before) && venture_money_is_zero(after))
 				continue;
 			before_abs = venture_money_abs(before);

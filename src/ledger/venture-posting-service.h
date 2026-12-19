@@ -365,6 +365,23 @@ gboolean venture_posting_service_is_date_postable(VenturePostingService *self,
 VentureMoney *venture_posting_service_account_balance(VenturePostingService *self,
 	gint64 account_id, gint64 organization_id, const gchar *currency,
 	GDateTime *as_of, GError **error);
+/**
+ * venture_posting_service_account_balances:
+ * @self: posting service
+ * @organization_id: exact legal entity (no descendant consolidation)
+ * @currency: book currency
+ * @as_of: inclusive accounting timestamp
+ * @error: (out) (optional): error location
+ *
+ * Every account's balance at once, each exactly what
+ * venture_posting_service_account_balance() returns for it, read in one
+ * pass over the organization's journals rather than one pass per account.
+ * An account no counted line touches is absent: its balance is zero.
+ * Returns: (transfer full) (nullable) (element-type gint64 VentureMoney):
+ *   account id to its signed balance
+ */
+GHashTable *venture_posting_service_account_balances(VenturePostingService *self,
+	gint64 organization_id, const gchar *currency, GDateTime *as_of, GError **error);
 
 G_END_DECLS
 #endif

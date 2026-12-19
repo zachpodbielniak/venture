@@ -745,9 +745,13 @@ own date. Dropping a row simply because its current state is reversed would
 rewrite the past. For a normal-side display, use
 =venture_account_kind_is_debit_normal()= to choose the sign (=vk_ledger_debit_normal=; =vk_ledger_normal_balance= gives the balance on that side from debits and credits, as budgets use it).
 
+=venture_posting_service_account_balances()= is the same answer for every account at once: one read of the organization's journals, their lines in batches of five hundred journals, each account netted exactly as the single call nets it, as a table from account id to balance (an account no counted line touches is absent, a zero). Anything that walks the chart asks it once per currency. Asking the single call per account reread every journal for each account -- sixty accounts and 1,500 journals took over five minutes on PostgreSQL (VENTURE #682); =/ledger/balances-one-pass= holds the two calls to the same figures and the trial balance to a handful of statements.
+
 =trial_balance= is registered with the ordinary report registry, so the web,
-API, AI, CLI and exports can render it. It reads balances through the same
-query, from the beginning of history up to the period's exclusive end.
+API, AI, CLI and exports can render it. It reads balances through
+=venture_posting_service_account_balances()=, from the beginning of history
+up to the period's exclusive end, and so does the backup drill's trial
+balance comparison.
 =organization_id= selects one legal entity (the default organization when
 omitted). =currency= optionally selects one book currency. Otherwise it
 reports each currency separately, with debit, credit and zero-difference
