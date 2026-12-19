@@ -590,7 +590,13 @@ pod-modules: $(OUTDIR)/$(LIB_STATIC) $(POD_MODULE_SOS)
 # and never overlap each other. On SQLite there is nothing to share and no lock.
 TEST_RESULTS_DIR := $(OUTDIR)/test-results
 TEST_RESULTS := $(patsubst tests/%.c,$(TEST_RESULTS_DIR)/%.result,$(TEST_SRCS))
-TEST_ENV := VENTURE_PLUGIN_PATH="$(abspath $(OUTDIR)/plugins)" \
+# `env -u G_MESSAGES_DEBUG`: with it set in the caller's shell, every child
+# a test spawns prints GLib and libdex debug lines into its stdout, and the
+# tests that read venturectl's JSON from that stdout fail (VENTURE #650).
+# The suite passes the same with or without it; `make test-one` keeps it,
+# because that is the target for watching one binary's debug output.
+TEST_ENV := env -u G_MESSAGES_DEBUG \
+	VENTURE_PLUGIN_PATH="$(abspath $(OUTDIR)/plugins)" \
 	VENTURE_POD_MODULE_PATH="$(abspath $(OUTDIR)/pod-modules)" \
 	G_DEBUG=fatal-warnings
 ifneq ($(VENTURE_TEST_DB)$(VENTURE_TEST_ACCOUNTING_POSTGRES_URI)$(VENTURE_TEST_MIGRATION_POSTGRES_URI),)

@@ -60,6 +60,8 @@ Migration integration uses =VENTURE_TEST_MIGRATION_POSTGRES_URI= with
 
 The whole tree builds with =-Werror= and a wide warning set in =gnu89=. A warning is a latent bug; there are none.
 
+=make test= runs every binary with =G_MESSAGES_DEBUG= unset (=env -u= in =TEST_ENV=), so the suite passes the same whether or not your shell sets it. Left set, every child a test spawns prints GLib and libdex debug lines into its standard output, and the tests that read =venturectl='s JSON from that output fail. =make test-one= keeps the variable on purpose: it is the target for watching one binary's debug output, so a CLI-driving test run through it with =G_MESSAGES_DEBUG=all= can fail for that reason alone.
+
 The suite also needs Node.js, included in =make list-deps=. =test-ui-script=
 runs the shipped form-submission JavaScript with a small in-process DOM and
 transport fixture; it needs no npm packages or browser download. It checks
