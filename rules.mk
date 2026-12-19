@@ -373,9 +373,28 @@ dep-podomation-modules:
 	$(Q)$(MAKE) --no-print-directory -C $(PODOMATION_DIR) DEBUG=$(DEBUG) $(PODOMATION_SUBMAKE) modules
 
 # orm-glib has no `static` target; `lib` builds both the archive and the
-# shared object, and it does not split its output by build type.
+# shared object.
+#
+# Its build is keyed by the options it was built with. orm-glib compiles
+# its PostgreSQL driver in or out by ENABLE_POSTGRES, but its objects are
+# named the same either way and are newer than their sources, so a
+# POSTGRES_AVAILABLE=0 build after an ordinary one re-archived the
+# PostgreSQL objects and failed to link on every PQ* symbol (VENTURE
+# #651). `make clean` leaves dependency trees alone on purpose -- they are
+# slow to rebuild and `clean-deps` is the reset -- so instead the options
+# are stamped beside the output, and a build with other options removes
+# that build type's tree first.
+ORM_GLIB_TYPE_DIR := $(ORM_GLIB_DIR)/build/$(BUILD_TYPE)
+ORM_GLIB_STAMP := $(ORM_GLIB_TYPE_DIR)/.venture-options
+
 dep-orm-glib:
+	$(Q)want='$(ORM_GLIB_SUBMAKE)'; \
+	if [ -f '$(ORM_GLIB_STAMP)' ] && [ "$$(cat '$(ORM_GLIB_STAMP)')" != "$$want" ]; then \
+		echo "  RESET   orm-glib $(BUILD_TYPE) (built with $$(cat '$(ORM_GLIB_STAMP)'))"; \
+		rm -rf '$(ORM_GLIB_TYPE_DIR)'; \
+	fi
 	$(Q)$(MAKE) --no-print-directory -C $(ORM_GLIB_DIR) DEBUG=$(DEBUG) $(ORM_GLIB_SUBMAKE) lib
+	$(Q)printf '%s\n' '$(ORM_GLIB_SUBMAKE)' > '$(ORM_GLIB_STAMP)'
 
 # Libreventory's core archive only: none of its own submodules. It is
 # compiled with our dependency headers (LIBREVENTORY_SUBMAKE in config.mk);
