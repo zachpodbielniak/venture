@@ -258,6 +258,19 @@ static const VentureMcpToolDef tool_defs[] = {
 		TOOL_FLAG_NONE
 	},
 	{
+		"venture_booking",
+		"A booking page's open times, and booking one (VENTURE #667). "
+		"Name the page by `slug` or `booking_page_id` (venture_list "
+		"booking_page). `action` slots (the default) lists the open times "
+		"with their `start`; describe says what the page offers (length, "
+		"price, resources); book books `start` for `name` and `email`, "
+		"with optional `notes`, `resource`, `group_size` and, for a "
+		"nightly page, `arrival_date` and `departure_date`. The server "
+		"decides availability: a time taken since you read it is refused "
+		"as a conflict. Booking cannot be staged: it needs --apply-writes.",
+		TOOL_FLAG_NONE
+	},
+	{
 		"venture_factory",
 		"The software factory. `action` status (the default) is the loop "
 		"at a glance: open milestones with progress, the newest releases, "
@@ -1057,6 +1070,26 @@ venture_mcp_catalog_add_tool_extras(
 			"runs: only runs in this state.", states);
 		venture_mcp_catalog_add_integer_property(builder, "limit",
 			"runs: at most this many, newest first. Defaults to 50.");
+		return;
+	}
+
+	if (0 == g_strcmp0(tool_name, "venture_booking"))
+	{
+		static const gchar *const actions[] = { "slots", "describe", "book", NULL };
+
+		venture_mcp_catalog_add_enum_property(builder, "action",
+			"slots lists the open times; describe says what the page "
+			"offers; book books one. Defaults to slots.", actions);
+		venture_mcp_catalog_add_string_property(builder, "slug", "The booking page's slug.");
+		venture_mcp_catalog_add_integer_property(builder, "booking_page_id", "The booking page's id, instead of its slug.");
+		venture_mcp_catalog_add_string_property(builder, "start", "book: an open time's start, as slots gave it.");
+		venture_mcp_catalog_add_string_property(builder, "name", "book: who is booking.");
+		venture_mcp_catalog_add_string_property(builder, "email", "book: their email address.");
+		venture_mcp_catalog_add_string_property(builder, "notes", "book: anything they want to say.");
+		venture_mcp_catalog_add_string_property(builder, "resource", "book: a resource by name, where the page lets them pick.");
+		venture_mcp_catalog_add_integer_property(builder, "group_size", "book: how many people, where the page takes groups; 1 by default.");
+		venture_mcp_catalog_add_string_property(builder, "arrival_date", "book, a nightly page: arrival (YYYY-MM-DD).");
+		venture_mcp_catalog_add_string_property(builder, "departure_date", "book, a nightly page: departure (YYYY-MM-DD).");
 		return;
 	}
 

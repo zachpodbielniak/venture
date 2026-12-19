@@ -2540,6 +2540,126 @@ venture_mcp_tool_action(VentureMcpServer *self, const gchar *name, JsonObject *a
 	return NULL;
 }
 
+/* Whether @text is absent or empty. venturectl builds without the server's
+ * utilities, so this file keeps its own. */
+static gboolean
+mcp_empty(const gchar *text)
+{
+	return (NULL == text) || ('\0' == text[0]);
+}
+
+/* --- Booking (VENTURE #667) ---------------------------------------------- */
+
+/*
+ * The public booking page's own JSON answers, reached the way a browser
+ * reaches them: /book/<slug>?format=json for the open times,
+ * ?format=service for what the page offers, and a JSON POST to book. One
+ * door, so an agent cannot book a time the page would refuse: the server's
+ * availability and conflict checks are the only ones.
+ */
+static gchar *
+venture_mcp_tool_booking(
+	VentureMcpServer	 *self,
+	JsonObject		 *arguments,
+	GError			**error
+){
+	g_autoptr(GString) path = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	g_autofree gchar *slug = NULL;
+	const gchar *action;
+	gint64 page_id;
+
+	action = (NULL != arguments) ? venture_json_object_get_string(arguments, "action", "slots") : "slots";
+	if (mcp_empty(action))
+		action = "slots";
+	if ((0 != g_strcmp0(action, "slots")) && (0 != g_strcmp0(action, "describe")) &&
+	    (0 != g_strcmp0(action, "book")))
+	{
+		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,
+		            "\"%s\" is not a booking action. Use slots, describe or book.", action);
+		return NULL;
+	}
+
+	/* The page by slug, or by id through the record API (which also
+	 * checks the caller may read it). */
+	slug = g_strdup((NULL != arguments) ? venture_json_object_get_string(arguments, "slug", NULL) : NULL);
+	page_id = (NULL != arguments) ? venture_json_object_get_int(arguments, "booking_page_id", 0) : 0;
+	if (mcp_empty(slug) && page_id > 0)
+	{
+		g_autofree gchar *record_path = g_strdup_printf("/api/v1/booking_page/%" G_GINT64_FORMAT, page_id);
+		g_autoptr(JsonNode) page = venture_mcp_server_request(self, "GET", record_path, NULL, error);
+
+		if (NULL == page)
+			return NULL;
+		g_free(slug);
+		slug = g_strdup(JSON_NODE_HOLDS_OBJECT(page)
+			? venture_json_object_get_string(json_node_get_object(page), "slug", NULL) : NULL);
+		if (mcp_empty(slug))
+		{
+			g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION,
+			                    "That booking page has no slug, so it has no public page to book on");
+			return NULL;
+		}
+	}
+	if (mcp_empty(slug))
+	{
+		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,
+		                    "Which booking page? Give its slug or booking_page_id (venture_list booking_page).");
+		return NULL;
+	}
+	path = g_string_new("/book/");
+	g_string_append_uri_escaped(path, slug, NULL, FALSE);
+
+	if (0 != g_strcmp0(action, "book"))
+	{
+		g_string_append(path, (0 == g_strcmp0(action, "describe")) ? "?format=service" : "?format=json");
+		node = venture_mcp_server_request(self, "GET", path->str, NULL, error);
+		return (NULL != node) ? venture_json_to_string(node, TRUE) : NULL;
+	}
+
+	/* Booking makes a meeting and mails the customer at once: nothing to
+	 * hold for approval. */
+	if (!venture_mcp_require_apply_writes(self, "Booking a time",
+		"give the person the page's public link to book it themselves", error))
+		return NULL;
+	{
+		static const gchar *const required[] = { "start", "name", "email", NULL };
+		static const gchar *const strings[] = { "start", "name", "email", "notes", "resource",
+			"arrival_date", "departure_date", NULL };
+		g_autoptr(JsonBuilder) builder = json_builder_new();
+		g_autoptr(JsonNode) body = NULL;
+		guint i;
+
+		for (i = 0; NULL != required[i]; i++)
+			if (mcp_empty(venture_json_object_get_string(arguments, required[i], NULL)))
+			{
+				g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,
+				            "Booking needs `%s`: start (from slots), name and email.", required[i]);
+				return NULL;
+			}
+		json_builder_begin_object(builder);
+		for (i = 0; NULL != strings[i]; i++)
+		{
+			const gchar *value = venture_json_object_get_string(arguments, strings[i], NULL);
+
+			if (mcp_empty(value))
+				continue;
+			json_builder_set_member_name(builder, strings[i]);
+			json_builder_add_string_value(builder, value);
+		}
+		if (json_object_has_member(arguments, "group_size"))
+		{
+			json_builder_set_member_name(builder, "group_size");
+			json_builder_add_int_value(builder, venture_json_object_get_int(arguments, "group_size", 1));
+		}
+		json_builder_end_object(builder);
+		body = json_builder_get_root(builder);
+		g_string_append(path, "?format=json");
+		node = venture_mcp_server_request(self, "POST", path->str, body, error);
+	}
+	return (NULL != node) ? venture_json_to_string(node, TRUE) : NULL;
+}
+
 static gchar *
 venture_mcp_dispatch_tool(
 	VentureMcpServer	 *self,
@@ -2606,6 +2726,11 @@ venture_mcp_dispatch_tool(
 
 	if (0 == g_strcmp0(name, "venture_desk"))
 		return venture_mcp_tool_desk(self, arguments, error);
+
+	if (0 == g_strcmp0(name, "venture_booking"))
+		return venture_mcp_tool_booking(self, arguments, error);
+
+
 
 	return venture_mcp_tool_action(self, name, arguments, error);
 

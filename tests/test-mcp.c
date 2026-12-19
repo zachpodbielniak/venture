@@ -425,7 +425,7 @@ test_catalog_from_schema(void)
 	tools = venture_mcp_catalog_get_tools(catalog);
 	g_assert_nonnull(tools);
 	g_assert_true(JSON_NODE_HOLDS_ARRAY(tools));
-	g_assert_cmpuint(json_array_get_length(json_node_get_array(tools)), ==, 20);
+	g_assert_cmpuint(json_array_get_length(json_node_get_array(tools)), ==, 21);
 
 	enumeration = tool_type_enum(tools, "venture_list");
 	g_assert_nonnull(enumeration);
@@ -757,7 +757,7 @@ test_protocol_tools_list(void)
 	                                       "result");
 	tools = json_object_get_array_member(result, "tools");
 
-	g_assert_cmpuint(json_array_get_length(tools), ==, 20);
+	g_assert_cmpuint(json_array_get_length(tools), ==, 21);
 }
 
 /*
@@ -1948,6 +1948,90 @@ test_report_forwards_finance_selectors(void)
 	}
 }
 
+/* --- Booking (VENTURE #667) ----------------------------------------------- */
+
+/* A tools/call from a JSON object of arguments. */
+static JsonNode *
+call_with(
+	VentureMcpServer	*server,
+	const gchar		*tool,
+	const gchar		*arguments_json
+){
+	g_autoptr(JsonBuilder) builder = json_builder_new();
+	g_autoptr(JsonNode) request = NULL;
+	JsonNode *arguments = venture_json_parse(arguments_json, NULL);
+
+	g_assert_nonnull(arguments);
+	json_builder_begin_object(builder);
+	json_builder_set_member_name(builder, "name");
+	json_builder_add_string_value(builder, tool);
+	json_builder_set_member_name(builder, "arguments");
+	json_builder_add_value(builder, arguments);
+	json_builder_end_object(builder);
+	request = rpc_request("tools/call", json_builder_get_root(builder));
+	return venture_mcp_server_handle(server, request);
+}
+
+/*
+ * An owner's agent can read a booking page's open times and, under
+ * --apply-writes, book one -- through the public page's own JSON answers,
+ * so the server's availability and conflict checks decide. A booking
+ * cannot wait for approval: with staging on it is refused, nothing sent.
+ */
+static void
+test_booking_tool(void)
+{
+	g_autoptr(VentureMcpServer) server = NULL;
+	g_autoptr(JsonNode) slots = NULL, describe = NULL, held = NULL, missing = NULL, booked = NULL;
+	MockTransport *mock;
+	const gchar *text;
+	gboolean is_error;
+	guint calls;
+
+	server = server_with_fixture_staging("schema.json", TRUE, &mock);
+	mock_transport_answer(mock, 200, "application/json",
+		"[{\"start\": \"2026-12-21T15:00:00Z\", \"label\": \"Mon 3 pm\"}]");
+	slots = call_with(server, "venture_booking", "{\"slug\": \"intro call\"}");
+	text = result_text(slots, &is_error);
+	g_assert_false(is_error);
+	g_assert_cmpstr(mock->last_method, ==, "GET");
+	g_assert_cmpstr(mock->last_path, ==, "/book/intro%20call?format=json");
+	g_assert_nonnull(strstr(text, "2026-12-21T15:00:00Z"));
+
+	describe = call_with(server, "venture_booking", "{\"slug\": \"intro\", \"action\": \"describe\"}");
+	(void)result_text(describe, &is_error);
+	g_assert_false(is_error);
+	g_assert_cmpstr(mock->last_path, ==, "/book/intro?format=service");
+
+	calls = mock->calls;
+	held = call_with(server, "venture_booking", "{\"slug\": \"intro\", \"action\": \"book\", "
+		"\"start\": \"2026-12-21T15:00:00Z\", \"name\": \"Synthetic Prospect\", \"email\": \"p@example.test\"}");
+	text = result_text(held, &is_error);
+	g_assert_true(is_error);
+	g_assert_nonnull(strstr(text, "--apply-writes"));
+	g_assert_cmpuint(mock->calls, ==, calls);
+
+	venture_mcp_server_set_stage_writes(server, FALSE);
+	missing = call_with(server, "venture_booking", "{\"slug\": \"intro\", \"action\": \"book\", "
+		"\"start\": \"2026-12-21T15:00:00Z\", \"name\": \"Synthetic Prospect\"}");
+	text = result_text(missing, &is_error);
+	g_assert_true(is_error);
+	g_assert_nonnull(strstr(text, "email"));
+	g_assert_cmpuint(mock->calls, ==, calls);
+
+	mock_transport_answer(mock, 201, "application/json", "{\"type\": \"activity\", \"id\": 31}");
+	booked = call_with(server, "venture_booking", "{\"slug\": \"intro\", \"action\": \"book\", "
+		"\"start\": \"2026-12-21T15:00:00Z\", \"name\": \"Synthetic Prospect\", "
+		"\"email\": \"p@example.test\", \"group_size\": 2}");
+	text = result_text(booked, &is_error);
+	g_assert_false(is_error);
+	g_assert_cmpstr(mock->last_method, ==, "POST");
+	g_assert_cmpstr(mock->last_path, ==, "/book/intro?format=json");
+	g_assert_nonnull(strstr(mock->last_body, "\"start\":\"2026-12-21T15:00:00Z\""));
+	g_assert_nonnull(strstr(mock->last_body, "\"group_size\":2"));
+	g_assert_nonnull(strstr(text, "\"id\" : 31"));
+}
+
 /* --- Action tools (VENTURE #669) ------------------------------------------ */
 
 /* A tools/call of @tool on record 4 with integer arguments name, value, ... */
@@ -2108,6 +2192,7 @@ main(
 
 	g_test_add_func("/mcp/apply-low-risk-writes", test_apply_low_risk_writes);
 	g_test_add_func("/mcp/report/forwards-finance-selectors", test_report_forwards_finance_selectors);
+	g_test_add_func("/mcp/booking/slots-and-book", test_booking_tool);
 	g_test_add_func("/mcp/actions/every-one-listed", test_actions_every_one_listed);
 	g_test_add_func("/mcp/actions/staging-on", test_actions_staging_on);
 	g_test_add_func("/mcp/actions/apply-writes", test_actions_apply_writes);
