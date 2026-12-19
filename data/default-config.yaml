@@ -727,14 +727,12 @@ backup:
 # Hosted platform billing (see docs/lightsite-billing.org). The organization
 # whose plans, prices and Stripe connection bill each business of the
 # trusted hosted platform (Lightsite is the first); 0 leaves the
-# /api/v1/hosted/billing routes (and their older /api/v1/lightsite/billing
-# spelling) off (404). Also VENTURE_HOSTED_BILLING_ORGANIZATION_ID. This
-# belongs in the hosted: section above; it is shown apart so it stays next
-# to its deprecated spelling, which is read only when this one is 0:
+# /api/v1/hosted/billing routes off (404). Also
+# VENTURE_HOSTED_BILLING_ORGANIZATION_ID. It belongs in the hosted: section
+# above and is shown apart only for its comment. The old
+# lightsite.billing_organization_id spelling was removed in 0.16.0:
 # hosted:
 #   billing_organization_id: 0
-# lightsite:
-#   billing_organization_id: 0     # deprecated, VENTURE_LIGHTSITE_BILLING_ORGANIZATION_ID
 
 # QuickBooks Online, read once into a books import (docs/books-import.org,
 # "QuickBooks Online"). Empty client_id turns the Connect button off. The

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /*
- * POST /api/v1/lightsite/signups: Lightsite's daemon finishing a self
+ * POST /api/v1/hosted/signups: Lightsite's daemon finishing a self
  * sign-up. A workspace administrator's service token asserts a verified
  * email; Venture creates or links the user, makes the business they own and
  * keeps a receipt, all in one transaction. Everything here goes through a
@@ -25,7 +25,7 @@
 #define ORIGIN "https://example.test:8443"
 #define AUTHORITY "example.test:8443"
 #define ISSUER "https://id.example.test/realms/lightsite"
-#define SIGNUPS "/api/v1/lightsite/signups"
+#define SIGNUPS "/api/v1/hosted/signups"
 
 typedef struct {
 	VentureDatabase *db;
@@ -490,7 +490,7 @@ test_schedule_token(Fixture *f, gconstpointer data)
 	status = exchange(f, "POST", "/api/v1/dunning_policy/0/actions/sweep", NULL, NULL, second_token,
 		"application/json", sweep, NULL, NULL, NULL);
 	g_assert_cmpuint(status, !=, 200);
-	g_free(path); path = g_strdup_printf("/api/v1/lightsite/schedule-tokens/%" G_GINT64_FORMAT "/rotate", organization);
+	g_free(path); path = g_strdup_printf("/api/v1/hosted/schedule-tokens/%" G_GINT64_FORMAT "/rotate", organization);
 	g_clear_pointer(&body, g_free);
 	g_assert_cmpuint(exchange(f, "POST", path, NULL, NULL, f->admin_secret, NULL, NULL, NULL, &body, NULL), ==, 200);
 	rotated = venture_json_parse(body, NULL);
@@ -499,7 +499,7 @@ test_schedule_token(Fixture *f, gconstpointer data)
 	g_assert_true(g_str_has_prefix(replacement, "vk_"));
 	g_assert_cmpuint(exchange(f, "POST", "/api/v1/dunning_policy/0/actions/sweep", NULL, NULL, token,
 		"application/json", sweep, NULL, NULL, NULL), ==, 401);
-	g_free(path); path = g_strdup_printf("/api/v1/lightsite/schedule-tokens/%" G_GINT64_FORMAT "/revoke", organization);
+	g_free(path); path = g_strdup_printf("/api/v1/hosted/schedule-tokens/%" G_GINT64_FORMAT "/revoke", organization);
 	g_assert_cmpuint(exchange(f, "POST", path, NULL, NULL, f->admin_secret, NULL, NULL, NULL, NULL, NULL), ==, 200);
 	g_assert_cmpuint(exchange(f, "POST", "/api/v1/dunning_policy/0/actions/sweep", NULL, NULL, replacement,
 		"application/json", sweep, NULL, NULL, NULL), ==, 401);
@@ -917,9 +917,9 @@ test_no_venture_welcome(Fixture *f, gconstpointer data)
 	}
 }
 
-/* --- GET /api/v1/lightsite/owner: who signed up through this subject ---- */
+/* --- GET /api/v1/hosted/owner: who signed up through this subject ---- */
 
-#define OWNER_READ "/api/v1/lightsite/owner"
+#define OWNER_READ "/api/v1/hosted/owner"
 
 /* A sign-up with chosen names, built as JSON so any name survives quoting. */
 static JsonNode *

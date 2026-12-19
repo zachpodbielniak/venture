@@ -102,7 +102,7 @@ static void setup(Fixture *f, gconstpointer unused)
 	g_assert_true(venture_entity_set_field_from_string(price, "interval", unused && !strcmp(unused, "annual") ? "year" : "month", &error));
 	g_assert_true(venture_entity_set_field_from_string(price, "amount", "10 USD", &error));
 	g_assert_no_error(error); save(f, price); f->price = venture_entity_get_id(price);
-	g_object_set(f->config, "lightsite-billing-organization-id", f->billing, NULL);
+	g_object_set(f->config, "hosted-billing-organization-id", f->billing, NULL);
 	g_assert_true(venture_tenant_service_bootstrap_admin(tenant, f->config, "operator", "test-password", FALSE, "Fixture", &error));
 	g_assert_no_error(error);
 	users = venture_database_find(f->db, query, &error); g_assert_no_error(error);
@@ -113,7 +113,7 @@ static void setup(Fixture *f, gconstpointer unused)
 	f->server = venture_web_server_new(f->context, &error); g_assert_no_error(error);
 	g_assert_true(venture_web_server_start(f->server, &error)); g_assert_no_error(error);
 	f->session = soup_session_new();
-	business = call(f, "/api/v1/lightsite/signups", "{\"idempotency_key\":\"enrollment-example\",\"email\":\"owner@example.test\",\"issuer\":\"https://id.example.test\",\"subject\":\"example-owner\",\"business_name\":\"Example business\",\"first_name\":\"Alex\",\"last_name\":\"Example\"}", 201);
+	business = call(f, "/api/v1/hosted/signups", "{\"idempotency_key\":\"enrollment-example\",\"email\":\"owner@example.test\",\"issuer\":\"https://id.example.test\",\"subject\":\"example-owner\",\"business_name\":\"Example business\",\"first_name\":\"Alex\",\"last_name\":\"Example\"}", 201);
 	f->business = json_object_get_int_member(json_node_get_object(business), "organization_id");
 	f->owner = json_object_get_int_member(json_node_get_object(business), "user_id");
 }
@@ -126,41 +126,38 @@ static void teardown(Fixture *f, gconstpointer unused)
 	venture_test_remove_tree(f->directory); g_free(f->directory); g_free(f->token);
 }
 /*
- * VENTURE #700: the trusted hosted platform's routes answer under a
- * generic name, by the same handler. An enrollment made at
- * /api/v1/hosted/billing/enroll replays at the old /api/v1/lightsite/
- * spelling (one idempotency, one subscription), and the generic
- * hosted.billing_organization_id switches the routes on with the old key
- * unset. Breaks if an alias is registered to a different handler, or the
- * generic key is not read.
+ * VENTURE #700, finished in 0.16.0: the trusted hosted platform's routes
+ * have one spelling. /api/v1/hosted/billing/enroll and the view answer;
+ * the old /api/v1/lightsite/ spelling is no route at all, so this hosted
+ * install refuses it as it refuses every unclassified path (403), and it
+ * wrote nothing: the subscription count stays one. The deprecated
+ * lightsite.billing_organization_id key is gone, so only
+ * hosted.billing_organization_id switches the routes on. Breaks if an old
+ * spelling is registered again, or the old key comes back as a fallback
+ * that keeps the routes on with the generic key unset.
  */
-static void test_generic_names(Fixture *f, gconstpointer unused)
+static void test_one_spelling(Fixture *f, gconstpointer unused)
 {
 	g_autofree gchar *body = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT ",\"plan_price_id\":%" G_GINT64_FORMAT "}", f->business, f->price);
 	g_autofree gchar *view = g_strdup_printf("/api/v1/hosted/billing/%" G_GINT64_FORMAT, f->business);
-	g_autoptr(JsonNode) first = NULL, replay = NULL, generic_view = NULL, legacy_view = NULL;
-	g_autofree gchar *legacy_path = NULL;
+	g_autofree gchar *legacy_view = g_strdup_printf("/api/v1/lightsite/billing/%" G_GINT64_FORMAT, f->business);
+	g_autoptr(JsonNode) first = NULL, shown = NULL, refused = NULL;
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_CUSTOMER_SUBSCRIPTION);
+	g_autoptr(GError) error = NULL;
 	(void)unused;
 	first = call(f, "/api/v1/hosted/billing/enroll", body, 201);
-	replay = call(f, "/api/v1/lightsite/billing/enroll", body, 200);
-	g_assert_cmpint(json_object_get_int_member(json_node_get_object(first), "subscription_id"), ==,
-		json_object_get_int_member(json_node_get_object(replay), "subscription_id"));
+	refused = call(f, "/api/v1/lightsite/billing/enroll", body, 403);
+	g_clear_pointer(&refused, json_node_unref);
+	refused = call(f, legacy_view, NULL, 403);
+	shown = call(f, view, NULL, 200);
+	g_assert_cmpint(venture_database_count(f->db, query, &error), ==, 1);
+	g_assert_no_error(error);
 
-	/* Only the generic key set: the routes still answer. */
-	g_object_set(f->config, "lightsite-billing-organization-id", (gint64)0,
-		"hosted-billing-organization-id", f->billing, NULL);
-	generic_view = call(f, view, NULL, 200);
-	legacy_path = g_strdup_printf("/api/v1/lightsite/billing/%" G_GINT64_FORMAT, f->business);
-	legacy_view = call(f, legacy_path, NULL, 200);
-	{
-		g_autofree gchar *a = json_to_string(generic_view, FALSE);
-		g_autofree gchar *b = json_to_string(legacy_view, FALSE);
-		g_assert_cmpstr(a, ==, b);
-	}
-	/* Neither set: off, under both spellings. */
+	/* The old key is no setting at all now. */
+	g_assert_null(g_object_class_find_property(G_OBJECT_GET_CLASS(f->config), "lightsite-billing-organization-id"));
 	g_object_set(f->config, "hosted-billing-organization-id", (gint64)0, NULL);
-	g_clear_pointer(&generic_view, json_node_unref);
-	generic_view = call(f, view, NULL, 404);
+	g_clear_pointer(&shown, json_node_unref);
+	shown = call(f, view, NULL, 404);
 }
 
 static void test_enrollment(Fixture *f, gconstpointer unused)
@@ -171,8 +168,8 @@ static void test_enrollment(Fixture *f, gconstpointer unused)
 	g_autoptr(GPtrArray) invoices = NULL;
 	g_autoptr(GError) error = NULL;
 	(void)unused;
-	first = call(f, "/api/v1/lightsite/billing/enroll", body, 201);
-	replay = call(f, "/api/v1/lightsite/billing/enroll", body, 200);
+	first = call(f, "/api/v1/hosted/billing/enroll", body, 201);
+	replay = call(f, "/api/v1/hosted/billing/enroll", body, 200);
 	g_assert_cmpint(json_object_get_int_member(json_node_get_object(first), "subscription_id"), ==,
 		json_object_get_int_member(json_node_get_object(replay), "subscription_id"));
 	/* The receipt names the end of the 30-day setup window, never a charge
@@ -204,7 +201,7 @@ static void test_enrollment(Fixture *f, gconstpointer unused)
 	g_assert_cmpuint(invoices->len, ==, 0);
 	{
 		g_autofree gchar *collision = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT ",\"plan_code\":\"example\",\"idempotency_key\":\"hosted:%" G_GINT64_FORMAT ":enroll\"}", f->business, f->business);
-		g_autoptr(JsonNode) refused = call(f, "/api/v1/lightsite/billing/subscriptions", collision, 422);
+		g_autoptr(JsonNode) refused = call(f, "/api/v1/hosted/billing/subscriptions", collision, 422);
 	}
 }
 static void test_activation(Fixture *f, gconstpointer unused)
@@ -230,9 +227,9 @@ static void test_publish_without_card(Fixture *f, gconstpointer unused)
 {
 	g_autofree gchar *enroll = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT ",\"plan_price_id\":%" G_GINT64_FORMAT "}", f->business, f->price);
 	g_autofree gchar *body = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT "}", f->business);
-	g_autoptr(JsonNode) enrollment = call(f, "/api/v1/lightsite/billing/enroll", enroll, 201);
-	g_autoptr(JsonNode) first = call(f, "/api/v1/lightsite/billing/publish", body, 200);
-	g_autoptr(JsonNode) second = call(f, "/api/v1/lightsite/billing/publish", body, 200);
+	g_autoptr(JsonNode) enrollment = call(f, "/api/v1/hosted/billing/enroll", enroll, 201);
+	g_autoptr(JsonNode) first = call(f, "/api/v1/hosted/billing/publish", body, 200);
+	g_autoptr(JsonNode) second = call(f, "/api/v1/hosted/billing/publish", body, 200);
 	JsonObject *a = json_node_get_object(first), *b = json_node_get_object(second);
 	(void)unused;
 	g_assert_cmpstr(json_object_get_string_member(a, "state"), ==, "awaiting_card");
@@ -246,9 +243,9 @@ static void test_guarantee(Fixture *f, gconstpointer unused)
 	g_autofree gchar *publish = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT "}", f->business);
 	g_autofree gchar *body = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT ",\"shortfall\":\"%s USD\",\"eligible\":%s,\"measurement\":\"example-measurement\"}",
 		f->business, unused && !strcmp(unused, "zero") ? "0" : "100", unused && !strcmp(unused, "ineligible") ? "false" : "true");
-	g_autoptr(JsonNode) enrolled = call(f, "/api/v1/lightsite/billing/enroll", enroll, 201);
-	g_autoptr(JsonNode) published = call(f, "/api/v1/lightsite/billing/publish", publish, 200);
-	g_autoptr(JsonNode) early = call(f, "/api/v1/lightsite/billing/guarantee", body, 409);
+	g_autoptr(JsonNode) enrolled = call(f, "/api/v1/hosted/billing/enroll", enroll, 201);
+	g_autoptr(JsonNode) published = call(f, "/api/v1/hosted/billing/publish", publish, 200);
+	g_autoptr(JsonNode) early = call(f, "/api/v1/hosted/billing/guarantee", body, 409);
 	g_autoptr(JsonNode) first = NULL, replay = NULL;
 	g_autoptr(GDateTime) now = venture_time_now(), ago = g_date_time_add_days(now, -91);
 	g_autofree gchar *date = venture_time_to_string(ago);
@@ -258,11 +255,11 @@ static void test_guarantee(Fixture *f, gconstpointer unused)
 	(void)unused;
 	/* Advance retained fixture time; production callers cannot edit receipts. */
 	g_assert_true(venture_database_execute(f->db, sql, NULL, &error)); g_assert_no_error(error);
-	first = call(f, "/api/v1/lightsite/billing/guarantee", body, 200);
-	replay = call(f, "/api/v1/lightsite/billing/guarantee", body, 200);
+	first = call(f, "/api/v1/hosted/billing/guarantee", body, 200);
+	replay = call(f, "/api/v1/hosted/billing/guarantee", body, 200);
 	a = json_node_get_object(first); b = json_node_get_object(replay);
 	{
-		g_autofree gchar *path = g_strdup_printf("/api/v1/lightsite/billing/%" G_GINT64_FORMAT "/notifications", f->business);
+		g_autofree gchar *path = g_strdup_printf("/api/v1/hosted/billing/%" G_GINT64_FORMAT "/notifications", f->business);
 		g_autoptr(JsonNode) notices = call(f, path, NULL, 200);
 		JsonArray *events = json_object_get_array_member(json_node_get_object(notices), "events");
 		guint n;
@@ -284,7 +281,7 @@ static void test_guarantee(Fixture *f, gconstpointer unused)
 		zero ? "0.00" : unused && !strcmp(unused, "annual") ? "2.50" : "30.00");
 	{
 		g_autofree gchar *changed = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT ",\"shortfall\":\"100 USD\",\"eligible\":true,\"measurement\":\"second-measurement\"}", f->business);
-		g_autoptr(JsonNode) refused = call(f, "/api/v1/lightsite/billing/guarantee", changed, 409);
+		g_autoptr(JsonNode) refused = call(f, "/api/v1/hosted/billing/guarantee", changed, 409);
 		g_autoptr(VentureQuery) credits = venture_query_new(VENTURE_TYPE_CUSTOMER_CREDIT);
 		g_autoptr(GPtrArray) rows = NULL;
 		venture_query_set_organization(credits, f->billing);
@@ -311,9 +308,9 @@ static void test_made_back_paid(Fixture *f, gconstpointer unused)
 {
 	g_autofree gchar *enroll = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT ",\"plan_price_id\":%" G_GINT64_FORMAT "}", f->business, f->price);
 	g_autofree gchar *body = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT "}", f->business);
-	g_autofree gchar *path = g_strdup_printf("/api/v1/lightsite/billing/%" G_GINT64_FORMAT "/made-back", f->business);
-	g_autoptr(JsonNode) enrolled = call(f, "/api/v1/lightsite/billing/enroll", enroll, 201);
-	g_autoptr(JsonNode) published = call(f, "/api/v1/lightsite/billing/publish", body, 200);
+	g_autofree gchar *path = g_strdup_printf("/api/v1/hosted/billing/%" G_GINT64_FORMAT "/made-back", f->business);
+	g_autoptr(JsonNode) enrolled = call(f, "/api/v1/hosted/billing/enroll", enroll, 201);
+	g_autoptr(JsonNode) published = call(f, "/api/v1/hosted/billing/publish", body, 200);
 	g_autoptr(JsonNode) issued = call(f, path, NULL, 200);
 	g_autoptr(GError) error = NULL;
 	g_autoptr(GDateTime) now = venture_time_now();
@@ -367,9 +364,9 @@ static void test_made_back(Fixture *f, gconstpointer unused)
 {
 	g_autofree gchar *enroll = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT ",\"plan_price_id\":%" G_GINT64_FORMAT "}", f->business, f->price);
 	g_autofree gchar *body = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT "}", f->business);
-	g_autofree gchar *path = g_strdup_printf("/api/v1/lightsite/billing/%" G_GINT64_FORMAT "/made-back", f->business);
-	g_autoptr(JsonNode) enrolled = call(f, "/api/v1/lightsite/billing/enroll", enroll, 201);
-	g_autoptr(JsonNode) published = call(f, "/api/v1/lightsite/billing/publish", body, 200);
+	g_autofree gchar *path = g_strdup_printf("/api/v1/hosted/billing/%" G_GINT64_FORMAT "/made-back", f->business);
+	g_autoptr(JsonNode) enrolled = call(f, "/api/v1/hosted/billing/enroll", enroll, 201);
+	g_autoptr(JsonNode) published = call(f, "/api/v1/hosted/billing/publish", body, 200);
 	g_autoptr(JsonNode) answer = call(f, path, NULL, 200);
 	(void)unused;
 	g_assert_cmpstr(json_object_get_string_member(json_object_get_object_member(json_node_get_object(answer), "made_back"), "amount"), ==, "0.00");
@@ -480,26 +477,26 @@ static void test_boundary(Fixture *f, gconstpointer unused)
 		g_object_set(token, "name", "Limited fixture", "user-id", i ? f->admin : f->owner,
 			"role", i ? VENTURE_USER_ROLE_VIEWER : VENTURE_USER_ROLE_EDITOR, NULL);
 		g_free(f->token); f->token = venture_api_token_generate(token); save(f, VENTURE_ENTITY(token));
-		denied = call(f, "/api/v1/lightsite/billing/enroll", body, 403);
+		denied = call(f, "/api/v1/hosted/billing/enroll", body, 403);
 		{
-			g_autofree gchar *path = g_strdup_printf("/api/v1/lightsite/billing/%" G_GINT64_FORMAT "/notifications", f->business);
+			g_autofree gchar *path = g_strdup_printf("/api/v1/hosted/billing/%" G_GINT64_FORMAT "/notifications", f->business);
 			g_autoptr(JsonNode) no_events = call(f, path, NULL, 403);
 		}
 		{
 			g_autofree gchar *cancel = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT "}", f->business);
-			g_autoptr(JsonNode) no_cancel = call(f, "/api/v1/lightsite/billing/cancel", cancel, 403);
+			g_autoptr(JsonNode) no_cancel = call(f, "/api/v1/hosted/billing/cancel", cancel, 403);
 		}
 		{
 			g_autofree gchar *prepaid = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT ",\"plan_price_id\":%" G_GINT64_FORMAT ",\"payment_path\":\"single\"}", f->business, f->price);
-			g_autoptr(JsonNode) no_prepay = call(f, "/api/v1/lightsite/billing/prepay", prepaid, 403);
+			g_autoptr(JsonNode) no_prepay = call(f, "/api/v1/hosted/billing/prepay", prepaid, 403);
 		}
 	}
 }
 static void test_prepaid_enrollment(Fixture *f, gconstpointer unused)
 {
 	g_autofree gchar *body = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT ",\"plan_price_id\":%" G_GINT64_FORMAT ",\"payment_path\":\"installments\"}", f->business, f->price);
-	g_autoptr(JsonNode) first = call(f, "/api/v1/lightsite/billing/prepay", body, 201);
-	g_autoptr(JsonNode) replay = call(f, "/api/v1/lightsite/billing/prepay", body, 200);
+	g_autoptr(JsonNode) first = call(f, "/api/v1/hosted/billing/prepay", body, 201);
+	g_autoptr(JsonNode) replay = call(f, "/api/v1/hosted/billing/prepay", body, 200);
 	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_INVOICE);
 	g_autoptr(GPtrArray) invoices = NULL;
 	g_autoptr(GError) error = NULL;
@@ -526,7 +523,7 @@ static void test_prepaid_enrollment(Fixture *f, gconstpointer unused)
 static void test_prepaid_term_end(Fixture *f, gconstpointer unused)
 {
 	g_autofree gchar *body = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT ",\"plan_price_id\":%" G_GINT64_FORMAT ",\"payment_path\":\"single\"}", f->business, f->price);
-	g_autoptr(JsonNode) enrolled = call(f, "/api/v1/lightsite/billing/prepay", body, 201);
+	g_autoptr(JsonNode) enrolled = call(f, "/api/v1/hosted/billing/prepay", body, 201);
 	g_autoptr(GDateTime) now = venture_time_now();
 	g_autoptr(VentureEntity) issue = g_object_new(VENTURE_TYPE_BILLING_REQUEST, "action", "prepay",
 		"subscription-id", json_object_get_int_member(json_node_get_object(enrolled), "subscription_id"), "at", now, NULL);
@@ -575,7 +572,7 @@ static void test_prepaid_isk_shares(Fixture *f, gconstpointer unused)
 	g_assert_true(venture_entity_set_field_from_string(price, "amount", "10.00 MGA", &error));
 	g_assert_no_error(error); save(f, price);
 	bad = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT ",\"plan_price_id\":%" G_GINT64_FORMAT ",\"payment_path\":\"split\",\"shares\":[10,1990]}", f->business, venture_entity_get_id(price));
-	refused = call(f, "/api/v1/lightsite/billing/prepay", bad, 422);
+	refused = call(f, "/api/v1/hosted/billing/prepay", bad, 422);
 	g_assert_nonnull(refused);
 	g_clear_object(&price);
 	price = g_object_new(VENTURE_TYPE_PLAN_PRICE, "currency", "ISK", "active", TRUE, NULL);
@@ -585,7 +582,7 @@ static void test_prepaid_isk_shares(Fixture *f, gconstpointer unused)
 	g_assert_true(venture_entity_set_field_from_string(price, "amount", "1000 ISK", &error));
 	g_assert_no_error(error); save(f, price);
 	good = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT ",\"plan_price_id\":%" G_GINT64_FORMAT ",\"payment_path\":\"split\",\"shares\":[400,1600]}", f->business, venture_entity_get_id(price));
-	accepted = call(f, "/api/v1/lightsite/billing/prepay", good, 201);
+	accepted = call(f, "/api/v1/hosted/billing/prepay", good, 201);
 	g_assert_cmpint(json_array_get_int_element(json_object_get_array_member(json_node_get_object(accepted), "shares"), 0), ==, 400);
 	g_assert_cmpint(json_array_get_int_element(json_object_get_array_member(json_node_get_object(accepted), "shares"), 1), ==, 1600);
 	{
@@ -609,20 +606,20 @@ static void test_prepaid_terms(Fixture *f, gconstpointer annual)
 	g_autoptr(JsonNode) answer = NULL;
 	if (!annual) {
 		body = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT ",\"plan_price_id\":%" G_GINT64_FORMAT ",\"payment_path\":\"single\"}", f->business, f->price);
-		answer = call(f, "/api/v1/lightsite/billing/prepay", body, 422);
+		answer = call(f, "/api/v1/hosted/billing/prepay", body, 422);
 		return;
 	}
 	body = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT ",\"plan_price_id\":%" G_GINT64_FORMAT ",\"payment_path\":\"split\",\"shares\":[500,700,700]}", f->business, f->price);
-	answer = call(f, "/api/v1/lightsite/billing/prepay", body, 422);
+	answer = call(f, "/api/v1/hosted/billing/prepay", body, 422);
 	g_clear_pointer(&body, g_free); g_clear_pointer(&answer, json_node_unref);
 	body = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT ",\"plan_price_id\":%" G_GINT64_FORMAT ",\"payment_path\":\"split\",\"shares\":[500,700,800]}", f->business, f->price);
-	answer = call(f, "/api/v1/lightsite/billing/prepay", body, 201);
+	answer = call(f, "/api/v1/hosted/billing/prepay", body, 201);
 	g_assert_cmpuint(json_array_get_length(json_object_get_array_member(json_node_get_object(answer), "shares")), ==, 3);
 	g_clear_pointer(&answer, json_node_unref);
-	answer = call(f, "/api/v1/lightsite/billing/prepay", body, 200);
+	answer = call(f, "/api/v1/hosted/billing/prepay", body, 200);
 	g_clear_pointer(&body, g_free); g_clear_pointer(&answer, json_node_unref);
 	body = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT ",\"plan_price_id\":%" G_GINT64_FORMAT ",\"payment_path\":\"split\",\"shares\":[600,600,800]}", f->business, f->price);
-	answer = call(f, "/api/v1/lightsite/billing/prepay", body, 409);
+	answer = call(f, "/api/v1/hosted/billing/prepay", body, 409);
 }
 
 #include "test-hosted-window.inc"
@@ -637,7 +634,7 @@ static gint64 signed_up(Fixture *f, guint n)
 	g_autofree gchar *body = g_strdup_printf("{\"idempotency_key\":\"enroll-cost-%u\",\"email\":\"owner%u@example.test\","
 		"\"issuer\":\"https://id.example.test\",\"subject\":\"enroll-cost-%u\",\"business_name\":\"Business %u\","
 		"\"first_name\":\"Alex\",\"last_name\":\"Example\"}", n, n, n, n);
-	g_autoptr(JsonNode) business = call(f, "/api/v1/lightsite/signups", body, 201);
+	g_autoptr(JsonNode) business = call(f, "/api/v1/hosted/signups", body, 201);
 	return json_object_get_int_member(json_node_get_object(business), "organization_id");
 }
 
@@ -667,7 +664,7 @@ static EnrollWatch enroll_watch;
 static void enroll_cost_seen(HtmxRequest *request, guint64 statements, guint64 rows, gpointer data)
 {
 	EnrollWatch *watch = data;
-	if (0 != g_strcmp0(htmx_request_get_path(request), "/api/v1/lightsite/billing/enroll")) return;
+	if (0 != g_strcmp0(htmx_request_get_path(request), "/api/v1/hosted/billing/enroll")) return;
 	watch->statements = statements;
 	watch->rows = rows;
 	watch->answered++;
@@ -689,7 +686,7 @@ static void background_statement(gpointer data)
 static void inject_background(HtmxRequest *request, gpointer data)
 {
 	EnrollWatch *watch = data;
-	if (NULL == watch->inject || 0 != g_strcmp0(htmx_request_get_path(request), "/api/v1/lightsite/billing/enroll")) return;
+	if (NULL == watch->inject || 0 != g_strcmp0(htmx_request_get_path(request), "/api/v1/hosted/billing/enroll")) return;
 	g_assert_true(venture_fiber_spawn(watch->inject, background_statement, watch, NULL));
 }
 
@@ -705,7 +702,7 @@ static void enroll_cost_counted(Fixture *f, gint64 business, guint64 *statements
 	enroll_watch.answered = 0;
 	enroll_watch.background_ran = FALSE;
 	venture_web_later_set_cost_hook(enroll_cost_seen, &enroll_watch);
-	answer = call(f, "/api/v1/lightsite/billing/enroll", body, 201);
+	answer = call(f, "/api/v1/hosted/billing/enroll", body, 201);
 	venture_web_later_set_cost_hook(NULL, NULL);
 	/* Injected work must have run before the window closes, or it proves
 	 * nothing: it waits for the request's writer turn, so it may still be
@@ -779,7 +776,7 @@ static void test_enroll_cost_ignores_background(Fixture *f, gconstpointer unused
 int main(int argc, char **argv)
 {
 	g_test_init(&argc, &argv, NULL);
-	g_test_add("/hosted-billing/generic-names", Fixture, NULL, setup, test_generic_names, teardown);
+	g_test_add("/hosted-billing/one-spelling", Fixture, NULL, setup, test_one_spelling, teardown);
 	g_test_add("/hosted-billing/notifications", Fixture, NULL, setup, test_notifications, teardown);
 	g_test_add("/hosted-billing/notification-installment", Fixture, NULL, setup, test_notification_installment, teardown);
 	g_test_add("/hosted-billing/notification-isk", Fixture, NULL, setup, test_notification_isk_charge_units, teardown);

@@ -769,7 +769,7 @@ test_config_hosted_and_billing_round_trip(void)
 		 * replace it with a permissive default when billing is configured. */
 		g_object_set(original, "hosted-enabled", TRUE,
 		             "hosted-origin", "https://roundtrip.example.test",
-		             "lightsite-billing-organization-id", (gint64)42,
+		             "hosted-billing-organization-id", (gint64)42,
 		             "hosted-http-requests-per-minute", (gint64)0,
 		             "hosted-http-burst", (gint64)7,
 		             "hosted-http-concurrency", (gint64)3, NULL);
@@ -777,7 +777,7 @@ test_config_hosted_and_billing_round_trip(void)
 		g_assert_true(venture_config_apply_yaml_string(restored, yaml, &error));
 		g_assert_no_error(error);
 		g_object_get(restored, "hosted-enabled", &hosted, "hosted-origin", &origin,
-		             "lightsite-billing-organization-id", &billing,
+		             "hosted-billing-organization-id", &billing,
 		             "hosted-http-requests-per-minute", &rate,
 		             "hosted-http-burst", &burst,
 		             "hosted-http-concurrency", &concurrency, NULL);

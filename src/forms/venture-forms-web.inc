@@ -1190,7 +1190,7 @@ venture_web_forms_body_limit(SoupServerMessage *message, gpointer data)
 	g_autoptr(HtmxRequest) request = NULL;
 	VentureTenantService *service;
 	gsize avatar;
-	if (path != NULL && (g_str_has_prefix(path, "/hooks/lightsite/") || g_str_has_prefix(path, "/hooks/hosted/"))) return 32768;
+	if (path != NULL && g_str_has_prefix(path, "/hooks/hosted/")) return 32768;
 	/* A profile picture is capped well under the server-wide limit. */
 	avatar = path != NULL ? venture_web_avatar_body_limit(path) : 0;
 	if (avatar > 0) return avatar;

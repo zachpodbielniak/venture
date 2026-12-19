@@ -11,7 +11,7 @@ static JsonObject *notification(JsonNode *answer, const gchar *kind)
 }
 static void test_notifications(Fixture *f, gconstpointer unused)
 {
-	g_autofree gchar *path = g_strdup_printf("/api/v1/lightsite/billing/%" G_GINT64_FORMAT "/notifications", f->business);
+	g_autofree gchar *path = g_strdup_printf("/api/v1/hosted/billing/%" G_GINT64_FORMAT "/notifications", f->business);
 	g_autofree gchar *body = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT ",\"plan_price_id\":%" G_GINT64_FORMAT "}", f->business, f->price);
 	g_autoptr(JsonNode) before = call(f, path, NULL, 200), enrolled = NULL, soon = NULL, cancelled = NULL, after = NULL;
 	g_autoptr(GDateTime) now = venture_time_now(), due = g_date_time_add_days(now, 1);
@@ -21,7 +21,7 @@ static void test_notifications(Fixture *f, gconstpointer unused)
 	g_assert_cmpint(json_object_get_int_member(json_node_get_object(before), "organization_id"), ==, f->business);
 	g_assert_cmpstr(json_object_get_string_member(json_node_get_object(before), "workspace_id"), ==, "8f062b79-1d2b-4d7f-99e5-bd3bf588e05a");
 	g_assert_cmpuint(json_array_get_length(json_object_get_array_member(json_node_get_object(before), "events")), ==, 0);
-	enrolled = call(f, "/api/v1/lightsite/billing/enroll", body, 201);
+	enrolled = call(f, "/api/v1/hosted/billing/enroll", body, 201);
 	/* Nothing is charged before go-live, so there is no charge date to
 	 * announce: neither for a new enrollment nor for one made before the
 	 * 30-day window whose receipt still says charge_due_at tomorrow. */
@@ -36,7 +36,7 @@ static void test_notifications(Fixture *f, gconstpointer unused)
 	soon = call(f, path, NULL, 200);
 	g_assert_null(notification(soon, "charge_due"));
 	cancel = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT "}", f->business);
-	cancelled = call(f, "/api/v1/lightsite/billing/cancel", cancel, 200);
+	cancelled = call(f, "/api/v1/hosted/billing/cancel", cancel, 200);
 	after = call(f, path, NULL, 200);
 	g_assert_null(notification(after, "charge_due"));
 	g_assert_nonnull(notification(after, "cancelled"));
@@ -49,9 +49,9 @@ static void test_notifications(Fixture *f, gconstpointer unused)
 }
 static void test_notification_adjustments(Fixture *f, gconstpointer unused)
 {
-	g_autofree gchar *path = g_strdup_printf("/api/v1/lightsite/billing/%" G_GINT64_FORMAT "/notifications", f->business);
+	g_autofree gchar *path = g_strdup_printf("/api/v1/hosted/billing/%" G_GINT64_FORMAT "/notifications", f->business);
 	g_autofree gchar *body = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT ",\"plan_price_id\":%" G_GINT64_FORMAT "}", f->business, f->price);
-	g_autoptr(JsonNode) enrolled = call(f, "/api/v1/lightsite/billing/enroll", body, 201), answer = NULL;
+	g_autoptr(JsonNode) enrolled = call(f, "/api/v1/hosted/billing/enroll", body, 201), answer = NULL;
 	g_autoptr(VentureMoney) amount = venture_money_from_string("100.00 USD", NULL, NULL);
 	g_autoptr(GDateTime) now = venture_time_now();
 	g_autoptr(VentureEntity) payment = g_object_new(VENTURE_TYPE_PAYMENT, "method", "manual", NULL);
@@ -106,9 +106,9 @@ static void test_notification_adjustments(Fixture *f, gconstpointer unused)
 }
 static void test_notification_installment(Fixture *f, gconstpointer unused)
 {
-	g_autofree gchar *path = g_strdup_printf("/api/v1/lightsite/billing/%" G_GINT64_FORMAT "/notifications", f->business);
+	g_autofree gchar *path = g_strdup_printf("/api/v1/hosted/billing/%" G_GINT64_FORMAT "/notifications", f->business);
 	g_autofree gchar *body = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT ",\"plan_price_id\":%" G_GINT64_FORMAT "}", f->business, f->price);
-	g_autoptr(JsonNode) enrolled = call(f, "/api/v1/lightsite/billing/enroll", body, 201), answer = NULL;
+	g_autoptr(JsonNode) enrolled = call(f, "/api/v1/hosted/billing/enroll", body, 201), answer = NULL;
 	g_autoptr(GDateTime) now = venture_time_now(), published = g_date_time_add_days(now, -29);
 	g_autofree gchar *date = venture_time_to_string(published), *uuid = g_uuid_string_random(), *sql = NULL;
 	g_autoptr(GError) error = NULL;
@@ -144,9 +144,9 @@ static void test_notification_installment(Fixture *f, gconstpointer unused)
 }
 static void test_notification_isk_charge_units(Fixture *f, gconstpointer unused)
 {
-	g_autofree gchar *path = g_strdup_printf("/api/v1/lightsite/billing/%" G_GINT64_FORMAT "/notifications", f->business);
+	g_autofree gchar *path = g_strdup_printf("/api/v1/hosted/billing/%" G_GINT64_FORMAT "/notifications", f->business);
 	g_autofree gchar *body = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT ",\"plan_price_id\":%" G_GINT64_FORMAT "}", f->business, f->price);
-	g_autoptr(JsonNode) enrolled = call(f, "/api/v1/lightsite/billing/enroll", body, 201), answer = NULL;
+	g_autoptr(JsonNode) enrolled = call(f, "/api/v1/hosted/billing/enroll", body, 201), answer = NULL;
 	g_autoptr(GDateTime) now = venture_time_now(), published = g_date_time_add_days(now, -29);
 	g_autofree gchar *date = venture_time_to_string(published), *uuid = g_uuid_string_random(), *sql = NULL;
 	g_autoptr(GError) error = NULL;

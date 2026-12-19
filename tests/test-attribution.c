@@ -609,7 +609,7 @@ static void test_http(Fixture *f, gconstpointer data)
 	g_clear_pointer(&path, g_free); path = g_strdup_printf("/attribution/%s/withdraw", venture_entity_get_uuid(f->site));
 	g_clear_pointer(&body, g_free); body = g_strdup_printf("{\"token\":\"%s\"}", token);
 	g_assert_cmpuint(attribution_http_with_host(session, base, "POST", path, "https://site.example.test", body, &text, NULL, public_host), ==, 200); g_clear_pointer(&text, g_free);
-	g_assert_cmpuint(attribution_http_with_host(session, base, "POST", "/hooks/lightsite/nope/1", NULL, "{}", &text, NULL, public_host), ==, 404);
+	g_assert_cmpuint(attribution_http_with_host(session, base, "POST", "/hooks/hosted/nope/1", NULL, "{}", &text, NULL, public_host), ==, 404);
 	if (data) {
 		VentureTenantService *tenant = venture_tenant_service_get(f->db);
 		const gchar *states[] = { "read_only", "suspended" };

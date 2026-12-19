@@ -287,7 +287,7 @@ order the data flows.
   explicitly authorized service operation, and add its receipt or control
   type to the `check_write` refusal list so the generic API cannot write it.
 - **Lightsite billing happens in the billing organization, never the
-  business's.** `lightsite.billing_organization_id` names the operator's own
+  business's.** `hosted.billing_organization_id` names the operator's own
   organization; a business is a customer company there whose
   `external-id` is `lightsite:organization:<id>`, and every subscription
   change goes through `venture_billing_service_execute()`. Unset is off

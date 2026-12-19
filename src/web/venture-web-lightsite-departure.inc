@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* GET /api/v1/lightsite/departure/:org and POST
- * /api/v1/lightsite/departure/:org/:action (leave, close, return, purge;
+/* GET /api/v1/hosted/departure/:org and POST
+ * /api/v1/hosted/departure/:org/:action (leave, close, return, purge;
  * no body): a business's leaving state, read and moved by Lightsite's
  * daemon. Only the trusted service token reaches the departure service,
  * which judges it and holds the rule; a browser session is refused as no

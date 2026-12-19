@@ -38,7 +38,7 @@ Plans for now, all monthly, managed AI included (no usage lines):
 
 | YAML | Environment | Default |
 |------+-------------+---------|
-| =hosted.billing_organization_id= | =VENTURE_LIGHTSITE_BILLING_ORGANIZATION_ID= | =0= |
+| =hosted.billing_organization_id= | =VENTURE_HOSTED_BILLING_ORGANIZATION_ID= | =0= |
 
 The ID of the billing organization. =0= (unset) turns every Lightsite billing
 route off: an authorized caller gets 404. A configured ID that is not a live
@@ -230,7 +230,7 @@ venturectl list plan_price active=true
 #+end_src
 
 Then set =hosted.billing_organization_id: <BILLING>= in the
-configuration (or =VENTURE_LIGHTSITE_BILLING_ORGANIZATION_ID=<BILLING>= in
+configuration (or =VENTURE_HOSTED_BILLING_ORGANIZATION_ID=<BILLING>= in
 the environment) and restart. Connect the operator's Stripe on the billing
 organization through its settings page as for any organization. A price is
 immutable once a customer is on it: to change what a plan costs, add a new

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /*
- * /api/v1/lightsite/billing: Lightsite binding a business to a plan and
+ * /api/v1/hosted/billing: Lightsite binding a business to a plan and
  * reading what it owes. Included after venture-web-account-identity.inc,
  * whose boundary diagnostic and no-store header every answer shares. Like
  * the sign-up, only a bearer token reaches the service, which judges the
@@ -16,12 +16,11 @@ lightsite_billing_finish(HtmxResponse *response)
 static gint64
 lightsite_billing_organization(VentureWebServer *self)
 {
-	gint64 id = 0, legacy = 0;
-	/* hosted.billing_organization_id; the lightsite.* spelling (VENTURE
-	 * #700) is read only when the generic one is unset. */
-	g_object_get(venture_context_get_config(self->context), "hosted-billing-organization-id", &id,
-		"lightsite-billing-organization-id", &legacy, NULL);
-	return id > 0 ? id : legacy;
+	gint64 id = 0;
+	/* hosted.billing_organization_id; the deprecated lightsite.* spelling
+	 * (VENTURE #700) was removed in 0.16.0. */
+	g_object_get(venture_context_get_config(self->context), "hosted-billing-organization-id", &id, NULL);
+	return id;
 }
 
 /* NULL to proceed, with @principal set; otherwise the refusal. */
@@ -39,7 +38,7 @@ lightsite_billing_gate(VentureWebServer *self, HtmxRequest *request, VentureAuth
 	return NULL;
 }
 
-/* POST /api/v1/lightsite/billing/subscriptions. A closed object of exactly
+/* POST /api/v1/hosted/billing/subscriptions. A closed object of exactly
  * organization_id (an integer), plan_code and idempotency_key (strings),
  * at most 4096 bytes. */
 static HtmxResponse *
@@ -98,7 +97,7 @@ malformed:
 	return lightsite_billing_finish(venture_web_error_response(error));
 }
 
-/* GET /api/v1/lightsite/billing/:organization_id */
+/* GET /api/v1/hosted/billing/:organization_id */
 static HtmxResponse *
 venture_web_lightsite_billing_view(HtmxRequest *request, GHashTable *params, gpointer data)
 {
@@ -125,7 +124,7 @@ venture_web_lightsite_billing_view(HtmxRequest *request, GHashTable *params, gpo
 	return lightsite_billing_finish(result ? venture_web_json_response(result, 200) : venture_web_error_response(error));
 }
 
-/* GET /api/v1/lightsite/billing: the staff overview. */
+/* GET /api/v1/hosted/billing: the staff overview. */
 static HtmxResponse *
 venture_web_lightsite_billing_overview(HtmxRequest *request, GHashTable *params, gpointer data)
 {
@@ -302,7 +301,7 @@ malformed:
 	return lightsite_billing_finish(venture_web_error_response(error));
 }
 
-/* POST /api/v1/lightsite/billing/switch-preview and /switch. The owner's
+/* POST /api/v1/hosted/billing/switch-preview and /switch. The owner's
  * own credential (a session, their token or their provider token) or the
  * trusted service's token; the service judges which. A closed object of
  * organization_id and plan_price_id, and for /switch accepted: true. */
@@ -358,36 +357,36 @@ static void
 venture_lightsite_billing_web_register(HtmxRouter *router, VentureWebServer *self)
 {
 	(void)router;
-	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/api/v1/lightsite/billing/:organization_id/notifications",
+	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/api/v1/hosted/billing/:organization_id/notifications",
 		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_billing_view, self);
-	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/lightsite/billing/cancel",
+	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/hosted/billing/cancel",
 		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_billing_transition, self);
-	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/lightsite/billing/money-back",
+	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/hosted/billing/money-back",
 		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_billing_provider, self);
-	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/lightsite/billing/prepay",
+	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/hosted/billing/prepay",
 		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_billing_enroll, self);
-	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/api/v1/lightsite/billing/:organization_id/made-back",
+	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/api/v1/hosted/billing/:organization_id/made-back",
 		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_billing_view, self);
-	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/lightsite/billing/guarantee",
+	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/hosted/billing/guarantee",
 		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_billing_guarantee, self);
-	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/lightsite/billing/setup",
+	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/hosted/billing/setup",
 		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_billing_provider, self);
-	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/lightsite/billing/change-card",
+	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/hosted/billing/change-card",
 		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_billing_provider, self);
-	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/lightsite/billing/publish",
+	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/hosted/billing/publish",
 		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_billing_provider, self);
-	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/lightsite/billing/first-charge",
+	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/hosted/billing/first-charge",
 		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_billing_provider, self);
-	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/lightsite/billing/switch-preview",
+	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/hosted/billing/switch-preview",
 		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_billing_switch, self);
-	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/lightsite/billing/switch",
+	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/hosted/billing/switch",
 		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_billing_switch, self);
-	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/lightsite/billing/enroll",
+	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/hosted/billing/enroll",
 		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_billing_enroll, self);
-	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/lightsite/billing/subscriptions",
+	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/hosted/billing/subscriptions",
 		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_billing_subscribe, self);
-	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/api/v1/lightsite/billing/:organization_id",
+	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/api/v1/hosted/billing/:organization_id",
 		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_billing_view, self);
-	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/api/v1/lightsite/billing",
+	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/api/v1/hosted/billing",
 		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_billing_overview, self);
 }

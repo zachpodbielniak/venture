@@ -112,12 +112,12 @@ QuickBooks Online history (VENTURE #655): `books_import` takes
 the batch reconciles against QuickBooks' trial balance and aging too
 (ledger-operations.md, `docs/books-import.org`). Config `quickbooks.*`.
 
-The trusted hosted platform (VENTURE #700): every `/api/v1/lightsite/...`
-route also answers as `/api/v1/hosted/...` (and `/hooks/hosted/...`,
-`/organizations/:id/hosted-areas`), same handler and guard; config
-`hosted.billing_organization_id`, with `lightsite.*` read only when it is 0.
-Use the generic spellings; the old ones are deprecated
-(operations.md, `docs/hosted-workspaces.org`).
+The trusted hosted platform (VENTURE #700): its routes are
+`/api/v1/hosted/...`, `/hooks/hosted/...` and
+`/organizations/:id/hosted-areas`, configured by
+`hosted.billing_organization_id`. 0.16.0 removed the `/api/v1/lightsite/...`
+spellings and the `lightsite.billing_organization_id` fallback: an old
+path is an unknown route (operations.md, `docs/hosted-workspaces.org`).
 
 0.14.0 (2026-12-19): every record carries `recorded_by`, `changed_by`
 and `assigned_to`, filterable with `me` (records.md); invoice payment

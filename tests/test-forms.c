@@ -823,7 +823,7 @@ test_signed_relay(Fixture *f, gconstpointer unused)
 		"lead-form-id", venture_entity_get_id(lead_form), "connection-id", venture_entity_get_id(VENTURE_ENTITY(connection)), "active", TRUE, NULL);
 	save(f, site);
 	start_http(f);
-	uri = g_strdup_printf("http://127.0.0.1:%u/hooks/lightsite/%s/%" G_GINT64_FORMAT "/forms", f->port,
+	uri = g_strdup_printf("http://127.0.0.1:%u/hooks/hosted/%s/%" G_GINT64_FORMAT "/forms", f->port,
 		venture_entity_get_uuid(site), venture_entity_get_id(VENTURE_ENTITY(connection)));
 	body = g_strdup_printf("{\"version\":1,\"tenant_id\":\"tenant_one\",\"site_id\":\"site_one\",\"submission_id\":\"stable-daemon-id\",\"form_id\":%" G_GINT64_FORMAT ",\"form_version\":2,\"answers\":{\"name\":\"Reader\",\"email\":\"reader@example.test\",\"message\":\"Quote please\",\"topic\":\"sales\"}}", venture_entity_get_id(form));
 	material = g_strdup_printf("%s\n%s", stamp, body);

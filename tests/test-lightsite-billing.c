@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /*
- * /api/v1/lightsite/billing: the operator billing each Lightsite customer from
+ * /api/v1/hosted/billing: the operator billing each Lightsite customer from
  * its own billing organization. A workspace administrator's service token
  * binds a business (an organization made by the sign-up route) to a plan;
  * Venture finds or creates the customer company for that business in the
@@ -32,9 +32,9 @@
 #define ORIGIN "https://example.test:8443"
 #define AUTHORITY "example.test:8443"
 #define ISSUER "https://id.example.test/realms/lightsite"
-#define SIGNUPS "/api/v1/lightsite/signups"
-#define SUBSCRIPTIONS "/api/v1/lightsite/billing/subscriptions"
-#define OVERVIEW "/api/v1/lightsite/billing"
+#define SIGNUPS "/api/v1/hosted/signups"
+#define SUBSCRIPTIONS "/api/v1/hosted/billing/subscriptions"
+#define OVERVIEW "/api/v1/hosted/billing"
 
 typedef struct {
 	VentureDatabase *db;
@@ -371,7 +371,7 @@ setup(Fixture *f, gconstpointer data)
 	g_assert_true(venture_database_save(f->db, home, NULL, &error)); g_assert_no_error(error);
 	f->home = venture_entity_get_id(home);
 	/* the operator's own organization is the billing organization. */
-	g_object_set(f->config, "lightsite-billing-organization-id", f->home, NULL);
+	g_object_set(f->config, "hosted-billing-organization-id", f->home, NULL);
 	create_plans(f);
 	g_assert_true(venture_tenant_service_bootstrap_admin(f->service, f->config, "provisioner", "private-test-password",
 		FALSE, "Billing fixture", &error)); g_assert_no_error(error);
@@ -842,7 +842,7 @@ test_unconfigured(Fixture *f, gconstpointer data)
 	guint i;
 	(void)data;
 	for (i = 0; i < G_N_ELEMENTS(settings); i++) {
-		g_object_set(f->config, "lightsite-billing-organization-id", settings[i], NULL);
+		g_object_set(f->config, "hosted-billing-organization-id", settings[i], NULL);
 		result = call(f, "POST", SUBSCRIPTIONS, f->admin_secret, NULL, payload, 404); g_clear_pointer(&result, json_node_unref);
 		result = call(f, "GET", path, f->admin_secret, NULL, NULL, 404); g_clear_pointer(&result, json_node_unref);
 		result = call(f, "GET", OVERVIEW, f->admin_secret, NULL, NULL, 404); g_clear_pointer(&result, json_node_unref);
@@ -851,7 +851,7 @@ test_unconfigured(Fixture *f, gconstpointer data)
 		result = call(f, "GET", OVERVIEW, NULL, NULL, NULL, 401); g_clear_pointer(&result, json_node_unref);
 	}
 	assert_counts(counts(f), before);
-	g_object_set(f->config, "lightsite-billing-organization-id", f->home, NULL);
+	g_object_set(f->config, "hosted-billing-organization-id", f->home, NULL);
 	result = subscribe(f, bea, "team", "bill:off", 201);
 }
 

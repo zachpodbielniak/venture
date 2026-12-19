@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* GET /api/v1/organizations/:organization_id/lightsite-areas?types=
+/* GET /api/v1/organizations/:organization_id/hosted-areas?types=
  * One answer for the area types the caller named. A type whose list would
  * be 403 or 404 is left out. A type that was not asked is absent. There is
  * no list of Lightsite areas in this file: the caller sends the names. */

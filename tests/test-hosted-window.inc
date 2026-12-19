@@ -63,7 +63,7 @@ static void test_window_sweeps(Fixture *f, gconstpointer unused)
 {
 	g_autofree gchar *enroll = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT ",\"plan_price_id\":%" G_GINT64_FORMAT "}", f->business, f->price);
 	g_autofree gchar *body = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT "}", f->business);
-	g_autoptr(JsonNode) enrolled = call(f, "/api/v1/lightsite/billing/enroll", enroll, 201), first = NULL;
+	g_autoptr(JsonNode) enrolled = call(f, "/api/v1/hosted/billing/enroll", enroll, 201), first = NULL;
 	g_autoptr(GDateTime) now = venture_time_now(), day14 = g_date_time_add_hours(now, 14 * 24 + 1);
 	g_autoptr(GDateTime) day15 = g_date_time_add_days(now, 15), day31 = g_date_time_add_days(now, 31);
 	gint64 subscription = json_object_get_int_member(json_node_get_object(enrolled), "subscription_id");
@@ -77,7 +77,7 @@ static void test_window_sweeps(Fixture *f, gconstpointer unused)
 	hosted_sweep(f, day31);
 	g_assert_cmpuint(hosted_invoices(f), ==, 0);
 	g_assert_cmpint(hosted_status(f, subscription), ==, 0);
-	first = call(f, "/api/v1/lightsite/billing/first-charge", body, 200);
+	first = call(f, "/api/v1/hosted/billing/first-charge", body, 200);
 	g_assert_cmpstr(json_object_get_string_member(json_node_get_object(first), "state"), ==, "awaiting_card");
 	g_assert_cmpint(json_object_get_int_member(json_node_get_object(first), "invoice_id"), ==, 0);
 	g_assert_cmpuint(hosted_invoices(f), ==, 0);
@@ -90,15 +90,15 @@ static void test_window_expired(Fixture *f, gconstpointer unused)
 {
 	g_autofree gchar *enroll = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT ",\"plan_price_id\":%" G_GINT64_FORMAT "}", f->business, f->price);
 	g_autofree gchar *body = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT "}", f->business);
-	g_autoptr(JsonNode) enrolled = call(f, "/api/v1/lightsite/billing/enroll", enroll, 201);
+	g_autoptr(JsonNode) enrolled = call(f, "/api/v1/hosted/billing/enroll", enroll, 201);
 	g_autoptr(JsonNode) expired = NULL, replay = NULL, published = NULL;
 	g_autoptr(GDateTime) now = venture_time_now();
 	gint64 subscription = json_object_get_int_member(json_node_get_object(enrolled), "subscription_id");
 	(void)unused;
 	hosted_backdate(f, enrolled, 31, FALSE);
 	hosted_sweep(f, now);
-	expired = call(f, "/api/v1/lightsite/billing/first-charge", body, 200);
-	replay = call(f, "/api/v1/lightsite/billing/first-charge", body, 200);
+	expired = call(f, "/api/v1/hosted/billing/first-charge", body, 200);
+	replay = call(f, "/api/v1/hosted/billing/first-charge", body, 200);
 	g_assert_cmpstr(json_object_get_string_member(json_node_get_object(expired), "state"), ==, "expired");
 	g_assert_cmpint(json_object_get_int_member(json_node_get_object(expired), "invoice_id"), ==, 0);
 	g_assert_true(json_node_equal(expired, replay));
@@ -106,7 +106,7 @@ static void test_window_expired(Fixture *f, gconstpointer unused)
 	g_assert_cmpint(hosted_status(f, subscription), ==, 0);
 	/* Publication after the window is not refused: with no card yet it
 	 * waits for one, as it would on day one. */
-	published = call(f, "/api/v1/lightsite/billing/publish", body, 200);
+	published = call(f, "/api/v1/hosted/billing/publish", body, 200);
 	g_assert_cmpstr(json_object_get_string_member(json_node_get_object(published), "state"), ==, "awaiting_card");
 	g_assert_cmpuint(hosted_invoices(f), ==, 0);
 	g_test_message("Day 31 unpublished: sweep and first-charge create zero invoices; state expired");
@@ -119,7 +119,7 @@ static void test_window_legacy(Fixture *f, gconstpointer unused)
 {
 	g_autofree gchar *enroll = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT ",\"plan_price_id\":%" G_GINT64_FORMAT "}", f->business, f->price);
 	g_autofree gchar *body = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT "}", f->business);
-	g_autoptr(JsonNode) enrolled = call(f, "/api/v1/lightsite/billing/enroll", enroll, 201);
+	g_autoptr(JsonNode) enrolled = call(f, "/api/v1/hosted/billing/enroll", enroll, 201);
 	g_autoptr(JsonNode) waiting = NULL, expired = NULL;
 	g_autoptr(GDateTime) now = venture_time_now();
 	g_autoptr(GError) error = NULL;
@@ -150,7 +150,7 @@ static void test_window_legacy(Fixture *f, gconstpointer unused)
 	hosted_sweep(f, now);
 	g_assert_cmpuint(hosted_invoices(f), ==, 0);
 	g_assert_cmpint(hosted_status(f, subscription), ==, 0);
-	waiting = call(f, "/api/v1/lightsite/billing/first-charge", body, 200);
+	waiting = call(f, "/api/v1/hosted/billing/first-charge", body, 200);
 	g_assert_cmpstr(json_object_get_string_member(json_node_get_object(waiting), "state"), ==, "awaiting_card");
 	g_assert_cmpint(json_object_get_int_member(json_node_get_object(waiting), "invoice_id"), ==, 0);
 	/* Day 31: past enrolled_at + 30 days. */
@@ -159,7 +159,7 @@ static void test_window_legacy(Fixture *f, gconstpointer unused)
 		g_autoptr(GDateTime) later = g_date_time_add_days(now, 1);
 		hosted_sweep(f, later);
 	}
-	expired = call(f, "/api/v1/lightsite/billing/first-charge", body, 200);
+	expired = call(f, "/api/v1/hosted/billing/first-charge", body, 200);
 	g_assert_cmpstr(json_object_get_string_member(json_node_get_object(expired), "state"), ==, "expired");
 	g_assert_cmpint(json_object_get_int_member(json_node_get_object(expired), "invoice_id"), ==, 0);
 	g_assert_cmpuint(hosted_invoices(f), ==, 0);

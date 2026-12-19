@@ -53,13 +53,13 @@ static JsonNode *request(Fixture *f, const gchar *method, const gchar *path, con
 
 static JsonNode *read_state(Fixture *f, guint expected)
 {
-	g_autofree gchar *path = g_strdup_printf("/api/v1/lightsite/departure/%" G_GINT64_FORMAT, f->business);
+	g_autofree gchar *path = g_strdup_printf("/api/v1/hosted/departure/%" G_GINT64_FORMAT, f->business);
 	return request(f, "GET", path, f->service, expected);
 }
 
 static JsonNode *act(Fixture *f, const gchar *action, guint expected)
 {
-	g_autofree gchar *path = g_strdup_printf("/api/v1/lightsite/departure/%" G_GINT64_FORMAT "/%s", f->business, action);
+	g_autofree gchar *path = g_strdup_printf("/api/v1/hosted/departure/%" G_GINT64_FORMAT "/%s", f->business, action);
 	return request(f, "POST", path, f->service, expected);
 }
 
@@ -140,7 +140,7 @@ static void setup(Fixture *f, gconstpointer unused)
 	g_assert_true(venture_web_server_start(f->server, &error)); g_assert_no_error(error);
 	f->session = soup_session_new();
 	{
-		g_autofree gchar *url = g_strconcat(venture_web_server_get_base_url(f->server), "/api/v1/lightsite/signups", NULL);
+		g_autofree gchar *url = g_strconcat(venture_web_server_get_base_url(f->server), "/api/v1/hosted/signups", NULL);
 		g_autofree gchar *auth = g_strconcat("Bearer ", f->service, NULL);
 		static const gchar body[] = "{\"idempotency_key\":\"departure-example\",\"email\":\"owner@example.test\",\"issuer\":\"https://id.example.test\",\"subject\":\"example-owner\",\"business_name\":\"Example business\",\"first_name\":\"Alex\",\"last_name\":\"Example\"}";
 		g_autoptr(SoupMessage) message = soup_message_new("POST", url);
@@ -193,8 +193,8 @@ static void backdate(Fixture *f, gint months, gint days)
 static void test_new_active(Fixture *f, gconstpointer unused)
 {
 	g_autoptr(JsonNode) state = read_state(f, 200);
-	g_autoptr(JsonNode) missing = request(f, "GET", "/api/v1/lightsite/departure/987654321", f->service, 404);
-	g_autoptr(JsonNode) missing_act = request(f, "POST", "/api/v1/lightsite/departure/987654321/leave", f->service, 404);
+	g_autoptr(JsonNode) missing = request(f, "GET", "/api/v1/hosted/departure/987654321", f->service, 404);
+	g_autoptr(JsonNode) missing_act = request(f, "POST", "/api/v1/hosted/departure/987654321/leave", f->service, 404);
 	JsonObject *object;
 	(void)unused;
 	assert_shape(f, state, "active");
@@ -275,7 +275,7 @@ static void test_wrong_state(Fixture *f, gconstpointer unused)
 	/* Active and never left: nothing to come back from. */
 	json_node_unref(act(f, "return", 409));
 	json_node_unref(act(f, "purge", 409));
-	json_node_unref(request(f, "POST", "/api/v1/lightsite/departure/1/stay", f->service, 404));
+	json_node_unref(request(f, "POST", "/api/v1/hosted/departure/1/stay", f->service, 404));
 	after = read_state(f, 200);
 	g_assert_true(json_node_equal(before, after));
 	json_node_unref(act(f, "leave", 200));
@@ -308,8 +308,8 @@ static void test_wrong_state(Fixture *f, gconstpointer unused)
  * administrator token is 403; nothing changes either way. */
 static void test_authority(Fixture *f, gconstpointer unused)
 {
-	g_autofree gchar *read = g_strdup_printf("/api/v1/lightsite/departure/%" G_GINT64_FORMAT, f->business);
-	g_autofree gchar *leave = g_strdup_printf("/api/v1/lightsite/departure/%" G_GINT64_FORMAT "/leave", f->business);
+	g_autofree gchar *read = g_strdup_printf("/api/v1/hosted/departure/%" G_GINT64_FORMAT, f->business);
+	g_autofree gchar *leave = g_strdup_printf("/api/v1/hosted/departure/%" G_GINT64_FORMAT "/leave", f->business);
 	g_autofree gchar *owner = mint(f, f->owner, VENTURE_USER_ROLE_EDITOR);
 	g_autofree gchar *viewer = mint(f, f->admin, VENTURE_USER_ROLE_VIEWER);
 	g_autoptr(JsonNode) state = NULL;

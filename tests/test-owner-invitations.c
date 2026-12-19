@@ -106,10 +106,10 @@ static void setup(Fixture *f, gconstpointer unused)
 	f->server = venture_web_server_new(f->context, &error); g_assert_no_error(error);
 	g_assert_true(venture_web_server_start(f->server, &error)); g_assert_no_error(error);
 	f->session = soup_session_new();
-	business = call(f, "/api/v1/lightsite/signups", "{\"idempotency_key\":\"invite-owner\",\"email\":\"owner@example.test\",\"issuer\":\"https://id.example.test\",\"subject\":\"invite-owner\",\"business_name\":\"Example Grooming\",\"first_name\":\"Alex\",\"last_name\":\"Example\"}", 201);
+	business = call(f, "/api/v1/hosted/signups", "{\"idempotency_key\":\"invite-owner\",\"email\":\"owner@example.test\",\"issuer\":\"https://id.example.test\",\"subject\":\"invite-owner\",\"business_name\":\"Example Grooming\",\"first_name\":\"Alex\",\"last_name\":\"Example\"}", 201);
 	f->business = json_object_get_int_member(json_node_get_object(business), "organization_id");
 	f->owner = json_object_get_int_member(json_node_get_object(business), "user_id");
-	stranger = call(f, "/api/v1/lightsite/signups", "{\"idempotency_key\":\"invite-stranger\",\"email\":\"stranger@example.test\",\"issuer\":\"https://id.example.test\",\"subject\":\"invite-stranger\",\"business_name\":\"Other Business\",\"first_name\":\"Sam\",\"last_name\":\"Other\"}", 201);
+	stranger = call(f, "/api/v1/hosted/signups", "{\"idempotency_key\":\"invite-stranger\",\"email\":\"stranger@example.test\",\"issuer\":\"https://id.example.test\",\"subject\":\"invite-stranger\",\"business_name\":\"Other Business\",\"first_name\":\"Sam\",\"last_name\":\"Other\"}", 201);
 	f->stranger_business = json_object_get_int_member(json_node_get_object(stranger), "organization_id");
 	f->stranger = json_object_get_int_member(json_node_get_object(stranger), "user_id");
 	use_token(f, mint(f, f->owner, VENTURE_USER_ROLE_EDITOR));

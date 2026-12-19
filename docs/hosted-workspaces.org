@@ -58,20 +58,24 @@ optimistic version before changing identities, invitations or memberships.
 
 * The trusted hosted platform's routes
 
-VENTURE serves one trusted hosted platform: a separate site that signs businesses up, bills them through the operator's own organization, moves their bookings and forwards their forms (VENTURE #700). Lightsite is the first, and its routes were named after it. Every one is served under a name that says what it is, by the same handler, classification and guard:
+VENTURE serves one trusted hosted platform: a separate site that signs businesses up, bills them through the operator's own organization, moves their bookings and forwards their forms (VENTURE #700). Lightsite is the first, and its routes were once named after it. They have one spelling, which says what each is:
 
-| Generic (use these) | Older spelling (deprecated) |
+| Route or key | What it is |
 |--------------------------------------------------+-----------------------------------------------------|
-| =/api/v1/hosted/billing/...= | =/api/v1/lightsite/billing/...= |
-| =/api/v1/hosted/signups=, =/owner= | =/api/v1/lightsite/signups=, =/owner= |
-| =/api/v1/hosted/bookings/:id/move=, =/cancel= | =/api/v1/lightsite/bookings/:id/move=, =/cancel= |
-| =/api/v1/hosted/departure/:org[/:action]= | =/api/v1/lightsite/departure/...= |
-| =/api/v1/hosted/schedule-tokens/:id/rotate=, =/revoke= | =/api/v1/lightsite/schedule-tokens/...= |
-| =/api/v1/organizations/:id/hosted-areas= | =.../lightsite-areas= |
-| =/hooks/hosted/:site/:connection[/forms]= | =/hooks/lightsite/...= |
-| =hosted.billing_organization_id= | =lightsite.billing_organization_id= (read only when the generic key is 0) |
+| =/api/v1/hosted/billing/...= | hosted billing: enroll, prepay, setup, publish, switch, cancel, money back, the views |
+| =/api/v1/hosted/signups=, =/owner= | the trusted sign-up and reading it back |
+| =/api/v1/hosted/bookings/:id/move=, =/cancel= | moving or cancelling a confirmed booking for the owner |
+| =/api/v1/hosted/departure/:org[/:action]= | a business leaving, closing, returning or being purged |
+| =/api/v1/hosted/schedule-tokens/:id/rotate=, =/revoke= | the business's schedule token |
+| =/api/v1/organizations/:id/hosted-areas= | which asked area types the caller may open |
+| =/hooks/hosted/:site/:connection[/forms]= | the site's attribution and form hooks |
+| =hosted.billing_organization_id= | the organization that bills the platform's businesses; 0 is off |
 
-The aliasing is one rule in the router (=venture_web_hosted_alias()=), so a route added under the old prefix gets the generic spelling with no second registration, and =/auth/hosted-route-aliases= in =tests/test-auth.c= holds the two spellings to the same answers. The old spellings stay until the platform's client has moved to the new ones, then go in a later minor. The internal names (=venture_lightsite_*=, the =lightsite_billing_receipt= type and its table) are unchanged in this release: the type's name is stored and on the wire, so renaming it is a migration of its own.
+** Removed in 0.16.0: the =lightsite= spellings
+
+0.15.0 served every route above under its older =/api/v1/lightsite/...=, =/hooks/lightsite/...= and =.../lightsite-areas= spelling as well, and read =lightsite.billing_organization_id= when =hosted.billing_organization_id= was 0. 0.16.0 removes all of them: an old path is no route at all and gets what any unknown path gets (on a hosted install 403 "Workspace access is unavailable", elsewhere 404, or 401 to an anonymous caller under =/api/v1/=), and a =lightsite:= section in the configuration is an unknown key, reported and ignored, so the billing routes stay off until =hosted.billing_organization_id= is set. A platform client upgrades by changing its path prefix and the operator by renaming the key; nothing stored changes. =/hosted-billing/one-spelling= in =tests/test-hosted-billing.c= holds both halves.
+
+The internal names (=venture_lightsite_*=, the =lightsite_billing_receipt= type and its table, the =lightsite:organization:<id>= external id and the =lightsite:schedule= token scope) are unchanged: they are stored and on the wire, so renaming them is a migration of its own.
 
 * Invitations
 

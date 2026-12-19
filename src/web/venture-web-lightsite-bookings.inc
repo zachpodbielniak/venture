@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* POST /api/v1/lightsite/bookings/:id/move and /cancel: Lightsite's daemon
+/* POST /api/v1/hosted/bookings/:id/move and /cancel: Lightsite's daemon
  * changing a confirmed booking because its business owner rescheduled or
  * cancelled it. :id is the booking's meeting; the body is exactly
  * {"organization_id": N, "starts_at": "<ISO 8601>"} for a move and

@@ -106,7 +106,7 @@ def journey(server):
     timestamp = str(int(time.time()))
     signature = hmac.new(secret.encode(), timestamp.encode() + b"\n" + body, hashlib.sha256).hexdigest()
     signed_headers = {"X-Venture-Timestamp": timestamp, "X-Venture-Signature": signature}
-    hook = f'/hooks/lightsite/{site["uuid"]}/{connection["id"]}'
+    hook = f'/hooks/hosted/{site["uuid"]}/{connection["id"]}'
     anonymous.request(hook, body, headers={**signed_headers, "X-Venture-Signature": "0" * 64}, expected=(403,))
     assert client.rows("attribution_submission") == [] and client.rows("lead") == []
     anonymous.request(hook, body, headers=signed_headers)

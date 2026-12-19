@@ -163,8 +163,8 @@ invoice says so, anything else unknown is 404),
 
 | Route | Purpose | venturectl |
 |---|---|---|
-| `POST /lightsite/signups` | trusted workspace service creates or links a business owner idempotently | -- |
-| `GET /lightsite/owner?issuer=&subject=` | trusted workspace service reads the business that sign-up made for that provider subject (earliest receipt; names from the receipt; business name and email live; no-store) | -- |
+| `POST /hosted/signups` | trusted workspace service creates or links a business owner idempotently | -- |
+| `GET /hosted/owner?issuer=&subject=` | trusted workspace service reads the business that sign-up made for that provider subject (earliest receipt; names from the receipt; business name and email live; no-store) | -- |
 | `POST /account/identity-link` | signed-in local member links provider identity | -- |
 | `GET /account-authority` | explicit active memberships and bounded site permissions | -- |
 | `POST /hosted/billing/subscriptions` | trusted idempotent business-to-plan binding | -- |
@@ -188,13 +188,13 @@ invoice says so, anything else unknown is 404),
 | `GET /hosted/billing/:organization_id/made-back` | won, invoiced and overlap since go-live | -- |
 | `GET /hosted/billing/:organization_id/notifications` | owner notification facts, no payment credentials | -- |
 | `GET /hosted/billing/:organization_id` | business plan, balance, own Stripe status and card on file (brand, last four, expiry) | -- |
-| `GET /lightsite/billing` | staff billing overview | -- |
-| `POST /lightsite/schedule-tokens/:id/rotate` | replace that business's `lightsite:schedule` token; secret once | -- |
-| `POST /lightsite/schedule-tokens/:id/revoke` | deactivate that business's schedule tokens | -- |
-| `POST /lightsite/bookings/:id/move` | trusted workspace service moves a confirmed booking (`:id` is its meeting) for the business owner: body `{"organization_id", "starts_at"}`, an offered start; keeps the booked length and queues no mail (the caller sends the letter); 200 `{"starts_at", "ends_at"}`, 404 not that business's booking, 409 slot taken or not confirmed, 422 bad body or time; the 200 also carries `booking`, the signed booking hook object at the new time | -- |
-| `POST /lightsite/bookings/:id/cancel` | trusted workspace service cancels a confirmed booking (`:id` is its meeting) for the business owner: body `{"organization_id"}`; the customer cancel's records, no mail queued (the caller sends the letter); 200 `{"booking"}` (state `cancelled`), also for a booking already cancelled (a safe retry), 404 not that business's booking, 409 neither confirmed nor cancelled, 422 bad body | -- |
-| `GET /lightsite/departure/:organization_id` | trusted service reads leaving state: `state` `active`/`closing`/`closed`/`purged` and `left_at`, `returned_at`, `purged_at` (ISO 8601 or null); 401 anonymous, 403 any other token, 404 unknown organization | -- |
-| `POST /lightsite/departure/:organization_id/:action` | trusted service, no body: `leave`, `close`, `return`, `purge`. 200 the same object (a repeat writes nothing); 409 the wrong state; 410 purged or past six calendar months from `left_at`; 404 any other action. A generic organization update cannot change these four fields | -- |
+| `GET /hosted/billing` | staff billing overview | -- |
+| `POST /hosted/schedule-tokens/:id/rotate` | replace that business's `lightsite:schedule` token; secret once | -- |
+| `POST /hosted/schedule-tokens/:id/revoke` | deactivate that business's schedule tokens | -- |
+| `POST /hosted/bookings/:id/move` | trusted workspace service moves a confirmed booking (`:id` is its meeting) for the business owner: body `{"organization_id", "starts_at"}`, an offered start; keeps the booked length and queues no mail (the caller sends the letter); 200 `{"starts_at", "ends_at"}`, 404 not that business's booking, 409 slot taken or not confirmed, 422 bad body or time; the 200 also carries `booking`, the signed booking hook object at the new time | -- |
+| `POST /hosted/bookings/:id/cancel` | trusted workspace service cancels a confirmed booking (`:id` is its meeting) for the business owner: body `{"organization_id"}`; the customer cancel's records, no mail queued (the caller sends the letter); 200 `{"booking"}` (state `cancelled`), also for a booking already cancelled (a safe retry), 404 not that business's booking, 409 neither confirmed nor cancelled, 422 bad body | -- |
+| `GET /hosted/departure/:organization_id` | trusted service reads leaving state: `state` `active`/`closing`/`closed`/`purged` and `left_at`, `returned_at`, `purged_at` (ISO 8601 or null); 401 anonymous, 403 any other token, 404 unknown organization | -- |
+| `POST /hosted/departure/:organization_id/:action` | trusted service, no body: `leave`, `close`, `return`, `purge`. 200 the same object (a repeat writes nothing); 409 the wrong state; 410 purged or past six calendar months from `left_at`; 404 any other action. A generic organization update cannot change these four fields | -- |
 | `GET /marketing_consent/current` | current marketing permission for one address (viewer, no-store) | -- |
 
 Hosted browser authentication (not bearer API routes): `GET /auth/hosted/start`

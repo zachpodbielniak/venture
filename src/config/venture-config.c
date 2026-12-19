@@ -166,8 +166,6 @@ static const VentureConfigSetting venture_config_settings[] = {
 
 	VC_INT("hosted-billing-organization-id", "hosted", "billing_organization_id", 0,
 	       "Organization that bills the hosted platform's businesses (the operator's own); 0 turns the hosted billing routes off"),
-	VC_INT("lightsite-billing-organization-id", "lightsite", "billing_organization_id", 0,
-	       "Deprecated spelling of hosted.billing_organization_id, read only when that is 0"),
 
 	VC_STR("quickbooks-client-id", "quickbooks", "client_id", "",
 	       "Intuit app client id for the one-time QuickBooks Online import; empty turns Connect off"),

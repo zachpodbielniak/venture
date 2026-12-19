@@ -78,7 +78,7 @@ static void switch_clock(Fixture *f, gint64 subscription, const gchar *column, g
 /* The issued total of the business's latest invoice, as the staff view reads it. */
 static gchar *switch_last_total(Fixture *f, const gchar *admin_token)
 {
-	g_autofree gchar *path = g_strdup_printf("/api/v1/lightsite/billing/%" G_GINT64_FORMAT, f->business);
+	g_autofree gchar *path = g_strdup_printf("/api/v1/hosted/billing/%" G_GINT64_FORMAT, f->business);
 	gchar *own = f->token;
 	g_autoptr(JsonNode) view = NULL;
 	f->token = (gchar *)admin_token;
@@ -92,7 +92,7 @@ static gchar *switch_last_total(Fixture *f, const gchar *admin_token)
 static void test_switch_unpublished(Fixture *f, gconstpointer unused)
 {
 	g_autofree gchar *enroll = switch_body(f->business, f->price, NULL);
-	g_autoptr(JsonNode) enrolled = call(f, "/api/v1/lightsite/billing/enroll", enroll, 201);
+	g_autoptr(JsonNode) enrolled = call(f, "/api/v1/hosted/billing/enroll", enroll, 201);
 	gint64 subscription = json_object_get_int_member(json_node_get_object(enrolled), "subscription_id");
 	gint64 annual = switch_price(f, f->billing, "year", "240 USD", TRUE);
 	g_autofree gchar *admin = switch_use_token(f, f->owner, VENTURE_USER_ROLE_EDITOR);
@@ -106,7 +106,7 @@ static void test_switch_unpublished(Fixture *f, gconstpointer unused)
 	JsonObject *answer, *current, *chosen, *next;
 	gint64 pending = -1, on = 0;
 	(void)unused;
-	preview = call(f, "/api/v1/lightsite/billing/switch-preview", preview_body, 200);
+	preview = call(f, "/api/v1/hosted/billing/switch-preview", preview_body, 200);
 	answer = json_node_get_object(preview);
 	current = json_object_get_object_member(answer, "current");
 	chosen = json_object_get_object_member(answer, "chosen");
@@ -134,9 +134,9 @@ static void test_switch_unpublished(Fixture *f, gconstpointer unused)
 	g_assert_cmpint(pending, ==, 0); g_assert_cmpint(on, ==, f->price);
 	g_assert_cmpuint(switch_invoices(f), ==, 0);
 	/* Confirmation must be explicit. */
-	refused = call(f, "/api/v1/lightsite/billing/switch", preview_body, 422); g_clear_pointer(&refused, json_node_unref);
-	refused = call(f, "/api/v1/lightsite/billing/switch", declined, 422); g_clear_pointer(&refused, json_node_unref);
-	done = call(f, "/api/v1/lightsite/billing/switch", confirm, 201);
+	refused = call(f, "/api/v1/hosted/billing/switch", preview_body, 422); g_clear_pointer(&refused, json_node_unref);
+	refused = call(f, "/api/v1/hosted/billing/switch", declined, 422); g_clear_pointer(&refused, json_node_unref);
+	done = call(f, "/api/v1/hosted/billing/switch", confirm, 201);
 	g_assert_cmpstr(json_object_get_string_member(json_node_get_object(done), "state"), ==, "scheduled");
 	g_assert_cmpint(json_object_get_int_member(json_object_get_object_member(json_node_get_object(done), "chosen"), "plan_price_id"), ==, annual);
 	g_clear_object(&sub); sub = switch_subscription(f, subscription);
@@ -144,7 +144,7 @@ static void test_switch_unpublished(Fixture *f, gconstpointer unused)
 	g_assert_cmpint(pending, ==, annual); g_assert_cmpint(on, ==, f->price);
 	g_assert_cmpuint(switch_invoices(f), ==, 0);
 	/* The same confirmation again is the same answer and writes nothing. */
-	again = call(f, "/api/v1/lightsite/billing/switch", confirm, 200);
+	again = call(f, "/api/v1/hosted/billing/switch", confirm, 200);
 	g_assert_true(json_node_equal(done, again));
 	/* Go-live issues the first bill, at the chosen price. */
 	g_date_time_unref(now); now = venture_time_now();
@@ -163,7 +163,7 @@ static void test_switch_unpublished(Fixture *f, gconstpointer unused)
 static void test_switch_published(Fixture *f, gconstpointer unused)
 {
 	g_autofree gchar *enroll = switch_body(f->business, f->price, NULL);
-	g_autoptr(JsonNode) enrolled = call(f, "/api/v1/lightsite/billing/enroll", enroll, 201);
+	g_autoptr(JsonNode) enrolled = call(f, "/api/v1/hosted/billing/enroll", enroll, 201);
 	gint64 subscription = json_object_get_int_member(json_node_get_object(enrolled), "subscription_id");
 	gint64 growth = switch_price(f, f->billing, "month", "20 USD", TRUE);
 	g_autoptr(GDateTime) now = venture_time_now(), end = NULL;
@@ -189,11 +189,11 @@ static void test_switch_published(Fixture *f, gconstpointer unused)
 	admin = switch_use_token(f, f->owner, VENTURE_USER_ROLE_EDITOR);
 	{
 		g_autofree gchar *body = switch_body(f->business, growth, NULL);
-		preview = call(f, "/api/v1/lightsite/billing/switch-preview", body, 200);
+		preview = call(f, "/api/v1/hosted/billing/switch-preview", body, 200);
 	}
 	g_assert_cmpstr(json_object_get_string_member(json_node_get_object(preview), "next_bill_at"), ==, end_text);
 	g_assert_false(json_object_get_boolean_member(json_node_get_object(preview), "starts_at_go_live"));
-	done = call(f, "/api/v1/lightsite/billing/switch", confirm, 201);
+	done = call(f, "/api/v1/hosted/billing/switch", confirm, 201);
 	g_assert_cmpstr(json_object_get_string_member(json_node_get_object(done), "next_bill_at"), ==, end_text);
 	/* Nothing today: no invoice, no credit note, the plan still the old one. */
 	g_assert_cmpuint(switch_invoices(f), ==, 1);
@@ -203,12 +203,12 @@ static void test_switch_published(Fixture *f, gconstpointer unused)
 	/* Changing their mind back to today's price is a switch like any other. */
 	{
 		g_autofree gchar *body = switch_body(f->business, f->price, "true");
-		back = call(f, "/api/v1/lightsite/billing/switch", body, 201);
+		back = call(f, "/api/v1/hosted/billing/switch", body, 201);
 		g_clear_pointer(&back, json_node_unref);
 		g_clear_object(&sub); sub = switch_subscription(f, subscription);
 		g_object_get(sub, "pending-plan-price-id", &pending, NULL);
 		g_assert_cmpint(pending, ==, f->price);
-		back = call(f, "/api/v1/lightsite/billing/switch", confirm, 201);
+		back = call(f, "/api/v1/hosted/billing/switch", confirm, 201);
 	}
 	/* The next bill, at the period end, is the whole new price. The end is
 	 * brought back to an hour ago so the renewal is not dated tomorrow. */
@@ -245,43 +245,43 @@ static void test_switch_refusals(Fixture *f, gconstpointer unused)
 	(void)unused;
 	offered[0] = retired; offered[1] = euro; offered[2] = foreign; offered[3] = 987654;
 	/* Another business and its owner. */
-	other = call(f, "/api/v1/lightsite/signups", "{\"idempotency_key\":\"switch-stranger\",\"email\":\"stranger@example.test\",\"issuer\":\"https://id.example.test\",\"subject\":\"stranger\",\"business_name\":\"Other business\",\"first_name\":\"Sam\",\"last_name\":\"Other\"}", 201);
+	other = call(f, "/api/v1/hosted/signups", "{\"idempotency_key\":\"switch-stranger\",\"email\":\"stranger@example.test\",\"issuer\":\"https://id.example.test\",\"subject\":\"stranger\",\"business_name\":\"Other business\",\"first_name\":\"Sam\",\"last_name\":\"Other\"}", 201);
 	stranger = json_object_get_int_member(json_node_get_object(other), "user_id");
 	admin = switch_use_token(f, f->owner, VENTURE_USER_ROLE_EDITOR);
 	/* Nothing to switch before enrollment. */
-	refused = call(f, "/api/v1/lightsite/billing/switch-preview", body, 422); g_clear_pointer(&refused, json_node_unref);
+	refused = call(f, "/api/v1/hosted/billing/switch-preview", body, 422); g_clear_pointer(&refused, json_node_unref);
 	{
 		gchar *own = f->token;
 		f->token = admin;
-		enrolled = call(f, "/api/v1/lightsite/billing/enroll", enroll, 201);
+		enrolled = call(f, "/api/v1/hosted/billing/enroll", enroll, 201);
 		/* The trusted service may preview for the owner it has checked. */
-		ok = call(f, "/api/v1/lightsite/billing/switch-preview", body, 200);
+		ok = call(f, "/api/v1/hosted/billing/switch-preview", body, 200);
 		f->token = own;
 	}
 	g_clear_pointer(&ok, json_node_unref);
-	ok = call(f, "/api/v1/lightsite/billing/switch-preview", body, 200);
+	ok = call(f, "/api/v1/hosted/billing/switch-preview", body, 200);
 	/* Not offered, retired, another currency, another organization's. */
 	for (i = 0; i < G_N_ELEMENTS(offered); i++) {
 		g_autofree gchar *wrong = switch_body(f->business, offered[i], NULL);
 		g_autofree gchar *wrong_confirm = switch_body(f->business, offered[i], "true");
-		refused = call(f, "/api/v1/lightsite/billing/switch-preview", wrong, 422); g_clear_pointer(&refused, json_node_unref);
-		refused = call(f, "/api/v1/lightsite/billing/switch", wrong_confirm, 422); g_clear_pointer(&refused, json_node_unref);
+		refused = call(f, "/api/v1/hosted/billing/switch-preview", wrong, 422); g_clear_pointer(&refused, json_node_unref);
+		refused = call(f, "/api/v1/hosted/billing/switch", wrong_confirm, 422); g_clear_pointer(&refused, json_node_unref);
 	}
 	/* Malformed requests. */
-	refused = call(f, "/api/v1/lightsite/billing/switch-preview", "{\"organization_id\":1}", 422); g_clear_pointer(&refused, json_node_unref);
-	refused = call(f, "/api/v1/lightsite/billing/switch-preview", "{\"organization_id\":\"1\",\"plan_price_id\":2}", 422); g_clear_pointer(&refused, json_node_unref);
+	refused = call(f, "/api/v1/hosted/billing/switch-preview", "{\"organization_id\":1}", 422); g_clear_pointer(&refused, json_node_unref);
+	refused = call(f, "/api/v1/hosted/billing/switch-preview", "{\"organization_id\":\"1\",\"plan_price_id\":2}", 422); g_clear_pointer(&refused, json_node_unref);
 	{
 		g_autofree gchar *extra = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT ",\"plan_price_id\":%" G_GINT64_FORMAT ",\"accepted\":true,\"note\":1}", f->business, annual);
-		refused = call(f, "/api/v1/lightsite/billing/switch", extra, 422); g_clear_pointer(&refused, json_node_unref);
+		refused = call(f, "/api/v1/hosted/billing/switch", extra, 422); g_clear_pointer(&refused, json_node_unref);
 	}
 	/* The owner's read-only token, and another business's owner, are refused. */
 	g_free(switch_use_token(f, f->owner, VENTURE_USER_ROLE_VIEWER));
-	refused = call(f, "/api/v1/lightsite/billing/switch-preview", body, 403); g_clear_pointer(&refused, json_node_unref);
+	refused = call(f, "/api/v1/hosted/billing/switch-preview", body, 403); g_clear_pointer(&refused, json_node_unref);
 	viewer = switch_use_token(f, stranger, VENTURE_USER_ROLE_EDITOR);
-	refused = call(f, "/api/v1/lightsite/billing/switch-preview", body, 403); g_clear_pointer(&refused, json_node_unref);
+	refused = call(f, "/api/v1/hosted/billing/switch-preview", body, 403); g_clear_pointer(&refused, json_node_unref);
 	{
 		g_autofree gchar *confirm = switch_body(f->business, annual, "true");
-		refused = call(f, "/api/v1/lightsite/billing/switch", confirm, 403); g_clear_pointer(&refused, json_node_unref);
+		refused = call(f, "/api/v1/hosted/billing/switch", confirm, 403); g_clear_pointer(&refused, json_node_unref);
 	}
 	{
 		g_autoptr(VentureEntity) sub = switch_subscription(f, json_object_get_int_member(json_node_get_object(enrolled), "subscription_id"));
@@ -293,8 +293,8 @@ static void test_switch_refusals(Fixture *f, gconstpointer unused)
 	g_free(f->token); f->token = g_strdup(admin);
 	{
 		g_autofree gchar *cancel = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT "}", f->business);
-		g_autoptr(JsonNode) cancelled = call(f, "/api/v1/lightsite/billing/cancel", cancel, 200);
+		g_autoptr(JsonNode) cancelled = call(f, "/api/v1/hosted/billing/cancel", cancel, 200);
 	}
-	refused = call(f, "/api/v1/lightsite/billing/switch-preview", body, 409);
+	refused = call(f, "/api/v1/hosted/billing/switch-preview", body, 409);
 	g_test_message("Switch refusals: before enrollment, unoffered prices, malformed bodies, viewer and stranger tokens, cancelled");
 }

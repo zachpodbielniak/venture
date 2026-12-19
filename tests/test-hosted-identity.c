@@ -299,7 +299,7 @@ static gint64 sign_up(Fixture *f, const gchar *key, const gchar *email, const gc
 		"\"subject\":\"%s\",\"business_name\":\"%s\",\"first_name\":\"Alex\",\"last_name\":\"Example\"}", key, email, f->provider.issuer, subject, name);
 	g_autofree gchar *body = NULL;
 	g_autoptr(JsonNode) node = NULL;
-	guint status = exchange(f, "POST", "/api/v1/lightsite/signups", NULL, f->admin_secret, "application/json", payload, &body, NULL);
+	guint status = exchange(f, "POST", "/api/v1/hosted/signups", NULL, f->admin_secret, "application/json", payload, &body, NULL);
 	if (status != 201) g_test_message("sign-up answered %u: %s", status, body);
 	g_assert_cmpuint(status, ==, 201);
 	node = json_of(body);

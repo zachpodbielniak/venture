@@ -6,10 +6,10 @@ static void test_cancel_early(Fixture *f, gconstpointer annual)
 	g_autofree gchar *enroll = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT ",\"plan_price_id\":%" G_GINT64_FORMAT "%s}",
 		f->business, f->price, annual ? ",\"payment_path\":\"installments\"" : "");
 	g_autofree gchar *body = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT "}", f->business);
-	const gchar *route = annual ? "/api/v1/lightsite/billing/prepay" : "/api/v1/lightsite/billing/enroll";
+	const gchar *route = annual ? "/api/v1/hosted/billing/prepay" : "/api/v1/hosted/billing/enroll";
 	g_autoptr(JsonNode) enrolled = call(f, route, enroll, 201);
-	g_autoptr(JsonNode) cancelled = call(f, "/api/v1/lightsite/billing/cancel", body, 200);
-	g_autoptr(JsonNode) replay = call(f, "/api/v1/lightsite/billing/cancel", body, 200);
+	g_autoptr(JsonNode) cancelled = call(f, "/api/v1/hosted/billing/cancel", body, 200);
+	g_autoptr(JsonNode) replay = call(f, "/api/v1/hosted/billing/cancel", body, 200);
 	g_autoptr(GError) error = NULL;
 	g_autoptr(GDateTime) now = venture_time_now(), future = g_date_time_add_days(now, 40);
 	g_autoptr(VentureEntity) sweep = g_object_new(VENTURE_TYPE_BILLING_REQUEST, "action", "renew-sweep", "at", future, NULL);
@@ -18,7 +18,7 @@ static void test_cancel_early(Fixture *f, gconstpointer annual)
 	g_autoptr(VentureEntity) sub = NULL;
 	gint state = 0;
 	guint i;
-	const gchar *queued[] = { "/api/v1/lightsite/billing/publish", "/api/v1/lightsite/billing/first-charge" };
+	const gchar *queued[] = { "/api/v1/hosted/billing/publish", "/api/v1/hosted/billing/first-charge" };
 	g_assert_true(json_node_equal(cancelled, replay));
 	g_assert_true(json_object_get_boolean_member(json_node_get_object(cancelled), "no_charge"));
 	g_assert_cmpstr(json_object_get_string_member(json_node_get_object(cancelled), "state"), ==, "cancelled");
@@ -27,10 +27,10 @@ static void test_cancel_early(Fixture *f, gconstpointer annual)
 		g_assert_true(json_node_equal(cancelled, delayed));
 	}
 	{
-		g_autoptr(JsonNode) setup_denied = call(f, "/api/v1/lightsite/billing/setup", body, 409);
+		g_autoptr(JsonNode) setup_denied = call(f, "/api/v1/hosted/billing/setup", body, 409);
 		g_autoptr(JsonNode) enroll_denied = call(f, route, enroll, 409);
 		g_autofree gchar *subscribe = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT ",\"plan_code\":\"team\",\"idempotency_key\":\"after-cancel\"}", f->business);
-		g_autoptr(JsonNode) subscribe_denied = call(f, "/api/v1/lightsite/billing/subscriptions", subscribe, 409);
+		g_autoptr(JsonNode) subscribe_denied = call(f, "/api/v1/hosted/billing/subscriptions", subscribe, 409);
 	}
 	venture_entity_set_organization_id(sweep, f->billing); save(f, sweep);
 	sub = venture_database_get(f->db, VENTURE_TYPE_CUSTOMER_SUBSCRIPTION,
@@ -40,7 +40,7 @@ static void test_cancel_early(Fixture *f, gconstpointer annual)
 	invoices = venture_database_find(f->db, query, &error); g_assert_no_error(error);
 	g_assert_cmpuint(invoices->len, ==, 0);
 	{
-		g_autofree gchar *view_path = g_strdup_printf("/api/v1/lightsite/billing/%" G_GINT64_FORMAT, f->business);
+		g_autofree gchar *view_path = g_strdup_printf("/api/v1/hosted/billing/%" G_GINT64_FORMAT, f->business);
 		g_autoptr(JsonNode) view = call(f, view_path, NULL, 200);
 		g_assert_cmpstr(json_object_get_string_member(json_node_get_object(view), "state"), ==, "cancelled");
 	}
@@ -51,7 +51,7 @@ static void test_cancel_late(Fixture *f, gconstpointer kind)
 {
 	g_autofree gchar *enroll = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT ",\"plan_price_id\":%" G_GINT64_FORMAT "}", f->business, f->price);
 	g_autofree gchar *body = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT "}", f->business);
-	g_autoptr(JsonNode) enrolled = call(f, "/api/v1/lightsite/billing/enroll", enroll, 201);
+	g_autoptr(JsonNode) enrolled = call(f, "/api/v1/hosted/billing/enroll", enroll, 201);
 	g_autoptr(JsonNode) published = NULL, cancelled = NULL;
 	g_autoptr(GError) error = NULL;
 	g_autoptr(GDateTime) now = venture_time_now();
@@ -59,9 +59,9 @@ static void test_cancel_late(Fixture *f, gconstpointer kind)
 	g_autoptr(VentureEntity) activate = g_object_new(VENTURE_TYPE_BILLING_REQUEST,
 		"action", "activate", "subscription-id", subscription, "at", now, NULL);
 	g_assert_cmpstr(kind, ==, "published");
-	published = call(f, "/api/v1/lightsite/billing/publish", body, 200);
+	published = call(f, "/api/v1/hosted/billing/publish", body, 200);
 	venture_entity_set_organization_id(activate, f->billing); save(f, activate);
-	cancelled = call(f, "/api/v1/lightsite/billing/cancel", body, 200);
+	cancelled = call(f, "/api/v1/hosted/billing/cancel", body, 200);
 	g_assert_false(json_object_get_boolean_member(json_node_get_object(cancelled), "no_charge"));
 	g_assert_cmpstr(json_object_get_string_member(json_node_get_object(cancelled), "state"), ==, "cancel_at_period_end");
 	{
@@ -93,7 +93,7 @@ static void test_cancel_unpublished_late(Fixture *f, gconstpointer days)
 {
 	g_autofree gchar *enroll = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT ",\"plan_price_id\":%" G_GINT64_FORMAT "}", f->business, f->price);
 	g_autofree gchar *body = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT "}", f->business);
-	g_autoptr(JsonNode) enrolled = call(f, "/api/v1/lightsite/billing/enroll", enroll, 201);
+	g_autoptr(JsonNode) enrolled = call(f, "/api/v1/hosted/billing/enroll", enroll, 201);
 	g_autoptr(JsonNode) cancelled = NULL, replay = NULL;
 	g_autoptr(GError) error = NULL;
 	g_autoptr(GDateTime) now = venture_time_now(), future = g_date_time_add_days(now, 40);
@@ -105,8 +105,8 @@ static void test_cancel_unpublished_late(Fixture *f, gconstpointer days)
 	gint state = 0;
 	JsonObject *object;
 	hosted_backdate(f, enrolled, ago, FALSE);
-	cancelled = call(f, "/api/v1/lightsite/billing/cancel", body, 200);
-	replay = call(f, "/api/v1/lightsite/billing/cancel", body, 200);
+	cancelled = call(f, "/api/v1/hosted/billing/cancel", body, 200);
+	replay = call(f, "/api/v1/hosted/billing/cancel", body, 200);
 	object = json_node_get_object(cancelled);
 	g_assert_true(json_node_equal(cancelled, replay));
 	g_assert_true(json_object_get_boolean_member(object, "no_charge"));
@@ -128,7 +128,7 @@ static void test_cancel_published_prepaid(Fixture *f, gconstpointer unused)
 {
 	g_autofree gchar *enroll = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT ",\"plan_price_id\":%" G_GINT64_FORMAT ",\"payment_path\":\"single\"}", f->business, f->price);
 	g_autofree gchar *body = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT "}", f->business);
-	g_autoptr(JsonNode) enrolled = call(f, "/api/v1/lightsite/billing/prepay", enroll, 201);
+	g_autoptr(JsonNode) enrolled = call(f, "/api/v1/hosted/billing/prepay", enroll, 201);
 	g_autoptr(JsonNode) cancelled = NULL;
 	g_autoptr(GError) error = NULL;
 	g_autoptr(GDateTime) before = venture_time_now(), after = NULL, earliest = NULL, latest = NULL, effective = NULL, stored = NULL;
@@ -142,7 +142,7 @@ static void test_cancel_published_prepaid(Fixture *f, gconstpointer unused)
 	/* No Stripe connection: publication still commits go_live_at, then
 	 * collection is refused as the business's missing setup -- 409
 	 * not_configured since VENTURE #646, which was a 500 "config". */
-	published = call(f, "/api/v1/lightsite/billing/publish", body, 409);
+	published = call(f, "/api/v1/hosted/billing/publish", body, 409);
 	g_assert_cmpstr(json_object_get_string_member(json_node_get_object(published), "error"), ==, "not_configured");
 	{
 		g_autoptr(OrmResult) rows = venture_database_query_raw(f->db,
@@ -153,7 +153,7 @@ static void test_cancel_published_prepaid(Fixture *f, gconstpointer unused)
 	after = venture_time_now();
 	earliest = g_date_time_add_months(before, 24);
 	latest = g_date_time_add_months(after, 24);
-	cancelled = call(f, "/api/v1/lightsite/billing/cancel", body, 200);
+	cancelled = call(f, "/api/v1/hosted/billing/cancel", body, 200);
 	g_assert_false(json_object_get_boolean_member(json_node_get_object(cancelled), "no_charge"));
 	g_assert_cmpstr(json_object_get_string_member(json_node_get_object(cancelled), "state"), ==, "cancel_at_period_end");
 	effective = venture_time_from_string(json_object_get_string_member(json_node_get_object(cancelled), "effective_at"), &error);
@@ -183,14 +183,14 @@ static void test_cancel_published_prepaid(Fixture *f, gconstpointer unused)
 static void test_cancel_missing(Fixture *f, gconstpointer unused)
 {
 	g_autofree gchar *body = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT "}", f->business);
-	g_autoptr(JsonNode) missing = call(f, "/api/v1/lightsite/billing/cancel", body, 404);
-	g_autoptr(JsonNode) malformed = call(f, "/api/v1/lightsite/billing/cancel", "{\"organization_id\":\"wrong\"}", 422);
+	g_autoptr(JsonNode) missing = call(f, "/api/v1/hosted/billing/cancel", body, 404);
+	g_autoptr(JsonNode) malformed = call(f, "/api/v1/hosted/billing/cancel", "{\"organization_id\":\"wrong\"}", 422);
 	(void)unused;
 	{
 		g_autofree gchar *original = g_steal_pointer(&f->token);
 		g_autoptr(JsonNode) anonymous = NULL;
 		f->token = g_strdup("");
-		anonymous = call(f, "/api/v1/lightsite/billing/cancel", body, 401);
+		anonymous = call(f, "/api/v1/hosted/billing/cancel", body, 401);
 		g_free(f->token); f->token = g_steal_pointer(&original);
 	}
 }

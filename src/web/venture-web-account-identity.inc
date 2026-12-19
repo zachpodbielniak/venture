@@ -49,7 +49,7 @@ venture_web_account_identity(HtmxRequest *request, GHashTable *params, gpointer 
 	return account_identity_finish(response);
 }
 
-/* POST /api/v1/lightsite/signups. A closed object of seven strings, plus
+/* POST /api/v1/hosted/signups. A closed object of seven strings, plus
  * an optional eighth, "timezone", at most 4096 bytes; only a bearer token
  * reaches the service, which decides the authority. A browser session is
  * refused as no service credential. */
@@ -147,7 +147,7 @@ owner_finish(HtmxResponse *response)
 	return account_request_finish(response, "Lightsite owner");
 }
 
-/* GET /api/v1/lightsite/owner?issuer=&subject=. The sign-up's authority:
+/* GET /api/v1/hosted/owner?issuer=&subject=. The sign-up's authority:
  * only a bearer token reaches the service; a browser session is refused as
  * no service credential. */
 static HtmxResponse *

@@ -68,7 +68,7 @@ static const gchar *const venture_web_writing_gets[] = {
 	"/api/v1/budget_reports",
 	"/budgets",
 	"/books/year-end-pack.zip",
-	"/api/v1/lightsite/billing/:organization_id/made-back",
+	"/api/v1/hosted/billing/:organization_id/made-back",
 	"/pub/form/:token/resume/:capability",
 	"/pub/form/:token/confirm/:capability",
 	"/t/o/:token",			/* sequence tracking: an open */
@@ -439,40 +439,17 @@ venture_web_route_dispatch(HtmxRequest *request, GHashTable *params, gpointer da
 }
 
 /*
- * The hosted platform's generic spelling of a Lightsite route (VENTURE
- * #700), or NULL for any other pattern. VENTURE serves one trusted hosted
- * platform; Lightsite is the first, and its routes were named after it.
- * Every such route is also served under a name that says what it is --
- * /api/v1/hosted/..., /hooks/hosted/..., .../hosted-areas -- by the same
- * handler, classification and guard, so a second platform (or Lightsite's
- * next client) uses those. The old spellings stay until Lightsite's client
- * has moved, then go in a later minor.
+ * Registers @callback for @method and @pattern on the server's router.
+ * Every route goes through here: classified routes
+ * (venture_web_server_add_classified_route()) and the few added to the
+ * router directly. The hosted platform's routes have one spelling,
+ * /api/v1/hosted/..., /hooks/hosted/... and .../hosted-areas; the
+ * /api/v1/lightsite/ spellings that #700 kept beside them were removed in
+ * 0.16.0 once Lightsite's client had moved.
  */
-static gchar *
-venture_web_hosted_alias(const gchar *pattern)
-{
-	static const struct { const gchar *from; const gchar *to; } prefixes[] = {
-		{ "/api/v1/lightsite/", "/api/v1/hosted/" },
-		{ "/hooks/lightsite/", "/hooks/hosted/" },
-	};
-	static const gchar areas[] = "/api/v1/organizations/:organization_id/lightsite-areas";
-	guint i;
-
-	if (NULL == pattern)
-		return NULL;
-	for (i = 0; i < G_N_ELEMENTS(prefixes); i++)
-		if (g_str_has_prefix(pattern, prefixes[i].from))
-			return g_strconcat(prefixes[i].to, pattern + strlen(prefixes[i].from), NULL);
-	if (0 == g_strcmp0(pattern, areas))
-		return g_strdup("/api/v1/organizations/:organization_id/hosted-areas");
-	return NULL;
-}
-
-/* One route on the router, @declared naming the spelling the writing-GET
- * list knows it by. */
 static void
-venture_web_route_add_one(VentureWebServer *self, HtmxMethod method, const gchar *pattern,
-	const gchar *declared, HtmxRouteCallback callback, gpointer user_data)
+venture_web_route_add(VentureWebServer *self, HtmxMethod method, const gchar *pattern,
+	HtmxRouteCallback callback, gpointer user_data)
 {
 	VentureWebRoute *route = g_new0(VentureWebRoute, 1);
 
@@ -482,28 +459,11 @@ venture_web_route_add_one(VentureWebServer *self, HtmxMethod method, const gchar
 	route->pattern = g_strdup(pattern);
 	route->method = method;
 	route->writing = HTMX_METHOD_GET != method && HTMX_METHOD_HEAD != method;
-	if (!route->writing && venture_web_get_declared_writing(declared))
+	if (!route->writing && venture_web_get_declared_writing(pattern))
 		route->writing = TRUE;
 	g_ptr_array_add(self->routes, route);
 	htmx_router_add_route(htmx_server_get_router(self->server), method, pattern,
 		venture_web_route_dispatch, route);
-}
-
-/*
- * Registers @callback for @method and @pattern on the server's router.
- * Every route goes through here: classified routes
- * (venture_web_server_add_classified_route()) and the few added to the
- * router directly.
- */
-static void
-venture_web_route_add(VentureWebServer *self, HtmxMethod method, const gchar *pattern,
-	HtmxRouteCallback callback, gpointer user_data)
-{
-	g_autofree gchar *alias = venture_web_hosted_alias(pattern);
-
-	venture_web_route_add_one(self, method, pattern, pattern, callback, user_data);
-	if (NULL != alias)
-		venture_web_route_add_one(self, method, alias, pattern, callback, user_data);
 }
 
 /*

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /*
- * POST /api/v1/lightsite/bookings/:id/move: Lightsite's daemon moving a
+ * POST /api/v1/hosted/bookings/:id/move: Lightsite's daemon moving a
  * confirmed booking because the business owner rescheduled it. The trusted
  * service token is the authority; :id is the booking's meeting and
  * organization_id the business it must belong to.
@@ -112,7 +112,7 @@ static void setup(Fixture *f, gconstpointer unused)
 	f->server = venture_web_server_new(f->context, &error); g_assert_no_error(error);
 	g_assert_true(venture_web_server_start(f->server, &error)); g_assert_no_error(error);
 	f->session = soup_session_new();
-	business = post(f, "/api/v1/lightsite/signups",
+	business = post(f, "/api/v1/hosted/signups",
 		"{\"idempotency_key\":\"move-owner\",\"email\":\"owner@example.test\",\"issuer\":\"https://id.example.test\",\"subject\":\"move-owner\",\"business_name\":\"" BUSINESS_NAME "\",\"first_name\":\"Alex\",\"last_name\":\"Example\"}",
 		TRUE, 201);
 	f->business = json_object_get_int_member(json_node_get_object(business), "organization_id");
@@ -162,7 +162,7 @@ static VentureEntity *book(Fixture *f, const gchar *start, const gchar *email)
 
 static gchar *move_path(gint64 id)
 {
-	return g_strdup_printf("/api/v1/lightsite/bookings/%" G_GINT64_FORMAT "/move", id);
+	return g_strdup_printf("/api/v1/hosted/bookings/%" G_GINT64_FORMAT "/move", id);
 }
 
 static gchar *move_body(gint64 organization, const gchar *start)
@@ -355,7 +355,7 @@ static void test_invalid(Fixture *f, gconstpointer unused)
 		g_autoptr(JsonNode) answer = post(f, path, bodies[i], TRUE, 422);
 	}
 	{
-		g_autoptr(JsonNode) answer = post(f, "/api/v1/lightsite/bookings/abc/move", good, TRUE, 422);
+		g_autoptr(JsonNode) answer = post(f, "/api/v1/hosted/bookings/abc/move", good, TRUE, 422);
 	}
 	g_assert_cmpint(letters(f, NULL), ==, 1);
 }

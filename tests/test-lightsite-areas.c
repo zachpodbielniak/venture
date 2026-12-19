@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* GET /api/v1/organizations/{id}/lightsite-areas?types= names the asked
+/* GET /api/v1/organizations/{id}/hosted-areas?types= names the asked
  * types this caller may open. A type whose list is 403 or 404 is absent.
  * A type that was not asked is absent. No types list is 422. A missing
  * organization is 404. No credential is 401. */
@@ -139,7 +139,7 @@ static void setup_business(Fixture *f, gconstpointer unused)
 	g_autoptr(JsonNode) business = NULL;
 	gint64 owner;
 	setup(f, unused);
-	business = post(f, "/api/v1/lightsite/signups",
+	business = post(f, "/api/v1/hosted/signups",
 		"{\"idempotency_key\":\"areas-owner\",\"email\":\"owner@example.test\",\"issuer\":\"https://id.example.test\",\"subject\":\"areas-owner\",\"business_name\":\"Example Grooming\",\"first_name\":\"Alex\",\"last_name\":\"Example\"}", 201);
 	f->business = json_object_get_int_member(json_node_get_object(business), "organization_id");
 	owner = json_object_get_int_member(json_node_get_object(business), "user_id");
@@ -171,14 +171,14 @@ static guint type_count(JsonNode *body, const gchar *type)
 static void test_areas(Fixture *f, gconstpointer unused)
 {
 	g_autofree gchar *path = g_strdup_printf("/api/v1/organizations/%" G_GINT64_FORMAT
-		"/lightsite-areas?types=company,invoice,user,calendar,receivables,dunning_worklist,unpaid,not_a_type", f->business);
+		"/hosted-areas?types=company,invoice,user,calendar,receivables,dunning_worklist,unpaid,not_a_type", f->business);
 	g_autofree gchar *twice = g_strdup_printf("/api/v1/organizations/%" G_GINT64_FORMAT
-		"/lightsite-areas?types=company,company,invoice", f->business);
-	g_autofree gchar *bare = g_strdup_printf("/api/v1/organizations/%" G_GINT64_FORMAT "/lightsite-areas", f->business);
+		"/hosted-areas?types=company,company,invoice", f->business);
+	g_autofree gchar *bare = g_strdup_printf("/api/v1/organizations/%" G_GINT64_FORMAT "/hosted-areas", f->business);
 	g_autofree gchar *bad = g_strdup_printf("/api/v1/organizations/%" G_GINT64_FORMAT
-		"/lightsite-areas?types=Company", f->business);
+		"/hosted-areas?types=Company", f->business);
 	g_autofree gchar *missing = g_strdup_printf("/api/v1/organizations/%" G_GINT64_FORMAT
-		"/lightsite-areas?types=company", f->business + 1000);
+		"/hosted-areas?types=company", f->business + 1000);
 	g_autoptr(GString) many = g_string_new(NULL);
 	g_autofree gchar *too_many = NULL;
 	g_autoptr(JsonNode) anon = NULL, body = NULL, again = NULL, bare_body = NULL, bad_body = NULL, gone = NULL, huge = NULL;
@@ -204,7 +204,7 @@ static void test_areas(Fixture *f, gconstpointer unused)
 	bad_body = exchange(f, bad, TRUE, 422);
 	g_clear_pointer(&bad_body, json_node_unref);
 	for (i = 0; i < 65; i++) g_string_append(many, i ? ",company" : "company");
-	too_many = g_strdup_printf("/api/v1/organizations/%" G_GINT64_FORMAT "/lightsite-areas?types=%s", f->business, many->str);
+	too_many = g_strdup_printf("/api/v1/organizations/%" G_GINT64_FORMAT "/hosted-areas?types=%s", f->business, many->str);
 	huge = exchange(f, too_many, TRUE, 422);
 	g_clear_pointer(&huge, json_node_unref);
 	gone = exchange(f, missing, TRUE, 404);
@@ -214,6 +214,6 @@ static void test_areas(Fixture *f, gconstpointer unused)
 int main(int argc, char **argv)
 {
 	g_test_init(&argc, &argv, NULL);
-	g_test_add("/lightsite-areas/caller-types", Fixture, NULL, setup_business, test_areas, teardown);
+	g_test_add("/hosted-areas/caller-types", Fixture, NULL, setup_business, test_areas, teardown);
 	return g_test_run();
 }

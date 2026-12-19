@@ -526,7 +526,7 @@ hosted_race(Fixture *f, FakeTransport *fake, gint64 business, const gchar *secre
 	g_autofree gchar *state_dir = NULL, *body = NULL, *auth = NULL;
 	RaceWait wait = { second, fake, hold_key };
 	gboolean queued;
-	g_object_set(f->config, "lightsite-billing-organization-id", f->organization_id, NULL);
+	g_object_set(f->config, "hosted-billing-organization-id", f->organization_id, NULL);
 	server = start_server(f, &state_dir);
 	body = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT "}", business);
 	auth = g_strconcat("Bearer ", secret, NULL);
@@ -577,7 +577,7 @@ hosted_money_back_race(Fixture *f, FakeTransport *fake, gint64 business, const g
 		fake->hold_url = "/refunds";
 	}
 	queued = hosted_race(f, fake, business, secret,
-		"/api/v1/lightsite/billing/money-back", "/api/v1/lightsite/billing/money-back", &one, &two, key);
+		"/api/v1/hosted/billing/money-back", "/api/v1/hosted/billing/money-back", &one, &two, key);
 	fake->hold_method = fake->hold_url = NULL;
 	g_assert_cmpuint(one.status, ==, 200);
 	g_assert_cmpuint(two.status, ==, 200);
@@ -648,7 +648,7 @@ test_hosted_card_race(Fixture *f, gconstpointer data)
 	fake->hold_method = "POST";
 	fake->hold_url = "/checkout/sessions";
 	refused = g_atomic_int_get(&fake->keys_refused);
-	path = g_strdup_printf("/api/v1/lightsite/billing/%s", change ? "change-card" : "setup");
+	path = g_strdup_printf("/api/v1/hosted/billing/%s", change ? "change-card" : "setup");
 	queued = hosted_race(f, fake, business, secret, path, path, &one, &two, key);
 	fake->hold_method = fake->hold_url = NULL;
 	g_test_message("Idempotency keys refused while in flight: %d", g_atomic_int_get(&fake->keys_refused) - refused);
@@ -793,7 +793,7 @@ test_hosted_action_race(Fixture *f, gconstpointer data)
 	subscription = json_object_get_int_member(json_node_get_object(enrolled), "subscription_id");
 	key = hosted_customer_key(f, subscription);
 	if (!card) hosted_save_card(f, provider, business);
-	g_object_set(f->config, "lightsite-billing-organization-id", f->organization_id, NULL);
+	g_object_set(f->config, "hosted-billing-organization-id", f->organization_id, NULL);
 	server = start_server(f, &state_dir);
 	body = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT "}", business);
 	auth = g_strconcat("Bearer ", secret, NULL);
@@ -807,13 +807,13 @@ test_hosted_action_race(Fixture *f, gconstpointer data)
 		 * waited, asks for the same page rather than finding a saved card. */
 		fake->setup_open = TRUE;
 		fake->hold_url = "/checkout/sessions";
-		hosted_path = g_strdup("/api/v1/lightsite/billing/setup");
+		hosted_path = g_strdup("/api/v1/hosted/billing/setup");
 		action_path = g_strdup_printf("/api/v1/customer_subscription/%" G_GINT64_FORMAT "/actions/authorize_payment", subscription);
 		action.body = "limit=10+USD";
 	} else {
 		/* The collection's first step: POST /v1/invoices. */
 		fake->hold_url = "/invoices";
-		hosted_path = g_strdup("/api/v1/lightsite/billing/publish");
+		hosted_path = g_strdup("/api/v1/hosted/billing/publish");
 	}
 	refused = g_atomic_int_get(&fake->keys_refused);
 	first = action_first ? &action : &hosted;
@@ -969,7 +969,7 @@ test_hosted_verify_race(Fixture *f, gconstpointer data)
 		g_assert_cmpuint(authorizations->len, ==, 1);
 		authorization = venture_entity_get_id(g_ptr_array_index(authorizations, 0));
 	}
-	g_object_set(f->config, "lightsite-billing-organization-id", f->organization_id, NULL);
+	g_object_set(f->config, "hosted-billing-organization-id", f->organization_id, NULL);
 	server = start_server(f, &state_dir);
 	body = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT "}", business);
 	auth = g_strconcat("Bearer ", secret, NULL);
@@ -980,7 +980,7 @@ test_hosted_verify_race(Fixture *f, gconstpointer data)
 	fake->hold_method = "GET";
 	fake->hold_url = "/checkout/sessions/cs_";
 	fake_hold(fake, 1);
-	slow_call_start(&hosted, server, "/api/v1/lightsite/billing/setup");
+	slow_call_start(&hosted, server, "/api/v1/hosted/billing/setup");
 	fake_wait_held(fake, 1);
 	{
 		/* The timer's stack: no fiber, no actor, no transaction. */
@@ -1093,7 +1093,7 @@ test_hosted_setup_timer_race(Fixture *f, gconstpointer data)
 	g_clear_pointer(&result, g_free);
 	g_clear_pointer(&status, g_free);
 
-	g_object_set(f->config, "lightsite-billing-organization-id", f->organization_id, NULL);
+	g_object_set(f->config, "hosted-billing-organization-id", f->organization_id, NULL);
 	server = start_server(f, &state_dir);
 	body = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT "}", business);
 	auth = g_strconcat("Bearer ", secret, NULL);
@@ -1108,7 +1108,7 @@ test_hosted_setup_timer_race(Fixture *f, gconstpointer data)
 	fake->hold_url = "/checkout/sessions/cs_";
 	fake_hold(fake, 1);
 	calls_before = fake->calls;
-	slow_call_start(&hosted, server, "/api/v1/lightsite/billing/setup");
+	slow_call_start(&hosted, server, "/api/v1/hosted/billing/setup");
 	fake_wait_held(fake, 1);
 	/* The held read has not been answered, so it has not been counted. */
 	g_assert_cmpuint(fake->calls, ==, calls_before);
@@ -1312,7 +1312,7 @@ test_hosted_saved_card(Fixture *f, gconstpointer data)
 		g_autofree gchar *key = lightsite_hold_key(f, business);
 		gint refused = g_atomic_int_get(&((FakeTransport *)transport)->keys_refused);
 		hosted_race(f, (FakeTransport *)transport, business, secret,
-			"/api/v1/lightsite/billing/publish", "/api/v1/lightsite/billing/first-charge", &publish, &first, key);
+			"/api/v1/hosted/billing/publish", "/api/v1/hosted/billing/first-charge", &publish, &first, key);
 		g_test_message("Idempotency keys refused while in flight: %d",
 			g_atomic_int_get(&((FakeTransport *)transport)->keys_refused) - refused);
 		g_assert_cmpuint(publish.status, ==, 200);
@@ -1401,7 +1401,7 @@ test_hosted_slow_provider(Fixture *f, gconstpointer data)
 	gboolean fails = data && !g_strcmp0(data, "fails");
 	gint64 business = hosted_enrolled(f, transport, &provider, &secret, &scope, &enrolled);
 	g_clear_object(&scope);
-	g_object_set(f->config, "lightsite-billing-organization-id", f->organization_id, NULL);
+	g_object_set(f->config, "hosted-billing-organization-id", f->organization_id, NULL);
 	server = start_server(f, &state_dir);
 	body = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT "}", business);
 	auth = g_strconcat("Bearer ", secret, NULL);
@@ -1409,7 +1409,7 @@ test_hosted_slow_provider(Fixture *f, gconstpointer data)
 	health.host = "example.test";
 	fake_hold(fake, 1);
 	fake->hold_times_out = fails;
-	slow_call_start(&card, server, "/api/v1/lightsite/billing/setup");
+	slow_call_start(&card, server, "/api/v1/hosted/billing/setup");
 	fake_wait_held(fake, 1);
 	slow_call_start(&health, server, "/api/v1/health");
 	slow_call_finish(&health);
@@ -1458,7 +1458,7 @@ test_hosted_slow_provider_order(Fixture *f, gconstpointer data)
 		json_object_get_int_member(json_node_get_object(enrolled), "plan_price_id"), &created, &error);
 	g_assert_no_error(error); g_assert_true(created);
 	g_clear_object(&scope);
-	g_object_set(f->config, "lightsite-billing-organization-id", f->organization_id, NULL);
+	g_object_set(f->config, "hosted-billing-organization-id", f->organization_id, NULL);
 	server = start_server(f, &state_dir);
 	body = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT "}", business);
 	second_body = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT "}", other);
@@ -1469,9 +1469,9 @@ test_hosted_slow_provider_order(Fixture *f, gconstpointer data)
 	/* The first Stripe call of each page is held: ticket 0 is the first
 	 * page's, because the second is sent only once it is held. */
 	fake_hold(fake, 2);
-	slow_call_start(&first, server, "/api/v1/lightsite/billing/setup");
+	slow_call_start(&first, server, "/api/v1/hosted/billing/setup");
 	fake_wait_held(fake, 1);
-	slow_call_start(&later, server, "/api/v1/lightsite/billing/setup");
+	slow_call_start(&later, server, "/api/v1/hosted/billing/setup");
 	fake_wait_held(fake, 2);
 	fake_release(fake, 0);
 	slow_call_finish(&first);
