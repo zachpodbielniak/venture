@@ -292,7 +292,7 @@ Authenticated `GET /api/v1/forms/:id/definition` returns published fields,
 labels, constraints and stable choice IDs for native rendering, without visitor
 capabilities or internal mappings. Read the returned `form_id`/`form_version`.
 Lightsite's daemon posts signed complete answers to
-`/hooks/lightsite/:site/:connection/forms`, preserving its original
+`/hooks/hosted/:site/:connection/forms`, preserving its original
 `submission_id` on retries. Origin comes from Venture's paired site, not the
 browser payload. This uses ordinary form lead mappings and receipts; it does
 not create invoices/quotes. Payments, bookings, uploads and double opt-in use

@@ -101,7 +101,7 @@ Written bottom-up, because a module may only require what precedes it:
 | =oidc= | orgaccess, mfa, integrations | oidc_identity; explicit provider linking at =/account/oidc=, =/auth/oidc/callback=, =/organizations/:id/settings/oidc= | =oidc.enabled= (opt-in) |
 | =ai_providers= | orgaccess, integrations | ai_configuration, ai_platform_offer, ai_grant, ai_usage_period, ai_usage; =/organizations/:id/settings/ai=, =/settings/ai/platform= | |
 | =marketing= | mail, sequences, leads | marketing_list, marketing_member, marketing_consent, marketing_send, marketing_recipient, marketing_event; =marketing_performance=; =/marketing/*= | |
-| =attribution= | leads, integrations | attribution_site, attribution_visitor, attribution_touch, attribution_submission, attribution_binding; =attribution=; =/attribution.js=, =/attribution/:site/:operation=, =/hooks/lightsite/:site/:connection=, =/organizations/:id/settings/attribution= | |
+| =attribution= | leads, integrations | attribution_site, attribution_visitor, attribution_touch, attribution_submission, attribution_binding; =attribution=; =/attribution.js=, =/attribution/:site/:operation=, =/hooks/hosted/:site/:connection=, =/organizations/:id/settings/attribution= | |
 | =sales_performance= | orgaccess, leads, pipelines | sales_territory, sales_quota, sales_credit, sales_assignment; =sales_attainment= | |
 | =market= | sales (suggests marketdata) | price_observation, listing; =listing_performance=, =price_history= (see [[file:market.org][Market]]) | |
 | =production= | sales (suggests market, goods) | recipe, recipe_component; the =craft= action on a recipe; =recipe_margin= (see [[file:production.org][Production]]) | |

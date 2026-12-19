@@ -1519,7 +1519,7 @@ this relay instead uses the published Venture =form_id= and its own mappings.
 The daemon must select that form from its authorized site configuration, not
 from a browser-selected organization or credential.
 
-=POST /hooks/lightsite/SITE_UUID/CONNECTION_ID/forms= takes a maximum 32768-byte
+=POST /hooks/hosted/SITE_UUID/CONNECTION_ID/forms= takes a maximum 32768-byte
 JSON object, authenticated before parsing using the existing timestamp/HMAC
 headers. Sign the exact UTF-8 bytes =timestamp + newline + body= using the
 64-character secret as UTF-8 text. =X-Venture-Timestamp= is Unix seconds within

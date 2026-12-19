@@ -106,6 +106,13 @@ memberships, which is how an agent is confined to one organization.
 
 ## Skill baseline -- maintained
 
+The trusted hosted platform (VENTURE #700): every `/api/v1/lightsite/...`
+route also answers as `/api/v1/hosted/...` (and `/hooks/hosted/...`,
+`/organizations/:id/hosted-areas`), same handler and guard; config
+`hosted.billing_organization_id`, with `lightsite.*` read only when it is 0.
+Use the generic spellings; the old ones are deprecated
+(operations.md, `docs/hosted-workspaces.org`).
+
 0.14.0 (2026-12-19): every record carries `recorded_by`, `changed_by`
 and `assigned_to`, filterable with `me` (records.md); invoice payment
 plans are paid online part by part; `transactions` covers payouts, fees,
@@ -180,7 +187,7 @@ same commit and moves this baseline.
 Hosted browser sign-in for an enrolled owner is in the platform guide and
 the route index. Trusted sign-up requires `first_name` and `last_name`;
 the old five-member body is refused (operations.md).
-`GET /api/v1/lightsite/owner?issuer=&subject=` reads that sign-up back for
+`GET /api/v1/hosted/owner?issuer=&subject=` reads that sign-up back for
 the same trusted token (operations.md, api-routes.md). Events and the
 unified calendar are the planner guide. Durable business outcomes and
 their replay route are in the automation guide. A lead email keeps its
@@ -211,7 +218,7 @@ before the Setup read; the return page and the Stripe timer confirm the
 card (billing.md).
 
 The card on file (brand, last four, expiry in the hosted billing view) and
-the owner's card change (`POST /lightsite/billing/change-card`, a second
+the owner's card change (`POST /hosted/billing/change-card`, a second
 Setup that replaces the card only once Stripe confirms it) were added after
 `ec60e31b` (2026-11-07, server version 0.9.0); see billing.md,
 api-routes.md and data-model-revenue.md.
@@ -287,7 +294,7 @@ CRM import keeps attachment bytes and dated commercial history (`crm.md`).
 The staff billing overview reads each kind once for every Lightsite
 customer, including Stripe bindings and past-due balances
 (`docs/lightsite-billing.org`).
-`GET /api/v1/organizations/ID/lightsite-areas?types=` names which asked
+`GET /api/v1/organizations/ID/hosted-areas?types=` names which asked
 area types this caller may open. A referral program's
 `refund_window_days` revokes a reward after a refund inside that window
 and leaves the credit note in the books (`crm.md`).
@@ -480,14 +487,14 @@ ids, notes) in words.
 | Request | Answer | Guide |
 |---|---|---|
 | "Change the text quiet hours" (or any workflow default) | `venturectl settings set telephony.quiet-hours 20:00-07:00`; `settings list` names every key; one audit entry | [platform.md](references/platform.md) |
-| "Provision a Lightsite owner" | `POST /api/v1/lightsite/signups`: seven strings, including `first_name` and `last_name`, plus optional `timezone`; the old five-member body is 422 | [operations.md](references/operations.md) |
-| "Move a Lightsite business's leaving state" | `GET`/`POST /api/v1/lightsite/departure/:organization_id[/:action]` with the trusted sign-up token; `leave`, `close`, `return`, `purge`; do not edit the four organization fields | [operations.md](references/operations.md) |
-| "Which business did this Lightsite sign-in get?" | `GET /api/v1/lightsite/owner?issuer=&subject=` with the trusted sign-up token; earliest receipt; no-store | [operations.md](references/operations.md) |
+| "Provision a Lightsite owner" | `POST /api/v1/hosted/signups`: seven strings, including `first_name` and `last_name`, plus optional `timezone`; the old five-member body is 422 | [operations.md](references/operations.md) |
+| "Move a Lightsite business's leaving state" | `GET`/`POST /api/v1/hosted/departure/:organization_id[/:action]` with the trusted sign-up token; `leave`, `close`, `return`, `purge`; do not edit the four organization fields | [operations.md](references/operations.md) |
+| "Which business did this Lightsite sign-in get?" | `GET /api/v1/hosted/owner?issuer=&subject=` with the trusted sign-up token; earliest receipt; no-store | [operations.md](references/operations.md) |
 | "Use an owner's provider token" | link and verify issuer/subject; check current authority | [platform.md](references/platform.md) |
 | "Sign an enrolled owner into the browser" | `hosted.identity_browser_client`, then Continue with Lightsite; never creates an account | [platform.md](references/platform.md) |
 | "Bill a Lightsite business" | bind its plan through the operator's billing organization | [billing.md](references/billing.md) |
-| "Enroll a hosted business or credit the guarantee" | trusted `/api/v1/lightsite/billing/enroll` (thirty-day setup window, no charge before go-live), `prepay`, `setup`, `publish` (`published_at` optional; publication is what first invoices), `first-charge`, `cancel` (unpublished and uninvoiced is free), `money-back` (thirty days from go-live), `guarantee`; `made-back` and `notifications` are reads | [billing.md](references/billing.md) |
-| "Let an owner switch their Lightsite plan" | `POST /api/v1/lightsite/billing/switch-preview` then `switch` with `accepted: true`; owner's own credential; from the next bill, no charge or proration today | [billing.md](references/billing.md) |
+| "Enroll a hosted business or credit the guarantee" | trusted `/api/v1/hosted/billing/enroll` (thirty-day setup window, no charge before go-live), `prepay`, `setup`, `publish` (`published_at` optional; publication is what first invoices), `first-charge`, `cancel` (unpublished and uninvoiced is free), `money-back` (thirty days from go-live), `guarantee`; `made-back` and `notifications` are reads | [billing.md](references/billing.md) |
+| "Let an owner switch their Lightsite plan" | `POST /api/v1/hosted/billing/switch-preview` then `switch` with `accepted: true`; owner's own credential; from the next bill, no charge or proration today | [billing.md](references/billing.md) |
 | "Let an owner invite their staff" | `POST /api/v1/organizations/ID/invitations` (`email`, `role`, `idempotency_key`, `confirmed: true`); sent in the business's own mail; `resend`, `revoke`, `GET` list | [operations.md](references/operations.md) |
 | "Is the server up / what version / which modules?" | `health`, `modules` | [system.md](references/system.md) |
 | "What fields does X have?" | `describe X`; actions from `/api/v1/schema/X` | [records.md](references/records.md) |

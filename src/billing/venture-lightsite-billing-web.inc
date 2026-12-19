@@ -10,15 +10,18 @@
 static HtmxResponse *
 lightsite_billing_finish(HtmxResponse *response)
 {
-	return account_request_finish(response, "Lightsite billing");
+	return account_request_finish(response, "Hosted billing");
 }
 
 static gint64
 lightsite_billing_organization(VentureWebServer *self)
 {
-	gint64 id = 0;
-	g_object_get(venture_context_get_config(self->context), "lightsite-billing-organization-id", &id, NULL);
-	return id;
+	gint64 id = 0, legacy = 0;
+	/* hosted.billing_organization_id; the lightsite.* spelling (VENTURE
+	 * #700) is read only when the generic one is unset. */
+	g_object_get(venture_context_get_config(self->context), "hosted-billing-organization-id", &id,
+		"lightsite-billing-organization-id", &legacy, NULL);
+	return id > 0 ? id : legacy;
 }
 
 /* NULL to proceed, with @principal set; otherwise the refusal. */

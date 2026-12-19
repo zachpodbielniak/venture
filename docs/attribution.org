@@ -194,7 +194,7 @@ identity and uses its current version. Historical submissions retain the exact
 connection/version used. A disabled or replaced binding cannot accept a new
 callback through the replacement account.
 
-=POST /hooks/lightsite/:site/:connection= requires =X-Venture-Timestamp= (decimal
+=POST /hooks/hosted/:site/:connection= requires =X-Venture-Timestamp= (decimal
 Unix seconds within five minutes of receipt) and =X-Venture-Signature=
 (lowercase hexadecimal HMAC-SHA256). Sign exactly =timestamp + "\\n" + body=,
 where the separator is one newline byte. Verification uses the original bytes

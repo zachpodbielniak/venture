@@ -56,6 +56,23 @@ Service operations re-read durable membership; a cached principal alone is not
 authority. Cross-row administration serializes through the workspace row's
 optimistic version before changing identities, invitations or memberships.
 
+* The trusted hosted platform's routes
+
+VENTURE serves one trusted hosted platform: a separate site that signs businesses up, bills them through the operator's own organization, moves their bookings and forwards their forms (VENTURE #700). Lightsite is the first, and its routes were named after it. Every one is served under a name that says what it is, by the same handler, classification and guard:
+
+| Generic (use these) | Older spelling (deprecated) |
+|--------------------------------------------------+-----------------------------------------------------|
+| =/api/v1/hosted/billing/...= | =/api/v1/lightsite/billing/...= |
+| =/api/v1/hosted/signups=, =/owner= | =/api/v1/lightsite/signups=, =/owner= |
+| =/api/v1/hosted/bookings/:id/move=, =/cancel= | =/api/v1/lightsite/bookings/:id/move=, =/cancel= |
+| =/api/v1/hosted/departure/:org[/:action]= | =/api/v1/lightsite/departure/...= |
+| =/api/v1/hosted/schedule-tokens/:id/rotate=, =/revoke= | =/api/v1/lightsite/schedule-tokens/...= |
+| =/api/v1/organizations/:id/hosted-areas= | =.../lightsite-areas= |
+| =/hooks/hosted/:site/:connection[/forms]= | =/hooks/lightsite/...= |
+| =hosted.billing_organization_id= | =lightsite.billing_organization_id= (read only when the generic key is 0) |
+
+The aliasing is one rule in the router (=venture_web_hosted_alias()=), so a route added under the old prefix gets the generic spelling with no second registration, and =/auth/hosted-route-aliases= in =tests/test-auth.c= holds the two spellings to the same answers. The old spellings stay until the platform's client has moved to the new ones, then go in a later minor. The internal names (=venture_lightsite_*=, the =lightsite_billing_receipt= type and its table) are unchanged in this release: the type's name is stored and on the wire, so renaming it is a migration of its own.
+
 * Invitations
 
 An administrator chooses a tenant role, initial legal organization and

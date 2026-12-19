@@ -1206,7 +1206,7 @@ test_timezone_repeat(Fixture *f, gconstpointer data)
 	g_assert_cmpstr(zone, ==, "America/New_York");
 }
 
-/* The route's documentation names the member. */
+/* The route's documentation names the member, under its generic spelling (VENTURE #700). */
 static void
 test_timezone_documented(void)
 {
@@ -1216,7 +1216,7 @@ test_timezone_documented(void)
 		g_autofree gchar *text = NULL;
 		const gchar *route;
 		g_assert_true(g_file_get_contents(files[i], &text, NULL, NULL));
-		route = g_strstr_len(text, -1, "=POST /api/v1/lightsite/signups=");
+		route = g_strstr_len(text, -1, "=POST /api/v1/hosted/signups=");
 		g_assert_nonnull(route);
 		g_assert_nonnull(g_strstr_len(route, -1, "=timezone="));
 	}

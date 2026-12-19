@@ -10,7 +10,7 @@ system; everything below is [[file:billing.org][SaaS billing]] driven through
 =VentureBillingService=.
 
 Each customer *business* is an organization of its own, made by
-=POST /api/v1/lightsite/signups= ([[file:lightsite-accounts.org][Lightsite account validation]]). It keeps its
+=POST /api/v1/hosted/signups= ([[file:lightsite-accounts.org][Lightsite account validation]]). It keeps its
 own books and connects *its own* Stripe through its own
 =/organizations/<id>/settings/stripe=. In the billing organization the
 business appears as an ordinary customer company:
@@ -38,7 +38,7 @@ Plans for now, all monthly, managed AI included (no usage lines):
 
 | YAML | Environment | Default |
 |------+-------------+---------|
-| =lightsite.billing_organization_id= | =VENTURE_LIGHTSITE_BILLING_ORGANIZATION_ID= | =0= |
+| =hosted.billing_organization_id= | =VENTURE_LIGHTSITE_BILLING_ORGANIZATION_ID= | =0= |
 
 The ID of the billing organization. =0= (unset) turns every Lightsite billing
 route off: an authorized caller gets 404. A configured ID that is not a live
@@ -73,7 +73,7 @@ Authentication is judged before the setting, so an unauthenticated caller
 learns nothing about whether billing is configured. Every answer, refusals
 included, carries =Cache-Control: no-store=.
 
-* =POST /api/v1/lightsite/billing/subscriptions=
+* =POST /api/v1/hosted/billing/subscriptions=
 
 Binds a business to a plan.
 
@@ -137,7 +137,7 @@ A first success is *201* (a start, a change or nothing to change), a replay
 | 422 | Body is not the documented closed object, a member breaks its rule, the business is the billing organization, or the billing service refuses the change |
 | 500 | Storage failure; nothing was written |
 
-* =GET /api/v1/lightsite/billing/<organization_id>=
+* =GET /api/v1/hosted/billing/<organization_id>=
 
 The business's billing view. =<organization_id>= must be a positive 64-bit
 integer (422 otherwise) naming a live organization (404 otherwise) other
@@ -179,7 +179,7 @@ Nothing here suspends, pauses or cancels anything. An overdue invoice and a
 failed payment are reported so a person can act; dunning steps configured
 in the billing organization run as they always do.
 
-* =GET /api/v1/lightsite/billing=
+* =GET /api/v1/hosted/billing=
 
 The staff overview: the same view for every Lightsite business with a
 subscription (any state) in the billing organization, ordered by
@@ -229,7 +229,7 @@ venturectl create plan_price organization_id=$BILLING plan_id=PLAN_C_ID currency
 venturectl list plan_price active=true
 #+end_src
 
-Then set =lightsite.billing_organization_id: <BILLING>= in the
+Then set =hosted.billing_organization_id: <BILLING>= in the
 configuration (or =VENTURE_LIGHTSITE_BILLING_ORGANIZATION_ID=<BILLING>= in
 the environment) and restart. Connect the operator's Stripe on the billing
 organization through its settings page as for any organization. A price is
@@ -281,7 +281,7 @@ make DEBUG=1 test-one T=test-auth
 
 * Notification facts and financial confirmations
 
-=GET /api/v1/lightsite/billing/<organization_id>/notifications= uses the
+=GET /api/v1/hosted/billing/<organization_id>/notifications= uses the
 existing trusted-service boundary. The response binds =workspace_id= and
 =organization_id= and lists minimal events with stable =id= and =kind= values.
 It does not return payment methods, provider customer identities or sealed

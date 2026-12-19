@@ -153,7 +153,7 @@ invoice says so, anything else unknown is 404),
 `/book/:slug` (booking page), `/t/o/:token.gif`, `/t/c/:token/:n`,
 `/sequences/u/:token` (sequence one-click stop; GET is the form) and
 `/marketing/t|u/...` (tracking and unsubscribe), `/attribution.js` and
-`/attribution/:site/:operation`, `/hooks/lightsite/:site/:connection`,
+`/attribution/:site/:operation`, `/hooks/hosted/:site/:connection`,
 `/federation/v1/identity|request` (signed), `/docs`. The web UI's own pages
 (`/e/TYPE`, `/e/TYPE/ID`, `/e/TYPE/import`, `/e/TYPE/export`, `/tickets`,
 `/books`, `/market/...`) need a session and are not an API.
@@ -166,27 +166,27 @@ invoice says so, anything else unknown is 404),
 | `GET /lightsite/owner?issuer=&subject=` | trusted workspace service reads the business that sign-up made for that provider subject (earliest receipt; names from the receipt; business name and email live; no-store) | -- |
 | `POST /account/identity-link` | signed-in local member links provider identity | -- |
 | `GET /account-authority` | explicit active memberships and bounded site permissions | -- |
-| `POST /lightsite/billing/subscriptions` | trusted idempotent business-to-plan binding | -- |
-| `POST /lightsite/billing/enroll` | thirty-day setup window, no invoice and no charge before go-live | -- |
-| `POST /lightsite/billing/switch-preview` | owner (or trusted service) previews a plan switch from the next bill; writes nothing | -- |
-| `POST /lightsite/billing/switch` | owner confirms (`accepted: true`); change at period end, no charge, no proration | -- |
+| `POST /hosted/billing/subscriptions` | trusted idempotent business-to-plan binding | -- |
+| `POST /hosted/billing/enroll` | thirty-day setup window, no invoice and no charge before go-live | -- |
+| `POST /hosted/billing/switch-preview` | owner (or trusted service) previews a plan switch from the next bill; writes nothing | -- |
+| `POST /hosted/billing/switch` | owner confirms (`accepted: true`); change at period end, no charge, no proration | -- |
 | `GET /organizations/:id/invitations` | the owner's invitations with state and delivery | -- |
 | `GET /organizations/:id/members?q=&limit=&offset=` | who a ticket there may be assigned to: `{total, count, limit, offset, records: [{username, display_name}]}`, `q` case-insensitive in either name, `limit` 1-500 (20); 404 unless the caller may read that organization | -- |
-| `GET /organizations/:organization_id/lightsite-areas?types=` | the asked area types this caller may open; a missing or oversized list is 422; a type whose list is 403 or 404 is left out; a type that was not asked is absent. `unpaid` follows `invoice`. `receivables` and `dunning_worklist` follow that report existing. `calendar` follows `event` | -- |
+| `GET /organizations/:organization_id/hosted-areas?types=` | the asked area types this caller may open; a missing or oversized list is 422; a type whose list is 403 or 404 is left out; a type that was not asked is absent. `unpaid` follows `invoice`. `receivables` and `dunning_worklist` follow that report existing. `calendar` follows `event` | -- |
 | `POST /organizations/:id/invitations` | owner invites to their business; sent in the business's own mail | -- |
 | `POST /organizations/:id/invitations/:invitation/resend` | new link, old one dies; same key sends nothing | -- |
 | `POST /organizations/:id/invitations/:invitation/revoke` | link never accepts; unsent mail cancelled | -- |
-| `POST /lightsite/billing/prepay` | frozen 24-month prepaid terms, no invoice until publication | -- |
-| `POST /lightsite/billing/setup` | hosted saved-method setup, no charge | -- |
-| `POST /lightsite/billing/change-card` | hosted Setup for a new card; the old card is charged until Stripe confirms the new one | -- |
-| `POST /lightsite/billing/publish` | record first go-live (`published_at` optional, stored once as `go_live_at`); may start the first charge | -- |
-| `POST /lightsite/billing/first-charge` | first collection only at publication; unpublished and past `expires_at` is `expired` with no invoice | -- |
-| `POST /lightsite/billing/cancel` | unpublished and uninvoiced cancels free immediately; otherwise period end | -- |
-| `POST /lightsite/billing/money-back` | within 30 days of go-live, cancel now and refund settled card payments | -- |
-| `POST /lightsite/billing/guarantee` | one-time capped account credit from a retained measurement | -- |
-| `GET /lightsite/billing/:organization_id/made-back` | won, invoiced and overlap since go-live | -- |
-| `GET /lightsite/billing/:organization_id/notifications` | owner notification facts, no payment credentials | -- |
-| `GET /lightsite/billing/:organization_id` | business plan, balance, own Stripe status and card on file (brand, last four, expiry) | -- |
+| `POST /hosted/billing/prepay` | frozen 24-month prepaid terms, no invoice until publication | -- |
+| `POST /hosted/billing/setup` | hosted saved-method setup, no charge | -- |
+| `POST /hosted/billing/change-card` | hosted Setup for a new card; the old card is charged until Stripe confirms the new one | -- |
+| `POST /hosted/billing/publish` | record first go-live (`published_at` optional, stored once as `go_live_at`); may start the first charge | -- |
+| `POST /hosted/billing/first-charge` | first collection only at publication; unpublished and past `expires_at` is `expired` with no invoice | -- |
+| `POST /hosted/billing/cancel` | unpublished and uninvoiced cancels free immediately; otherwise period end | -- |
+| `POST /hosted/billing/money-back` | within 30 days of go-live, cancel now and refund settled card payments | -- |
+| `POST /hosted/billing/guarantee` | one-time capped account credit from a retained measurement | -- |
+| `GET /hosted/billing/:organization_id/made-back` | won, invoiced and overlap since go-live | -- |
+| `GET /hosted/billing/:organization_id/notifications` | owner notification facts, no payment credentials | -- |
+| `GET /hosted/billing/:organization_id` | business plan, balance, own Stripe status and card on file (brand, last four, expiry) | -- |
 | `GET /lightsite/billing` | staff billing overview | -- |
 | `POST /lightsite/schedule-tokens/:id/rotate` | replace that business's `lightsite:schedule` token; secret once | -- |
 | `POST /lightsite/schedule-tokens/:id/revoke` | deactivate that business's schedule tokens | -- |

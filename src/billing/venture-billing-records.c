@@ -427,4 +427,4 @@ static const VentureFieldDecl lightsite_billing_receipt_fields[] = {
 		VENTURE_FIELD_KIND_INTEGER, VENTURE_COLUMN_FLAG_NONE),
 };
 VENTURE_DEFINE_ENTITY_WITH_CODE(VentureLightsiteBillingReceipt, venture_lightsite_billing_receipt, lightsite_billing_receipt_fields,
-	venture_entity_class_set_labels(VENTURE_ENTITY_CLASS(klass), "Lightsite billing receipt", "Lightsite billing receipts");)
+	venture_entity_class_set_labels(VENTURE_ENTITY_CLASS(klass), "Hosted billing receipt", "Hosted billing receipts");)

@@ -1059,7 +1059,7 @@ organization ID and active lifecycle state; never grants token access to
 workspace administration. See [[file:lightsite-accounts.org][Lightsite account validation]] for refusals and
 consumer requirements.
 
-=POST /api/v1/lightsite/signups= finishes a Lightsite self sign-up under a
+=POST /api/v1/hosted/signups= finishes a Lightsite self sign-up under a
 workspace administrator's service token: it creates or links the owner and
 creates their business. The body is a closed object of the seven strings
 =idempotency_key=, =email=, =issuer=, =subject=, =business_name=,
@@ -1070,15 +1070,15 @@ nothing is created; without it the zone stays blank, which Venture reads as
 UTC. A repeat of a finished sign-up replays its answer and never changes the
 saved zone. See [[file:lightsite-accounts.org][Lightsite accounts]], "Trusted-service self sign-up".
 
-=POST /api/v1/lightsite/billing/subscriptions= binds a Lightsite business to a
-plan in the configured billing organization (=lightsite.billing_organization_id=),
-idempotently; =GET /api/v1/lightsite/billing/:organization_id= and
-=GET /api/v1/lightsite/billing= read what a business, or every Lightsite
+=POST /api/v1/hosted/billing/subscriptions= binds a Lightsite business to a
+plan in the configured billing organization (=hosted.billing_organization_id=),
+idempotently; =GET /api/v1/hosted/billing/:organization_id= and
+=GET /api/v1/hosted/billing= read what a business, or every Lightsite
 customer, is on and owes. All three take the trusted-service authority of the
 sign-up and answer 404 while no billing organization is configured. See
 [[file:lightsite-billing.org][Lightsite billing]].
 
-=POST /api/v1/lightsite/bookings/:id/move= moves a confirmed booking when its
+=POST /api/v1/hosted/bookings/:id/move= moves a confirmed booking when its
 business owner reschedules it, under the same trusted-service authority.
 =:id= is the booking's meeting; the body is exactly
 ={"organization_id": N, "starts_at": "<ISO 8601>"}=, a start the booking page
@@ -1096,7 +1096,7 @@ there because the caller writes the letter and its token cannot read booking
 records. The move is already made when it is read, so a failed read answers
 200 with =booking= null rather than an error.
 
-=POST /api/v1/lightsite/bookings/:id/cancel= cancels a confirmed booking when
+=POST /api/v1/hosted/bookings/:id/cancel= cancels a confirmed booking when
 its business owner cancels it, built the same way as the move: the same
 trusted-service authority, =:id= the booking's meeting, and the body exactly
 ={"organization_id": N}=. It settles the same records as the customer's
@@ -1114,7 +1114,7 @@ the letter needs. The generic
 =POST /api/v1/activity/:id/actions/cancel_booking= answers 404 for a meeting
 that does not exist.
 
-=GET /api/v1/lightsite/departure/:org= reads a business's leaving state,
+=GET /api/v1/hosted/departure/:org= reads a business's leaving state,
 under the same trusted-service authority; Venture keeps it on the
 organization and Lightsite only shows it. 200 answers
 ={"organization_id": N, "state": "active", "left_at": null, "returned_at": null, "purged_at": null}=:
@@ -1123,7 +1123,7 @@ time is ISO 8601 or null. An unknown organization is 404. A generic
 organization update cannot change =departure_state=, =left_at=,
 =returned_at= or =purged_at=: the save refuses, naming the field. Only
 these routes move them.
-=POST /api/v1/lightsite/departure/:org/:action= takes no body and answers the
+=POST /api/v1/hosted/departure/:org/:action= takes no body and answers the
 same object:
 - =leave=: =active= to =closing=; already =closing= is 200 and nothing
   changes; =closed= or =purged= is 409.
@@ -1165,7 +1165,7 @@ bounded; arbitrary-user lookup is not supported. See
 
 =GET /api/v1/forms/:id/definition= reads the published rendering contract with
 ordinary authenticated organization access. =POST
-/hooks/lightsite/:site/:connection/forms= accepts a bounded, signed daemon relay
+/hooks/hosted/:site/:connection/forms= accepts a bounded, signed daemon relay
 with a stable submission ID, using the paired site's stored origin and the
 ordinary form validator/receipt service. See [[file:forms.org::*Native Lightsite forms and signed daemon relay][the exact schema, signing and retry contract]].
 

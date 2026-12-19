@@ -206,7 +206,7 @@ Series store upkeep (retention in batches, vacuum, the one-time
 
 ## Trusted Lightsite self-sign-up
 
-`POST /api/v1/lightsite/signups` accepts a trusted workspace administrator's
+`POST /api/v1/hosted/signups` accepts a trusted workspace administrator's
 write token, not a browser session or an anonymous caller. The body is a
 closed object of seven strings: `idempotency_key`, `email`,
 `issuer`, `subject`, `business_name`, `first_name` and `last_name`, plus an
@@ -218,7 +218,7 @@ not change their saved name, password or authority. The same key and trimmed
 request replays; a different name under that key is 409 and writes nothing.
 Preserve the idempotency key and the full seven-member body on retry. The
 new owner has no local password.
-`GET /api/v1/lightsite/owner?issuer=&subject=` is the same trusted token
+`GET /api/v1/hosted/owner?issuer=&subject=` is the same trusted token
 reading that receipt back: exact issuer and subject, the earliest if they
 signed up twice, `first_name` and `last_name` as stored (empty on an older
 receipt), and `business_name` and `email` from the business and the owner
@@ -227,10 +227,10 @@ issuer or subject is 422. Every answer is `Cache-Control: no-store`. See
 `docs/lightsite-accounts.org` for bounds and authority. A per-business schedule token (`lightsite:schedule`,
 editor, `vk_`) is minted at Lightsite sign-up and may call only
 `POST /api/v1/dunning_policy/0/actions/sweep` and `POST /api/v1/mail/deliver`.
-`POST /api/v1/lightsite/schedule-tokens/:id/rotate|revoke` needs the trusted
+`POST /api/v1/hosted/schedule-tokens/:id/rotate|revoke` needs the trusted
 admin bearer, returns a new secret once on rotate, and deactivates the
 previous tokens of that scope. See `docs/lightsite-schedule-token.org`.
-`POST /api/v1/lightsite/bookings/:id/move` is the same trusted admin bearer
+`POST /api/v1/hosted/bookings/:id/move` is the same trusted admin bearer
 moving a confirmed booking when the business owner reschedules it: `:id` is
 the booking's meeting, the body exactly `{"organization_id": N, "starts_at":
 "<ISO 8601>"}`. The start must be one the booking page offers; the booking
@@ -239,13 +239,13 @@ customer mail: the caller sends the letter, with the owner as the reply
 address. 200 answers `{"starts_at", "ends_at"}`; a booking of another business
 is 404, a taken slot or a booking that is not confirmed 409, a bad body or
 time 422. The 200 answer also carries `booking`, the object the signed booking
-hook carries, at the new time. `POST /api/v1/lightsite/bookings/:id/cancel`
+hook carries, at the new time. `POST /api/v1/hosted/bookings/:id/cancel`
 is the owner's cancel, built the same way: body exactly
 `{"organization_id": N}`, the same records as the customer's cancel, no mail
 queued; 200 `{"booking"}` with `state` `cancelled`, also for a booking
 already cancelled (a retry changes nothing), 404 not that business's booking,
 409 neither confirmed nor cancelled, 422 bad body.
-`GET /api/v1/lightsite/departure/:organization_id` and
+`GET /api/v1/hosted/departure/:organization_id` and
 `POST .../:action` (`leave`, `close`, `return`, `purge`, no body) are the
 same trusted token reading and moving a business's leaving state. 200 is
 `organization_id`, `state` (`active`, `closing`, `closed`, `purged`) and

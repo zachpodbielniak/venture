@@ -17,7 +17,7 @@ the customer company in the billing organization; it never creates a refund.
 
 * Enrollment and saved payment authority
 
-=POST /api/v1/lightsite/billing/enroll= accepts exactly =organization_id= and
+=POST /api/v1/hosted/billing/enroll= accepts exactly =organization_id= and
 =plan_price_id=. The price must be active, positive, and monthly or annual in
 the configured billing organization. One business has one lifetime enrollment.
 The first call returns 201; the same terms return 200 and the same subscription.
@@ -39,7 +39,7 @@ annual price using exact money rounding. Later catalogue changes cannot raise
 it. The older =/subscriptions= operation retains its immediate-start behavior;
 new deferred onboarding must use =/enroll=.
 
-=POST /api/v1/lightsite/billing/setup= accepts exactly =organization_id=.
+=POST /api/v1/hosted/billing/setup= accepts exactly =organization_id=.
 It returns =awaiting_card= and a transient hosted URL, or =card_ready= for
 already verified authority. Setup reuses the existing subscription authorization
 service. It saves reusable payment authority and creates no invoice or charge.
@@ -53,7 +53,7 @@ unfinished one stays =awaiting_card=.
 
 * Changing the card
 
-=POST /api/v1/lightsite/billing/change-card= accepts exactly =organization_id=.
+=POST /api/v1/hosted/billing/change-card= accepts exactly =organization_id=.
 It returns =awaiting_card= and a transient hosted URL, like Setup, for a
 business whose subscription has a verified saved method. Without one it is
 409: Setup saves the first card. A cancelled business and prepaid terms are
@@ -82,7 +82,7 @@ read from the verified provider evidence. Nothing else of the method leaves.
 
 * First charge
 
-=POST /api/v1/lightsite/billing/publish= accepts =organization_id= and an
+=POST /api/v1/hosted/billing/publish= accepts =organization_id= and an
 optional =published_at=, the time the site actually went live. The trusted
 client calls it when the business first goes live. =published_at=, or the
 server receipt time without it, becomes the immutable =go_live_at=: the billing
@@ -92,7 +92,7 @@ whatever time a later request carries. The C API is
 =venture_lightsite_billing_publish()=.
 Publication is recorded even when the owner has not completed payment setup.
 
-=POST /api/v1/lightsite/billing/first-charge= accepts the same object. The client
+=POST /api/v1/hosted/billing/first-charge= accepts the same object. The client
 may retry either operation after a failure. Without publication it never issues
 an invoice: before =expires_at= verified enrollment remains =building=, and
 without verified authority it returns =awaiting_card=; at or after =expires_at=
@@ -110,7 +110,7 @@ does not post cash. Collection problems do not suspend the business or its site.
 
 * Made-back measurement
 
-=GET /api/v1/lightsite/billing/:organization_id/made-back= returns =won=,
+=GET /api/v1/hosted/billing/:organization_id/made-back= returns =won=,
 =invoiced=, =overlap=, =made_back= and =paid= as exact money, together with
 =go_live_at= and an exclusive =until=. The default end is the earlier of now and ninety days
 after go-live. The C API can request an earlier end in that window.
@@ -145,7 +145,7 @@ current CRM values are not a historical valuation archive.
 
 * One-time account credit
 
-=POST /api/v1/lightsite/billing/guarantee= accepts exactly:
+=POST /api/v1/hosted/billing/guarantee= accepts exactly:
 
 | Field | Meaning |
 | organization_id | Enrolled business |
@@ -200,8 +200,8 @@ from your next bill". An owner switches plan themselves with two calls:
 
 | Route | Body |
 |-------+------|
-| =POST /api/v1/lightsite/billing/switch-preview= | exactly =organization_id= and =plan_price_id= |
-| =POST /api/v1/lightsite/billing/switch= | the same and =accepted: true= |
+| =POST /api/v1/hosted/billing/switch-preview= | exactly =organization_id= and =plan_price_id= |
+| =POST /api/v1/hosted/billing/switch= | the same and =accepted: true= |
 
 *Authority.* Either the business's own owner -- an active explicit =owner=
 membership of that organization, held now and in the credential's minted
@@ -249,7 +249,7 @@ routes before the feature was added.
 
 * Fixed prepaid terms
 
-=POST /api/v1/lightsite/billing/prepay= uses the same trusted-service gate as
+=POST /api/v1/hosted/billing/prepay= uses the same trusted-service gate as
 =enroll=. It accepts =organization_id=, an annual fixed =plan_price_id= and
 =payment_path=: =single=, =installments=, =ach=, =wire= or =split=. Enrollment
 freezes a 24-month total (twice the annual price) and issues nothing. Identical
@@ -308,7 +308,7 @@ These fixtures do not claim live-provider payment verification.
 
 * Money back
 
-=POST /api/v1/lightsite/billing/money-back= accepts exactly =organization_id=,
+=POST /api/v1/hosted/billing/money-back= accepts exactly =organization_id=,
 with the same trusted service authority as cancellation. It keeps the
 thirty-day money-back promise: within thirty days of =go_live_at= it ends the
 subscription now and refunds, in full, every settled payment received against
@@ -377,7 +377,7 @@ Prepaid terms (=venture_stripe_service_prepay()= in =src/stripe/venture-stripe-p
 
 * Cancel an enrollment
 
-=POST /api/v1/lightsite/billing/cancel= accepts exactly =organization_id=.
+=POST /api/v1/hosted/billing/cancel= accepts exactly =organization_id=.
 It uses the same trusted service bearer authority as enrollment. The hosted
 client checks that the dashboard user owns that business before forwarding
 this request; browser sessions, customer tokens and viewer tokens cannot call

@@ -24,11 +24,24 @@ venture_web_server_add_classified_route(VentureWebServer *self, HtmxMethod metho
 	g_return_if_fail((flags & VENTURE_HOSTED_ROUTE_CAPABILITY_ORIGIN) == 0 ||
 		(classification == VENTURE_DATA_CLASS_TENANT && flags == VENTURE_HOSTED_ROUTE_CAPABILITY_ORIGIN));
 	venture_web_route_add(self, method, pattern, callback, user_data);
-	htmx_router_add_route(self->classified_routes, method, pattern, venture_web_classification_response,
-		GUINT_TO_POINTER((guint)classification | ((guint)flags << 8)));
-	/* What a plugin's sidebar row may point at; see get_patterns. */
-	if (HTMX_METHOD_GET == method)
-		g_ptr_array_add(self->get_patterns, g_strdup(pattern));
+	{
+		/* The generic spelling (VENTURE #700) is classified exactly as
+		 * the old one, or a hosted install would refuse it. */
+		g_autofree gchar *alias = venture_web_hosted_alias(pattern);
+		const gchar *spellings[2];
+		guint i;
+
+		spellings[0] = pattern;
+		spellings[1] = alias;
+		for (i = 0; i < G_N_ELEMENTS(spellings) && NULL != spellings[i]; i++)
+		{
+			htmx_router_add_route(self->classified_routes, method, spellings[i], venture_web_classification_response,
+				GUINT_TO_POINTER((guint)classification | ((guint)flags << 8)));
+			/* What a plugin's sidebar row may point at; see get_patterns. */
+			if (HTMX_METHOD_GET == method)
+				g_ptr_array_add(self->get_patterns, g_strdup(spellings[i]));
+		}
+	}
 }
 
 static gboolean

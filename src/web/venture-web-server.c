@@ -238,6 +238,7 @@ static void venture_web_route_free(gpointer data);
 static void venture_web_later_pipeline(VentureWebServer *self, HtmxContext *context);
 static void venture_web_route_add(VentureWebServer *self, HtmxMethod method, const gchar *pattern,
 	HtmxRouteCallback callback, gpointer user_data);
+static gchar *venture_web_hosted_alias(const gchar *pattern);
 
 #include "venture-web-hosted-private.h"
 

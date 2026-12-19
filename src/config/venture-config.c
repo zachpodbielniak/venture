@@ -164,8 +164,10 @@ static const VentureConfigSetting venture_config_settings[] = {
 	VC_INT("hosted-http-concurrency", "hosted", "http_concurrency", 8,
 	       "Maximum nested dynamic HTTP handlers, 1 through 256"),
 
+	VC_INT("hosted-billing-organization-id", "hosted", "billing_organization_id", 0,
+	       "Organization that bills the hosted platform's businesses (the operator's own); 0 turns the hosted billing routes off"),
 	VC_INT("lightsite-billing-organization-id", "lightsite", "billing_organization_id", 0,
-	       "Organization that bills Lightsite customers (the operator's own); 0 turns the Lightsite billing routes off"),
+	       "Deprecated spelling of hosted.billing_organization_id, read only when that is 0"),
 
 	VC_BOOL("security-require-auth", "security", "require_auth", TRUE,
 	        "Require authentication for every request"),

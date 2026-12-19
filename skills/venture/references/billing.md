@@ -242,17 +242,17 @@ many documents all-or-nothing. A non-admin must name the organization.
 ### Lightsite billing
 
 Lightsite customers are billed from the operator's own organization, named by
-`lightsite.billing_organization_id` (0 disables the billing routes).
+`hosted.billing_organization_id` (0 disables the billing routes).
 Staging needs plans coded `team`, `growth` and `starter`, each with exactly
 one active monthly `plan_price`, created with ordinary `venturectl create`
 commands in that organization. See `docs/lightsite-billing.org` for the recipe.
 A business appears there as a `company` with
 `external_id=lightsite:organization:<id>`; change its subscription through
 `billing change`, never by editing the subscription record directly.
-`GET /api/v1/lightsite/billing` is the staff overview: each kind of record,
+`GET /api/v1/hosted/billing` is the staff overview: each kind of record,
 including Stripe bindings and past-due balances, is read once for every
 customer, and more than 2,000 customers is 422.
-`GET /api/v1/organizations/ID/lightsite-areas?types=` (comma-separated, required)
+`GET /api/v1/organizations/ID/hosted-areas?types=` (comma-separated, required)
 names which of those area types this caller may open; a missing or oversized
 list is 422, and a type whose list is 403 or 404 is left out.
 
@@ -261,7 +261,7 @@ connections. These routes expose connection status, never keys. A successful
 page load is not payment evidence.
 
 Hosted self-serve enrollment is a trusted bearer call, not `billing start`
-and not `POST /lightsite/billing/subscriptions` (that binding still starts
+and not `POST /hosted/billing/subscriptions` (that binding still starts
 immediately). The routes are `enroll`, `prepay`, `setup`, `change-card`, `publish`,
 `first-charge`, `cancel`, `money-back`, `guarantee`, and GET `made-back` and
 `notifications` ([api-routes.md](api-routes.md)). Enrollment and prepay
@@ -282,7 +282,7 @@ invoice. `publish` accepts optional `published_at`
 (ISO 8601 with an offset). The first accepted time, or the receipt time
 when it is omitted, is the immutable `go_live_at`; a future time, a time
 before enrollment, or `published_at` on any other billing route is refused.
-`POST /api/v1/lightsite/billing/money-back` takes exactly `organization_id`:
+`POST /api/v1/hosted/billing/money-back` takes exactly `organization_id`:
 within thirty days of `go_live_at` it cancels now and refunds each settled
 card payment in full (idempotency key `hosted:<business>:money-back:<payment>`).
 A payment that did not come through the card provider is listed `by_hand`
@@ -306,7 +306,7 @@ Verification leaves one enabled permission. No saved card, a cancelled
 business and prepaid terms are 409. The
 contract, bodies and fixtures are `docs/hosted-billing.org`.
 
-**The owner's plan switch** is `POST /api/v1/lightsite/billing/switch-preview`
+**The owner's plan switch** is `POST /api/v1/hosted/billing/switch-preview`
 (`organization_id`, `plan_price_id`) then `.../switch` (the same plus
 `accepted: true`). Unlike the routes above, the business's own owner may call
 it with their own credential (session, own token or linked provider token;

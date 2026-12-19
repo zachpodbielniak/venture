@@ -391,7 +391,7 @@ cost_seen(HtmxRequest *request, guint64 statements, guint64 rows, gpointer data)
 {
 	Cost *cost = data;
 
-	if (0 == g_strcmp0(htmx_request_get_path(request), "/api/v1/lightsite/billing/enroll"))
+	if (0 == g_strcmp0(htmx_request_get_path(request), "/api/v1/hosted/billing/enroll"))
 	{
 		cost->statements = statements;
 		cost->rows = rows;
@@ -399,7 +399,7 @@ cost_seen(HtmxRequest *request, guint64 statements, guint64 rows, gpointer data)
 }
 
 venture_web_later_set_cost_hook(cost_seen, &cost);
-answer = call(f, "/api/v1/lightsite/billing/enroll", body, 201);
+answer = call(f, "/api/v1/hosted/billing/enroll", body, 201);
 venture_web_later_set_cost_hook(NULL, NULL);
 #+end_src
 

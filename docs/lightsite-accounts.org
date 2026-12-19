@@ -161,7 +161,7 @@ Provisioning still uses the unchanged =/api/v1/account-identity/:id= contract.
 
 * Trusted-service self sign-up
 
-=POST /api/v1/lightsite/signups= finishes a Lightsite self sign-up
+=POST /api/v1/hosted/signups= finishes a Lightsite self sign-up
 (Lightsite daemon #60). Lightsite has already created the person's
 identity-provider account and confirmed their email; Venture links or
 creates the matching local user, creates a business they own and returns its
@@ -302,7 +302,7 @@ validated reference for the binding it makes at sign-up time.
 
 ** Reading the owner back
 
-=GET /api/v1/lightsite/owner?issuer=<url>&subject=<sub>= tells Lightsite which
+=GET /api/v1/hosted/owner?issuer=<url>&subject=<sub>= tells Lightsite which
 business its sign-up made for an identity-provider subject, so the daemon can
 show a person signed in through Keycloak their own business without keeping a
 copy of the account. Authority is exactly the sign-up's (see "Authority"

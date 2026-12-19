@@ -1181,6 +1181,26 @@ test_auth_pages_refuse_anonymous_requests(
 	g_assert_cmpuint(server_fixture_request(fixture, "POST", "/api/v1/lightsite/bookings/1/cancel", NULL, "{\"organization_id\":1}", NULL, NULL), ==, SOUP_STATUS_UNAUTHORIZED);
 	g_assert_cmpuint(server_fixture_get_anonymous(fixture, "/api/v1/lightsite/departure/1"), ==, SOUP_STATUS_UNAUTHORIZED);
 	g_assert_cmpuint(server_fixture_request(fixture, "POST", "/api/v1/lightsite/departure/1/close", NULL, NULL, NULL, NULL), ==, SOUP_STATUS_UNAUTHORIZED);
+	/* The hosted platform's generic spellings (VENTURE #700) carry the
+	 * same guard as the old ones: an alias registered without it would
+	 * answer anybody. */
+	{
+		static const gchar *const generic_posts[] = {
+			"/api/v1/hosted/signups", "/api/v1/hosted/billing/subscriptions", "/api/v1/hosted/billing/enroll",
+			"/api/v1/hosted/billing/switch", "/api/v1/hosted/billing/change-card", "/api/v1/hosted/billing/money-back",
+			"/api/v1/hosted/schedule-tokens/1/rotate", "/api/v1/hosted/bookings/1/move",
+			"/api/v1/hosted/bookings/1/cancel", "/api/v1/hosted/departure/1/close", NULL
+		};
+		static const gchar *const generic_gets[] = {
+			"/api/v1/hosted/owner?issuer=https://id.example.test&subject=nobody", "/api/v1/hosted/billing/1",
+			"/api/v1/hosted/billing", "/api/v1/hosted/departure/1", "/api/v1/organizations/1/hosted-areas", NULL
+		};
+		guint g;
+		for (g = 0; generic_posts[g] != NULL; g++)
+			g_assert_cmpuint(server_fixture_request(fixture, "POST", generic_posts[g], NULL, "{}", NULL, NULL), ==, SOUP_STATUS_UNAUTHORIZED);
+		for (g = 0; generic_gets[g] != NULL; g++)
+			g_assert_cmpuint(server_fixture_get_anonymous(fixture, generic_gets[g]), ==, SOUP_STATUS_UNAUTHORIZED);
+	}
 	g_assert_cmpuint(server_fixture_get_anonymous(fixture, "/api/v1/marketing_consent/current"), ==, SOUP_STATUS_UNAUTHORIZED);
 	g_assert_cmpuint(server_fixture_request(fixture, "POST", "/api/v1/mail_accounts/1/connector", NULL, "{}", NULL, NULL), ==, SOUP_STATUS_UNAUTHORIZED);
 	g_assert_cmpuint(server_fixture_get_anonymous(fixture, "/users"),

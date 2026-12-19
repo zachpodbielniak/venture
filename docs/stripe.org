@@ -532,10 +532,10 @@ engine. No internal entitlement consumer or Lightsite provisioning is implemente
    timer, and *Verify hosted authorization*, then read the retained session and
    activate permission. A timer retry waits at least a minute and gives up
    after three days, leaving the event an exception. =POST
-   /api/v1/lightsite/billing/setup= does that read when the owner returns, so a
+   /api/v1/hosted/billing/setup= does that read when the owner returns, so a
    finished Setup is a saved card without waiting for the callback.
    A card change (=venture_stripe_service_replace_authorization()=, used by
-   =/api/v1/lightsite/billing/change-card=) is a second permission with
+   =/api/v1/hosted/billing/change-card=) is a second permission with
    status =replacing=, disabled until the same verification enables it and
    marks every other enabled permission on that subscription =replaced=.
    Asking again with at least half an hour left returns the same page; less

@@ -122,7 +122,7 @@ from the bundled example plugin and exists only where that plugin loads.
   `sequence_tracking`, `marketing_tracking`, `active`,
   `departure_state` [active|closing|closed|purged], `left_at`,
   `returned_at`, `purged_at` (those four are service-owned: only
-  `POST /api/v1/lightsite/departure/:id/:action` moves them).
+  `POST /api/v1/hosted/departure/:id/:action` moves them).
 - `venture` -- one thing you do. **name**, `venture_type` (a registered
   declarative type), `status` [idea|planning|building|active|paused|winding_down|archived],
   `priority`, `idea_id -> idea`, `owner_user_id -> user`, `team_id -> team`,

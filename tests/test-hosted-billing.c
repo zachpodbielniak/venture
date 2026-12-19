@@ -125,6 +125,44 @@ static void teardown(Fixture *f, gconstpointer unused)
 	venture_test_accounting_database_cleanup(f->db); g_clear_object(&f->db); g_clear_object(&f->config);
 	venture_test_remove_tree(f->directory); g_free(f->directory); g_free(f->token);
 }
+/*
+ * VENTURE #700: the trusted hosted platform's routes answer under a
+ * generic name, by the same handler. An enrollment made at
+ * /api/v1/hosted/billing/enroll replays at the old /api/v1/lightsite/
+ * spelling (one idempotency, one subscription), and the generic
+ * hosted.billing_organization_id switches the routes on with the old key
+ * unset. Breaks if an alias is registered to a different handler, or the
+ * generic key is not read.
+ */
+static void test_generic_names(Fixture *f, gconstpointer unused)
+{
+	g_autofree gchar *body = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT ",\"plan_price_id\":%" G_GINT64_FORMAT "}", f->business, f->price);
+	g_autofree gchar *view = g_strdup_printf("/api/v1/hosted/billing/%" G_GINT64_FORMAT, f->business);
+	g_autoptr(JsonNode) first = NULL, replay = NULL, generic_view = NULL, legacy_view = NULL;
+	g_autofree gchar *legacy_path = NULL;
+	(void)unused;
+	first = call(f, "/api/v1/hosted/billing/enroll", body, 201);
+	replay = call(f, "/api/v1/lightsite/billing/enroll", body, 200);
+	g_assert_cmpint(json_object_get_int_member(json_node_get_object(first), "subscription_id"), ==,
+		json_object_get_int_member(json_node_get_object(replay), "subscription_id"));
+
+	/* Only the generic key set: the routes still answer. */
+	g_object_set(f->config, "lightsite-billing-organization-id", (gint64)0,
+		"hosted-billing-organization-id", f->billing, NULL);
+	generic_view = call(f, view, NULL, 200);
+	legacy_path = g_strdup_printf("/api/v1/lightsite/billing/%" G_GINT64_FORMAT, f->business);
+	legacy_view = call(f, legacy_path, NULL, 200);
+	{
+		g_autofree gchar *a = json_to_string(generic_view, FALSE);
+		g_autofree gchar *b = json_to_string(legacy_view, FALSE);
+		g_assert_cmpstr(a, ==, b);
+	}
+	/* Neither set: off, under both spellings. */
+	g_object_set(f->config, "hosted-billing-organization-id", (gint64)0, NULL);
+	g_clear_pointer(&generic_view, json_node_unref);
+	generic_view = call(f, view, NULL, 404);
+}
+
 static void test_enrollment(Fixture *f, gconstpointer unused)
 {
 	g_autofree gchar *body = g_strdup_printf("{\"organization_id\":%" G_GINT64_FORMAT ",\"plan_price_id\":%" G_GINT64_FORMAT "}", f->business, f->price);
@@ -741,6 +779,7 @@ static void test_enroll_cost_ignores_background(Fixture *f, gconstpointer unused
 int main(int argc, char **argv)
 {
 	g_test_init(&argc, &argv, NULL);
+	g_test_add("/hosted-billing/generic-names", Fixture, NULL, setup, test_generic_names, teardown);
 	g_test_add("/hosted-billing/notifications", Fixture, NULL, setup, test_notifications, teardown);
 	g_test_add("/hosted-billing/notification-installment", Fixture, NULL, setup, test_notification_installment, teardown);
 	g_test_add("/hosted-billing/notification-isk", Fixture, NULL, setup, test_notification_isk_charge_units, teardown);
