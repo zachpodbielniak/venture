@@ -106,6 +106,16 @@ memberships, which is how an agent is confined to one organization.
 
 ## Skill baseline -- maintained
 
+0.13.0 (2026-12-18): setup refusals answer 409 `not_configured` / 422
+`endpoint_not_allowed` instead of 500 (api.md, cli.md); pushed commits
+close tickets (`close_tickets_on_push`, `ticket_commit`; factory.md);
+sequence step and enrollment `attachments` (outreach.md); MCP gains
+every schema action, `venture_booking`, `venture_quote`,
+`venture_invoice`, `venture_bill` and the finance report selectors
+(cli.md); invoice payment plans (`invoice_installment`, `payment_plan`,
+`remind_due`) and the `transactions` report (receivables.md,
+reports.md).
+
 Forge calls off the loop (2026-12-13, branch fix/forge-async on 5fe16229):
 `release publish` and the forge Test (`forge verify`, `forge settings`
 test/configure) answer as before but no longer stall the server; a second
