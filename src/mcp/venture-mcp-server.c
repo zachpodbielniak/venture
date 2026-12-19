@@ -2660,6 +2660,100 @@ venture_mcp_tool_booking(
 	return (NULL != node) ? venture_json_to_string(node, TRUE) : NULL;
 }
 
+/* --- Quote, invoice and bill lifecycles (VENTURE #668) ------------------- */
+
+/*
+ * One action on one document, over the service route the CLI's verbs use.
+ * @route_prefix is the route up to the id. @stageable says whether that route takes ?stage=1: a quote's and a
+ * bill's do, and are staged while staging is on; sending an invoice is an
+ * immediate enqueue the route refuses to stage, so it needs --apply-writes.
+ * The reply decides what is reported, as for every write here.
+ */
+static gchar *
+venture_mcp_tool_document_action(
+	VentureMcpServer	 *self,
+	JsonObject		 *arguments,
+	const gchar		 *what,
+	const gchar *const	 *actions,
+	const gchar		 *route_prefix,
+	gboolean		  stageable,
+	GError			**error
+){
+	g_autofree gchar *path = NULL;
+	g_autoptr(JsonNode) body = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	const gchar *action;
+	gboolean known = FALSE;
+	gboolean stage;
+	gint64 id;
+	guint i;
+
+	action = (NULL != arguments) ? venture_json_object_get_string(arguments, "action", NULL) : NULL;
+	for (i = 0; NULL != action && NULL != actions[i]; i++)
+		if (0 == g_strcmp0(action, actions[i]))
+			known = TRUE;
+	if (!known)
+	{
+		g_autofree gchar *list = g_strjoinv(", ", (gchar **)actions);
+
+		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,
+		            "A %s action is one of: %s.", what, list);
+		return NULL;
+	}
+	if (!json_object_has_member(arguments, "id") ||
+	    (G_TYPE_INT64 != json_node_get_value_type(json_object_get_member(arguments, "id"))) ||
+	    (id = json_object_get_int_member(arguments, "id")) <= 0)
+	{
+		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,
+		            "Which %s? Give its integer id.", what);
+		return NULL;
+	}
+
+	/* The body: the values given, plus the quote's own named members. */
+	body = json_node_new(JSON_NODE_OBJECT);
+	json_node_take_object(body, json_object_new());
+	if (json_object_has_member(arguments, "values") &&
+	    JSON_NODE_HOLDS_OBJECT(json_object_get_member(arguments, "values")))
+	{
+		JsonObject *values = json_object_get_object_member(arguments, "values");
+		g_autoptr(GList) members = json_object_get_members(values);
+		GList *item;
+
+		for (item = members; NULL != item; item = item->next)
+			json_object_set_member(json_node_get_object(body), item->data,
+				json_node_ref(json_object_get_member(values, item->data)));
+	}
+	{
+		static const gchar *const named[] = { "accepted_by", "reason", NULL };
+
+		for (i = 0; NULL != named[i]; i++)
+			if (json_object_has_member(arguments, named[i]))
+				json_object_set_member(json_node_get_object(body), named[i],
+					json_node_ref(json_object_get_member(arguments, named[i])));
+	}
+
+	if (!stageable && !venture_mcp_require_apply_writes(self, "This action", "do it in VENTURE yourself", error))
+		return NULL;
+	stage = stageable && self->stage_writes;
+	path = g_strdup_printf("%s%" G_GINT64_FORMAT "/%s", route_prefix, id, action);
+	if (stage && !self->server_stages)
+		return venture_mcp_held_text("POST", path, body);
+	if (stage)
+	{
+		gchar *staged_path = g_strconcat(path, "?stage=1", NULL);
+
+		g_free(path);
+		path = staged_path;
+	}
+	node = venture_mcp_server_request(self, "POST", path, body, error);
+	if (NULL == node)
+		return NULL;
+	if (JSON_NODE_HOLDS_OBJECT(node) &&
+	    json_object_get_boolean_member_with_default(json_node_get_object(node), "staged", FALSE))
+		return venture_mcp_staged_text(node);
+	return venture_json_to_string(node, TRUE);
+}
+
 static gchar *
 venture_mcp_dispatch_tool(
 	VentureMcpServer	 *self,
@@ -2730,7 +2824,30 @@ venture_mcp_dispatch_tool(
 	if (0 == g_strcmp0(name, "venture_booking"))
 		return venture_mcp_tool_booking(self, arguments, error);
 
+	if (0 == g_strcmp0(name, "venture_quote"))
+	{
+		static const gchar *const actions[] = { "send", "accept", "decline", "revise", "remind", NULL };
 
+		return venture_mcp_tool_document_action(self, arguments, "quote", actions,
+			"/api/v1/quotes/", TRUE, error);
+	}
+
+	if (0 == g_strcmp0(name, "venture_invoice"))
+	{
+		/* send and resend are the route's last segment. */
+		static const gchar *const actions[] = { "send", "resend", NULL };
+
+		return venture_mcp_tool_document_action(self, arguments, "invoice", actions,
+			"/api/v1/invoices/", FALSE, error);
+	}
+
+	if (0 == g_strcmp0(name, "venture_bill"))
+	{
+		static const gchar *const actions[] = { "approve", "pay", "void", NULL };
+
+		return venture_mcp_tool_document_action(self, arguments, "bill", actions,
+			"/api/v1/vendor_bill/", TRUE, error);
+	}
 
 	return venture_mcp_tool_action(self, name, arguments, error);
 

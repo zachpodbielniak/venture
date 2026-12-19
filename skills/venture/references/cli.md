@@ -171,7 +171,8 @@ to `VENTURE_SERVER`); `--server` is fine. Its tools (`venture_schema`,
 `venture_link`, `venture_dashboards`, `venture_dashboard`,
 `venture_dashboard_build`, `venture_factory`, `venture_inbox`,
 `venture_runs`, `venture_desk`, `venture_booking` (open times; `book`
-needs `--apply-writes`), plus `venture_TYPE_ACTION` for every
+needs `--apply-writes`), `venture_quote`, `venture_invoice` (send needs
+`--apply-writes`), `venture_bill`, plus `venture_TYPE_ACTION` for every
 action the schema offers) are generated from `/api/v1/schema` at startup.
 
 **Writes are staged** (`?stage=1`) unless started with `--apply-writes`;

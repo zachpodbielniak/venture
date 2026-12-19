@@ -425,7 +425,7 @@ test_catalog_from_schema(void)
 	tools = venture_mcp_catalog_get_tools(catalog);
 	g_assert_nonnull(tools);
 	g_assert_true(JSON_NODE_HOLDS_ARRAY(tools));
-	g_assert_cmpuint(json_array_get_length(json_node_get_array(tools)), ==, 21);
+	g_assert_cmpuint(json_array_get_length(json_node_get_array(tools)), ==, 24);
 
 	enumeration = tool_type_enum(tools, "venture_list");
 	g_assert_nonnull(enumeration);
@@ -757,7 +757,7 @@ test_protocol_tools_list(void)
 	                                       "result");
 	tools = json_object_get_array_member(result, "tools");
 
-	g_assert_cmpuint(json_array_get_length(tools), ==, 21);
+	g_assert_cmpuint(json_array_get_length(tools), ==, 24);
 }
 
 /*
@@ -1948,7 +1948,7 @@ test_report_forwards_finance_selectors(void)
 	}
 }
 
-/* --- Booking (VENTURE #667) ----------------------------------------------- */
+/* --- Booking and document lifecycles (VENTURE #667, #668) ---------------- */
 
 /* A tools/call from a JSON object of arguments. */
 static JsonNode *
@@ -2030,6 +2030,58 @@ test_booking_tool(void)
 	g_assert_nonnull(strstr(mock->last_body, "\"start\":\"2026-12-21T15:00:00Z\""));
 	g_assert_nonnull(strstr(mock->last_body, "\"group_size\":2"));
 	g_assert_nonnull(strstr(text, "\"id\" : 31"));
+}
+
+/*
+ * A quote, an invoice and a bill can be finished from MCP: the quote's and
+ * the bill's actions stage like any write; sending an invoice cannot be
+ * staged and needs --apply-writes.
+ */
+static void
+test_document_lifecycles(void)
+{
+	g_autoptr(VentureMcpServer) server = NULL;
+	g_autoptr(JsonNode) quote = NULL, invoice = NULL, bill = NULL, sent = NULL, wrong = NULL;
+	MockTransport *mock;
+	const gchar *text;
+	gboolean is_error;
+	guint calls;
+
+	server = server_with_fixture_staging("schema.json", TRUE, &mock);
+	mock_transport_answer(mock, 202, "application/json",
+		"{\"status\": \"awaiting_approval\", \"staged\": true, \"confirmation\": {\"id\": \"q1\"}}");
+	quote = call_with(server, "venture_quote", "{\"id\": 7, \"action\": \"accept\", \"accepted_by\": \"Synthetic Buyer\"}");
+	text = result_text(quote, &is_error);
+	g_assert_false(is_error);
+	g_assert_cmpstr(mock->last_path, ==, "/api/v1/quotes/7/accept?stage=1");
+	g_assert_nonnull(strstr(mock->last_body, "\"accepted_by\":\"Synthetic Buyer\""));
+	g_assert_nonnull(strstr(text, "Not applied yet"));
+
+	bill = call_with(server, "venture_bill", "{\"id\": 6, \"action\": \"pay\", \"values\": {\"amount\": \"40 USD\", \"date\": \"2026-12-10\"}}");
+	(void)result_text(bill, &is_error);
+	g_assert_false(is_error);
+	g_assert_cmpstr(mock->last_path, ==, "/api/v1/vendor_bill/6/pay?stage=1");
+	g_assert_nonnull(strstr(mock->last_body, "\"amount\":\"40 USD\""));
+
+	calls = mock->calls;
+	invoice = call_with(server, "venture_invoice", "{\"id\": 5, \"action\": \"send\"}");
+	text = result_text(invoice, &is_error);
+	g_assert_true(is_error);
+	g_assert_nonnull(strstr(text, "--apply-writes"));
+	g_assert_cmpuint(mock->calls, ==, calls);
+
+	wrong = call_with(server, "venture_quote", "{\"id\": 7, \"action\": \"publish\"}");
+	text = result_text(wrong, &is_error);
+	g_assert_true(is_error);
+	g_assert_nonnull(strstr(text, "send, accept"));
+
+	venture_mcp_server_set_stage_writes(server, FALSE);
+	mock_transport_answer(mock, 200, "application/json", "{\"type\": \"mail_message\", \"id\": 12}");
+	sent = call_with(server, "venture_invoice", "{\"id\": 5, \"action\": \"send\"}");
+	text = result_text(sent, &is_error);
+	g_assert_false(is_error);
+	g_assert_cmpstr(mock->last_path, ==, "/api/v1/invoices/5/send");
+	g_assert_null(strstr(text, "Not applied"));
 }
 
 /* --- Action tools (VENTURE #669) ------------------------------------------ */
@@ -2193,6 +2245,7 @@ main(
 	g_test_add_func("/mcp/apply-low-risk-writes", test_apply_low_risk_writes);
 	g_test_add_func("/mcp/report/forwards-finance-selectors", test_report_forwards_finance_selectors);
 	g_test_add_func("/mcp/booking/slots-and-book", test_booking_tool);
+	g_test_add_func("/mcp/documents/lifecycles", test_document_lifecycles);
 	g_test_add_func("/mcp/actions/every-one-listed", test_actions_every_one_listed);
 	g_test_add_func("/mcp/actions/staging-on", test_actions_staging_on);
 	g_test_add_func("/mcp/actions/apply-writes", test_actions_apply_writes);

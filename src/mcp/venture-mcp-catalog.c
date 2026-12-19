@@ -271,6 +271,34 @@ static const VentureMcpToolDef tool_defs[] = {
 		TOOL_FLAG_NONE
 	},
 	{
+		"venture_quote",
+		"Move a quote through its life (VENTURE #668): `action` send "
+		"(email it to the customer), accept (as the customer, with "
+		"`accepted_by`, their typed name), decline (with an optional "
+		"`reason`), revise or remind, on the quote `id`. Make and edit it "
+		"with venture_create and venture_update first. Staged for approval "
+		"unless the server applies writes.",
+		TOOL_FLAG_ID
+	},
+	{
+		"venture_invoice",
+		"Send an invoice to its customer (VENTURE #668): `action` send "
+		"emails a sent invoice's letter with its PDF and Pay button, resend "
+		"emails a changed one again. Make and issue it with venture_create "
+		"and venture_update first. Sending cannot be staged: it needs "
+		"--apply-writes.",
+		TOOL_FLAG_ID
+	},
+	{
+		"venture_bill",
+		"Move a supplier bill through payables (VENTURE #668): `action` "
+		"approve, pay or void on the bill `id`, with `values` the action "
+		"takes -- approve: date; pay: amount (with its currency; the "
+		"balance when omitted), date, method; void: reason. Staged for "
+		"approval unless the server applies writes.",
+		TOOL_FLAG_ID
+	},
+	{
 		"venture_factory",
 		"The software factory. `action` status (the default) is the loop "
 		"at a glance: open milestones with progress, the newest releases, "
@@ -1093,6 +1121,34 @@ venture_mcp_catalog_add_tool_extras(
 		return;
 	}
 
+	if (0 == g_strcmp0(tool_name, "venture_quote"))
+	{
+		static const gchar *const actions[] = { "send", "accept", "decline", "revise", "remind", NULL };
+
+		venture_mcp_catalog_add_enum_property(builder, "action", "What to do with the quote.", actions);
+		venture_mcp_catalog_add_string_property(builder, "accepted_by", "accept: the customer's name as they typed it.");
+		venture_mcp_catalog_add_string_property(builder, "reason", "decline: why, if they said.");
+		return;
+	}
+
+	if (0 == g_strcmp0(tool_name, "venture_invoice"))
+	{
+		static const gchar *const actions[] = { "send", "resend", NULL };
+
+		venture_mcp_catalog_add_enum_property(builder, "action", "send the letter, or resend a changed invoice's.", actions);
+		return;
+	}
+
+	if (0 == g_strcmp0(tool_name, "venture_bill"))
+	{
+		static const gchar *const actions[] = { "approve", "pay", "void", NULL };
+
+		venture_mcp_catalog_add_enum_property(builder, "action", "What to do with the bill.", actions);
+		venture_mcp_catalog_add_object_property(builder, "values",
+			"What the action takes: approve {date}; pay {amount, date, method}; void {reason}.");
+		return;
+	}
+
 	if (0 == g_strcmp0(tool_name, "venture_desk"))
 	{
 		static const gchar *const actions[] = {
@@ -1188,7 +1244,10 @@ venture_mcp_catalog_add_required(
 	if (0 == g_strcmp0(def->name, "venture_dashboard"))
 		json_builder_add_string_value(builder, "slug");
 
-	if (0 == g_strcmp0(def->name, "venture_desk"))
+	if ((0 == g_strcmp0(def->name, "venture_desk")) ||
+	    (0 == g_strcmp0(def->name, "venture_quote")) ||
+	    (0 == g_strcmp0(def->name, "venture_invoice")) ||
+	    (0 == g_strcmp0(def->name, "venture_bill")))
 		json_builder_add_string_value(builder, "action");
 
 	if (0 == g_strcmp0(def->name, "venture_link"))

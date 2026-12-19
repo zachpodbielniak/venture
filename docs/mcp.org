@@ -72,9 +72,23 @@ Concretely: register a record type in a plugin, restart both, and it is in the =
 | =venture_inbox=         | the caller's inbox; mark a notification read              |
 | =venture_runs=          | mission control: the coding runs with cost, or the budgets |
 | =venture_booking=       | a booking page's open times and what it offers, by =slug= or =booking_page_id=; =book= books one through the public page itself, so its availability and conflict checks decide (needs =--apply-writes=) |
+| =venture_quote=         | send, accept (with =accepted_by=), decline, revise or remind a quote; staged like any write |
+| =venture_invoice=       | send or resend an invoice's letter; cannot be staged (=--apply-writes=) |
+| =venture_bill=          | approve, pay or void a supplier bill, with =values= (date; amount, method); staged like any write |
 | =venture_desk=          | a ticket's clocks, a record's timeline, the sprints, a triage, a summary, a drafted reply; log time, apply a macro, open an incident's fix, change many records, sweep |
 
 Beside these, every action a record type's schema offers is a tool of its own, =venture_<type>_<action>= -- =venture_job_assign=, =venture_job_on_the_way=, =venture_invoice_payment_link= -- taking the record's =id= (0 for a type-level action) and the action's declared parameters. Since VENTURE #669 that is every action, not only the ones that can be staged: a job's assign and status moves, marketing delivery and Stripe collection were missing, so an owner's agent could create a job and never send anyone to it. Its description says which kind it is. A stageable action is staged while write staging is on and applied under =--apply-writes= -- except accounting work (the schema marks it =financial=: posting a journal, settling, a trade's close), which is staged for a person even then, so a generated tool is never an unattended financial mutation; an action that cannot be staged runs only under =--apply-writes= and, refused, says so with nothing sent. The answer is read from the reply: a staged one names its confirmation, an applied one is the action's own result. The server's role check decides who may run each, as it does for the API.
+
+** An owner's flow, quote to cash
+
+An agent finishes a document's life with the same service routes the CLI's verbs use, never by writing its status field (which is refused):
+
+1. Make the quote and its lines with =venture_create= (=quote=, =quote_line=), then =venture_quote= =action: send= -- staged for approval while staging is on, like the record writes before it.
+2. The customer accepts on the public page, or the agent records it: =venture_quote= =action: accept=, =accepted_by= their typed name. Acceptance issues the invoice.
+3. =venture_invoice= =action: send= mails the invoice with its PDF and Pay button. Sending is an immediate enqueue, so it runs only under =--apply-writes=; refused, it says so and sends nothing.
+4. On the other side, a supplier's bill made with =venture_create= (=vendor_bill=, =vendor_bill_line=) moves with =venture_bill=: =approve= (=values: {date}=), =pay= (=values: {amount, date, method}=, the balance when no amount), =void=.
+
+Each answer is read from the reply: a staged action names its confirmation to approve, an applied one is the service's result (VENTURE #668).
 
 =venture_inbox=, =venture_runs= and =venture_desk= are the workdesk: what the operator has been told, what the agents are doing and costing, and the handful of ticket operations a form cannot express. A worklog is one record and stages; a macro, a bulk change and an incident's fix ticket are several records at once and refuse under staging, naming the =venture_create= and =venture_update= calls that would propose the same thing piece by piece. See [[file:workdesk.org][The workdesk]].
 
