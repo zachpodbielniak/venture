@@ -123,7 +123,18 @@ fund an allocation in an earlier statement.
 
 ** Every transaction in one list
 
-=GET /api/v1/reports/transactions?period=this_year= (the page at =/reports/transactions=, =venturectl report transactions this_year=, CSV with =format=csv=) lists every money movement of the organization in the period, newest first (VENTURE #662): customer payments and refunds, expenses, supplier bill payments and bank lines. Each row says what it is, who (the customer or supplier, or an expense's vendor), the amount -- money in positive, money out negative, each in its own currency --, the account, whether a bank line is matched, who recorded it (the audit log's creator) and the record's type and id to open it. Narrow it with =kind= (payment, refund, expense, bill_payment, bank), =account_id=, =company=, =status= (matched or unmatched) and =filter= (words in who or the details). The net is one figure per currency, never added across currencies, and past the aggregate row bound the report refuses rather than cut the list. Not yet in it: Stripe payouts and fees, transfers between accounts and owner draws, which live in the books (=general_ledger=).
+=GET /api/v1/reports/transactions?period=this_year= -- the page at =/reports/transactions=, under /Money/ in the sidebar as /Transactions/; =venturectl report transactions this_year=; CSV with =format=csv= -- lists every money movement of the organization in the period, newest first (VENTURE #662):
+
+| =kind= | What it is | Sign |
+|---------------------------------------------+-----------------------------------------------------+----------|
+| =payment=, =refund= | a customer's payment, and money given back | in, out |
+| =expense=, =bill_payment= | money spent, and a supplier bill paid | out |
+| =bank= | a bank feed line, matched or not | as the bank says |
+| =payout=, =processor_fee= | a Stripe payout's net deposit, and its fees | in, out |
+| =transfer= | between two of the business's accounts, and its fee | moved, fee out |
+| =contribution=, =draw=, =loan_proceed=, =loan_payment= | the owner's equity and loans | in, out, in, out |
+
+Each row says what it is, who (the customer or supplier, an expense's vendor, Stripe, the owner), the amount in its own currency, the account (=A → B= for a transfer), whether a bank line is matched, who recorded it (the audit log's creator, read a batch of ids at a time), and the record it is: the page's /Open/ goes to it, the CSV and JSON carry =record_type=, =record_id= and =record= (=type/id=). Narrow it with =kind=, =account_id=, =company=, =status= (matched or unmatched) and =filter= (words in who or the details). The net is one figure per currency, never added across currencies; past the aggregate row bound the report refuses rather than cut the list. Each kind is one bounded indexed query for the period, so a year of a small business answers in well under a second.
 
 ** Payment plans
 

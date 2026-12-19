@@ -221,6 +221,190 @@ tx_recorded_by(VentureDatabase *database, GPtrArray *rows, GError **error)
 	return TRUE;
 }
 
+/* A row from its parts; @amount is copied and given @sign. */
+static TransactionRow *
+tx_row(const gchar *kind, const gchar *type, VentureEntity *record, GDateTime *at, const VentureMoney *amount,
+	gint sign, gchar *party, gchar *description, gchar *account)
+{
+	TransactionRow *row = g_new0(TransactionRow, 1);
+
+	row->kind = kind;
+	row->type = type;
+	row->id = venture_entity_get_id(record);
+	row->at = g_date_time_ref(at);
+	row->amount = venture_money_copy(amount);
+	if (sign < 0)
+		row->amount->amount = -ABS(row->amount->amount);
+	else if (sign > 0)
+		row->amount->amount = ABS(row->amount->amount);
+	row->party = (NULL != party) ? party : g_strdup("");
+	row->description = (NULL != description) ? description : g_strdup("");
+	row->account = (NULL != account) ? account : g_strdup("");
+	row->matched = "";
+	return row;
+}
+
+/* Whether @row passes the filters the generic loop applies. */
+static gboolean
+tx_keep(TransactionRow *row, const gchar *matched, const gchar *search)
+{
+	if (!venture_string_is_empty(matched))
+		return FALSE;
+	if (!venture_string_is_empty(search))
+	{
+		g_autofree gchar *needle = g_utf8_casefold(search, -1);
+		g_autofree gchar *haystack = g_strconcat(row->party, " ", row->description, NULL);
+		g_autofree gchar *folded = g_utf8_casefold(haystack, -1);
+
+		return NULL != strstr(folded, needle);
+	}
+	return TRUE;
+}
+
+/*
+ * The movements that are not one record per row: a Stripe payout is the
+ * net deposit and the processor's fees; a transfer between bank accounts
+ * and its fee; and the owner's equity -- contributions, draws, loans and
+ * moves between cash accounts.
+ */
+static gboolean
+tx_more(VentureDatabase *database, GHashTable *names, gint64 organization, VentureDateRange *period,
+	guint bound, const gchar *kind, gint64 account_filter, gint64 party_filter, const gchar *matched,
+	const gchar *search, GPtrArray *rows, GError **error)
+{
+	g_autoptr(GPtrArray) payouts = NULL;
+	g_autoptr(GPtrArray) transfers = NULL;
+	g_autoptr(GPtrArray) equity = NULL;
+	GType bank_account = venture_entity_registry_lookup(venture_entity_registry_get_default(), "bank_account");
+	guint i;
+
+	/* Nothing here names a customer or supplier. */
+	if (party_filter > 0)
+		return TRUE;
+
+	if (tx_wanted(kind, "payout") || tx_wanted(kind, "processor_fee"))
+	{
+		payouts = tx_find(database, "processor_payout", organization, "date", period, bound, error);
+		if (NULL == payouts)
+			return FALSE;
+	}
+	for (i = 0; NULL != payouts && i < payouts->len; i++)
+	{
+		VentureEntity *record = g_ptr_array_index(payouts, i);
+		g_autoptr(VentureMoney) net = NULL, fees = NULL;
+		g_autoptr(GDateTime) at = NULL;
+		gint64 account = tx_number(record, "bank-account-id");
+
+		g_object_get(record, "amount", &net, "fees", &fees, "date", &at, NULL);
+		if ((NULL == at) || ((account_filter > 0) && (account != account_filter)))
+			continue;
+		if ((NULL != net) && tx_wanted(kind, "payout"))
+		{
+			TransactionRow *row = tx_row("payout", "processor_payout", record, at, net, 1,
+				g_strdup("Stripe"), tx_text(record, "provider-id"),
+				tx_name(database, names, VENTURE_TYPE_ACCOUNT, account));
+
+			if (tx_keep(row, matched, search)) g_ptr_array_add(rows, row); else transaction_row_free(row);
+		}
+		if ((NULL != fees) && (0 != fees->amount) && tx_wanted(kind, "processor_fee"))
+		{
+			TransactionRow *row = tx_row("processor_fee", "processor_payout", record, at, fees, -1,
+				g_strdup("Stripe"), tx_text(record, "provider-id"),
+				tx_name(database, names, VENTURE_TYPE_ACCOUNT, account));
+
+			if (tx_keep(row, matched, search)) g_ptr_array_add(rows, row); else transaction_row_free(row);
+		}
+	}
+
+	if (tx_wanted(kind, "transfer") && G_TYPE_INVALID != bank_account)
+	{
+		transfers = tx_find(database, "bank_transfer", organization, "date", period, bound, error);
+		if (NULL == transfers)
+			return FALSE;
+	}
+	for (i = 0; NULL != transfers && i < transfers->len; i++)
+	{
+		VentureEntity *record = g_ptr_array_index(transfers, i);
+		g_autoptr(VentureMoney) amount = NULL, fee = NULL;
+		g_autoptr(GDateTime) at = NULL;
+		g_autofree gchar *from = NULL, *to = NULL;
+		gint64 from_id = tx_number(record, "from-bank-account-id");
+		gint64 to_id = tx_number(record, "to-bank-account-id");
+		TransactionRow *row;
+
+		g_object_get(record, "amount", &amount, "fee", &fee, "date", &at, NULL);
+		if ((NULL == amount) || (NULL == at))
+			continue;
+		if ((account_filter > 0) && (from_id != account_filter) && (to_id != account_filter))
+			continue;
+		from = tx_name(database, names, bank_account, from_id);
+		to = tx_name(database, names, bank_account, to_id);
+		/* A move between two of the business's own accounts: neither in
+		 * nor out, so its amount is shown as moved, unsigned. */
+		row = tx_row("transfer", "bank_transfer", record, at, amount, 1, g_strdup(""),
+			tx_text(record, "memo"), g_strdup_printf("%s \xe2\x86\x92 %s", from, to));
+		if (tx_keep(row, matched, search)) g_ptr_array_add(rows, row); else transaction_row_free(row);
+		if ((NULL != fee) && (0 != fee->amount))
+		{
+			row = tx_row("transfer", "bank_transfer", record, at, fee, -1, g_strdup(""),
+				g_strdup("Transfer fee"), g_strdup(from));
+			if (tx_keep(row, matched, search)) g_ptr_array_add(rows, row); else transaction_row_free(row);
+		}
+	}
+
+	if (tx_wanted(kind, "contribution") || tx_wanted(kind, "draw") || tx_wanted(kind, "loan_proceed") ||
+	    tx_wanted(kind, "loan_payment") || tx_wanted(kind, "transfer"))
+	{
+		equity = tx_find(database, "equity_transaction", organization, "occurred-at", period, bound, error);
+		if (NULL == equity)
+			return FALSE;
+	}
+	for (i = 0; NULL != equity && i < equity->len; i++)
+	{
+		VentureEntity *record = g_ptr_array_index(equity, i);
+		g_autoptr(VentureMoney) amount = NULL;
+		g_autoptr(GDateTime) at = NULL;
+		const gchar *what;
+		gint equity_kind = 0;
+		gint sign;
+		gint64 debit = tx_number(record, "debit-account-id");
+		gint64 credit = tx_number(record, "credit-account-id");
+		gint64 cash;
+		TransactionRow *row;
+
+		g_object_get(record, "amount", &amount, "occurred-at", &at, "kind", &equity_kind, NULL);
+		if ((NULL == amount) || (NULL == at))
+			continue;
+		what = venture_enum_to_nick(VENTURE_TYPE_EQUITY_KIND, equity_kind);
+		if (!tx_wanted(kind, what))
+			continue;
+		/* Money in: the cash side is the debit. Out: the credit. */
+		sign = (0 == g_strcmp0(what, "contribution") || 0 == g_strcmp0(what, "loan_proceed")) ? 1
+			: (0 == g_strcmp0(what, "transfer")) ? 1 : -1;
+		cash = (sign > 0) ? debit : credit;
+		if ((account_filter > 0) && (debit != account_filter) && (credit != account_filter))
+			continue;
+		{
+			g_autofree gchar *from = tx_name(database, names, VENTURE_TYPE_ACCOUNT, credit);
+			g_autofree gchar *to = tx_name(database, names, VENTURE_TYPE_ACCOUNT, debit);
+
+			row = tx_row(what, "equity_transaction", record, at, amount, sign, g_strdup("Owner"),
+				tx_text(record, "memo"),
+				(0 == g_strcmp0(what, "transfer"))
+					? g_strdup_printf("%s \xe2\x86\x92 %s", from, to)
+					: tx_name(database, names, VENTURE_TYPE_ACCOUNT, cash));
+		}
+		if (tx_keep(row, matched, search)) g_ptr_array_add(rows, row); else transaction_row_free(row);
+	}
+	if (rows->len > bound)
+	{
+		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,
+		            "More than %u money movements; narrow the period, kind or account", bound);
+		return FALSE;
+	}
+	return TRUE;
+}
+
 /* Adds @amount (signed) to the per-currency total of @totals. */
 static void
 tx_total(GHashTable *totals, const VentureMoney *amount)
@@ -271,12 +455,17 @@ transactions_report(VentureContext *context, VentureDateRange *period, JsonObjec
 	{
 		gboolean known = FALSE;
 
+		static const gchar *const more[] = { "payout", "processor_fee", "transfer", "contribution",
+			"draw", "loan_proceed", "loan_payment", NULL };
+
 		for (s = 0; s < G_N_ELEMENTS(sources); s++)
 			known = known || (0 == g_strcmp0(kind, sources[s].kind));
+		known = known || g_strv_contains(more, kind);
 		if (!known)
 		{
 			g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,
-			            "kind is payment, refund, expense, bill_payment or bank, not %s", kind);
+			            "kind is payment, refund, expense, bill_payment, bank, payout, processor_fee, "
+			            "transfer, contribution, draw, loan_proceed or loan_payment, not %s", kind);
 			return NULL;
 		}
 	}
@@ -378,6 +567,9 @@ transactions_report(VentureContext *context, VentureDateRange *period, JsonObjec
 		}
 	}
 
+	if (!tx_more(database, names, organization, period, bound, kind, account_filter, party_filter,
+	             matched, search, rows, error))
+		return NULL;
 	if (!tx_recorded_by(database, rows, error))
 		return NULL;
 	g_ptr_array_sort(rows, transaction_row_compare);
@@ -394,6 +586,9 @@ transactions_report(VentureContext *context, VentureDateRange *period, JsonObjec
 	venture_report_result_add_column(result, "recorded_by", "Recorded by", VENTURE_REPORT_COLUMN_TEXT);
 	venture_report_result_add_column(result, "record_type", "Record", VENTURE_REPORT_COLUMN_TEXT);
 	venture_report_result_add_column(result, "record_id", "ID", VENTURE_REPORT_COLUMN_NUMBER);
+	/* "type/id": the page draws it as a link to the record (one click
+	 * from a row to what it is), the CSV and JSON keep the text. */
+	venture_report_result_add_column(result, "record", "Open", VENTURE_REPORT_COLUMN_TEXT);
 	for (i = 0; i < rows->len; i++)
 	{
 		TransactionRow *row = g_ptr_array_index(rows, i);
@@ -410,6 +605,11 @@ transactions_report(VentureContext *context, VentureDateRange *period, JsonObjec
 		venture_report_result_set_text(result, "recorded_by", row->recorded_by);
 		venture_report_result_set_text(result, "record_type", row->type);
 		venture_report_result_set_number(result, "record_id", (gdouble)row->id);
+		{
+			g_autofree gchar *ref = g_strdup_printf("%s/%" G_GINT64_FORMAT, row->type, row->id);
+
+			venture_report_result_set_text(result, "record", ref);
+		}
 		tx_total(totals, row->amount);
 	}
 

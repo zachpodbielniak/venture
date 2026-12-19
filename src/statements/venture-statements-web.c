@@ -70,6 +70,24 @@ venture_statements_append_reference(GString *html, const gchar *key, const gchar
 	gchar *end = NULL;
 	gint64 id = g_ascii_strtoll(cell, &end, 10);
 	gboolean linked = FALSE;
+	/* A column keyed "record" holds "type/id" for rows of several types
+	 * (the transactions report, VENTURE #662): the record that row is. */
+	if (0 == g_strcmp0(key, "record") && NULL != cell && NULL != strchr(cell, '/'))
+	{
+		const gchar *slash = strchr(cell, '/');
+		g_autofree gchar *record_type = g_strndup(cell, (gsize)(slash - cell));
+		gchar *rest = NULL;
+		gint64 record_id = g_ascii_strtoll(slash + 1, &rest, 10);
+
+		if (record_id > 0 && rest != slash + 1 && *rest == '\0' &&
+			venture_entity_registry_lookup(venture_entity_registry_get_default(), record_type) != 0)
+		{
+			g_autofree gchar *escaped = g_uri_escape_string(record_type, NULL, FALSE);
+
+			g_string_append_printf(html, "<a href=\"/e/%s/%" G_GINT64_FORMAT "\">Open</a>", escaped, record_id);
+			return;
+		}
+	}
 	/* IDs name registered entities, never caller-supplied link targets. */
 	if (g_str_has_suffix(key, "_id"))
 		type = g_strndup(key, strlen(key) - 3);

@@ -2515,6 +2515,8 @@ static const VentureWebNavLink venture_web_nav_links[] = {
 	{ "/quotes/compose", "New quote", VENTURE_ICON("<path d=\"M4 4h16v16H4zM8 8h8M8 12h6\"/>"), "Quotes", "quotes" },
 	{ "/late-fees", "Late fees", VENTURE_ICON("<circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M12 7v5l3 2\"/>"), NULL, "late_fees" },
 	{ "/money/calendar", "Money calendar", VENTURE_ICON("<rect x=\"3\" y=\"5\" width=\"18\" height=\"16\" rx=\"2\"/><path d=\"M3 10h18M8 3v4M16 3v4\"/>"), "Money", "money_calendar" },
+	/* Every money movement in one list (VENTURE #662): the report's page. */
+	{ "/reports/transactions", "Transactions", VENTURE_ICON("<path d=\"M4 7h13l-3-3M20 17H7l3 3\"/>"), "Money", "receivables" },
 	{ "/conversations", "Conversations", VENTURE_ICON("<path d=\"M4 5h16v10H9l-5 4z\"/><path d=\"M8 9h8M8 12h5\"/>"), "Sales pipelines", "inbox" },
 	{ "/e/job", "Jobs", VENTURE_ICON("<path d=\"M14 6l4 4-8 8H6v-4z\"/><path d=\"M12 8l4 4\"/>"), "Jobs", "jobs" },
 	{ "/jobs/day", "Day", VENTURE_ICON("<rect x=\"3\" y=\"5\" width=\"18\" height=\"16\" rx=\"2\"/><path d=\"M3 10h18M8 14h8M8 17h5\"/>"), NULL, "jobs" },
@@ -2562,7 +2564,7 @@ static const gchar *const venture_web_nav_money_out[] = {
 };
 
 static const gchar *const venture_web_nav_bank[] = {
-	"/bankfeed", "/money/calendar",
+	"/bankfeed", "/money/calendar", "/reports/transactions",
 	NULL
 };
 

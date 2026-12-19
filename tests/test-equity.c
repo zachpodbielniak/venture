@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include <venture.h>
+#include <string.h>
 #include "venture-test-util.h"
 
 typedef struct
@@ -86,6 +87,47 @@ test_contribution_and_draw(Fixture *f, gconstpointer data)
 	g_assert_cmpint(posted_balance(f, "1000"), ==, 75000);
 	g_assert_cmpint(posted_balance(f, "3000"), ==, -100000);
 	g_assert_cmpint(posted_balance(f, "3100"), ==, 25000);
+}
+
+/*
+ * VENTURE #662: the owner's money is in the transactions list too -- a
+ * contribution in, a draw out -- with a link to the record each row is.
+ */
+static void
+test_transactions_list_equity(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureMoney) in_amount = venture_money_new_for_currency(100000, "USD");
+	g_autoptr(VentureMoney) draw_amount = venture_money_new_for_currency(25000, "USD");
+	g_autoptr(GDateTime) when = g_date_time_new_utc(2026, 8, 1, 0, 0, 0);
+	g_autoptr(VentureEntity) contribution = NULL;
+	g_autoptr(VentureEntity) draw = NULL;
+	g_autoptr(VentureReportResult) result = NULL;
+	g_autoptr(JsonNode) json = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *text = NULL, *html = NULL, *link = NULL;
+	VentureReport *report;
+	(void)data;
+	contribution = venture_capital_service_post(venture_capital_service_get(f->db), f->org,
+		VENTURE_EQUITY_KIND_CONTRIBUTION, in_amount, when, "Owner contribution", 0, 0, NULL, &error);
+	g_assert_no_error(error);
+	draw = venture_capital_service_post(venture_capital_service_get(f->db), f->org,
+		VENTURE_EQUITY_KIND_DRAW, draw_amount, when, "Owner draw", 0, 0, NULL, &error);
+	g_assert_no_error(error);
+	report = venture_report_registry_lookup(venture_context_get_report_registry(f->context), "transactions");
+	g_assert_nonnull(report);
+	result = venture_report_generate(report, f->context, NULL, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(venture_report_result_get_row_count(result), ==, 2);
+	json = venture_report_result_to_json(result);
+	text = venture_json_to_string(json, FALSE);
+	g_assert_nonnull(strstr(text, "\"contribution\""));
+	g_assert_nonnull(strstr(text, "\"draw\""));
+	g_assert_nonnull(strstr(text, "-25000"));
+	/* 1000.00 in, 250.00 out. */
+	g_assert_nonnull(strstr(text, "75000"));
+	html = venture_report_result_render_html_body(result, TRUE, TRUE, 0);
+	link = g_strdup_printf("href=\"/e/equity_transaction/%" G_GINT64_FORMAT "\"", venture_entity_get_id(draw));
+	g_assert_nonnull(strstr(html, link));
 }
 
 static void
@@ -213,6 +255,7 @@ main(int argc, char **argv)
 	g_test_add_func("/equity/records", test_records);
 	g_test_add("/equity/contribution-draw", Fixture, NULL, setup, test_contribution_and_draw, teardown);
 	g_test_add("/equity/loan-transfer", Fixture, NULL, setup, test_loan_and_transfer, teardown);
+	g_test_add("/equity/transactions-list", Fixture, NULL, setup, test_transactions_list_equity, teardown);
 	g_test_add("/equity/refuse-expense", Fixture, NULL, setup, test_refuses_expense_dump, teardown);
 	g_test_add("/equity/generic-write", Fixture, NULL, setup, test_generic_write_refused, teardown);
 	g_test_add("/equity/whole-operation-post", Fixture, "post", setup, test_whole_operation_approval, teardown);

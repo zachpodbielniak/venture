@@ -83,9 +83,11 @@ way.
   paid, positive balance, including not yet due; refuses past the row
   bound), `customer_statement`
   (`customer_id` required, `currency`), `cash_vs_booked`, `transactions`
-  (every payment, refund, expense, bill payment and bank line, newest
-  first, in +/out -; `kind`, `account_id`, `company`, `status`
-  matched|unmatched, `filter`). payables:
+  (every payment, refund, expense, bill payment, bank line, Stripe payout
+  and fee, transfer and owner contribution/draw/loan, newest first, in
+  +/out -, with `record` type/id; `kind`, `account_id`, `company`,
+  `status` matched|unmatched, `filter`; sidebar Money > Transactions).
+  payables:
   `payables` (aging), `vendor_statement` (`vendor_id`). goods:
   `committed_spend`, `reorder_worklist`, `inventory_valuation`. quotes:
   `quotes` (includes `sent_win_rate`). projects: `project_margin`. recurring: `collections_worklist`.

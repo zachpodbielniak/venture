@@ -1200,7 +1200,7 @@ test_web_navigation_links_all_resolve(
 		"/dashboards", "/overview", "/sprints", "/runs", "/webhooks", "/federation", "/deals",
 		"/harness", "/assistant", "/accounting", "/payables", "/close", "/capture",
 		"/invoices/compose", "/quotes/compose", "/bankfeed", "/setup", "/purchasing", "/sales-orders", "/budgets", "/equity", "/group", "/claims", "/payroll", "/tax-filings",
-		"/money/calendar", "/late-fees", "/customers/duplicates", "/feeds", "/market/browse", "/market/find", "/market/deals",
+		"/money/calendar", "/reports/transactions", "/late-fees", "/customers/duplicates", "/feeds", "/market/browse", "/market/find", "/market/deals",
 		"/market/venues", "/market/watchlists", "/market/alerts", "/arbitrage", "/arbitrage/crafting",
 		"/arbitrage/recipe-lists", "/arbitrage/plan", "/arbitrage/calc",
 		"/accounts", "/accounts/inventory", "/accounts/pnl", "/calendar", "/roadmap", "/conversations", "/jobs/day", "/jobs/visits", NULL
@@ -1351,7 +1351,7 @@ test_web_navigation_groups_by_question(
 		"/e/company?supplier=true", "/e/vendor_bill", "/payables", "/e/expense", "/purchasing", "/claims", "/payroll", NULL
 	};
 	static const gchar *const bank[] = {
-		"/bankfeed", "/money/calendar", NULL
+		"/bankfeed", "/money/calendar", "/reports/transactions", NULL
 	};
 	static const gchar *const books[] = {
 		"/accounting", "/e/account", "/e/journal", "/e/journal_line",
