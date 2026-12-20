@@ -20,7 +20,8 @@ board; `?view=list`, filters `kind`, `issue_type`, `repo_id`,
 `assignee`, `venture_id`. A card with a `repo_id` shows the repository's
 short name (after the last `/`) as a chip linking to `?repo_id=N`; none
 for no repository or one the viewer cannot read (one `forge_repo` read
-per board, never per card).
+per board, never per card). The list view has a Repository column with
+the same rules and the same single read.
 
 ```bash
 venturectl create ticket title="Checkout returns 500" kind=external issue_type=bug priority=high company_id=4

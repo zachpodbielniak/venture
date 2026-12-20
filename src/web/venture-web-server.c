@@ -15717,6 +15717,55 @@ venture_web_append_ticket_repo_menu(
 }
 
 /*
+ * The repository @ticket names, from the page's map (venture_web_ticket_repos_load()),
+ * or %NULL: no map, no repository, or one the viewer may not read -- all
+ * three draw nothing, so an unreadable repository is never hinted at.
+ */
+static VentureWebTicketRepo *
+venture_web_ticket_repo_of(
+	VentureEntity	*ticket,
+	GHashTable	*repos
+){
+	gint64 repo_id = 0;
+
+	if (NULL == repos)
+		return NULL;
+
+	g_object_get(ticket, "repo-id", &repo_id, NULL);
+
+	if (repo_id <= 0)
+		return NULL;
+
+	return (VentureWebTicketRepo *)g_hash_table_lookup(repos, &repo_id);
+}
+
+/*
+ * The list view's Repository cell: the short name, linked like the card's
+ * chip, the full name as its title. No visually-hidden prefix here -- the
+ * column heading already says what the cell is. Empty when the ticket
+ * names no repository the viewer may read.
+ */
+static void
+venture_web_append_ticket_repo_cell(
+	GString		*content,
+	VentureEntity	*ticket,
+	GHashTable	*repos
+){
+	VentureWebTicketRepo *repo;
+
+	repo = venture_web_ticket_repo_of(ticket, repos);
+
+	if (NULL == repo)
+		return;
+
+	g_string_append_printf(content, "<a href=\"%s\" title=\"", repo->url);
+	venture_html_escape_append(content, repo->full_name);
+	g_string_append(content, "\">");
+	venture_html_escape_append(content, repo->short_name);
+	g_string_append(content, "</a>");
+}
+
+/*
  * The repository chip in a card's top line: which codebase this is, at a
  * glance, linked to the board filtered by it. Nothing at all -- no empty
  * chip, no space -- for a ticket with no repository or one the viewer
@@ -15729,17 +15778,8 @@ venture_web_append_ticket_repo_chip(
 	GHashTable	*repos
 ){
 	VentureWebTicketRepo *repo;
-	gint64 repo_id = 0;
 
-	if (NULL == repos)
-		return;
-
-	g_object_get(ticket, "repo-id", &repo_id, NULL);
-
-	if (repo_id <= 0)
-		return;
-
-	repo = g_hash_table_lookup(repos, &repo_id);
+	repo = venture_web_ticket_repo_of(ticket, repos);
 
 	if (NULL == repo)
 		return;
@@ -16361,23 +16401,23 @@ venture_web_ui_tickets(
 
 	{
 		g_autoptr(VentureActorNames) viewer = NULL;
+		g_autoptr(GHashTable) repos = NULL;
 
 		/* One cache for every assignee on the board and the list: the
 		 * same person on fifty cards is one lookup. */
 		viewer = venture_actor_names_new(
 			venture_context_get_database(self->context));
 
+		/* Every repository the page's tickets name, in one read for the
+		 * board or the list, never one per card or row. */
+		repos = venture_web_ticket_repos_load(self, tickets, kind, issue_type, mode, lql);
+
 	if (board)
 	{
 		g_autoptr(GHashTable) names = NULL;
-		g_autoptr(GHashTable) repos = NULL;
 		gsize column;
 
 		names = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
-
-		/* Every repository the cards name, in one read for the board,
-		 * never one per card. */
-		repos = venture_web_ticket_repos_load(self, tickets, kind, issue_type, mode, lql);
 
 		/* A region a keyboard can scroll sideways, and a screen reader
 		 * can name: six columns do not fit a laptop, let alone a phone. */
@@ -16447,7 +16487,8 @@ venture_web_ui_tickets(
 
 		g_string_append(content, "<div class=\"card\"><div class=\"table-wrap\">"
 		                         "<table class=\"data\"><thead><tr>"
-		                         "<th>Title</th><th>Kind</th><th>Status</th>"
+		                         "<th>Title</th><th>Repository</th>"
+		                         "<th>Kind</th><th>Status</th>"
 		                         "<th>Priority</th><th>Assignee</th>"
 		                         "<th>Due</th>"
 		                         "<th class=\"row-actions\"><span class=\"visually-hidden\">Actions</span></th>"
@@ -16474,6 +16515,8 @@ venture_web_ui_tickets(
 				venture_entity_get_id(ticket));
 			venture_html_escape_append(content, title);
 			g_string_append(content, "</a></td><td>");
+			venture_web_append_ticket_repo_cell(content, ticket, repos);
+			g_string_append(content, "</td><td>");
 			venture_web_append_nick(content, VENTURE_TYPE_TICKET_KIND, (gint)ticket_kind);
 			g_string_append(content, "</td><td>");
 			venture_web_append_nick(content, VENTURE_TYPE_TICKET_STATUS, (gint)status);

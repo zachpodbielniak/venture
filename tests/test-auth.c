@@ -5010,7 +5010,8 @@ auth_count_substring(
  * with no repository grows an empty chip; a repository in an organization
  * the viewer cannot read leaks its name onto a card or the menu; the
  * Repository filter is dropped by the other controls; or the board starts
- * reading forge_repo once per card instead of once per page.
+ * reading forge_repo once per card instead of once per page. The list
+ * view's Repository column follows the same rules (follow-up on #722).
  */
 static void
 test_auth_ticket_board_repo_chips(
@@ -5024,6 +5025,8 @@ test_auth_ticket_board_repo_chips(
 	g_autofree gchar *expect = NULL;
 	g_autofree gchar *warm = NULL;
 	g_autofree gchar *again = NULL;
+	g_autofree gchar *list = NULL;
+	g_autofree gchar *list_again = NULL;
 	g_autoptr(VentureEntity) other = NULL;
 	gint64 home;
 	gint64 forge;
@@ -5035,6 +5038,8 @@ test_auth_ticket_board_repo_chips(
 	guint64 before;
 	guint64 one_card;
 	guint64 five_cards;
+	guint64 one_row;
+	guint64 five_rows;
 
 	(void)user_data;
 
@@ -5129,6 +5134,45 @@ test_auth_ticket_board_repo_chips(
 	five_cards = venture_database_get_statement_count(fixture->database) - before;
 
 	g_assert_cmpuint(five_cards, ==, one_card);
+
+	/*
+	 * The list view has the same answer as a Repository column: the short
+	 * name, linked to the list filtered by it, the full name as the title.
+	 * No visually-hidden prefix -- the column heading says what it is --
+	 * an empty cell for no repository or an unreadable one, and the same
+	 * one read per page.
+	 */
+	g_assert_cmpuint(server_fixture_request(fixture, "GET", "/tickets?view=list",
+		cookie, NULL, &list, NULL), ==, SOUP_STATUS_OK);
+	g_assert_nonnull(strstr(list, "<th>Title</th><th>Repository</th>"));
+	g_free(expect);
+	expect = g_strdup_printf("</a></td><td><a "
+		"href=\"/tickets?view=list&kind=all&issue_type=all&repo_id=%" G_GINT64_FORMAT
+		"\" title=\"acme/clawtilla\">clawtilla</a></td>", clawtilla);
+	g_assert_nonnull(strstr(list, expect));
+	g_assert_nonnull(strstr(list, "title=\"libreclaw\">libreclaw</a></td>"));
+	g_assert_null(strstr(list, "hushhush"));
+	g_assert_null(strstr(list, "class=\"ticket-repo\""));
+	g_assert_nonnull(strstr(list, "Water the plants</a></td><td></td>"));
+	g_assert_nonnull(strstr(list, "Points at a stranger</a></td><td></td>"));
+
+	before = venture_database_get_statement_count(fixture->database);
+	g_assert_cmpuint(server_fixture_request(fixture, "GET", "/tickets?view=list",
+		cookie, NULL, &list_again, NULL), ==, SOUP_STATUS_OK);
+	five_rows = venture_database_get_statement_count(fixture->database) - before;
+
+	g_clear_pointer(&list_again, g_free);
+	g_free(filtered_path);
+	filtered_path = g_strdup_printf("/tickets?view=list&repo_id=%" G_GINT64_FORMAT,
+	                                venture);
+	before = venture_database_get_statement_count(fixture->database);
+	g_assert_cmpuint(server_fixture_request(fixture, "GET", filtered_path,
+		cookie, NULL, &list_again, NULL), ==, SOUP_STATUS_OK);
+	one_row = venture_database_get_statement_count(fixture->database) - before;
+	g_assert_nonnull(strstr(list_again, "Card shows its repo"));
+	g_assert_null(strstr(list_again, "Water the plants"));
+
+	g_assert_cmpuint(five_rows, ==, one_row);
 }
 
 /* --- API tokens in the browser -------------------------------------------- */

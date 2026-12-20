@@ -107,8 +107,8 @@ memberships, which is how an agent is confined to one organization.
 ## Skill baseline -- maintained
 
 Board repository chips (VENTURE #722): a ticket card shows its
-`forge_repo` as a chip, and `/tickets` filters by `repo_id` from a
-Repository menu (desk.md, `docs/data-model.org` "The board"). No verb,
+`forge_repo` as a chip, the list view a Repository column (0.16.2), and
+`/tickets` filters by `repo_id` from a Repository menu (desk.md, `docs/data-model.org` "The board"). No verb,
 route or answer shape changed.
 
 QuickBooks Online history (VENTURE #655): `books_import` takes
