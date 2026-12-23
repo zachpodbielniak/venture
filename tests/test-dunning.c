@@ -788,6 +788,131 @@ static void set_offsets(Fixture *f, const gint *offsets, guint count, gboolean e
 	save(f, policy);
 }
 
+/* A payment plan of @parts on @invoice, the first due on @first. */
+static void
+make_plan(Fixture *f, gint64 invoice, gint64 parts, const gchar *first)
+{
+	g_autoptr(VentureEntity) row = venture_database_get(f->db, VENTURE_TYPE_INVOICE, invoice, NULL);
+	g_autoptr(GDateTime) due = venture_time_from_string(first, NULL);
+	g_autoptr(GPtrArray) made = NULL;
+	g_autoptr(GError) error = NULL;
+	made = venture_payment_plan_create(f->db, row, parts, due, 30, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(made->len, ==, (guint)parts);
+}
+
+static void
+pay_part(Fixture *f, gint64 invoice, const gchar *amount, const gchar *date)
+{
+	g_autoptr(VentureEntity) payment = record(f, "payment");
+	g_object_set(payment, "customer-id", f->company, "invoice-id", invoice, "method", "manual", NULL);
+	field(payment, "amount", amount);
+	field(payment, "date", date);
+	save(f, payment);
+	/* The receipt it queued was rendered in a context of its own, which put
+	 * its mailer on the outbox. */
+	g_object_set(venture_database_get_mail_outbox(f->db), "mailer", f->mailer, NULL);
+}
+
+/* How many messages other than payment receipts were mailed; @last, if
+ * given, takes the last one's text. */
+static guint
+reminders(Fixture *f, gchar **last)
+{
+	const GPtrArray *sent = venture_log_mailer_get_messages(f->mailer);
+	guint i, n = 0;
+	for (i = 0; i < sent->len; i++)
+	{
+		g_autofree gchar *subject = NULL;
+		g_object_get(g_ptr_array_index((GPtrArray *)sent, i), "subject", &subject, NULL);
+		if (subject != NULL && g_str_has_prefix(subject, "Receipt"))
+			continue;
+		n++;
+		if (last != NULL)
+		{
+			g_clear_pointer(last, g_free);
+			g_object_get(g_ptr_array_index((GPtrArray *)sent, i), "text-body", last, NULL);
+		}
+	}
+	return n;
+}
+
+/* A customer who keeps to a payment plan gets no overdue reminder; a part
+ * that is late is reminded about, by its own date and amount, with its own
+ * run of the policy's steps (VENTURE #963). */
+static void
+test_payment_plan(Fixture *f, gconstpointer unused)
+{
+	const gint offsets[] = { -3, 7, 14 };
+	const gchar *const quiet[] = { "2026-01-11", "2026-01-17", "2026-01-24", "2026-02-05" };
+	g_autofree gchar *body = NULL;
+	guint i;
+	(void)unused;
+	set_offsets(f, offsets, G_N_ELEMENTS(offsets), FALSE);
+	make_plan(f, f->invoice, 2, "2026-01-10");
+	pay_part(f, f->invoice, "20 USD", "2026-01-10");
+	for (i = 0; i < G_N_ELEMENTS(quiet); i++)
+		g_assert_cmpint(sweep(f, quiet[i]), ==, 0);
+	/* The second part, due 2026-02-09, goes through the steps itself. */
+	g_assert_cmpint(sweep(f, "2026-02-06"), ==, 1);
+	deliver(f, "2026-02-06");
+	g_assert_cmpuint(reminders(f, &body), >, 0);
+	g_assert_nonnull(strstr(body, "due 2026-02-09, balance $20.00"));
+	g_assert_cmpint(sweep(f, "2026-02-15"), ==, 0);
+	g_assert_cmpint(sweep(f, "2026-02-16"), ==, 1);
+	g_assert_cmpint(sweep(f, "2026-02-16"), ==, 0);
+	deliver(f, "2026-02-16");
+	g_assert_cmpuint(reminders(f, NULL), ==, 2);
+}
+
+/* A late first part does not use up the second one's reminders, and names
+ * what the part owes rather than the whole invoice. */
+static void
+test_payment_plan_late(Fixture *f, gconstpointer unused)
+{
+	/* The policy escalates its last step, which mails nobody. */
+	const gint offsets[] = { 7, 14, 21 };
+	g_autofree gchar *body = NULL;
+	(void)unused;
+	set_offsets(f, offsets, G_N_ELEMENTS(offsets), FALSE);
+	/* Reminded as a plain invoice first; the plan made afterwards keeps its
+	 * first part on the same day, so nothing is sent twice. */
+	g_assert_cmpint(sweep(f, "2026-01-17"), ==, 1);
+	deliver(f, "2026-01-17");
+	make_plan(f, f->invoice, 2, "2026-01-10");
+	g_assert_cmpint(sweep(f, "2026-01-18"), ==, 0);
+	g_assert_cmpint(sweep(f, "2026-01-24"), ==, 1);
+	deliver(f, "2026-01-24");
+	g_assert_cmpuint(reminders(f, &body), >, 0);
+	g_assert_nonnull(strstr(body, "due 2026-01-10, balance $20.00"));
+	pay_part(f, f->invoice, "20 USD", "2026-01-25");
+	g_assert_cmpint(sweep(f, "2026-02-01"), ==, 0);
+	g_assert_cmpint(sweep(f, "2026-02-16"), ==, 1);
+	/* Paid before the mail goes out: the queued reminder is cancelled. */
+	pay_part(f, f->invoice, "20 USD", "2026-02-16");
+	deliver(f, "2026-02-16");
+	g_assert_cmpuint(reminders(f, NULL), ==, 2);
+}
+
+/* A first part due before the invoice (2026-01-10) is swept by its own day, in a page as in
+ * a whole pass, once. */
+static void
+test_payment_plan_early(Fixture *f, gconstpointer unused)
+{
+	const gint offsets[] = { 7, 21 };
+	g_autoptr(GDateTime) at = venture_time_from_string("2026-01-09", NULL);
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) page = NULL;
+	(void)unused;
+	set_offsets(f, offsets, G_N_ELEMENTS(offsets), FALSE);
+	make_plan(f, f->invoice, 2, "2026-01-02");
+	page = venture_dunning_service_sweep_page(venture_dunning_service_get(f->db), f->org, at, 100, 1, NULL, TRUE, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_cmpint(json_object_get_int_member(json_node_get_object(page), "queued"), ==, 1);
+	g_assert_cmpint(sweep(f, "2026-01-09"), ==, 1);
+	g_assert_cmpint(sweep(f, "2026-01-09"), ==, 0);
+}
+
 /* A contact soft-deleted after invoicing must not wedge the sweep. The event
  * used to copy the deleted row's id, the save refused it, the failure record
  * was refused the same way and every later sweep died on that invoice. */
@@ -1695,6 +1820,9 @@ int main(int argc, char **argv)
 	g_test_add("/dunning/policy-validation", Fixture, NULL, setup, test_policy_validation, teardown);
 	g_test_add("/dunning/report-period", Fixture, NULL, setup, test_report_period, teardown);
 	g_test_add("/dunning/module-off-queued", Fixture, NULL, setup, test_module_off_queued, teardown);
+	g_test_add("/dunning/payment-plan", Fixture, NULL, setup, test_payment_plan, teardown);
+	g_test_add("/dunning/payment-plan-late", Fixture, NULL, setup, test_payment_plan_late, teardown);
+	g_test_add("/dunning/payment-plan-early", Fixture, NULL, setup, test_payment_plan_early, teardown);
 	g_test_add("/dunning/migration-columns", Fixture, NULL, setup, test_migration_columns, teardown);
 	g_test_add_func("/dunning/migrate-disabled", test_migrate_disabled);
 	g_test_add("/dunning/surfaces", ServerFixture, NULL, server_setup, test_surfaces, server_teardown);

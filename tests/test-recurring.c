@@ -336,6 +336,47 @@ issue_overdue(Fixture *f)
 	g_assert_no_error(error);
 }
 
+/* The older collections sweep goes by the payment plan too (#963). */
+static void
+test_collection_payment_plan(Fixture *f, gconstpointer unused)
+{
+	g_autoptr(VentureEntity) policy = record(f, "collection_policy");
+	g_autoptr(VentureEntity) step = record(f, "collection_step");
+	g_autoptr(VentureEntity) invoice = NULL;
+	g_autoptr(VentureEntity) payment = record(f, "payment");
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_INVOICE);
+	g_autoptr(GDateTime) first = venture_time_from_string("2026-01-10", NULL);
+	g_autoptr(GDateTime) kept = venture_time_from_string("2026-01-20", NULL);
+	g_autoptr(GDateTime) late = venture_time_from_string("2026-02-16", NULL);
+	g_autoptr(GPtrArray) made = NULL;
+	g_autoptr(GError) error = NULL;
+	(void)unused;
+	g_object_set(policy, "name", "Standard", "active", TRUE, NULL);
+	save(f, policy);
+	g_object_set(step, "policy-id", venture_entity_get_id(policy), "day-offset", (gint64)7, "active", TRUE, NULL);
+	field(step, "action", "reminder");
+	save(f, step);
+	issue_overdue(f);
+	invoice = venture_database_find_one(f->db, query, NULL);
+	made = venture_payment_plan_create(f->db, invoice, 2, first, 30, NULL, &error);
+	g_assert_no_error(error);
+	g_object_set(payment, "customer-id", f->company, "invoice-id", venture_entity_get_id(invoice), "method", "manual", NULL);
+	field(payment, "amount", "20 USD");
+	field(payment, "date", "2026-01-10");
+	save(f, payment);
+	g_assert_cmpint(venture_collection_service_run(venture_collection_service_get(f->db), NULL, f->org, kept, NULL, &error), ==, 0);
+	g_assert_no_error(error);
+	g_assert_cmpint(venture_collection_service_run(venture_collection_service_get(f->db), NULL, f->org, late, NULL, &error), ==, 1);
+	g_assert_no_error(error);
+	{
+		g_autoptr(VentureQuery) mail = venture_query_new(VENTURE_TYPE_MAIL_MESSAGE);
+		g_autoptr(VentureEntity) sent = venture_database_find_one(f->db, mail, NULL);
+		g_autofree gchar *body = NULL;
+		g_object_get(sent, "text-body", &body, NULL);
+		g_assert_nonnull(strstr(body, "Part 2 of 2 of the payment plan for invoice INV-DUE, due on 2026-02-09"));
+	}
+}
+
 static void
 test_collection_reminders(Fixture *f, gconstpointer unused)
 {
@@ -872,6 +913,7 @@ main(int argc, char **argv)
 	g_test_add("/recurring/bill_expense_journal", Fixture, NULL, setup, test_bill_expense_journal, teardown);
 	g_test_add("/recurring/template_prospective", Fixture, NULL, setup, test_template_change_is_prospective, teardown);
 	g_test_add("/recurring/actions", Fixture, NULL, setup, test_actions_registered, teardown);
+	g_test_add("/collections/payment-plan", Fixture, NULL, setup, test_collection_payment_plan, teardown);
 	g_test_add("/collections/reminders", Fixture, NULL, setup, test_collection_reminders, teardown);
 	g_test_add("/collections/stop_on_payment", Fixture, NULL, setup, test_collection_stops_on_payment, teardown);
 	g_test_add("/collections/worklist", Fixture, NULL, setup, test_worklist_report, teardown);

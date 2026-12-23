@@ -50,7 +50,7 @@ database worker.
 
 A =collection_policy= holds reminder steps at day offsets (negative is before
 due) and an optional monthly =statement_day=. The sweep measures overdue days
-from the frozen due date, skips paid, void, credited, disputed and held cases,
+from the frozen due date (with a payment plan, that of the first part still owed), skips paid, void, credited, disputed and held cases,
 and enqueues durable =mail_message= rows with an occurrence key so a restart or
 a concurrent settlement cannot send the same notice twice. Delivery failures
 stay on the notice. Customer statements use the existing =customer_statement=

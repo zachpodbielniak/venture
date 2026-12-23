@@ -14,6 +14,10 @@
  * out from the invoice's balance every time it is asked (payments cover the
  * parts in order), so the books, the customer's balance and every report
  * stay the one figure they were.
+ *
+ * It does say when the invoice is late: reminders and late fees go by the
+ * first part still owed (venture_payment_plan_current()), not by the
+ * invoice's own due date.
  */
 
 #include "venture.h"
@@ -45,6 +49,7 @@ venture_payment_plan_part_free(VenturePaymentPlanPart *part)
 	g_clear_pointer(&part->amount, venture_money_free);
 	g_clear_pointer(&part->paid, venture_money_free);
 	g_clear_pointer(&part->remaining, venture_money_free);
+	g_clear_pointer(&part->due, g_date_time_unref);
 	g_free(part);
 }
 
@@ -207,6 +212,7 @@ venture_payment_plan_parts(VentureDatabase *database, gint64 invoice_id, GError 
 	g_autoptr(GPtrArray) rows = NULL;
 	g_autoptr(GPtrArray) parts = NULL;
 	g_autoptr(VentureMoney) balance = NULL;
+	g_autoptr(VentureMoney) fees = NULL;
 	gint64 total = 0;
 	gint64 covered;
 	guint i;
@@ -220,6 +226,9 @@ venture_payment_plan_parts(VentureDatabase *database, gint64 invoice_id, GError 
 	balance = plan_balance(database, invoice_id, error);
 	if (NULL == balance)
 		return NULL;
+	fees = venture_settlement_service_invoice_late_fees(venture_settlement_service_get(database), invoice_id, error);
+	if (NULL == fees)
+		return NULL;
 	for (i = 0; i < rows->len; i++)
 	{
 		g_autoptr(VentureMoney) amount = NULL;
@@ -231,8 +240,10 @@ venture_payment_plan_parts(VentureDatabase *database, gint64 invoice_id, GError 
 
 	/* Paid toward the plan: what the plan asked for less what is still
 	 * owed on the invoice, never below nothing and never above the plan.
-	 * It covers the parts in order. */
-	covered = CLAMP(total - MAX(balance->amount, 0), 0, total);
+	 * It covers the parts in order. A late fee raises the balance but is no
+	 * part's: counting it would reopen a part already paid, and charge that
+	 * part late again. */
+	covered = CLAMP(total - MAX(balance->amount - fees->amount, 0), 0, total);
 	for (i = 0; i < rows->len; i++)
 	{
 		VenturePaymentPlanPart *part = g_new0(VenturePaymentPlanPart, 1);
@@ -241,7 +252,8 @@ venture_payment_plan_parts(VentureDatabase *database, gint64 invoice_id, GError 
 
 		part->installment = g_object_ref(g_ptr_array_index(rows, i));
 		part->position = plan_number(part->installment, "position");
-		g_object_get(part->installment, "amount", &part->amount, NULL);
+		part->count = rows->len;
+		g_object_get(part->installment, "amount", &part->amount, "due-at", &part->due, NULL);
 		asked = (NULL != part->amount) ? part->amount->amount : 0;
 		paid = MIN(covered, asked);
 		covered -= paid;
@@ -250,6 +262,59 @@ venture_payment_plan_parts(VentureDatabase *database, gint64 invoice_id, GError 
 		g_ptr_array_add(parts, part);
 	}
 	return g_steal_pointer(&parts);
+}
+
+VenturePaymentPlanPart *
+venture_payment_plan_current(VentureDatabase *database, VentureEntity *invoice, GError **error)
+{
+	g_autoptr(GPtrArray) parts = NULL;
+	g_autoptr(GDateTime) invoice_due = NULL;
+	VenturePaymentPlanPart *part;
+	guint i;
+
+	parts = venture_payment_plan_parts(database, venture_entity_get_id(invoice), error);
+	if ((NULL == parts) || (0 == parts->len))
+		return NULL;
+	for (i = 0; i + 1 < parts->len; i++)
+	{
+		part = g_ptr_array_index(parts, i);
+		if (part->remaining->amount > 0)
+			break;
+	}
+	part = g_ptr_array_steal_index(parts, i);
+
+	/* A part due on the invoice's own day is the same debt on the same day:
+	 * a plan made after a reminder or a fee must not send or charge it
+	 * again. */
+	part->key = venture_entity_get_id(part->installment);
+	g_object_get(invoice, "due-at", &invoice_due, NULL);
+	if ((NULL != invoice_due) && (NULL != part->due))
+	{
+		g_autofree gchar *own = venture_time_to_date_string(invoice_due, NULL);
+		g_autofree gchar *due = venture_time_to_date_string(part->due, NULL);
+
+		if (0 == g_strcmp0(own, due))
+			part->key = 0;
+	}
+	return part;
+}
+
+gchar *
+venture_payment_plan_key_append(gchar *key, gint64 part)
+{
+	g_autofree gchar *own = key;
+
+	if (part <= 0)
+		return g_steal_pointer(&own);
+	return g_strdup_printf("%s:part:%" G_GINT64_FORMAT, own, part);
+}
+
+gint64
+venture_payment_plan_key_part(const gchar *key)
+{
+	const gchar *found = (NULL != key) ? strstr(key, ":part:") : NULL;
+
+	return (NULL != found) ? g_ascii_strtoll(found + strlen(":part:"), NULL, 10) : 0;
 }
 
 VentureMoney *

@@ -28,6 +28,9 @@ each part due within three days or overdue, once a day per part, then
 `mail deliver`. One plan per invoice: delete its parts to make another.
 With a plan, the customer's Pay now (and Checkout) charges the part due,
 not the whole balance; the invoice and pay pages list the parts.
+Dunning, late fees and collections go by the first part still owed, its due
+date and amount (#963): a plan kept to is never chased or charged. Aging and
+statements still use the invoice's own due date.
 
 ## Invoices: financial state comes from settlement
 

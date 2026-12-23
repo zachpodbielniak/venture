@@ -629,7 +629,11 @@ typedef struct
 	VentureEntity *schedule;
 	GPtrArray *tiers;
 	GDateTime *due;
+	/* The payment plan's part the invoice is judged by; NULL without a plan. */
+	VenturePaymentPlanPart *part;
 	VentureMoney *original;
+	/* What a percent-of-original fee is taken of: the part, or @original. */
+	VentureMoney *asked;
 	VentureMoney *balance;
 	VentureMoney *principal;
 	VentureMoney *charged;
@@ -655,7 +659,9 @@ case_clear(Case *c)
 	g_clear_object(&c->schedule);
 	g_clear_pointer(&c->tiers, g_ptr_array_unref);
 	g_clear_pointer(&c->due, g_date_time_unref);
+	g_clear_pointer(&c->part, venture_payment_plan_part_free);
 	g_clear_pointer(&c->original, venture_money_free);
+	g_clear_pointer(&c->asked, venture_money_free);
 	g_clear_pointer(&c->balance, venture_money_free);
 	g_clear_pointer(&c->principal, venture_money_free);
 	g_clear_pointer(&c->charged, venture_money_free);
@@ -793,6 +799,21 @@ pending(VentureEntity *fee)
 	return status_is(fee, ST_SCHEDULED) || status_is(fee, ST_AWAITING) || status_is(fee, ST_PROPOSED);
 }
 
+/* The part's key, 0 when its fees are the invoice's own. */
+static gint64
+case_part(Case *c)
+{
+	return c->part != NULL ? c->part->key : 0;
+}
+
+/* The part @fee was charged for, read from its key. */
+static gint64
+fee_part(VentureEntity *fee)
+{
+	g_autofree gchar *key = text(fee, "occurrence-key");
+	return venture_payment_plan_key_part(key);
+}
+
 static gint64
 start_day(Case *c)
 {
@@ -816,6 +837,16 @@ start_day(Case *c)
 		if (number(fee, "schedule-id") != venture_entity_get_id(c->schedule) && !status_is(fee, ST_CANCELLED))
 			day = MAX(day, number(fee, "trigger-day") + 1);
 	}
+	/* The days one part was charged for are not charged again for the next:
+	 * paying a very late part must not bring down every fee the following
+	 * one would have had meanwhile. */
+	for (i = 0; c->fees != NULL && c->part != NULL && i < c->fees->len; i++)
+	{
+		VentureEntity *fee = g_ptr_array_index(c->fees, i);
+		g_autoptr(GDateTime) due_on = when(fee, "due-on");
+		if (fee_part(fee) != case_part(c) && !status_is(fee, ST_CANCELLED) && !pending(fee) && due_on != NULL)
+			day = MAX(day, calendar_days(due_on, c->due) + 1);
+	}
 	return day;
 }
 
@@ -825,12 +856,21 @@ case_open(VentureLateFeeService *self, Case *c, VentureEntity *invoice, GDateTim
 	gint64 org = venture_entity_get_organization_id(invoice);
 	VentureSettlementService *settlement = venture_settlement_service_get(self->database);
 	g_autoptr(GPtrArray) events = NULL;
+	g_autoptr(GError) plan_error = NULL;
 	guint i;
 	memset(c, 0, sizeof(*c));
 	c->invoice = g_object_ref(invoice);
 	c->company = load(self, VENTURE_TYPE_COMPANY, number(invoice, "company-id"), org);
 	c->settings = settings_for(self, org);
-	c->due = when(invoice, "due-at");
+	/* An invoice on a payment plan is late when a part is, by that part's
+	 * date, and the fee is about that part. */
+	c->part = venture_payment_plan_current(self->database, invoice, &plan_error);
+	if (plan_error != NULL)
+	{
+		g_propagate_error(error, g_steal_pointer(&plan_error));
+		return FALSE;
+	}
+	c->due = c->part != NULL && c->part->due != NULL ? g_date_time_ref(c->part->due) : when(invoice, "due-at");
 	c->exempt = flag(invoice, "late-fee-exempt") || (c->company != NULL && flag(c->company, "late-fee-exempt"));
 	case_pause(c, at);
 	if (c->due == NULL)
@@ -861,6 +901,7 @@ case_open(VentureLateFeeService *self, Case *c, VentureEntity *invoice, GDateTim
 	}
 	if (c->original == NULL)
 		return TRUE;
+	c->asked = venture_money_copy(c->part != NULL && same_currency(c->part->amount, c->original) ? c->part->amount : c->original);
 	c->balance = venture_settlement_service_invoice_balance(settlement, venture_entity_get_id(invoice), NULL, error);
 	if (c->balance == NULL)
 		return FALSE;
@@ -888,6 +929,8 @@ case_open(VentureLateFeeService *self, Case *c, VentureEntity *invoice, GDateTim
 		gint64 principal = minor_of(c->balance) - minor_of(c->charged);
 		if (principal < 0)
 			principal = 0;
+		if (c->part != NULL)
+			principal = MIN(principal, minor_of(c->part->remaining));
 		c->principal = venture_money_new(principal, venture_money_get_currency(c->original), venture_money_get_exponent(c->original));
 	}
 	c->start_day = (gint)CLAMP(start_day(c), G_MININT / 2, G_MAXINT / 2);
@@ -896,6 +939,19 @@ case_open(VentureLateFeeService *self, Case *c, VentureEntity *invoice, GDateTim
 		c->promise = hold != NULL;
 	}
 	return TRUE;
+}
+
+/* Whether another invoice was paid, or is still open at @at, after it was
+ * due. One on a payment plan is asked by the part it owes, or by its last
+ * part once paid, and only when its own date says it is late. */
+static gboolean
+was_late(VentureLateFeeService *self, VentureEntity *other, GDateTime *due, GDateTime *paid, GDateTime *at)
+{
+	g_autoptr(VenturePaymentPlanPart) part = NULL;
+	if (calendar_days(paid != NULL ? paid : at, due) <= 0)
+		return FALSE;
+	part = venture_payment_plan_current(self->database, other, NULL);
+	return part == NULL || part->due == NULL || calendar_days(paid != NULL ? paid : at, part->due) > 0;
 }
 
 /* Other invoices of the customer, due before this one, that were paid
@@ -927,10 +983,8 @@ prior_late(VentureLateFeeService *self, Case *c, GDateTime *at)
 			calendar_days(due, c->due) >= 0)
 			continue;
 		g_object_get(other, "status", &status, NULL);
-		if (paid != NULL && calendar_days(paid, due) > 0)
-			n++;
-		else if (paid == NULL && (status == VENTURE_INVOICE_STATUS_SENT || status == VENTURE_INVOICE_STATUS_PARTIALLY_PAID) &&
-			calendar_days(at, due) > 0)
+		if ((paid != NULL || status == VENTURE_INVOICE_STATUS_SENT || status == VENTURE_INVOICE_STATUS_PARTIALLY_PAID) &&
+			was_late(self, other, due, paid, at))
 			n++;
 	}
 	c->prior_late = n;
@@ -1026,13 +1080,15 @@ occurrence_compare(gconstpointer a, gconstpointer b)
 }
 
 /* The key names the trigger, not the tier's position: inserting a tier
- * before it must not make an occurrence chargeable twice. */
+ * before it must not make an occurrence chargeable twice. A payment plan's
+ * part comes last, so a tier's own cap still adds up over every part. */
 static gchar *
 occurrence_key(Case *c, const Tier *t, gint64 day)
 {
-	return g_strdup_printf("latefee:inv:%" G_GINT64_FORMAT ":schedule:%" G_GINT64_FORMAT ":trigger:%" G_GINT64_FORMAT
-		"/%" G_GINT64_FORMAT ":%s:day:%" G_GINT64_FORMAT, venture_entity_get_id(c->invoice),
-		venture_entity_get_id(c->schedule), t->day, t->every, fee_type_names[t->type], day);
+	return venture_payment_plan_key_append(
+		g_strdup_printf("latefee:inv:%" G_GINT64_FORMAT ":schedule:%" G_GINT64_FORMAT ":trigger:%" G_GINT64_FORMAT
+			"/%" G_GINT64_FORMAT ":%s:day:%" G_GINT64_FORMAT, venture_entity_get_id(c->invoice),
+			venture_entity_get_id(c->schedule), t->day, t->every, fee_type_names[t->type], day), case_part(c));
 }
 
 /* Every tier's chargeable days (vk_latefees_occurrences: from its day,
@@ -1188,7 +1244,7 @@ percent_display(gint64 ppm)
 
 /* How a tier reaches its amount, the same words wherever it is shown. */
 static gchar *
-tier_basis(const Tier *t)
+tier_basis(Case *c, const Tier *t)
 {
 	g_autofree gchar *percent = NULL;
 	if (t->type == FEE_FLAT)
@@ -1197,6 +1253,9 @@ tier_basis(const Tier *t)
 		return g_strdup_printf("flat %s", shown);
 	}
 	percent = percent_display(t->ppm);
+	if (c->part != NULL && t->type != FEE_MARKUP)
+		return g_strdup_printf("%s%% of %s part %" G_GINT64_FORMAT " of %u", percent,
+			t->type == FEE_PERCENT_ORIGINAL ? "payment plan" : "the open balance of payment plan", c->part->position, c->part->count);
 	return g_strdup_printf("%s%% of %s", percent,
 		t->type == FEE_PERCENT_ORIGINAL ? "the original invoice" : (t->type == FEE_MARKUP ? "everything outstanding" : "the open balance"));
 }
@@ -1224,7 +1283,7 @@ occurrence_amount(Case *c, Running *r, const Occurrence *o, gchar **basis, GErro
 		raw = percent_of(c->principal, t->ppm, t->round, error);
 		break;
 	case FEE_PERCENT_ORIGINAL:
-		raw = percent_of(c->original, t->ppm, t->round, error);
+		raw = percent_of(c->asked, t->ppm, t->round, error);
 		break;
 	case FEE_MARKUP:
 	default:
@@ -1239,7 +1298,7 @@ occurrence_amount(Case *c, Running *r, const Occurrence *o, gchar **basis, GErro
 	if (raw == NULL)
 		return -1;
 	if (basis != NULL)
-		*basis = tier_basis(t);
+		*basis = tier_basis(c, t);
 	/* A tier cap in another currency cannot be compared with this fee, so
 	 * nothing is charged past it (condition_fails skips such a tier before
 	 * it gets here; this keeps the cap from ever being compared raw). */
@@ -1367,6 +1426,14 @@ venture_late_fee_service_preview(VentureLateFeeService *self, gint64 invoice_id,
 	}
 	json_builder_set_member_name(b, "days_late");
 	json_builder_add_int_value(b, c.days);
+	if (c.part != NULL)
+	{
+		/* Which part of the payment plan the days are counted from. */
+		json_builder_set_member_name(b, "part");
+		json_builder_add_int_value(b, c.part->position);
+		json_builder_set_member_name(b, "parts");
+		json_builder_add_int_value(b, c.part->count);
+	}
 	if (c.original != NULL)
 	{
 		g_autofree gchar *charged = venture_money_to_string(c.charged);
@@ -1411,7 +1478,7 @@ venture_late_fee_service_preview(VentureLateFeeService *self, gint64 invoice_id,
 				if (venture_string_is_empty(basis))
 				{
 					g_free(basis);
-					basis = tier_basis(o->tier);
+					basis = tier_basis(&c, o->tier);
 				}
 				/* A recorded fee still to come holds its room under the caps
 				 * exactly as it will when charged; applied and proposed ones
@@ -1620,7 +1687,7 @@ venture_late_fee_service_record_notice(VentureLateFeeService *self, VentureEntit
 		fee = new_fee(&c, o, ST_SCHEDULED);
 	m = fee_money(&c, amount);
 	{
-		g_autofree gchar *basis = tier_basis(o->tier);
+		g_autofree gchar *basis = tier_basis(&c, o->tier);
 		g_object_set(fee, "notice-event-id", venture_entity_get_id(event), "noticed-amount", m, "amount", m,
 			"status", ST_SCHEDULED, "basis", basis, NULL);
 	}
@@ -1793,6 +1860,8 @@ occurrence_live(VentureLateFeeService *self, VentureEntity *fee, GError **error)
 		return FALSE;
 	if (c.schedule == NULL || number(fee, "schedule-id") != venture_entity_get_id(c.schedule))
 		return refuse(error, "this fee's schedule no longer governs the invoice");
+	if (fee_part(fee) != case_part(&c))
+		return refuse(error, "this fee is for a part of the payment plan that is no longer the one owed");
 	occ = occurrences(&c);
 	if (!key_current(occ, key))
 		return refuse(error, "this fee's tier is no longer on the schedule");
@@ -2196,23 +2265,25 @@ venture_late_fee_service_sweep_invoice(VentureLateFeeService *self, VentureEntit
 	auto_apply = flag(c.settings, "auto-apply");
 	minimum = money(c.schedule, "minimum-balance");
 	occ = occurrences(&c);
-	/* Same schedule, tier removed: a pending row whose key the schedule
+	/* Same schedule, tier removed or the plan's part paid: a pending row whose key the schedule
 	 * no longer produces is cancelled, not left for a later approve. */
 	for (i = 0; c.fees != NULL && i < c.fees->len; i++)
 	{
 		VentureEntity *fee = g_ptr_array_index(c.fees, i);
 		g_autofree gchar *key = NULL;
+		const gchar *why;
 		if (!pending(fee) || number(fee, "schedule-id") != venture_entity_get_id(c.schedule))
 			continue;
 		key = text(fee, "occurrence-key");
 		if (key_current(occ, key))
 			continue;
+		why = fee_part(fee) != case_part(&c) ? "payment plan moved on" : "tier removed";
 		wrote = TRUE;
 		tally->cancelled++;
-		plan_entry(plan, &c, number(fee, "trigger-day"), "cancel", 0, "tier removed");
+		plan_entry(plan, &c, number(fee, "trigger-day"), "cancel", 0, why);
 		if (!dry_run)
 		{
-			g_object_set(fee, "status", ST_CANCELLED, "reason", "tier removed", NULL);
+			g_object_set(fee, "status", ST_CANCELLED, "reason", why, NULL);
 			if (!save_fee(self, fee, actor, error))
 			{
 				venture_database_rollback(self->database);

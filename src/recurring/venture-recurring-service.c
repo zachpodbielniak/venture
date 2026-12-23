@@ -1367,7 +1367,7 @@ stopped(VentureCollectionService *self, VentureEntity *invoice, VentureEntity *k
 static gboolean
 queue_notice(VentureCollectionService *self, VentureContext *context, VentureEntity *invoice,
 	VentureEntity *policy, VentureEntity *step, VentureEntity *kase, gint action, const gchar *key,
-	GDateTime *as_of, const VentureActor *actor, GError **error)
+	const VenturePaymentPlanPart *part, GDateTime *as_of, const VentureActor *actor, GError **error)
 {
 	g_autoptr(VentureEntity) existing = NULL;
 	g_autoptr(VentureMailMessage) message = NULL;
@@ -1427,6 +1427,13 @@ queue_notice(VentureCollectionService *self, VentureContext *context, VentureEnt
 		/* Use the report's canonical renderer instead of an empty cover letter. */
 		body = venture_report_result_render(statement, VENTURE_OUTPUT_FORMAT_ORG);
 	}
+	else if (part != NULL && part->remaining->amount > 0)
+	{
+		g_autofree gchar *owed = venture_money_to_display_string(part->remaining, TRUE);
+		g_autofree gchar *day = venture_time_to_date_string(part->due, NULL);
+		body = g_strdup_printf("Part %" G_GINT64_FORMAT " of %u of the payment plan for invoice %s, due on %s, "
+			"is overdue: %s is still to pay. Please arrange payment.", part->position, part->count, number ? number : "", day, owed);
+	}
 	else
 		body = g_strdup_printf("Invoice %s is overdue. Please arrange payment.", number ? number : "");
 	message = venture_mail_message_new();
@@ -1446,6 +1453,25 @@ queue_notice(VentureCollectionService *self, VentureContext *context, VentureEnt
 	if (kase != NULL && !venture_database_save(self->database, kase, actor, error))
 		return FALSE;
 	return venture_database_save(self->database, notice, actor, error);
+}
+
+/* The day @invoice is late by: its payment plan's first part still owed, or
+ * its own due date. @part (out) is that part, NULL without a plan. */
+static gboolean
+collection_due(VentureDatabase *database, VentureEntity *invoice, GDateTime **due, VenturePaymentPlanPart **part, GError **error)
+{
+	g_autoptr(GError) local = NULL;
+	*part = venture_payment_plan_current(database, invoice, &local);
+	if (local != NULL)
+	{
+		g_propagate_error(error, g_steal_pointer(&local));
+		return FALSE;
+	}
+	if (*part != NULL && (*part)->due != NULL)
+		*due = g_date_time_ref((*part)->due);
+	else
+		g_object_get(invoice, "due-at", due, NULL);
+	return TRUE;
 }
 
 static gint
@@ -1474,8 +1500,10 @@ run_policy_invoices(VentureCollectionService *self, VentureContext *context, Ven
 		VentureEntity *invoice = g_ptr_array_index(rows, i);
 		g_autoptr(GDateTime) due = NULL;
 		g_autoptr(VentureEntity) kase = NULL;
+		g_autoptr(VenturePaymentPlanPart) part = NULL;
 		gint days;
-		g_object_get(invoice, "due-at", &due, NULL);
+		if (!collection_due(self->database, invoice, &due, &part, error))
+			return -1;
 		if (due == NULL)
 			continue;
 		kase = ensure_case(self, org, venture_entity_get_id(invoice), venture_entity_get_id(policy), actor, error);
@@ -1496,11 +1524,11 @@ run_policy_invoices(VentureCollectionService *self, VentureContext *context, Ven
 			/* Offsets share the same threshold on either side of the due date. */
 			if (days < offset)
 				continue;
-			key = g_strdup_printf("inv:%" G_GINT64_FORMAT ":step:%" G_GINT64_FORMAT,
-				venture_entity_get_id(invoice), venture_entity_get_id(step));
+			key = venture_payment_plan_key_append(g_strdup_printf("inv:%" G_GINT64_FORMAT ":step:%" G_GINT64_FORMAT,
+				venture_entity_get_id(invoice), venture_entity_get_id(step)), part != NULL ? part->key : 0);
 			{
 				g_autoptr(VentureEntity) before = find_notice(self->database, org, key);
-				if (!queue_notice(self, context, invoice, policy, step, kase, action, key, as_of, actor, error))
+				if (!queue_notice(self, context, invoice, policy, step, kase, action, key, part, as_of, actor, error))
 					return -1;
 				if (before == NULL)
 					queued++;
@@ -1532,7 +1560,7 @@ run_policy_invoices(VentureCollectionService *self, VentureContext *context, Ven
 			key = g_strdup_printf("stmt:%" G_GINT64_FORMAT ":%s", customer, month);
 			{
 				g_autoptr(VentureEntity) before = find_notice(self->database, org, key);
-				if (!queue_notice(self, context, invoice, policy, NULL, kase, 1, key, as_of, actor, error))
+				if (!queue_notice(self, context, invoice, policy, NULL, kase, 1, key, NULL, as_of, actor, error))
 				{
 					g_hash_table_unref(customers);
 					return -1;
@@ -1618,10 +1646,15 @@ worklist_report(VentureContext *context, VentureDateRange *period, JsonObject *o
 		g_autofree gchar *owner = NULL;
 		g_autofree gchar *notes = NULL;
 		g_autoptr(GDateTime) promised = NULL;
+		g_autoptr(VenturePaymentPlanPart) part = NULL;
 		gint status;
-		g_object_get(invoice, "status", &status, "due-at", &due, "number", &number, NULL);
+		g_object_get(invoice, "status", &status, "number", &number, NULL);
 		if (status == VENTURE_INVOICE_STATUS_DRAFT || status == VENTURE_INVOICE_STATUS_PAID ||
-			status == VENTURE_INVOICE_STATUS_VOID || due == NULL || day_compare(due, now) >= 0)
+			status == VENTURE_INVOICE_STATUS_VOID)
+			continue;
+		if (!collection_due(db, invoice, &due, &part, error))
+			return NULL;
+		if (due == NULL || day_compare(due, now) >= 0)
 			continue;
 		balance = venture_settlement_service_invoice_balance(venture_settlement_service_get(db),
 			venture_entity_get_id(invoice), NULL, NULL);

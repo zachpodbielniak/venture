@@ -1257,6 +1257,21 @@ add_late_fees(VentureSettlementService *self, gint64 invoice_id, VentureMoney **
 	return TRUE;
 }
 
+VentureMoney *
+venture_settlement_service_invoice_late_fees(VentureSettlementService *self, gint64 invoice_id, GError **error)
+{
+	g_autoptr(VentureMoney) balance = venture_settlement_service_invoice_balance(self, invoice_id, NULL, error);
+	g_autoptr(VentureMoney) total = NULL;
+
+	/* The balance only says the currency here. */
+	if (balance == NULL)
+		return NULL;
+	total = venture_money_new(0, venture_money_get_currency(balance), venture_money_get_exponent(balance));
+	if (!add_late_fees(self, invoice_id, &total, error))
+		return NULL;
+	return g_steal_pointer(&total);
+}
+
 static gboolean
 derive_invoice(VentureSettlementService *self, VentureEntity *invoice, GDateTime *date,
 	const VentureActor *actor, GError **error)

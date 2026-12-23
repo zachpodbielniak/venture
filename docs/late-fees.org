@@ -71,6 +71,14 @@ The arithmetic is the Tallow kernel =vk_latefees= ([[file:kernels.org][Kernels]]
 An occurrence is =(invoice, schedule, trigger, day)=, pinned by the
 per-organization unique =occurrence_key= - the trigger, not the tier's
 position, so inserting a tier never makes an occurrence chargeable twice.
+Under a [[file:receivables.org][payment plan]] the days late, the =percent_open= and
+=percent_original= bases and the occurrence belong to the first part still
+owed (the key ends =:part:<n>=, except for the part due on the invoice's own
+due day). A plan kept to is charged nothing; a late part is charged on its own
+amount, and days one part was already charged for are not charged again to the
+next. A pending fee of a part since paid is cancelled with reason =payment
+plan moved on=. The caps stay per invoice: every part's fees count toward
+them. =late_fee_preview= names the =part= and =parts=.
 Rerunning the sweep for the same day writes nothing, and a skipped, waived,
 cancelled or capped occurrence never comes back.
 

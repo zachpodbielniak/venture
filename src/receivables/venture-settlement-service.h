@@ -129,6 +129,22 @@ VentureMoney *venture_settlement_service_invoice_balance(VentureSettlementServic
 	gint64 invoice_id, GDateTime *as_of, GError **error);
 
 /**
+ * venture_settlement_service_invoice_late_fees:
+ * @self: the service
+ * @invoice_id: the invoice
+ * @error: (out) (optional): the error
+ *
+ * The late fees added to an invoice and not waived. The invoice's balance
+ * includes them, so what is left of the invoice itself is the balance less
+ * this.
+ *
+ * Returns: (transfer full) (nullable): the fees, zero when it has none, or
+ *   NULL on error
+ */
+VentureMoney *venture_settlement_service_invoice_late_fees(VentureSettlementService *self,
+	gint64 invoice_id, GError **error);
+
+/**
  * venture_settlement_service_invoice_balances:
  * @self: the service
  * @invoice_ids: (array length=n_invoices): the invoices

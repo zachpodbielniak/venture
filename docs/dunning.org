@@ -140,6 +140,13 @@ checks holds (pause, collection case) and computes the open balance to refuse
 an invoice that is paid, void, disputed (=workflow_state=disputed=) or has no
 open balance. The default policy is looked up once per sweep.
 
+An invoice with a [[file:receivables.org][payment plan]] is judged by the first part still owed: the
+steps count from that part's due date, the balance named is what that part
+still owes, and it is read when either date is close enough, so a part due
+before the invoice is not missed. A part paid on time is never chased, and
+paying a late part cancels its queued reminder with reason =no_longer_due=.
+Each part goes through the steps once, from the first.
+
 The identity that is never repeated is =(invoice, policy, step offset)=,
 pinned by the per-organization unique =dunning_key=
 (=dunning:inv:<id>:policy:<id>:offset:<days>=). The offset, not the position:
@@ -148,7 +155,10 @@ history then re-sent one reminder and skipped another. =step= stays on the
 event as the position when it was recorded, for display. Rows recorded before
 this change are keyed by position (=...:step:<n>=) and are not rewritten;
 recorded-ness is read from their =offset_days=, which they already carry, so
-they still count. Moving an invoice to another policy starts that policy's
+they still count. A payment plan's part adds =:part:<n>= to the key, so each
+part has its own history; the part due on the invoice's own due day does not,
+so a plan made after the first reminder does not send it again. Moving an
+invoice to another policy starts that policy's
 cadence. Rerunning the sweep for the same day produces nothing, which
 =test-dunning= proves.
 
@@ -195,7 +205,10 @@ activity, and escalates seven days later.
 
 The current step renders its template with the invoice's public fields plus
 ={customer_name}=, ={contact_name}=, ={due_at}= and ={issued_at}= as dates,
-={open_balance}= (display form) and ={open_balance_exact}=, ={days_overdue}=,
+={open_balance}= (display form) and ={open_balance_exact}= (under a payment
+plan these and ={due_at}= are the current part's), ={invoice_balance}= (the
+whole balance), ={part}= and ={parts}= ("part 2 of 3"; 0 without a plan),
+={days_overdue}=,
 ={days_until_due}=, ={step}=, ={offset_days}=, ={policy_name}=,
 ={pay_link}= and ={late_fee_notice}= (empty unless late fees are on). The recipient is the invoice contact's email, or the customer's
 when the invoice names no live contact; with neither the step is recorded as

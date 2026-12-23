@@ -87,7 +87,9 @@ the rest of the headline metrics are in [reports.md](reports.md).
 `dunning sweep as_of=DATE` enqueues the due step of each issued, unpaid,
 undisputed, unpaused invoice's `dunning_policy` (the invoice's, else its
 company's, else the organization default; a deleted one falls through) and
-records a `dunning_event`; rerunning sends nothing twice.
+records a `dunning_event`; rerunning sends nothing twice. With a payment
+plan the steps, `{due_at}` and `{open_balance}` are the current part's
+(`{invoice_balance}`, `{part}`, `{parts}` name the rest), as are late fees.
 
 ```bash
 venturectl dunning sweep as_of=2026-10-01 organization_id=1 limit=200 dry_run=true

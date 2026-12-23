@@ -308,6 +308,113 @@ teardown(Fixture *f, gconstpointer unused)
 
 #define FLAT_15 "[{\"day\":15,\"type\":\"flat\",\"amount\":\"25.00 USD\"}]"
 
+/* A payment plan of @parts on @invoice, the first due on @first. */
+static void
+make_plan(Fixture *f, gint64 invoice, gint64 parts, const gchar *first)
+{
+	g_autoptr(VentureEntity) row = venture_database_get(f->db, VENTURE_TYPE_INVOICE, invoice, NULL);
+	g_autoptr(GDateTime) due = venture_time_from_string(first, NULL);
+	g_autoptr(GPtrArray) made = NULL;
+	g_autoptr(GError) error = NULL;
+	made = venture_payment_plan_create(f->db, row, parts, due, 30, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(made->len, ==, (guint)parts);
+}
+
+static void
+pay_part(Fixture *f, gint64 invoice, const gchar *amount, const gchar *date)
+{
+	g_autoptr(VentureEntity) payment = record(f, "payment");
+	g_object_set(payment, "customer-id", f->company, "invoice-id", invoice, "method", "manual", NULL);
+	field(payment, "amount", amount);
+	field(payment, "date", date);
+	save(f, payment);
+	/* The receipt it queued was rendered in a context of its own, which put
+	 * its mailer on the outbox. */
+	g_object_set(venture_database_get_mail_outbox(f->db), "mailer", f->mailer, NULL);
+}
+
+/* How many messages other than payment receipts were mailed; @last, if
+ * given, takes the last one's text. */
+static guint
+reminders(Fixture *f, gchar **last)
+{
+	const GPtrArray *sent = venture_log_mailer_get_messages(f->mailer);
+	guint i, n = 0;
+	for (i = 0; i < sent->len; i++)
+	{
+		g_autofree gchar *subject = NULL;
+		g_object_get(g_ptr_array_index((GPtrArray *)sent, i), "subject", &subject, NULL);
+		if (subject != NULL && g_str_has_prefix(subject, "Receipt"))
+			continue;
+		n++;
+		if (last != NULL)
+		{
+			g_clear_pointer(last, g_free);
+			g_object_get(g_ptr_array_index((GPtrArray *)sent, i), "text-body", last, NULL);
+		}
+	}
+	return n;
+}
+
+#define OPEN_10 "[{\"day\":15,\"type\":\"percent_open\",\"percent\":\"10\"}]"
+
+/* Keeping to a payment plan costs no late fee and brings no fee notice; the
+ * part that is late is charged for itself, from its own date (#963). */
+static void
+test_payment_plan(Fixture *f, gconstpointer unused)
+{
+	g_autoptr(VentureEntity) fee = NULL;
+	g_autoptr(GDateTime) due_on = NULL;
+	g_autofree gchar *on = NULL;
+	gint64 total = 0;
+	(void)unused;
+	enable(f, schedule(f, "Residential", OPEN_10, 0, NULL, NULL), FALSE);
+	make_plan(f, f->invoice, 2, "2026-01-10");
+	pay_part(f, f->invoice, "500 USD", "2026-01-10");
+	days(f, 1, 36);
+	g_assert_cmpuint(fees_for(f, f->invoice)->len, ==, 0);
+	g_assert_cmpuint(reminders(f, NULL), ==, 0);
+	/* Part 2 is due on day 30: its notice goes out on day 37, its fee is
+	 * due on day 45 and is 10% of the 500.00 it asks for. */
+	days(f, 37, 44);
+	g_assert_cmpuint(count_status(f, f->invoice, "scheduled", NULL), ==, 1);
+	day(f, 45);
+	g_assert_cmpuint(count_status(f, f->invoice, "proposed", &total), ==, 1);
+	g_assert_cmpint(total, ==, 5000);
+	fee = first_fee(f, f->invoice, "proposed");
+	g_object_get(fee, "due-on", &due_on, NULL);
+	on = venture_time_to_date_string(due_on, NULL);
+	g_assert_cmpstr(on, ==, "2026-02-24");
+}
+
+/* A fee on a late part leaves that part paid once its amount is paid: the
+ * fee is not a debt of the part, and does not make it late again. */
+static void
+test_payment_plan_late(Fixture *f, gconstpointer unused)
+{
+	g_autoptr(GPtrArray) parts = NULL;
+	g_autoptr(GError) error = NULL;
+	gint64 total = 0;
+	(void)unused;
+	enable(f, schedule(f, "Residential", OPEN_10, 0, NULL, NULL), TRUE);
+	make_plan(f, f->invoice, 2, "2026-01-10");
+	days(f, 1, 16);
+	g_assert_cmpuint(count_status(f, f->invoice, "applied", &total), ==, 1);
+	g_assert_cmpint(total, ==, 5000);
+	g_assert_cmpint(balance(f, f->invoice), ==, 105000);
+	pay_part(f, f->invoice, "500 USD", "2026-01-27");
+	parts = venture_payment_plan_parts(f->db, f->invoice, &error);
+	g_assert_no_error(error);
+	g_assert_cmpint(((VenturePaymentPlanPart *)g_ptr_array_index(parts, 0))->remaining->amount, ==, 0);
+	g_assert_cmpint(((VenturePaymentPlanPart *)g_ptr_array_index(parts, 1))->remaining->amount, ==, 50000);
+	days(f, 18, 44);
+	g_assert_cmpuint(count_status(f, f->invoice, "applied", NULL), ==, 1);
+	day(f, 45);
+	g_assert_cmpuint(count_status(f, f->invoice, "applied", &total), ==, 2);
+	g_assert_cmpint(total, ==, 10000);
+}
+
 /* Off by default: a schedule alone charges nothing and says nothing. */
 static void
 test_off_by_default(Fixture *f, gconstpointer unused)
@@ -1604,6 +1711,8 @@ main(int argc, char **argv)
 {
 	g_test_init(&argc, &argv, NULL);
 #define ADD(path, fn) g_test_add(path, Fixture, NULL, setup, fn, teardown)
+	ADD("/late-fees/payment-plan", test_payment_plan);
+	ADD("/late-fees/payment-plan-late", test_payment_plan_late);
 	ADD("/late-fees/off-by-default", test_off_by_default);
 	ADD("/late-fees/grace-notice-approval", test_grace_notice_approval);
 	ADD("/late-fees/approve-adds-adjustment", test_approve_adds_adjustment);

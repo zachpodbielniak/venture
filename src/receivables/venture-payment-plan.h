@@ -29,6 +29,11 @@ G_BEGIN_DECLS
  * @amount: what the part asks for
  * @paid: how much of it the invoice's payments have covered
  * @remaining: what of it is still owed
+ * @due: (nullable): the day it is due
+ * @count: how many parts the plan has
+ * @key: what tells this part's reminders and late fees from another's, set
+ *   by venture_payment_plan_current(): the part's id, or 0 for a part due on
+ *   the invoice's own due date, which carries on the invoice's history
  *
  * One part of a plan, as it stands: payments cover the parts in order.
  */
@@ -39,6 +44,9 @@ typedef struct
 	VentureMoney	*amount;
 	VentureMoney	*paid;
 	VentureMoney	*remaining;
+	GDateTime	*due;
+	guint		 count;
+	gint64		 key;
 } VenturePaymentPlanPart;
 
 /**
@@ -48,6 +56,8 @@ typedef struct
  * Frees a #VenturePaymentPlanPart.
  */
 void venture_payment_plan_part_free(VenturePaymentPlanPart *part);
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(VenturePaymentPlanPart, venture_payment_plan_part_free)
 
 /**
  * venture_payment_plan_install: (skip)
@@ -96,14 +106,48 @@ GPtrArray *venture_payment_plan_create(VentureDatabase *database, VentureEntity 
  * @error: (out) (optional): why it could not be read
  *
  * The invoice's plan as it stands. What has been paid toward the plan is
- * the plan's total less the invoice's balance, and covers the parts in
- * order, so a part is paid, partly paid or open -- worked out from the
+ * the plan's total less what is left of the invoice (its balance less the
+ * late fees added to it, which are no part's), and covers the parts in order, so a part is paid, partly paid or open -- worked out from the
  * payments every time, never stored.
  *
  * Returns: (transfer full) (element-type VenturePaymentPlanPart) (nullable):
  *   the parts in order; empty without a plan
  */
 GPtrArray *venture_payment_plan_parts(VentureDatabase *database, gint64 invoice_id, GError **error);
+
+/**
+ * venture_payment_plan_current: (skip)
+ * @database: the database
+ * @invoice: a saved invoice
+ * @error: (out) (optional): why it could not be read
+ *
+ * The part an invoice is judged late by: the first one still owed, or the
+ * last one once every part is covered (a late fee may still be open). Its
+ * due date stands in for the invoice's own, so a customer who keeps to the
+ * plan is not overdue (VENTURE #963).
+ *
+ * Returns: (transfer full) (nullable): the part, or %NULL without a plan;
+ *   @error is set only when reading failed
+ */
+VenturePaymentPlanPart *venture_payment_plan_current(VentureDatabase *database, VentureEntity *invoice, GError **error);
+
+/**
+ * venture_payment_plan_key_append: (skip)
+ * @key: (transfer full): the invoice's own idempotency key
+ * @part: a part's key, 0 for none
+ *
+ * Returns: (transfer full): @key naming the part, or @key itself for 0
+ */
+gchar *venture_payment_plan_key_append(gchar *key, gint64 part);
+
+/**
+ * venture_payment_plan_key_part: (skip)
+ * @key: (nullable): a key venture_payment_plan_key_append() made, with or
+ *   without a suffix of its own after it
+ *
+ * Returns: the part it names, 0 for none
+ */
+gint64 venture_payment_plan_key_part(const gchar *key);
 
 /**
  * venture_payment_plan_payable_now: (skip)

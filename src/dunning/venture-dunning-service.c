@@ -485,6 +485,8 @@ typedef struct
 	VentureEntity *policy;
 	GArray *steps;
 	GDateTime *due;
+	/* The payment plan's part the invoice is judged by; NULL without a plan. */
+	VenturePaymentPlanPart *part;
 	gint days;
 	/* Days from the due date to the policy's adoption; G_MININT when unknown. */
 	gint adoption;
@@ -506,6 +508,7 @@ dossier_clear(Dossier *d)
 	g_clear_object(&d->policy);
 	g_clear_pointer(&d->steps, g_array_unref);
 	g_clear_pointer(&d->due, g_date_time_unref);
+	g_clear_pointer(&d->part, venture_payment_plan_part_free);
 	g_clear_pointer(&d->balance, venture_money_free);
 	g_clear_object(&d->last_event);
 }
@@ -520,11 +523,20 @@ dossier_open(VentureDunningService *self, Sweep *sweep, Dossier *d, VentureEntit
 	gboolean with_policy, GError **error)
 {
 	gint64 org = venture_entity_get_organization_id(invoice);
+	g_autoptr(GError) plan_error = NULL;
 	memset(d, 0, sizeof(*d));
 	d->invoice = g_object_ref(invoice);
 	d->company = load(self, VENTURE_TYPE_COMPANY, number(invoice, "company-id"), org);
 	d->contact = load(self, VENTURE_TYPE_CONTACT, number(invoice, "contact-id"), org);
-	d->due = when(invoice, "due-at");
+	/* An invoice on a payment plan is late when a part is, and by that part's
+	 * date: a customer who keeps to the plan gets no reminder. */
+	d->part = venture_payment_plan_current(self->database, invoice, &plan_error);
+	if (plan_error != NULL)
+	{
+		g_propagate_error(error, g_steal_pointer(&plan_error));
+		return FALSE;
+	}
+	d->due = d->part != NULL && d->part->due != NULL ? g_date_time_ref(d->part->due) : when(invoice, "due-at");
 	d->days = d->due != NULL ? calendar_days(as_of, d->due) : 0;
 	d->adoption = G_MININT;
 	if (!with_policy)
@@ -562,6 +574,33 @@ dossier_balance(VentureDunningService *self, Dossier *d)
 		d->balance = venture_settlement_service_invoice_balance(venture_settlement_service_get(self->database),
 			venture_entity_get_id(d->invoice), NULL, NULL);
 	return d->balance;
+}
+
+/* What the reminder asks for: what the late part still owes, else the whole
+ * balance (no plan, or only late fees left of one). */
+static const VentureMoney *
+dossier_asked(VentureDunningService *self, Dossier *d)
+{
+	const VentureMoney *balance = dossier_balance(self, d);
+	if (d->part != NULL && balance != NULL && d->part->remaining->amount > 0 &&
+		d->part->remaining->amount < venture_money_get_amount(balance))
+		return d->part->remaining;
+	return balance;
+}
+
+/* The part's key, 0 when its reminders are the invoice's own. */
+static gint64
+dossier_part(Dossier *d)
+{
+	return d->part != NULL ? d->part->key : 0;
+}
+
+/* The part @event was about, read from its key. */
+static gint64
+event_part(VentureEntity *event)
+{
+	g_autofree gchar *key = text(event, "dunning-key");
+	return venture_payment_plan_key_part(key);
 }
 
 static gboolean
@@ -668,7 +707,8 @@ superseded_like(const gchar *reason)
 	return g_strcmp0(reason, "superseded") == 0 || g_strcmp0(reason, "before_adoption") == 0;
 }
 
-/* What has already been decided for this invoice under this policy. Rows are
+/* What has already been decided for this invoice (on a payment plan, for the
+ * part it is judged by) under this policy. Rows are
  * read by offset-days, which older rows keyed by position also carry, so
  * history written before steps were identified by offset still counts. */
 static gboolean
@@ -694,6 +734,8 @@ load_history(VentureDunningService *self, Dossier *d, GError **error)
 		g_autofree gchar *reason = text(row, "suppressed-reason");
 		gint64 offset = number(row, "offset-days");
 		gboolean passed_over = superseded_like(reason);
+		if (event_part(row) != dossier_part(d))
+			continue;
 		if (g_strcmp0(status, STATUS_ESCALATED) == 0)
 			d->escalated = TRUE;
 		else if (!passed_over)
@@ -936,12 +978,14 @@ render_values(VentureDunningService *self, Dossier *d, const Step *step, guint s
 {
 	g_autoptr(JsonNode) base = venture_serializable_to_json(VENTURE_SERIALIZABLE(d->invoice), FALSE);
 	JsonObject *values = json_object_ref(json_node_get_object(base));
-	const VentureMoney *balance = dossier_balance(self, d);
+	const VentureMoney *balance = dossier_asked(self, d);
+	const VentureMoney *whole = dossier_balance(self, d);
 	g_autoptr(GDateTime) issued = when(d->invoice, "issued-at");
 	g_autofree gchar *due_text = d->due ? venture_time_to_date_string(d->due, NULL) : g_strdup("");
 	g_autofree gchar *issued_text = issued ? venture_time_to_date_string(issued, NULL) : g_strdup("");
 	g_autofree gchar *display = balance ? venture_money_to_display_string(balance, TRUE) : g_strdup("");
 	g_autofree gchar *exact = balance ? venture_money_to_string(balance) : g_strdup("");
+	g_autofree gchar *whole_text = whole ? venture_money_to_display_string(whole, TRUE) : g_strdup("");
 	g_autofree gchar *customer = d->company ? text(d->company, "name") : NULL;
 	g_autofree gchar *contact_name = d->contact ? text(d->contact, "name") : NULL;
 	g_autofree gchar *policy_name = text(d->policy, "name");
@@ -950,6 +994,9 @@ render_values(VentureDunningService *self, Dossier *d, const Step *step, guint s
 	json_object_set_string_member(values, "issued_at", issued_text);
 	json_object_set_string_member(values, "open_balance", display);
 	json_object_set_string_member(values, "open_balance_exact", exact);
+	json_object_set_string_member(values, "invoice_balance", whole_text);
+	json_object_set_int_member(values, "part", d->part != NULL ? d->part->position : 0);
+	json_object_set_int_member(values, "parts", d->part != NULL ? d->part->count : 0);
 	json_object_set_string_member(values, "customer_name", customer ? customer : "");
 	json_object_set_string_member(values, "contact_name", contact_name ? contact_name : "");
 	json_object_set_string_member(values, "policy_name", policy_name ? policy_name : "");
@@ -1045,7 +1092,7 @@ escalate(VentureDunningService *self, Dossier *d, GDateTime *now, GDateTime *as_
 	g_autofree gchar *owner = NULL;
 	g_autofree gchar *subject = g_strdup_printf("collect: %s", invoice_number ? invoice_number : "");
 	g_autofree gchar *body = NULL;
-	const VentureMoney *balance = dossier_balance(self, d);
+	const VentureMoney *balance = dossier_asked(self, d);
 	g_autofree gchar *display = balance ? venture_money_to_display_string(balance, TRUE) : g_strdup("");
 	GType type = venture_entity_registry_lookup(venture_entity_registry_get_default(), "activity");
 	if (type == G_TYPE_INVALID)
@@ -1150,10 +1197,11 @@ record_failure(VentureDunningService *self, Dossier *d, GDateTime *now, guint st
 }
 
 static gchar *
-step_key(VentureEntity *invoice, VentureEntity *policy, gint64 offset)
+step_key(Dossier *d, gint64 offset)
 {
-	return g_strdup_printf("dunning:inv:%" G_GINT64_FORMAT ":policy:%" G_GINT64_FORMAT ":offset:%" G_GINT64_FORMAT,
-		venture_entity_get_id(invoice), venture_entity_get_id(policy), offset);
+	return venture_payment_plan_key_append(
+		g_strdup_printf("dunning:inv:%" G_GINT64_FORMAT ":policy:%" G_GINT64_FORMAT ":offset:%" G_GINT64_FORMAT,
+			venture_entity_get_id(d->invoice), venture_entity_get_id(d->policy), offset), dossier_part(d));
 }
 
 /* --- Planning ------------------------------------------------------------- */
@@ -1308,7 +1356,7 @@ apply_plan(VentureDunningService *self, Sweep *sweep, Dossier *d, GArray *planne
 	{
 		const Planned *item = &g_array_index(planned, Planned, k);
 		const Step *step = &g_array_index(d->steps, Step, item->index);
-		g_autofree gchar *key = step_key(d->invoice, d->policy, step->offset);
+		g_autofree gchar *key = step_key(d, step->offset);
 		gboolean ok;
 		if (item->kind == PLAN_SUPPRESS)
 			ok = record_status(self, d, sweep->now, item->index + 1, step, key, STATUS_SUPPRESSED, item->reason, NULL,
@@ -1336,7 +1384,7 @@ fail:
 		 * superseded count as done behind it rather than coming due again. */
 		const Planned *last = &g_array_index(planned, Planned, planned->len - 1);
 		const Step *step = &g_array_index(d->steps, Step, last->index);
-		g_autofree gchar *key = step_key(d->invoice, d->policy, step->offset);
+		g_autofree gchar *key = step_key(d, step->offset);
 		const gchar *why = error != NULL ? error->message : "sweep failed";
 		if (record_failure(self, d, sweep->now, last->index + 1, step, key, why, actor))
 			sweep->failed++;
@@ -1441,13 +1489,86 @@ earliest_offset(VentureDunningService *self, Sweep *sweep, gboolean *any, gint64
 	return TRUE;
 }
 
+static gint
+by_id(gconstpointer a, gconstpointer b)
+{
+	gint64 x = venture_entity_get_id(*(VentureEntity *const *)a), y = venture_entity_get_id(*(VentureEntity *const *)b);
+	return x < y ? -1 : x > y;
+}
+
+/* How many ids one IN filter carries. */
+#define PLAN_ID_CHUNK 500
+
+/* Adds to @found the open invoices with a payment-plan part due before
+ * @due_before. A plan may ask for its first part well before the invoice's
+ * own due date, and that date is what the plain read goes by. Each read is
+ * whole up to @cap, so the first @cap of the merged list are the first @cap
+ * there are. */
+static gboolean
+add_plan_invoices(VentureDunningService *self, gint64 org, gint status, const gchar *due_before, gint64 after, guint cap,
+	GPtrArray *found, GError **error)
+{
+	g_autoptr(VentureQuery) parts_query = venture_query_new(VENTURE_TYPE_INVOICE_INSTALLMENT);
+	g_autoptr(GPtrArray) parts = NULL;
+	g_autoptr(GPtrArray) ids = g_ptr_array_new_with_free_func(g_free);
+	g_autoptr(GHashTable) seen = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, NULL);
+	guint i, start, had = found->len;
+	venture_query_set_organization(parts_query, org);
+	venture_query_set_limit(parts_query, 0);
+	if (!venture_query_add_filter_string(parts_query, "due-at", VENTURE_FILTER_OP_LT, due_before, error) ||
+		(after > 0 && !venture_query_add_filter_int(parts_query, "invoice-id", VENTURE_FILTER_OP_GT, after, error)))
+		return FALSE;
+	parts = venture_database_find(self->database, parts_query, error);
+	if (parts == NULL)
+		return FALSE;
+	for (i = 0; i < found->len; i++)
+	{
+		gint64 id = venture_entity_get_id(g_ptr_array_index(found, i));
+		g_hash_table_add(seen, g_memdup2(&id, sizeof(id)));
+	}
+	for (i = 0; i < parts->len; i++)
+	{
+		gint64 id = number(g_ptr_array_index(parts, i), "invoice-id");
+		if (g_hash_table_add(seen, g_memdup2(&id, sizeof(id))))
+			g_ptr_array_add(ids, g_strdup_printf("%" G_GINT64_FORMAT, id));
+	}
+	for (start = 0; start < ids->len; start += PLAN_ID_CHUNK)
+	{
+		g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_INVOICE);
+		g_autoptr(GPtrArray) chunk = g_ptr_array_new();
+		g_autoptr(GPtrArray) more = NULL;
+		for (i = start; i < ids->len && i < start + PLAN_ID_CHUNK; i++)
+			g_ptr_array_add(chunk, g_ptr_array_index(ids, i));
+		venture_query_set_organization(query, org);
+		venture_query_add_filter_int(query, "status", VENTURE_FILTER_OP_EQ, status, NULL);
+		if (!venture_query_add_filter(query, "id", VENTURE_FILTER_OP_IN, chunk, error))
+			return FALSE;
+		venture_query_add_order(query, "id", VENTURE_SORT_ASCENDING, NULL);
+		venture_query_set_limit(query, cap);
+		more = venture_database_find(self->database, query, error);
+		if (more == NULL)
+			return FALSE;
+		for (i = 0; i < more->len; i++)
+			g_ptr_array_add(found, g_object_ref(g_ptr_array_index(more, i)));
+	}
+	if (found->len > had)
+	{
+		g_ptr_array_sort(found, by_id);
+		if (cap > 0 && found->len > cap)
+			g_ptr_array_set_size(found, (gint)cap);
+	}
+	return TRUE;
+}
+
 /* Open invoices in id order after invoice @after; at most @cap of them,
- * or all when @cap is 0. */
+ * or all when @cap is 0. With @due_before, those due before it, by their own
+ * date or by a part of their payment plan. */
 static GPtrArray *
 open_invoices(VentureDunningService *self, gint64 org, gint status, const gchar *due_before, gint64 after, guint cap,
 	GError **error)
 {
 	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_INVOICE);
+	g_autoptr(GPtrArray) found = NULL;
 	venture_query_set_organization(query, org);
 	venture_query_add_filter_int(query, "status", VENTURE_FILTER_OP_EQ, status, NULL);
 	if (due_before != NULL && !venture_query_add_filter_string(query, "due-at", VENTURE_FILTER_OP_LT, due_before, error))
@@ -1456,14 +1577,10 @@ open_invoices(VentureDunningService *self, gint64 org, gint status, const gchar 
 		return NULL;
 	venture_query_add_order(query, "id", VENTURE_SORT_ASCENDING, NULL);
 	venture_query_set_limit(query, cap);
-	return venture_database_find(self->database, query, error);
-}
-
-static gint
-by_id(gconstpointer a, gconstpointer b)
-{
-	gint64 x = venture_entity_get_id(*(VentureEntity *const *)a), y = venture_entity_get_id(*(VentureEntity *const *)b);
-	return x < y ? -1 : x > y;
+	found = venture_database_find(self->database, query, error);
+	if (found == NULL || (due_before != NULL && !add_plan_invoices(self, org, status, due_before, after, cap, found, error)))
+		return NULL;
+	return g_steal_pointer(&found);
 }
 
 /* Where a paged sweep resumes: in the invoices after an id, or in the
@@ -1724,15 +1841,19 @@ retryable(VentureEntity *event)
 	return g_strcmp0(status, STATUS_FAILED) == 0 || g_strcmp0(status, "dead") == 0 || g_strcmp0(status, "uncertain") == 0;
 }
 
-/* Whether any step of the event's policy was decided for its invoice after
- * it: a later offset, or a later attempt at the same one. */
+/* Whether any step of the event's policy was decided for its invoice (and
+ * the same payment-plan part) after it: a later offset, or a later attempt
+ * at the same one. */
 static gboolean
 later_event(VentureDunningService *self, VentureEntity *event, gboolean same_offset)
 {
 	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_DUNNING_EVENT);
-	g_autoptr(VentureEntity) found = NULL;
+	g_autoptr(GPtrArray) found = NULL;
+	gint64 part = event_part(event);
+	guint i;
 	venture_query_set_organization(query, venture_entity_get_organization_id(event));
 	venture_query_set_include_deleted(query, TRUE);
+	venture_query_set_limit(query, 0);
 	venture_query_add_filter_int(query, "invoice-id", VENTURE_FILTER_OP_EQ, number(event, "invoice-id"), NULL);
 	venture_query_add_filter_int(query, "policy-id", VENTURE_FILTER_OP_EQ, number(event, "policy-id"), NULL);
 	if (same_offset)
@@ -1742,8 +1863,11 @@ later_event(VentureDunningService *self, VentureEntity *event, gboolean same_off
 	}
 	else
 		venture_query_add_filter_int(query, "offset-days", VENTURE_FILTER_OP_GT, number(event, "offset-days"), NULL);
-	found = venture_database_find_one(self->database, query, NULL);
-	return found != NULL;
+	found = venture_database_find(self->database, query, NULL);
+	for (i = 0; found != NULL && i < found->len; i++)
+		if (event_part(g_ptr_array_index(found, i)) == part)
+			return TRUE;
+	return FALSE;
 }
 
 /* The original key with ":retry:N" appended, N one more than any attempt
@@ -1817,6 +1941,8 @@ venture_dunning_service_retry(VentureDunningService *self, VentureEntity *event,
 		return refuse(error, "The reminder's policy is gone") ? NULL : NULL;
 	if (!dossier_open(self, NULL, &d, invoice, now, FALSE, error))
 		return NULL;
+	if (event_part(event) != dossier_part(&d))
+		return refuse(error, "This reminder was about a part of the payment plan that is no longer the one owed") ? NULL : NULL;
 	d.policy = g_steal_pointer(&policy);
 	json = text(d.policy, "steps");
 	d.steps = parse_steps(json, flag(d.policy, "final-escalation"), error);
@@ -2007,7 +2133,7 @@ venture_dunning_service_build_reminder(VentureDunningService *self, VentureEntit
 	recipient = recipient_for(&d);
 	if (recipient == NULL)
 		return refuse(error, "Neither the invoice's contact nor its customer has an email address, so the reminder is suppressed") ? NULL : NULL;
-	key = step_key(d.invoice, d.policy, step->offset);
+	key = step_key(&d, step->offset);
 	return compose_step(self, &d, step, (guint)index + 1, recipient, key, error);
 }
 
@@ -2098,7 +2224,8 @@ venture_dunning_service_remind(VentureDunningService *self, VentureEntity *invoi
 	if (recipient == NULL)
 		return refuse(error, "The customer has no email address for a reminder") ? NULL : NULL;
 	day = g_date_time_format(now, "%Y-%m-%d");
-	key = g_strdup_printf("dunning:remind:inv:%" G_GINT64_FORMAT ":%s", venture_entity_get_id(invoice), day);
+	key = venture_payment_plan_key_append(
+		g_strdup_printf("dunning:remind:inv:%" G_GINT64_FORMAT ":%s", venture_entity_get_id(invoice), day), dossier_part(&d));
 	event = event_by_key(self, org, key);
 	if (event == NULL)
 	{
@@ -2184,7 +2311,8 @@ cancel_reason(VentureDunningService *self, VentureEntity *event, GDateTime *cloc
 	 * enough for the cadence to move on; only the newest may go. */
 	if (later_event(self, event, FALSE))
 		return "superseded";
-	if (d.due == NULL || number(event, "offset-days") > d.days)
+	/* Queued about another part, or before the plan was made. */
+	if (d.due == NULL || number(event, "offset-days") > d.days || event_part(event) != dossier_part(&d))
 		return "no_longer_due";
 	g_object_get(event, "rendered-balance", &rendered, NULL);
 	if (rendered != NULL && !venture_money_equal(dossier_balance(self, &d), rendered))
