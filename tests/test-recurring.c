@@ -578,6 +578,74 @@ test_schedule_timezone(Fixture *f, gconstpointer unused)
 	g_assert_cmpint(g_date_time_compare(next, expected), ==, 0);
 }
 
+/*
+ * A schedule started on a date keeps that date whatever its timezone (VENTURE
+ * #962). In New York, January 31 was read as the evening of the 30th: February
+ * was skipped, invoice numbers carried the day before, and every date slipped
+ * a day once the clocks changed. The dates are the same as the UTC schedule's.
+ */
+static void
+test_schedule_date_in_zone(Fixture *f, gconstpointer unused)
+{
+	static const gchar *const zones[] = { "America/New_York", "UTC", "Pacific/Kiritimati" };
+	static const gchar *const starts[] = { "2026-01-31", "2026-01-15" };
+	static const gchar *const days[2][5] = {
+		{ "2026-01-31", "2026-02-28", "2026-03-31", "2026-04-30", "2026-05-31" },
+		{ "2026-01-15", "2026-02-15", "2026-03-15", "2026-04-15", "2026-05-15" }
+	};
+	gsize z, s, d;
+	(void)unused;
+	for (z = 0; z < G_N_ELEMENTS(zones); z++)
+		for (s = 0; s < G_N_ELEMENTS(starts); s++)
+		{
+			g_autoptr(VentureEntity) schedule = monthly_invoice(f, starts[s]);
+			g_autoptr(VentureEntity) stored = NULL;
+			g_autoptr(GDateTime) next = NULL;
+			g_autofree gchar *next_text = NULL;
+			g_autofree gchar *expected_next = g_strdup_printf("%sT00:00:00Z", days[s][4]);
+			gint64 id = venture_entity_get_id(schedule);
+
+			/* The last day is included, as a date, in every zone. */
+			g_object_set(schedule, "timezone", zones[z], NULL);
+			field(schedule, "end-at", days[s][3]);
+			save(f, schedule);
+			for (d = 0; d < 4; d++)
+			{
+				g_autoptr(GDateTime) day = venture_time_from_string(days[s][d], NULL);
+				g_autoptr(GDateTime) before = g_date_time_add_days(day, -1);
+				g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_INVOICE);
+				g_autoptr(VentureEntity) invoice = NULL;
+				g_autoptr(GDateTime) issued = NULL;
+				g_autoptr(GError) error = NULL;
+				g_autofree gchar *number = g_strdup_printf("R%" G_GINT64_FORMAT "-%s", id, days[s][d]);
+				g_autofree gchar *issued_text = NULL;
+				g_autofree gchar *expected = g_strdup_printf("%sT00:00:00Z", days[s][d]);
+
+				g_assert_cmpint(venture_recurring_service_run(venture_recurring_service_get(f->db),
+					f->org, before, FALSE, NULL, &error), ==, 0);
+				g_assert_no_error(error);
+				g_assert_cmpint(venture_recurring_service_run(venture_recurring_service_get(f->db),
+					f->org, day, FALSE, NULL, &error), ==, 1);
+				g_assert_no_error(error);
+				venture_query_add_filter_string(query, "number", VENTURE_FILTER_OP_EQ, number, NULL);
+				invoice = venture_database_find_one(f->db, query, &error);
+				g_assert_no_error(error);
+				g_assert_nonnull(invoice);
+				g_object_get(invoice, "issued-at", &issued, NULL);
+				issued_text = venture_time_to_string(issued);
+				g_assert_cmpstr(issued_text, ==, expected);
+			}
+			stored = venture_database_get(f->db, VENTURE_TYPE_RECURRING_SCHEDULE, id, NULL);
+			g_object_get(stored, "next-run-at", &next, NULL);
+			next_text = venture_time_to_string(next);
+			g_assert_cmpstr(next_text, ==, expected_next);
+			/* Past its end nothing more comes, and it must not take part in
+			 * the next zone's counts. */
+			g_object_set(stored, "paused", TRUE, NULL);
+			save(f, stored);
+		}
+}
+
 /* Malformed CSV must never silently lose a column or merge different customers. */
 static void
 test_batch_invalid_csv(Fixture *f, gconstpointer unused)
@@ -815,6 +883,7 @@ main(int argc, char **argv)
 	g_test_add("/batch/saved-action", Fixture, NULL, setup, test_saved_batch_action, teardown);
 	g_test_add("/collections/negative-offset", Fixture, NULL, setup, test_collection_negative_offset, teardown);
 	g_test_add("/recurring/timezone", Fixture, NULL, setup, test_schedule_timezone, teardown);
+	g_test_add("/recurring/date-in-zone", Fixture, NULL, setup, test_schedule_date_in_zone, teardown);
 	g_test_add("/batch/invalid-csv", Fixture, NULL, setup, test_batch_invalid_csv, teardown);
 	g_test_add("/batch/cli", Fixture, NULL, setup, test_batch_cli, teardown);
 	g_test_add("/recurring/omitted-date-approval", Fixture, NULL, setup, test_omitted_date_approval, teardown);

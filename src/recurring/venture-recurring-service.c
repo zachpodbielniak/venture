@@ -132,15 +132,28 @@ day_compare(GDateTime *a, GDateTime *b)
 	return g_strcmp0(left, right);
 }
 
+static GTimeZone *
+schedule_zone(VentureEntity *schedule)
+{
+	g_autofree gchar *name = NULL;
+	g_object_get(schedule, "timezone", &name, NULL);
+	return g_time_zone_new_identifier(venture_string_is_empty(name) ? "UTC" : name);
+}
+
+/*
+ * The first occurrence, on the calendar the cycles are counted on. A start
+ * given as a date stays that date, so every occurrence is a date too: read as
+ * the instant of its midnight UTC, January 31 was January 30 in New York,
+ * which skipped February and dated everything a day early after the clock
+ * change (VENTURE #962). A start with a time of day keeps its local time.
+ */
 static GDateTime *
 schedule_start(VentureEntity *schedule)
 {
 	g_autoptr(GDateTime) start = NULL;
-	g_autofree gchar *name = NULL;
-	g_autoptr(GTimeZone) zone = NULL;
-	g_object_get(schedule, "start-at", &start, "timezone", &name, NULL);
-	zone = g_time_zone_new_identifier(venture_string_is_empty(name) ? "UTC" : name);
-	return start != NULL && zone != NULL ? g_date_time_to_timezone(start, zone) : NULL;
+	g_autoptr(GTimeZone) zone = schedule_zone(schedule);
+	g_object_get(schedule, "start-at", &start, NULL);
+	return start != NULL && zone != NULL ? venture_time_on_calendar(start, zone) : NULL;
 }
 
 /*
@@ -621,6 +634,7 @@ run_schedule(VentureRecurringService *self, VentureEntity *schedule, GDateTime *
 	g_autoptr(GDateTime) end = NULL;
 	g_autoptr(GDateTime) local_as_of = NULL;
 	g_autoptr(GDateTime) today = NULL;
+	g_autoptr(GTimeZone) own_zone = NULL;
 	gint64 index;
 	gint created = 0;
 	gint frequency;
@@ -634,10 +648,11 @@ run_schedule(VentureRecurringService *self, VentureEntity *schedule, GDateTime *
 	frequency = choice(schedule, "frequency");
 	if (start == NULL)
 		return refuse(error, "A schedule needs a start date") ? -1 : -1;
-	local_as_of = g_date_time_to_timezone(as_of, g_date_time_get_timezone(start));
+	own_zone = schedule_zone(schedule);
+	local_as_of = venture_time_on_calendar(as_of, own_zone);
 	if (end != NULL)
 	{
-		GDateTime *local_end = g_date_time_to_timezone(end, g_date_time_get_timezone(start));
+		GDateTime *local_end = venture_time_on_calendar(end, own_zone);
 		g_date_time_unref(end);
 		end = local_end;
 	}

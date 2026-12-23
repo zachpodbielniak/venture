@@ -119,7 +119,7 @@ static const VentureFieldDecl schedule_fields[] = {
 	VENTURE_FIELD("timezone", "Timezone", "IANA timezone used for calendar days", VENTURE_FIELD_KIND_STRING, VENTURE_COLUMN_FLAG_NONE),
 	VENTURE_FIELD("start-at", "Start", NULL, VENTURE_FIELD_KIND_DATETIME, VENTURE_COLUMN_FLAG_NOT_NULL),
 	VENTURE_FIELD("end-at", "End", "Inclusive last occurrence date", VENTURE_FIELD_KIND_DATETIME, VENTURE_COLUMN_FLAG_NONE),
-	VENTURE_FIELD("next-run-at", "Next run", "UTC instant of the next occurrence", VENTURE_FIELD_KIND_DATETIME, VENTURE_COLUMN_FLAG_INDEXED),
+	VENTURE_FIELD("next-run-at", "Next run", "The next occurrence: a date, or an instant when the start has a time of day", VENTURE_FIELD_KIND_DATETIME, VENTURE_COLUMN_FLAG_INDEXED),
 	VENTURE_FIELD("cycle-index", "Cycle", "Occurrences already considered from start-at", VENTURE_FIELD_KIND_INTEGER, VENTURE_COLUMN_FLAG_NONE),
 	VENTURE_FIELD("auto-post", "Auto post", "Issue, approve or post instead of leaving a draft", VENTURE_FIELD_KIND_BOOLEAN, VENTURE_COLUMN_FLAG_NONE),
 	VENTURE_FIELD("paused", "Paused", NULL, VENTURE_FIELD_KIND_BOOLEAN, VENTURE_COLUMN_FLAG_INDEXED),

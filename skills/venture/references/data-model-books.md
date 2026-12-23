@@ -139,7 +139,8 @@ is *financial*: organization finance/admin/owner to write.
   `verify`, `restore_drill (0)`).
 - recurring (requires invoicing, payables, ledger, periods, receivables,
   mail): `recurring_schedule` (`kind` [invoice|bill|expense|journal],
-  `frequency`, `template` JSON, `next_run_at`, `paused`; *actions* `pause`,
+  `frequency`, `template` JSON, `next_run_at`, `paused`; a date-only
+  `start_at`/`end_at` is that day in every `timezone`; *actions* `pause`,
   `resume`, `run (0)`, all stageable), `recurring_occurrence` (idempotency
   per cycle), `collection_policy` (*action* `run (0,s)`),
   `collection_step`, `collection_case` (owner, promise, dispute),

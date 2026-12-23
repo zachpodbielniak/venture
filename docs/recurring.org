@@ -14,6 +14,16 @@ are service actions. =next_run_at= is a preview of the next calendar day,
 computed from =start_at= plus =cycle_index= so January 31 stays the 31st after
 February, including 29 February in a leap year.
 
+A =start_at= given as a date (=2026-01-31=, or the web form's /First invoice
+on/) is that calendar day in every =timezone=, and so is every occurrence: the
+31st in New York is the 31st, a schedule for the 15th is dated the 15th all
+year, and =occurrence_key= and the invoice number carry that day. =end_at= is
+read the same way and is included. A =start_at= with a time of day keeps that
+local time in the schedule's zone. Before 0.16.3 a date was read as midnight
+UTC, which is the evening before in a zone west of it (VENTURE #962): an
+existing schedule goes on from its next cycle with the right days, and
+documents it already made keep their dates.
+
 Generation uses the live services: invoices go through
 =VentureSettlementService=, bills through =VenturePayablesService=, expenses
 through ordinary save (and therefore autojournal), journals through

@@ -305,6 +305,28 @@ test_recurring_dst(Fixture *f, gconstpointer unused)
 	g_assert_cmpstr(venture_money_calendar_event_get_direction(event), ==, "in");
 }
 
+/* A schedule started on a date shows that date in every zone, the end day
+ * included: the grid shares the recurring service's rule (VENTURE #962). */
+static void
+test_recurring_date_in_zone(Fixture *f, gconstpointer unused)
+{
+	g_autoptr(GPtrArray) rows = NULL;
+	g_autoptr(VentureEntity) row = NULL;
+	gint64 id;
+	(void)unused;
+	id = schedule(f, "Hosting", "expense", "monthly", "America/New_York", "2026-01-31",
+		"{\"description\":\"Hosting\",\"amount\":\"12.50 EUR\"}");
+	row = venture_database_get(f->db, VENTURE_TYPE_RECURRING_SCHEDULE, id, NULL);
+	field(row, "end-at", "2026-04-30");
+	save(f, row);
+	rows = events(f, "2026-01-01", "2026-07-01", "2026-01-01");
+	g_assert_cmpuint(count(rows, "recurring"), ==, 4);
+	g_assert_nonnull(find(rows, "recurring", "2026-01-31"));
+	g_assert_nonnull(find(rows, "recurring", "2026-02-28"));
+	g_assert_nonnull(find(rows, "recurring", "2026-03-31"));
+	g_assert_nonnull(find(rows, "recurring", "2026-04-30"));
+}
+
 /* A paused schedule, one past its end and one whose occurrence was already
  * generated do not project; journals have no direction and are not money.
  * The generated occurrence is written by the recurring service, the only
@@ -1092,6 +1114,7 @@ main(int argc, char **argv)
 	g_test_add("/money-calendar/subscriptions", Fixture, NULL, setup, test_subscriptions, teardown);
 	g_test_add("/money-calendar/recurring/month-end", Fixture, NULL, setup, test_recurring_month_end, teardown);
 	g_test_add("/money-calendar/recurring/dst", Fixture, NULL, setup, test_recurring_dst, teardown);
+	g_test_add("/money-calendar/recurring/date-in-zone", Fixture, NULL, setup, test_recurring_date_in_zone, teardown);
 	g_test_add("/money-calendar/recurring/exclusions", Fixture, NULL, setup, test_recurring_exclusions, teardown);
 	g_test_add("/money-calendar/bills-and-invoices", Fixture, NULL, setup, test_bills_and_invoices, teardown);
 	g_test_add("/money-calendar/overdue-carried", Fixture, NULL, setup, test_overdue_carried, teardown);

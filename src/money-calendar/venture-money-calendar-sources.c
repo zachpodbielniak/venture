@@ -420,7 +420,8 @@ recurring_expand_full(VentureMoneyCalendarSource *self, VentureContext *context,
 		zone = g_time_zone_new_identifier(venture_string_is_empty(zone_name) ? "UTC" : zone_name);
 		if (zone == NULL)
 			continue;
-		local_start = g_date_time_to_timezone(start, zone);
+		/* A start or end given as a date is that day in every zone. */
+		local_start = venture_time_on_calendar(start, zone);
 		if (venture_date_range_get_start(range) != NULL)
 		{
 			GDateTime *from = venture_date_range_get_start(range);
@@ -435,7 +436,7 @@ recurring_expand_full(VentureMoneyCalendarSource *self, VentureContext *context,
 		}
 		if (end != NULL)
 		{
-			g_autoptr(GDateTime) local_end = g_date_time_to_timezone(end, zone);
+			g_autoptr(GDateTime) local_end = venture_time_on_calendar(end, zone);
 			end_day = day_text(local_end);
 		}
 		if (org == 0)

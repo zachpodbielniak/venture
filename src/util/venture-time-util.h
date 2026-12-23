@@ -202,6 +202,25 @@ venture_time_is_calendar_date(
 );
 
 /**
+ * venture_time_on_calendar:
+ * @when: a stored date or instant
+ * @zone: the zone an instant is read in
+ *
+ * @when placed on the calendar its year, month and day are read from. A
+ * calendar date names the same day everywhere, so it stays at midnight UTC;
+ * converting it to a zone west of UTC would name the day before. An instant
+ * is converted to @zone.
+ *
+ * Returns: (transfer full) (nullable): the date and time whose fields are
+ *   the day meant, or %NULL when it is out of range
+ */
+GDateTime *
+venture_time_on_calendar(
+	GDateTime	*when,
+	GTimeZone	*zone
+);
+
+/**
  * venture_time_precedes:
  * @date: the event being judged
  * @earliest: (nullable): the event it must not precede

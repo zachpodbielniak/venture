@@ -513,6 +513,18 @@ calendar_day_cmp(
 	return 0;
 }
 
+GDateTime *
+venture_time_on_calendar(
+	GDateTime	*when,
+	GTimeZone	*zone
+){
+	g_return_val_if_fail(NULL != when, NULL);
+	g_return_val_if_fail(NULL != zone, NULL);
+
+	return venture_time_is_calendar_date(when)
+		? g_date_time_to_utc(when) : g_date_time_to_timezone(when, zone);
+}
+
 /*
  * The day @date names in @zone, or %NULL when it is a time of day. A calendar
  * date names its UTC day. So does midnight on the zone's own clock: that is
