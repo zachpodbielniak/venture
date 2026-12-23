@@ -93,7 +93,11 @@ venturectl create payment customer_id=8 invoice_id=5 'amount=40 USD' date=2026-0
   now link. `/invoices/:id/print` renders it.
 - A line is taxed by a rate record (`tax_code_id`; the rate is made at
   `/tax-rates/new` from a percent and stored as an exact fraction); a quote
-  line too, so the accepted quote copies it onto the invoice. The exemption
+  line too, so the accepted quote copies it onto the invoice. A quote line
+  with no rate takes the customer's address tax (`tax_rule`) and the
+  product's or customer's exemption, frozen at send (`tax_amount`,
+  `tax_jurisdiction_id`); the acceptance invoice asks for exactly that
+  (#960). `after_work` drafts are taxed when issued. The exemption
   lives on the customer; the invoice freezes it at issue.
 
 ## Balances and statements

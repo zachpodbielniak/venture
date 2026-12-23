@@ -188,13 +188,63 @@ add(VentureMoney **sum, VentureMoney *value, GError **error)
 }
 
 /*
+ * The rate the quote's invoice will charge @line, asked of the same selector
+ * settlement asks at issue, on detached records so nothing is written: nothing
+ * for an exempt customer, the line's own rate record, else the customer's
+ * address and the product's exemption, else the whole percent already in
+ * @numerator. @applied, an unsaved invoice line, carries the jurisdiction;
+ * without it only the rate the line itself names is used.
+ */
+static gboolean
+line_tax_rate(VentureQuoteService *self, VentureEntity *q, VentureEntity *line, VentureEntity *applied,
+	gint64 *numerator, gint64 *denominator, GError **error)
+{
+	g_autoptr(VentureEntity) invoice = NULL;
+	g_autoptr(GDateTime) today = NULL;
+	gint64 org = venture_entity_get_organization_id(q);
+	gint64 code = integer(line, "tax-code-id");
+	gboolean exempt = FALSE;
+	if (applied != NULL && integer(q, "company-id") != 0)
+	{
+		g_autoptr(VentureEntity) company = get(self, VENTURE_TYPE_COMPANY, org, integer(q, "company-id"), error);
+		if (company == NULL)
+			return FALSE;
+		g_object_get(company, "tax-exempt", &exempt, NULL);
+	}
+	if (exempt)
+	{
+		*numerator = 0;
+		*denominator = 100;
+	}
+	if (code != 0)
+	{
+		g_autoptr(VentureEntity) rate = NULL;
+		if (exempt)
+			return TRUE;
+		rate = get(self, VENTURE_TYPE_TAX_CODE, org, code, error);
+		return rate != NULL && venture_tax_code_get_rate(VENTURE_TAX_CODE(rate), numerator, denominator, error);
+	}
+	if (applied == NULL)
+		return TRUE;
+	today = venture_settlement_service_today(venture_settlement_service_get(self->database));
+	if (today == NULL)
+		return refuse(error, VENTURE_ERROR_FAILED, "today's date is unavailable");
+	invoice = g_object_new(VENTURE_TYPE_INVOICE, "company-id", integer(q, "company-id"), NULL);
+	venture_entity_set_organization_id(invoice, org);
+	g_object_set(applied, "product-id", integer(line, "product-id"), NULL);
+	return venture_sales_tax_service_freeze_line(venture_sales_tax_service_get(self->database),
+		invoice, applied, today, exempt, numerator, denominator, error);
+}
+
+/*
  * A line's amounts. A rate record, when the line names one, is used
  * exactly as an invoice line uses it -- numerator over denominator, the
  * discount taken first -- so the invoice an accepted quote becomes asks
- * for the same total. Without one the old whole percent still applies.
+ * for the same total. Without one the customer's address decides, and
+ * without that the old whole percent still applies.
  */
 static gboolean
-line_amounts(VentureQuoteService *self, VentureEntity *q, VentureEntity *line,
+line_amounts(VentureQuoteService *self, VentureEntity *q, VentureEntity *line, VentureEntity *applied,
 	VentureMoney **subtotal, VentureMoney **discount, VentureMoney **tax,
 	VentureMoney **total, GError **error)
 {
@@ -202,7 +252,6 @@ line_amounts(VentureQuoteService *self, VentureEntity *q, VentureEntity *line,
 	gint64 quantity = integer(line, "quantity");
 	gint64 dp = integer(line, "discount-percent");
 	gint64 tp = integer(line, "tax-percent");
-	gint64 code = integer(line, "tax-code-id");
 	gint64 numerator = tp;
 	gint64 denominator = 100;
 	g_object_get(line, "unit-price", &unit, NULL);
@@ -224,22 +273,86 @@ line_amounts(VentureQuoteService *self, VentureEntity *q, VentureEntity *line,
 			VENTURE_PLAN_PRICE(plan_price), integer(q, "company-id"), today, &numerator, &denominator, error))
 			return FALSE;
 	}
-	else if (code != 0)
-	{
-		g_autoptr(VentureEntity) rate = get(self, VENTURE_TYPE_TAX_CODE,
-			venture_entity_get_organization_id(q), code, error);
-		if (rate == NULL ||
-			!venture_tax_code_get_rate(VENTURE_TAX_CODE(rate), &numerator, &denominator, error))
-			return FALSE;
-	}
+	else if (!line_tax_rate(self, q, line, applied, &numerator, &denominator, error))
+		return FALSE;
 	*subtotal = venture_money_multiply_int(unit, quantity, error);
 	if (*subtotal == NULL) return FALSE;
 	return venture_quote_rate_parts(*subtotal, dp, numerator, denominator,
 		discount, NULL, tax, total, error);
 }
 
+/* Where a quote's tax comes from when it is totalled. */
+typedef enum
+{
+	/* The tax its invoice would charge today. */
+	QUOTE_TAX_TODAY,
+	/* The same, written on each line: the quote is being sent. */
+	QUOTE_TAX_FREEZE,
+	/* Only the rates its lines name: history another system quoted. */
+	QUOTE_TAX_AS_WRITTEN
+} QuoteTax;
+
+/* Forgets what a line was quoted for tax; sending freezes it again. */
+static void
+clear_line_tax(VentureEntity *line)
+{
+	g_object_set(line, "tax-amount", NULL, "tax-jurisdiction-id", (gint64)0,
+		"tax-rate-scaled", (gint64)0, "tax-exempt", FALSE, NULL);
+}
+
+gchar *
+venture_quote_service_describe_tax(VentureQuoteService *self, VentureEntity *quote, VentureEntity *line)
+{
+	g_autoptr(VentureEntity) applied = NULL;
+	g_autoptr(VentureEntity) jurisdiction = NULL;
+	g_autoptr(VentureMoney) frozen = NULL;
+	g_autofree gchar *name = NULL;
+	gchar percent[32];
+	VentureEntity *source = line;
+	gboolean exempt = FALSE;
+	gint64 rate;
+	gsize end;
+	g_return_val_if_fail(VENTURE_IS_QUOTE_SERVICE(self), NULL);
+	g_return_val_if_fail(VENTURE_IS_QUOTE(quote), NULL);
+	g_return_val_if_fail(VENTURE_IS_QUOTE_LINE(line), NULL);
+	if (self->database == NULL)
+		return NULL;
+	g_object_get(line, "tax-amount", &frozen, NULL);
+	if (frozen == NULL)
+	{
+		gint64 numerator = integer(line, "tax-percent");
+		gint64 denominator = 100;
+		/* Sent before the tax was frozen: it asked for its own percent. */
+		if (state(quote) != VENTURE_QUOTE_DRAFT || integer(line, "plan-price-id") != 0)
+			return NULL;
+		applied = VENTURE_ENTITY(venture_invoice_line_new());
+		if (!line_tax_rate(self, quote, line, applied, &numerator, &denominator, NULL))
+			return NULL;
+		source = applied;
+	}
+	g_object_get(source, "tax-exempt", &exempt, NULL);
+	if (exempt)
+		return g_strdup("Exempt");
+	if (integer(source, "tax-jurisdiction-id") == 0)
+		return NULL;
+	jurisdiction = venture_database_get(self->database, VENTURE_TYPE_TAX_JURISDICTION,
+		integer(source, "tax-jurisdiction-id"), NULL);
+	if (jurisdiction != NULL && venture_entity_get_organization_id(jurisdiction) == venture_entity_get_organization_id(quote))
+		g_object_get(jurisdiction, "name", &name, NULL);
+	/* Four decimals exactly, without the trailing zeros. */
+	rate = integer(source, "tax-rate-scaled");
+	g_snprintf(percent, sizeof percent, "%" G_GINT64_FORMAT ".%04" G_GINT64_FORMAT, rate / 10000, rate % 10000);
+	for (end = strlen(percent); percent[end - 1] == '0'; end--)
+		percent[end - 1] = '\0';
+	if (percent[end - 1] == '.')
+		percent[end - 1] = '\0';
+	return venture_string_is_empty(name) ? g_strconcat(percent, "%", NULL) : g_strconcat(name, " (", percent, "%)", NULL);
+}
+
+/* Totals the quote. Freezing also writes on each line the tax it was quoted
+ * at: acceptance asks for that, whatever the rates have become by then. */
 static gboolean
-compute(VentureQuoteService *self, VentureEntity *q, GError **error)
+compute(VentureQuoteService *self, VentureEntity *q, QuoteTax mode, const VentureActor *actor, GError **error)
 {
 	g_autofree gchar *currency = NULL;
 	g_autoptr(GPtrArray) lines = NULL;
@@ -266,9 +379,19 @@ compute(VentureQuoteService *self, VentureEntity *q, GError **error)
 		g_autoptr(VentureMoney) d = NULL;
 		g_autoptr(VentureMoney) t = NULL;
 		g_autoptr(VentureMoney) a = NULL;
-		if (!line_amounts(self, q, g_ptr_array_index(lines, i), &s, &d, &t, &a, error) ||
+		g_autoptr(VentureEntity) applied = VENTURE_ENTITY(venture_invoice_line_new());
+		VentureEntity *line = g_ptr_array_index(lines, i);
+		if (!line_amounts(self, q, line, mode == QUOTE_TAX_AS_WRITTEN ? NULL : applied, &s, &d, &t, &a, error) ||
 			!add(&subtotal, s, error) || !add(&discount, d, error) ||
 			!add(&tax, t, error) || !add(&total, a, error)) return FALSE;
+		if (mode == QUOTE_TAX_FREEZE)
+		{
+			gboolean exempt = FALSE;
+			g_object_get(applied, "tax-exempt", &exempt, NULL);
+			g_object_set(line, "tax-amount", t, "tax-jurisdiction-id", integer(applied, "tax-jurisdiction-id"),
+				"tax-rate-scaled", integer(applied, "tax-rate-scaled"), "tax-exempt", exempt, NULL);
+			if (!write_record(self, line, actor, error)) return FALSE;
+		}
 	}
 	g_object_set(q, "subtotal", subtotal, "discount", discount, "tax", tax, "total", total, NULL);
 	return TRUE;
@@ -531,7 +654,7 @@ save_draft(VentureQuoteService *self, VentureEntity *r, const VentureActor *acto
 			refuse(error, VENTURE_ERROR_VALIDATION, "revision and handoff fields are service-owned");
 			goto done;
 		}
-		if (!compute(self, r, error) || !write_record(self, r, actor, error)) goto done;
+		if (!compute(self, r, QUOTE_TAX_TODAY, actor, error) || !write_record(self, r, actor, error)) goto done;
 	}
 	else
 	{
@@ -542,8 +665,9 @@ save_draft(VentureQuoteService *self, VentureEntity *r, const VentureActor *acto
 			refuse(error, VENTURE_ERROR_VALIDATION, "lines of sent proposals are frozen; moving lines is refused");
 			goto done;
 		}
+		clear_line_tax(r);
 		if (!plan_line(self, r, q, error) || !price(self, r, q, error) || !write_record(self, r, actor, error) ||
-			!compute(self, q, error) || !write_record(self, q, actor, error)) goto done;
+			!compute(self, q, QUOTE_TAX_TODAY, actor, error) || !write_record(self, q, actor, error)) goto done;
 	}
 	ok = TRUE;
 done:
@@ -600,6 +724,42 @@ event(VentureQuoteService *self, VentureEntity *q, const gchar *kind, VentureEnt
 }
 
 static gboolean win_deal(VentureQuoteService *self, VentureEntity *q, GDateTime *now, const VentureActor *actor, GError **error);
+
+/*
+ * Puts on @target, the invoice line made from quote line @l, the amounts the
+ * customer accepted, which issuing keeps. A line sent before its tax was
+ * frozen was quoted at its own rate or percent, and is asked for that.
+ */
+static gboolean
+carry_accepted(VentureQuoteService *self, VentureEntity *l, VentureEntity *target, GError **error)
+{
+	g_autoptr(VentureMoney) unit = NULL;
+	g_autoptr(VentureMoney) subtotal = NULL;
+	g_autoptr(VentureMoney) net = NULL;
+	g_autoptr(VentureMoney) quoted = NULL;
+	g_autoptr(VentureMoney) frozen = NULL;
+	gint64 numerator = integer(l, "tax-percent");
+	gint64 denominator = 100;
+	gboolean exempt = FALSE;
+	g_object_get(l, "unit-price", &unit, "tax-amount", &frozen, "tax-exempt", &exempt, NULL);
+	if (frozen == NULL && integer(l, "tax-code-id") != 0)
+	{
+		g_autoptr(VentureEntity) rate = get(self, VENTURE_TYPE_TAX_CODE,
+			venture_entity_get_organization_id(l), integer(l, "tax-code-id"), error);
+		if (rate == NULL ||
+			!venture_tax_code_get_rate(VENTURE_TAX_CODE(rate), &numerator, &denominator, error))
+			return FALSE;
+	}
+	subtotal = venture_money_multiply_int(unit, integer(l, "quantity"), error);
+	if (subtotal == NULL ||
+		!venture_quote_rate_parts(subtotal, integer(l, "discount-percent"), numerator, denominator,
+			NULL, &net, &quoted, NULL, error))
+		return FALSE;
+	g_object_set(target, "income-amount", net, "tax-amount", frozen != NULL ? frozen : quoted,
+		"tax-jurisdiction-id", integer(l, "tax-jurisdiction-id"),
+		"tax-rate-scaled", integer(l, "tax-rate-scaled"), "tax-exempt", exempt, NULL);
+	return TRUE;
+}
 
 static gboolean
 handoff(VentureQuoteService *self, VentureEntity *q, GDateTime *now, const VentureActor *actor, GError **error)
@@ -664,8 +824,11 @@ handoff(VentureQuoteService *self, VentureEntity *q, GDateTime *now, const Ventu
 		g_object_set(r, "invoice-id", venture_entity_get_id(invoice), "description", description,
 			"quantity", (gdouble)integer(l, "quantity"), "unit-price", unit,
 			"position", integer(l, "position"), "discount-percent", integer(l, "discount-percent"),
-			"tax-percent", integer(l, "tax-percent"),
+			"tax-percent", integer(l, "tax-percent"), "product-id", integer(l, "product-id"),
 			"tax-code-id", integer(l, "tax-code-id"), NULL);
+		/* A draft billed after the work stays editable, so its amounts are
+		 * worked out when it is issued, at that day's rates. */
+		if (!after_work && !carry_accepted(self, l, r, error)) return FALSE;
 		if (!venture_database_save(self->database, r, actor, error)) return FALSE;
 	}
 	if (!after_work && !venture_settlement_service_transition(venture_settlement_service_get(self->database),
@@ -739,6 +902,7 @@ revise(VentureQuoteService *self, VentureEntity *q, VentureEntity *request, cons
 		g_autoptr(VentureEntity) l = venture_entity_duplicate(g_ptr_array_index(lines, i));
 		venture_entity_set_organization_id(l, venture_entity_get_organization_id(q));
 		g_object_set(l, "quote-id", venture_entity_get_id(next), NULL);
+		clear_line_tax(l);
 		if (!write_record(self, l, actor, error)) return FALSE;
 	}
 	g_object_set(request, "result-quote-id", venture_entity_get_id(next), NULL);
@@ -823,7 +987,7 @@ venture_quote_service_execute_impl(VentureQuoteService *self, VentureEntity *req
 			refuse(error, VENTURE_ERROR_VALIDATION, "validity must end in the future");
 			goto done;
 		}
-		if (!compute(self, q, error)) goto done;
+		if (!compute(self, q, QUOTE_TAX_FREEZE, actor, error)) goto done;
 		g_object_set(q, "status", VENTURE_QUOTE_SENT, "issued-at", now, "valid-until", until,
 			"acceptance-token", token, NULL);
 		if (!event(self, q, verb, request, method, ip, now, actor, error)) goto done;
@@ -1037,7 +1201,7 @@ venture_quotes_remove_hook(VentureDatabase *db, VentureEntity *r, guint operatio
 	else ok = venture_database_purge(db, r, actor, error);
 	self->removing = NULL;
 	venture_database_turn_give(db);
-	if (ok) ok = compute(self, q, error) && write_record(self, q, actor, error);
+	if (ok) ok = compute(self, q, QUOTE_TAX_TODAY, actor, error) && write_record(self, q, actor, error);
 done:
 	if (ok) return venture_database_commit(db, error);
 	venture_database_rollback(db);
@@ -1140,7 +1304,7 @@ venture_quote_service_import_history(VentureQuoteService *self, VentureQuote *qu
 		refuse(error, VENTURE_ERROR_CONFLICT, "history requires the unchanged imported draft"); goto done;
 	}
 	g_object_set(request, "accepted-by", by, "reason", "Imported source history", NULL);
-	if (!check_refs(self, q, error) || !compute(self, q, error) ||
+	if (!check_refs(self, q, error) || !compute(self, q, QUOTE_TAX_AS_WRITTEN, actor, error) ||
 		!event(self, q, "send", request, "import", NULL, issued, actor, error)) goto done;
 	if (status != VENTURE_QUOTE_SENT && !event(self, q, kind, request, "import", NULL, changed, actor, error)) goto done;
 	g_object_set(q, "status", status, "issued-at", issued, "acceptance-token", NULL, NULL);

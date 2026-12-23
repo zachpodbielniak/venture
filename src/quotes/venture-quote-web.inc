@@ -96,6 +96,9 @@ quote_document(VentureWebServer *self, VentureEntity *quote, gboolean public_pag
 				venture_entity_get_organization_id(quote))
 				rate_name = venture_entity_get_display_name(rate);
 		}
+		else
+			rate_name = venture_quote_service_describe_tax(venture_database_get_quote_service(
+				venture_context_get_database(self->context)), quote, line);
 		g_string_append(html, "<tr><td>");
 		venture_html_escape_append(html, description);
 		g_string_append_printf(html, "</td><td>%" G_GINT64_FORMAT "</td><td>", quantity);

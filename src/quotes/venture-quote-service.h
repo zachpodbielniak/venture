@@ -24,6 +24,20 @@ VentureQuoteService *venture_database_get_quote_service(VentureDatabase *databas
 gboolean venture_quote_service_execute(VentureQuoteService *self, VentureEntity *request,
 	const gchar *method, const gchar *ip, const VentureActor *actor, GError **error);
 /**
+ * venture_quote_service_describe_tax:
+ * @self: the service
+ * @quote: the quote
+ * @line: one of its lines
+ *
+ * What the customer's address or an exemption decides about @line's tax, for
+ * the printed quote: as frozen when the quote was sent, or as it stands today
+ * for a draft. A line taxed by its own rate or percent has nothing to add.
+ *
+ * Returns: (transfer full) (nullable): "Pennsylvania (6%)", "Exempt" or %NULL
+ */
+gchar *venture_quote_service_describe_tax(VentureQuoteService *self, VentureEntity *quote,
+	VentureEntity *line);
+/**
  * venture_quote_service_sweep:
  * @self: the service
  * @organization_id: exact organization

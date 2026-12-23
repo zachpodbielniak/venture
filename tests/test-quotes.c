@@ -688,6 +688,179 @@ test_plan_line_tax(Fixture *f, gconstpointer data)
 	g_assert_cmpint(amount(current, "total"), ==, 3000);
 }
 
+/* A 6% address rule for PA, and the buyer in PA. */
+static gint64
+address_rule(Fixture *f)
+{
+	g_autoptr(VentureEntity) jurisdiction = record(f, "tax_jurisdiction");
+	g_autoptr(VentureEntity) rule = record(f, "tax_rule");
+	g_autoptr(VentureEntity) company = fresh(f, "company", f->company);
+	g_object_set(jurisdiction, "code", "PA", "name", "Pennsylvania", "kind", "sales", "rate-scaled", (gint64)60000, NULL);
+	field(jurisdiction, "effective-from", "2020-01-01");
+	save(f, jurisdiction);
+	g_object_set(rule, "jurisdiction-id", venture_entity_get_id(jurisdiction), "state", "PA", "active", TRUE, NULL);
+	save(f, rule);
+	g_object_set(company, "address-state", "PA", NULL);
+	save(f, company);
+	return venture_entity_get_id(rule);
+}
+
+/* Ten at $100, of @product and at @code when they are not 0. */
+static VentureEntity *
+ten_hundreds(Fixture *f, const gchar *number, gint64 product, gint64 code)
+{
+	VentureEntity *q = quote(f, number);
+	g_autoptr(VentureEntity) l = record(f, "quote_line");
+	g_object_set(l, "quote-id", venture_entity_get_id(q), "description", "Work", "product-id", product, "tax-code-id", code, NULL);
+	field(l, "quantity", "10");
+	field(l, "unit-price", "100 USD");
+	save(f, l);
+	return q;
+}
+
+/* Sends and accepts @q, whose total must be @expected before and on its
+ * invoice; returns the invoice's line. */
+static VentureEntity *
+accepted_line(Fixture *f, VentureEntity *q, gint64 expected)
+{
+	g_autoptr(VentureEntity) current = NULL;
+	g_autoptr(VentureMoney) balance = NULL;
+	g_autoptr(GPtrArray) lines = NULL;
+	g_autoptr(GError) error = NULL;
+	gint64 invoice = 0;
+	action(f, q, "accept");
+	current = fresh(f, "quote", venture_entity_get_id(q));
+	g_assert_cmpint(amount(current, "total"), ==, expected);
+	g_object_get(current, "invoice-id", &invoice, NULL);
+	balance = venture_settlement_service_invoice_balance(venture_settlement_service_get(f->db), invoice, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_cmpint(venture_money_get_amount(balance), ==, expected);
+	lines = rows(f, "invoice_line");
+	return g_object_ref(g_ptr_array_index(lines, lines->len - 1));
+}
+
+/* The quote names the tax its invoice will charge, and the invoice asks for
+ * what was accepted even when the rate has changed since (#960). */
+static void
+test_address_tax(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureEntity) rate = record(f, "tax_code");
+	g_autoptr(VentureEntity) product = record(f, "product");
+	g_autoptr(VentureEntity) rule = NULL, company = NULL;
+	g_autoptr(VentureEntity) q = NULL, coded = NULL, exempt = NULL, free = NULL, later = NULL;
+	g_autoptr(VentureEntity) current = NULL, a = NULL, b = NULL, c = NULL, d = NULL, e = NULL;
+	g_autoptr(GPtrArray) lines = NULL;
+	g_autofree gchar *shown = NULL;
+	gint64 jurisdiction = 0, item = 0;
+	gboolean flagged = FALSE;
+	(void)data;
+	rule = fresh(f, "tax_rule", address_rule(f));
+	g_object_set(rate, "code", "TEN", "name", "Ten percent", "rate-numerator", (gint64)10,
+		"rate-denominator", (gint64)100, "active", TRUE, NULL);
+	save(f, rate);
+	g_object_set(product, "name", "Book", "tax-exempt", TRUE, NULL);
+	save(f, product);
+
+	q = ten_hundreds(f, "Q-PA", 0, 0);
+	current = fresh(f, "quote", venture_entity_get_id(q));
+	g_assert_cmpint(amount(current, "tax"), ==, 6000);
+	g_assert_cmpint(amount(current, "total"), ==, 106000);
+	lines = rows(f, "quote_line");
+	shown = venture_quote_service_describe_tax(venture_database_get_quote_service(f->db), current, g_ptr_array_index(lines, 0));
+	g_assert_cmpstr(shown, ==, "Pennsylvania (6%)");
+	coded = ten_hundreds(f, "Q-CODE", 0, venture_entity_get_id(rate));
+	exempt = ten_hundreds(f, "Q-BOOK", venture_entity_get_id(product), 0);
+	action(f, q, "send");
+	action(f, coded, "send");
+	action(f, exempt, "send");
+
+	/* The rule stops levying after the customer was sent $1,060.00. */
+	g_object_set(rule, "active", FALSE, NULL);
+	save(f, rule);
+	a = accepted_line(f, q, 106000);
+	g_assert_cmpint(amount(a, "tax-amount"), ==, 6000);
+	g_object_get(a, "tax-jurisdiction-id", &jurisdiction, NULL);
+	g_assert_cmpint(jurisdiction, >, 0);
+	b = accepted_line(f, coded, 110000);
+	/* An exempt product stays exempt: the invoice line names it. */
+	c = accepted_line(f, exempt, 100000);
+	g_object_get(c, "product-id", &item, "tax-exempt", &flagged, NULL);
+	g_assert_cmpint(item, ==, venture_entity_get_id(product));
+	g_assert_true(flagged);
+
+	/* And the other way: a rule made after sending adds nothing. */
+	later = ten_hundreds(f, "Q-LATER", 0, 0);
+	action(f, later, "send");
+	g_object_set(rule, "active", TRUE, NULL);
+	save(f, rule);
+	d = accepted_line(f, later, 100000);
+
+	/* An exempt customer is quoted none, by code or by address. */
+	company = fresh(f, "company", f->company);
+	g_object_set(company, "tax-exempt", TRUE, "tax-exempt-reason", "Resale", NULL);
+	save(f, company);
+	free = ten_hundreds(f, "Q-FREE", 0, venture_entity_get_id(rate));
+	action(f, free, "send");
+	e = accepted_line(f, free, 100000);
+}
+
+/* Slices of a taxed quote add up to the accepted total and its tax. */
+static void
+test_address_tax_progress(Fixture *f, gconstpointer data)
+{
+	const gint64 percents[] = { 33, 33, 34 };
+	g_autoptr(VentureEntity) product = record(f, "product");
+	g_autoptr(VentureEntity) q = NULL, l = NULL, current = NULL;
+	g_autoptr(GPtrArray) lines = NULL;
+	gint64 total = 0, tax = 0, book = 0;
+	guint i;
+	(void)data;
+	address_rule(f);
+	g_object_set(product, "name", "Book", "tax-exempt", TRUE, NULL);
+	save(f, product);
+	q = ten_hundreds(f, "Q-SLICES", 0, 0);
+	g_object_set(q, "billing-mode", "progress", NULL);
+	{
+		g_autoptr(VentureEntity) header = fresh(f, "quote", venture_entity_get_id(q));
+		g_object_set(header, "billing-mode", "progress", NULL);
+		save(f, header);
+	}
+	l = record(f, "quote_line");
+	g_object_set(l, "quote-id", venture_entity_get_id(q), "description", "Book", "product-id", venture_entity_get_id(product), NULL);
+	field(l, "quantity", "1");
+	field(l, "unit-price", "50.01 USD");
+	save(f, l);
+	action(f, q, "send");
+	action(f, q, "accept");
+	current = fresh(f, "quote", venture_entity_get_id(q));
+	g_assert_cmpint(amount(current, "total"), ==, 111001);
+	for (i = 0; i < G_N_ELEMENTS(percents); i++)
+	{
+		g_autoptr(GError) error = NULL;
+		g_autoptr(VentureMoney) rest = venture_progress_service_remaining(venture_progress_service_get(f->db), VENTURE_QUOTE(current), &error);
+		g_autoptr(VentureMoney) balance = NULL;
+		g_autoptr(VentureEntity) invoice = venture_progress_service_invoice(venture_progress_service_get(f->db),
+			VENTURE_QUOTE(current), i == 2 ? 0 : percents[i], i == 2 ? rest : NULL, NULL, &error);
+		g_assert_no_error(error);
+		balance = venture_settlement_service_invoice_balance(venture_settlement_service_get(f->db),
+			venture_entity_get_id(invoice), NULL, &error);
+		g_assert_no_error(error);
+		total += venture_money_get_amount(balance);
+	}
+	g_assert_cmpint(total, ==, 111001);
+	lines = rows(f, "invoice_line");
+	for (i = 0; i < lines->len; i++)
+	{
+		gboolean exempt = FALSE;
+		g_object_get(g_ptr_array_index(lines, i), "tax-exempt", &exempt, NULL);
+		tax += amount(g_ptr_array_index(lines, i), "tax-amount");
+		if (exempt)
+			book += amount(g_ptr_array_index(lines, i), "income-amount");
+	}
+	g_assert_cmpint(tax, ==, 6000);
+	g_assert_cmpint(book, ==, 5001);
+}
+
 /* A process refusing its won stage must roll back the issued invoice too. */
 static void
 test_pipeline_refusal(Fixture *f, gconstpointer data)
@@ -1644,6 +1817,8 @@ main(int argc, char **argv)
 	g_test_add("/quotes/lifecycle", Fixture, NULL, setup, test_lifecycle, teardown);
 	g_test_add("/quotes/start-subscription", Fixture, NULL, setup, test_start_subscription, teardown);
 	g_test_add("/quotes/plan-line-tax", Fixture, NULL, setup, test_plan_line_tax, teardown);
+	g_test_add("/quotes/address-tax", Fixture, NULL, setup, test_address_tax, teardown);
+	g_test_add("/quotes/address-tax-progress", Fixture, NULL, setup, test_address_tax_progress, teardown);
 	g_test_add("/quotes/rollback", Fixture, NULL, setup, test_rollback, teardown);
 	g_test_add("/quotes/freeze-revision", Fixture, NULL, setup, test_freeze, teardown);
 	g_test_add("/quotes/prices", Fixture, NULL, setup, test_prices, teardown);

@@ -84,7 +84,17 @@ static const VentureFieldDecl quote_line_fields[] = {
 	/* The same exact rate an invoice line takes, so the quote asks for what
 	 * its invoice will: a whole percent cannot say 8.875%. */
 	VENTURE_FIELD_REF("tax-code-id", "Tax code", "Exact rate and jurisdiction; used instead of tax-percent when set",
-		"tax_code", VENTURE_COLUMN_FLAG_NONE)
+		"tax_code", VENTURE_COLUMN_FLAG_NONE),
+	/* What the customer was asked for, written when the quote is sent and
+	 * carried onto the acceptance invoice. Empty on a draft, and on a line
+	 * sent before these existed. */
+	VENTURE_FIELD_MONEY("tax-amount", "Quoted tax", "Frozen when the quote is sent"),
+	VENTURE_FIELD_REF("tax-jurisdiction-id", "Tax jurisdiction", "Selected by the customer's address when the quote is sent",
+		"tax_jurisdiction", VENTURE_COLUMN_FLAG_NONE),
+	VENTURE_FIELD("tax-rate-scaled", "Quoted tax rate", "Percent times 10000 of the jurisdiction; 0 when exempt",
+		VENTURE_FIELD_KIND_INTEGER, VENTURE_COLUMN_FLAG_NONE),
+	VENTURE_FIELD("tax-exempt", "Tax exempt", "Frozen when the quote is sent, from the customer or the product",
+		VENTURE_FIELD_KIND_BOOLEAN, VENTURE_COLUMN_FLAG_NONE)
 };
 VENTURE_DEFINE_ENTITY(VentureQuoteLine, venture_quote_line, quote_line_fields)
 

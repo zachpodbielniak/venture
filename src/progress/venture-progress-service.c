@@ -217,6 +217,160 @@ venture_progress_service_remaining(VentureProgressService *self, VentureQuote *q
 	}
 	return venture_money_subtract(total, billed, error);
 }
+/* The quoted amounts that are taxed alike: one invoice line of a slice. */
+typedef struct
+{
+	gint64 jurisdiction;
+	gint64 rate;
+	gboolean exempt;
+	gint64 net;
+	gint64 tax;
+} TaxShare;
+
+/*
+ * The accepted total by how it is taxed, from what each line was quoted at
+ * when the quote was sent. A quote sent before that was kept is one share, its
+ * own total and tax. Amounts are minor units of the quote's currency.
+ */
+static GArray *
+tax_shares(VentureProgressService *self, VentureEntity *quote, const VentureMoney *total, GError **error)
+{
+	g_autoptr(GArray) shares = g_array_new(FALSE, TRUE, sizeof(TaxShare));
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_QUOTE_LINE);
+	g_autoptr(GPtrArray) lines = NULL;
+	gint64 sum = 0;
+	guint i, j;
+	venture_query_set_organization(query, venture_entity_get_organization_id(quote));
+	venture_query_set_limit(query, 0);
+	if (!venture_query_add_filter_int(query, "quote-id", VENTURE_FILTER_OP_EQ, venture_entity_get_id(quote), error) ||
+		!venture_query_add_order(query, "id", VENTURE_SORT_ASCENDING, error))
+		return NULL;
+	lines = venture_database_find(self->database, query, error);
+	if (lines == NULL)
+		return NULL;
+	for (i = 0; i < lines->len; i++)
+	{
+		VentureEntity *line = g_ptr_array_index(lines, i);
+		g_autoptr(VentureMoney) unit = NULL, tax = NULL, subtotal = NULL, net = NULL;
+		gint64 quantity = 0, discount = 0;
+		TaxShare share = { 0 };
+		g_object_get(line, "unit-price", &unit, "tax-amount", &tax, "quantity", &quantity,
+			"discount-percent", &discount, "tax-jurisdiction-id", &share.jurisdiction,
+			"tax-rate-scaled", &share.rate, "tax-exempt", &share.exempt, NULL);
+		if (unit == NULL || tax == NULL)
+			break;
+		subtotal = venture_money_multiply_int(unit, quantity, error);
+		if (subtotal == NULL || !venture_quote_rate_parts(subtotal, discount, 0, 1, NULL, &net, NULL, NULL, error))
+			return NULL;
+		for (j = 0; j < shares->len; j++)
+		{
+			TaxShare *seen = &g_array_index(shares, TaxShare, j);
+			if (seen->jurisdiction == share.jurisdiction && seen->rate == share.rate && seen->exempt == share.exempt)
+				break;
+		}
+		if (j == shares->len)
+			g_array_append_val(shares, share);
+		g_array_index(shares, TaxShare, j).net += venture_money_get_amount(net);
+		g_array_index(shares, TaxShare, j).tax += venture_money_get_amount(tax);
+		sum += venture_money_get_amount(net) + venture_money_get_amount(tax);
+	}
+	if (i < lines->len || sum != venture_money_get_amount(total))
+	{
+		g_autoptr(VentureMoney) tax = NULL;
+		TaxShare share = { 0 };
+		g_object_get(quote, "tax", &tax, NULL);
+		share.tax = tax != NULL ? venture_money_get_amount(tax) : 0;
+		share.net = venture_money_get_amount(total) - share.tax;
+		g_array_set_size(shares, 0);
+		g_array_append_val(shares, share);
+	}
+	return g_steal_pointer(&shares);
+}
+
+/*
+ * How much of each share the first @billed of the total covers. Rounding is
+ * left on the largest share, so the parts add up to @billed, and the
+ * differences between two calls add up to the slice between them: at 100% every
+ * share, and the tax, is billed to the minor unit.
+ */
+static GArray *
+shares_through(GArray *shares, const VentureMoney *total, gint64 billed, GError **error)
+{
+	g_autoptr(GArray) out = g_array_new(FALSE, TRUE, sizeof(TaxShare));
+	gint64 left = billed;
+	guint i, largest = 0;
+	for (i = 0; i < shares->len; i++)
+	{
+		TaxShare share = g_array_index(shares, TaxShare, i);
+		gint64 *const parts[] = { &share.net, &share.tax };
+		guint j;
+		if (share.net > g_array_index(shares, TaxShare, largest).net)
+			largest = i;
+		for (j = 0; j < G_N_ELEMENTS(parts); j++)
+		{
+			g_autoptr(VentureMoney) whole = venture_money_new(*parts[j], venture_money_get_currency(total),
+				venture_money_get_exponent(total));
+			g_autoptr(VentureMoney) part = venture_money_multiply_rational(whole, billed,
+				venture_money_get_amount(total), error);
+			if (part == NULL)
+				return NULL;
+			*parts[j] = venture_money_get_amount(part);
+			left -= *parts[j];
+		}
+		g_array_append_val(out, share);
+	}
+	g_array_index(out, TaxShare, largest).net += left;
+	return g_steal_pointer(&out);
+}
+
+/*
+ * The lines of one slice. The slice is part of an accepted total that already
+ * holds its tax, so each line carries its share of that tax rather than letting
+ * issue add the address rate on top of it.
+ */
+static gboolean
+add_slice_lines(VentureProgressService *self, VentureEntity *quote, VentureEntity *invoice,
+	const VentureMoney *total, const VentureMoney *remaining, const VentureMoney *slice,
+	const VentureActor *actor, GError **error)
+{
+	g_autoptr(GArray) shares = tax_shares(self, quote, total, error);
+	g_autoptr(GArray) before = NULL;
+	g_autoptr(GArray) after = NULL;
+	gint64 billed = venture_money_get_amount(total) - venture_money_get_amount(remaining);
+	gint64 position = 0;
+	guint i;
+	if (shares == NULL)
+		return FALSE;
+	before = shares_through(shares, total, billed, error);
+	if (before == NULL)
+		return FALSE;
+	after = shares_through(shares, total, billed + venture_money_get_amount(slice), error);
+	if (after == NULL)
+		return FALSE;
+	for (i = 0; i < shares->len; i++)
+	{
+		TaxShare *from = &g_array_index(before, TaxShare, i);
+		TaxShare *to = &g_array_index(after, TaxShare, i);
+		g_autoptr(VentureEntity) line = NULL;
+		g_autoptr(VentureMoney) net = NULL;
+		g_autoptr(VentureMoney) tax = NULL;
+		if (to->net == from->net && to->tax == from->tax)
+			continue;
+		net = venture_money_new(to->net - from->net, venture_money_get_currency(slice), venture_money_get_exponent(slice));
+		tax = venture_money_new(to->tax - from->tax, venture_money_get_currency(slice), venture_money_get_exponent(slice));
+		line = VENTURE_ENTITY(venture_invoice_line_new());
+		venture_entity_set_organization_id(line, venture_entity_get_organization_id(quote));
+		g_object_set(line, "invoice-id", venture_entity_get_id(invoice),
+			"description", to->exempt && shares->len > 1 ? "Progress billing (tax exempt)" : "Progress billing",
+			"quantity", 1.0, "unit-price", net, "position", ++position,
+			"income-amount", net, "tax-amount", tax, "tax-jurisdiction-id", to->jurisdiction,
+			"tax-rate-scaled", to->rate, "tax-exempt", to->exempt, NULL);
+		if (!venture_database_save(self->database, line, actor, error))
+			return FALSE;
+	}
+	return TRUE;
+}
+
 static VentureEntity *
 venture_progress_service_invoice_impl(VentureProgressService *self, VentureQuote *quote, gint64 percent,
 	const VentureMoney *amount, const VentureActor *actor, GError **error)
@@ -225,7 +379,6 @@ venture_progress_service_invoice_impl(VentureProgressService *self, VentureQuote
 	g_autoptr(VentureMoney) total = NULL;
 	g_autoptr(VentureMoney) slice = NULL;
 	g_autoptr(VentureInvoice) invoice = NULL;
-	g_autoptr(VentureInvoiceLine) line = NULL;
 	g_autoptr(VentureProgressBilling) billing = NULL;
 	g_autoptr(GDateTime) now = NULL;
 	g_autoptr(GDateTime) issue_date = NULL;
@@ -276,11 +429,7 @@ venture_progress_service_invoice_impl(VentureProgressService *self, VentureQuote
 	g_object_set(invoice, "number", number, "company-id", company, NULL);
 	if (!venture_database_save(self->database, VENTURE_ENTITY(invoice), actor, error))
 		goto fail;
-	line = venture_invoice_line_new();
-	venture_entity_set_organization_id(VENTURE_ENTITY(line), org);
-	g_object_set(line, "invoice-id", venture_entity_get_id(VENTURE_ENTITY(invoice)),
-		"description", "Progress billing", "quantity", 1.0, "unit-price", slice, "position", (gint64)1, NULL);
-	if (!venture_database_save(self->database, VENTURE_ENTITY(line), actor, error))
+	if (!add_slice_lines(self, VENTURE_ENTITY(quote), VENTURE_ENTITY(invoice), total, remaining, slice, actor, error))
 		goto fail;
 	now = venture_time_now();
 	/* Business dates match date-picker receipts in the configured zone;

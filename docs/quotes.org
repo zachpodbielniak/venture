@@ -35,6 +35,28 @@ the rate record onto each invoice line, so the invoice charges what the
 quote showed. Lines written before migration =000680= keep their
 percent and name no rate.
 
+*The quote asks for what its invoice will* (VENTURE #960). A line that names no
+tax rate is taxed as issuing an invoice taxes one: by the =tax_rule= the
+customer's address matches, nothing for a tax-exempt product, and nothing on
+any line for a tax-exempt customer ([[file:sales-tax.org][Sales tax]]). The printed quote and the
+customer's page name it ("Pennsylvania (6%)", "Exempt"). A quote used to show
+no such tax, so a quote accepted at $1,000.00 was invoiced at $1,060.00.
+Sending freezes each line's =tax_amount=, =tax_jurisdiction_id=,
+=tax_rate_scaled= and =tax_exempt=, and the invoice an acceptance issues carries
+them, with the product: the customer is asked for what they accepted, even if
+a rate or a rule changed in between. A revision is worked out afresh. Three
+cases to know:
+
+- An =after_work= invoice is a draft until the job is done, and is taxed when
+  it is issued, at that day's rates.
+- A quote sent before migration =001090_quote_line_tax= is invoiced at the
+  total it was sent with; no address tax is added, and none is on the return.
+  Revise it first if it should be charged.
+- History imported from another system keeps the rates its lines name.
+
+The composer's running total counts only the rate picked on each line; the
+saved quote has the address tax.
+
 A line with a product and no supplied price uses the company's
 =default_price_list_id=, or the organization's default list for the quote
 currency. The highest applicable =min_quantity=
@@ -91,7 +113,7 @@ quote's total is what the customer will be charged. Acceptance leaves it out of 
 invoice, and =start-subscription= on the accepted quote starts it through the
 billing service -- once. See [[file:billing.org][SaaS billing]].
 
-A quote with =billing-mode=progress= is accepted without issuing the full invoice; progress slices are billed through =VentureProgressService=.
+A quote with =billing-mode=progress= is accepted without issuing the full invoice; progress slices are billed through =VentureProgressService=. A slice is part of the accepted total, tax included, so its invoice splits the quoted tax out (one line for each way the quote's lines are taxed) rather than adding tax to it; slices up to 100% add up to the accepted total and its tax to the cent.
 
 A quote with =billing-mode=after_work= is billed once the work is done: accepting it draws up the invoice as a draft (no issue date, no due date, nothing posted, nothing for a reminder to chase), and the job that carries the quote issues it when it is marked Invoiced -- dated that day, due thirty days later. Marking that same draft sent from the invoice uses those terms too. The composer asks "Bill the customer: when the work is done / as soon as they accept / in stages"; with the =jobs= module on, "when the work is done" is the default, otherwise "as soon as they accept" (=full=), which is also what a quote with no mode gets. An accepted quote's page offers "Book the job" (with =jobs= on) and only the buttons that still apply: not Send, Accept or Decline again. The customer's page gives the valid-until day in the business's zone ("19 November 2026"), and after acceptance says the business will be in touch to book the work.
 
