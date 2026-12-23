@@ -106,6 +106,15 @@ memberships, which is how an agent is confined to one organization.
 
 ## Skill baseline -- maintained
 
+0.16.3 (2026-12-23): resuming a paused subscription moves its billing day
+and bills nothing for the pause, `bill_paused` bills it (billing.md); a
+customer keeping to a payment plan is not dunned or charged a late fee; an
+accepted quote is invoiced at the total accepted, its tax kept on the
+quote lines (receivables.md); a token's routine use is one audit entry a
+UTC day; `POST /api/v1/query` holds up nobody's writes and stops reading
+when its client leaves or its deadline passes (`docs/lql.org` "Where a
+query runs"). No verb or route changed.
+
 Board repository chips (VENTURE #722): a ticket card shows its
 `forge_repo` as a chip, the list view a Repository column (0.16.2), and
 `/tickets` filters by `repo_id` from a Repository menu (desk.md, `docs/data-model.org` "The board"). No verb,
