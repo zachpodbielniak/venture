@@ -35,6 +35,7 @@
  */
 
 #include "lql/venture-lql-private.h"
+#include "core/venture-fiber-private.h"
 
 #include <math.h>
 #include <string.h>
@@ -1267,14 +1268,43 @@ venture_lql_source_explain(
 		bounded ? "more than query.max_rows rows is an error" : "limit taken by the database");
 }
 
+/* How many records are made into rows before the main loop runs again. */
+#define VENTURE_LQL_ROW_BATCH (256)
+
+/*
+ * Lets the main loop run once: other requests, and the query's own deadline,
+ * which is a timer of that loop. Making ten thousand rows is a good part of a
+ * second of the main thread. Only a fiber can step aside, and never with a
+ * transaction open; any other stack goes straight on.
+ */
+static void
+venture_lql_source_step_aside(VentureLqlSource *self)
+{
+	VentureFiberWait *wait;
+	g_autoptr(GTask) task = NULL;
+	g_autoptr(GAsyncResult) result = NULL;
+
+	if (NULL == venture_fiber_current() ||
+	    venture_database_has_transaction(self->caller->database))
+		return;
+
+	wait = venture_fiber_wait_begin(self->caller->database);
+	task = g_task_new(NULL, NULL, venture_fiber_wait_ready, wait);
+	g_task_set_static_name(task, "venture-lql-step-aside");
+	g_task_return_boolean(task, TRUE);
+	result = venture_fiber_wait_end(wait);
+}
+
 /*
  * The whole read, synchronously: the query, the rows through the caller's
  * reader, the labels, and any conjunct the source has to check itself.
+ * A cancelled @cancellable (NULL: none) ends it between two batches of rows.
  */
 static LqlTable *
 venture_lql_source_read(
 	VentureLqlSource	 *self,
 	LqlFetchRequest		 *request,
+	GCancellable		 *cancellable,
 	GError			**error
 ){
 	g_autoptr(VentureQuery) query = NULL;
@@ -1333,7 +1363,18 @@ venture_lql_source_read(
 		}
 
 		for (i = 0; i < entities->len; i++)
+		{
+			if ((i > 0) && (0 == i % VENTURE_LQL_ROW_BATCH))
+				venture_lql_source_step_aside(self);
+
+			if (g_cancellable_set_error_if_cancelled(cancellable, error))
+			{
+				lql_table_unref(table);
+				return NULL;
+			}
+
 			g_ptr_array_add(rows, venture_lql_source_row(self, g_ptr_array_index(entities, i)));
+		}
 
 		if (!venture_lql_source_fill_labels(self, rows, error))
 		{
@@ -1417,9 +1458,14 @@ venture_lql_read_perform(VentureLqlRead *read)
 	/* Cancelled while it waited: the executor is told so, nothing is read. */
 	if (!g_task_return_error_if_cancelled(read->task))
 	{
-		table = venture_lql_source_read(read->source, read->request, &error);
+		table = venture_lql_source_read(read->source, read->request,
+		                                g_task_get_cancellable(read->task), &error);
 
-		if (NULL == table)
+		/* A read given up is the query's cancellation, not a fault of
+		 * the database. */
+		if ((NULL == table) && g_task_return_error_if_cancelled(read->task))
+			g_clear_error(&error);
+		else if (NULL == table)
 			g_task_return_error(read->task, error);
 		else
 			g_task_return_pointer(read->task, table, (GDestroyNotify)lql_table_unref);
@@ -1508,7 +1554,7 @@ venture_lql_source_fetch_async(
 		return;
 	}
 
-	table = venture_lql_source_read(self, request, &error);
+	table = venture_lql_source_read(self, request, cancellable, &error);
 
 	if (NULL == table)
 		g_task_return_error(task, error);

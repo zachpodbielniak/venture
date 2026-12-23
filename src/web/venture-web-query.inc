@@ -59,6 +59,8 @@
  * stops waiting and is answered (TIMEOUT); it never runs.
  */
 
+#include <errno.h>
+#include <sys/socket.h>
 #include "web/venture-web-query-private.h"
 
 /* Query workers: how many queries are evaluated at once, process-wide. */
@@ -859,6 +861,75 @@ venture_web_query_job_abandoned(
 	g_cancellable_cancel(job->cancellable);
 }
 
+/* How often a query looks whether its client is still there. */
+#define VENTURE_WEB_QUERY_CLIENT_POLL_MS (50)
+
+typedef struct
+{
+	VentureWebQueryJob	*job;
+	GSocket			*socket;
+} VentureWebQueryClient;
+
+static void
+venture_web_query_client_free(gpointer data)
+{
+	VentureWebQueryClient *client = data;
+
+	venture_web_query_job_unref(client->job);
+	g_object_unref(client->socket);
+	g_free(client);
+}
+
+/*
+ * libsoup does not watch the connection of a request it is not reading or
+ * writing, so a client that hung up is noticed only when its answer is
+ * written -- after all the work (VENTURE #935). This looks: a byte peeked,
+ * never taken, so a next request already sent on the connection is left for
+ * libsoup. End of file is the client closing its side; as with other HTTP
+ * servers, one that only stops sending counts as gone.
+ */
+static gboolean
+venture_web_query_client_check(gpointer data)
+{
+	VentureWebQueryClient *client = data;
+	gchar byte;
+	gssize got;
+
+	do
+		got = recv(g_socket_get_fd(client->socket), &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+	while (got < 0 && EINTR == errno);
+
+	if (got > 0 || (got < 0 && (EAGAIN == errno || EWOULDBLOCK == errno)))
+		return G_SOURCE_CONTINUE;
+
+	g_cancellable_cancel(client->job->cancellable);
+	return G_SOURCE_REMOVE;
+}
+
+/* The watch above for @request's client, or NULL when it has no socket. */
+static GSource *
+venture_web_query_client_watch(
+	HtmxRequest		*request,
+	VentureWebQueryJob	*job
+){
+	SoupServerMessage *message = (NULL != request) ? htmx_request_get_message(request) : NULL;
+	GSocket *socket = (NULL != message) ? soup_server_message_get_socket(message) : NULL;
+	VentureWebQueryClient *client;
+	GSource *source;
+
+	if (NULL == socket || g_socket_is_closed(socket))
+		return NULL;
+	client = g_new0(VentureWebQueryClient, 1);
+	client->job = venture_web_query_job_ref(job);
+	client->socket = g_object_ref(socket);
+	source = g_timeout_source_new(VENTURE_WEB_QUERY_CLIENT_POLL_MS);
+	g_source_set_callback(source, venture_web_query_client_check, client,
+	                      venture_web_query_client_free);
+	g_source_set_static_name(source, "venture-query-client");
+	g_source_attach(source, g_main_context_default());
+	return source;
+}
+
 /*
  * venture_web_query_off_loop:
  * @self: the server
@@ -914,6 +985,7 @@ venture_web_query_off_loop(
 	VentureFiber *fiber;
 	GThreadPool *pool;
 	GSource *deadline;
+	GSource *watch;
 	GCancellable *client;
 	gboolean ran = TRUE;
 	gboolean past_deadline = FALSE;
@@ -1001,6 +1073,8 @@ venture_web_query_off_loop(
 			G_CALLBACK(venture_web_query_job_abandoned),
 			venture_web_query_job_ref(job), venture_web_query_job_unref);
 
+	watch = venture_web_query_client_watch(request, job);
+
 	/* However it is cancelled, the waiter hears of it (and at once when
 	 * it is cancelled already). */
 	cancelled = g_cancellable_connect(job->cancellable,
@@ -1074,7 +1148,15 @@ venture_web_query_off_loop(
 		 * finished with a read outstanding, so @finished means none, and
 		 * a job not started has made none. */
 		while (NULL != (read = g_queue_pop_head(&reads)))
+		{
+			/* Given up with the query, at its deadline or when its
+			 * client leaves, not read to its last row (#935). */
+			GCancellable *outer = venture_database_set_read_cancellable(
+				job->database, job->cancellable);
+
 			venture_lql_read_perform(read);
+			(void)venture_database_set_read_cancellable(job->database, outer);
+		}
 
 		if (give_up || (finished && skipped))
 		{
@@ -1105,6 +1187,11 @@ venture_web_query_off_loop(
 
 	g_source_destroy(deadline);
 	g_source_unref(deadline);
+	if (NULL != watch)
+	{
+		g_source_destroy(watch);
+		g_source_unref(watch);
+	}
 	job->fiber = NULL;
 	venture_web_query_job_unref(job);
 

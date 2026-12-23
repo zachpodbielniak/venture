@@ -159,6 +159,27 @@ venture_database_writer_in_transaction(VentureDatabase *self);
 guint
 venture_database_stack_writes(VentureDatabase *self);
 
+/*
+ * venture_database_set_read_cancellable:
+ * @self: a #VentureDatabase
+ * @cancellable: (nullable) (transfer none): what gives this stack's reads
+ *   up, kept alive by the caller until it is put back
+ *
+ * From here on, a read this fiber sends to a read connection ends soon
+ * after @cancellable is cancelled, with %VENTURE_ERROR_TIMEOUT: one running
+ * is interrupted, one still in line is not sent (VENTURE #935), and a
+ * venture_database_find_each() walk stops between two chunks. For a stack
+ * whose reads serve one answer nobody may be waiting for any more. No
+ * statement on the writer connection is interrupted.
+ *
+ * Returns: (transfer none) (nullable): the one it replaces, to put back
+ */
+GCancellable *
+venture_database_set_read_cancellable(
+	VentureDatabase	*self,
+	GCancellable	*cancellable
+);
+
 /* Whether the calling stack holds the writer turn. */
 gboolean
 venture_database_turn_is_mine(VentureDatabase *self);

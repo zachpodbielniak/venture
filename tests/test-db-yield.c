@@ -1293,6 +1293,94 @@ test_statements_leave_nothing(gconstpointer data)
 	test_db_close(&t);
 }
 
+/* --- A read given up (VENTURE #935) ----------------------------------------- */
+
+/* Counts to a number no machine reaches inside the test's patience. */
+#define ENDLESS_READ "SELECT count(*) FROM (WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL " \
+	"SELECT i + 1 FROM n WHERE i < 100000000000) SELECT i FROM n)"
+/* A second or so of work, and an answer to check. */
+#define LONG_READ "SELECT count(*) FROM (WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL " \
+	"SELECT i + 1 FROM n WHERE i < 3000000) SELECT i FROM n)"
+
+typedef struct
+{
+	VentureDatabase	*db;
+	const gchar	*sql;
+	GCancellable	*cancellable;
+	gint64		 answer;
+	GError		*error;
+} GivenUp;
+
+static void
+given_up_read(gpointer data)
+{
+	GivenUp *g = data;
+	g_autoptr(OrmResult) result = NULL;
+
+	g_assert_null(venture_database_set_read_cancellable(g->db, g->cancellable));
+	result = venture_database_query_raw(g->db, g->sql, NULL, &g->error);
+	g_assert_true(venture_database_set_read_cancellable(g->db, NULL) == g->cancellable);
+	if (NULL != result && orm_result_next(result))
+		g->answer = orm_row_get_integer(orm_result_get_row(result), 0);
+}
+
+/* Loop for a while, so the read connection is on its statement. */
+static void
+iterate_for(guint milliseconds)
+{
+	gint64 until = g_get_monotonic_time() + milliseconds * G_TIME_SPAN_MILLISECOND;
+
+	while (g_get_monotonic_time() < until)
+		if (!g_main_context_iteration(NULL, FALSE))
+			g_usleep(500);
+}
+
+/*
+ * Breaks if a cancelled read runs to its end, if cancelling one that waits
+ * in line stops the other request's read its connection is on, or if a
+ * read connection is of no use after an interrupt.
+ */
+static void
+test_read_given_up(void)
+{
+	g_autoptr(GCancellable) running = g_cancellable_new();
+	g_autoptr(GCancellable) queued = g_cancellable_new();
+	TestDb t;
+	GivenUp endless = { NULL, ENDLESS_READ, NULL, 0, NULL };
+	GivenUp neighbour = { NULL, LONG_READ, NULL, 0, NULL };
+	GivenUp waiting = { NULL, LONG_READ, NULL, 0, NULL };
+	Started first, second;
+
+	/* One read connection, so the second read waits behind the first. */
+	test_db_open(&t, FALSE, 1);
+	endless.db = neighbour.db = waiting.db = t.database;
+	endless.cancellable = running;
+	waiting.cancellable = queued;
+
+	start_fiber(&first, given_up_read, &endless);
+	iterate_for(50);
+	g_assert_false(first.done);
+	g_cancellable_cancel(running);
+	iterate_until(&first.done, 20);
+	g_assert_error(endless.error, VENTURE_ERROR, VENTURE_ERROR_TIMEOUT);
+
+	start_fiber(&first, given_up_read, &neighbour);
+	start_fiber(&second, given_up_read, &waiting);
+	iterate_for(50);
+	g_assert_false(first.done);
+	g_cancellable_cancel(queued);
+	iterate_until(&first.done, 60);
+	iterate_until(&second.done, 60);
+	g_assert_no_error(neighbour.error);
+	g_assert_cmpint(neighbour.answer, ==, 3000000);
+	g_assert_error(waiting.error, VENTURE_ERROR, VENTURE_ERROR_TIMEOUT);
+	g_assert_cmpint(venture_database_get_live_statement_yields(), ==, 0);
+
+	g_clear_error(&endless.error);
+	g_clear_error(&waiting.error);
+	test_db_close(&t);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1310,6 +1398,7 @@ main(int argc, char **argv)
 	g_test_add_func("/db-yield/find-each-stops-within-a-chunk", test_find_each_stops_within_a_chunk);
 	g_test_add_func("/db-yield/find-each-write-mid-walk", test_find_each_write_mid_walk);
 	g_test_add_func("/db-yield/hosted", test_hosted);
+	g_test_add_func("/db-yield/read-given-up", test_read_given_up);
 	g_test_add_func("/db-yield/posted-save-gives-the-turn-back", test_posted_save_gives_the_turn_back);
 	g_test_add_data_func("/db-yield/statements-leave-nothing/file", GUINT_TO_POINTER(0), test_statements_leave_nothing);
 	g_test_add_data_func("/db-yield/statements-leave-nothing/memory", GUINT_TO_POINTER(1), test_statements_leave_nothing);

@@ -29,9 +29,10 @@
  *
  * The writer turn. Every route is registered through venture_web_route_add().
  * Its trampoline runs on the fiber: a route whose method writes -- anything
- * but GET and HEAD -- takes one level of the turn eagerly, before its
- * handler, and so does a GET declared writing (venture_web_writing_gets);
- * every other GET takes it lazily, statement by statement. The level is
+ * but GET and HEAD, unless it is declared to read (venture_web_reading_posts)
+ * -- takes one level of the turn eagerly, before its handler, and so does a
+ * GET declared writing (venture_web_writing_gets); every other GET, and a
+ * declared reader, takes it lazily, statement by statement. The level is
  * given back at the end of the fiber, after the response is built and
  * before it is written, on every path. While the fiber is suspended for
  * anything but a statement, with no transaction open, the database parks
@@ -41,6 +42,18 @@
 #include "core/venture-fiber-private.h"
 #include "db/venture-database-context-private.h"
 #include "web/venture-web-later-private.h"
+
+/*
+ * POST routes that only read: the body is a question too long for a URL.
+ * Holding the turn made every other request that had something to save,
+ * a token's time of last use included, wait for the whole read, and kept the
+ * read off the read connections (VENTURE #934). Only a route whose handler
+ * writes nothing belongs here.
+ */
+static const gchar *const venture_web_reading_posts[] = {
+	"/api/v1/query",
+	NULL
+};
 
 /*
  * GET routes that write, declared so they take the turn eagerly like a
@@ -458,7 +471,8 @@ venture_web_route_add(VentureWebServer *self, HtmxMethod method, const gchar *pa
 	route->user_data = user_data;
 	route->pattern = g_strdup(pattern);
 	route->method = method;
-	route->writing = HTMX_METHOD_GET != method && HTMX_METHOD_HEAD != method;
+	route->writing = HTMX_METHOD_GET != method && HTMX_METHOD_HEAD != method &&
+		!(HTMX_METHOD_POST == method && g_strv_contains(venture_web_reading_posts, pattern));
 	if (!route->writing && venture_web_get_declared_writing(pattern))
 		route->writing = TRUE;
 	g_ptr_array_add(self->routes, route);

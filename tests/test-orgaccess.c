@@ -1402,6 +1402,103 @@ test_list_page_stops_early(void)
 	g_signal_handler_disconnect(policy, handler);
 }
 
+/* A "decide" handler that refuses every company up to the id in @data. */
+static GError *
+refuse_first(VentureAccessPolicy *policy, gpointer actor, const gchar *action, VentureEntity *entity, gpointer data)
+{
+	(void)policy;
+	(void)actor;
+	(void)action;
+	if (!VENTURE_IS_COMPANY(entity) || venture_entity_get_id(entity) > *(gint64 *)data)
+		return NULL;
+	return g_error_new_literal(VENTURE_ERROR, VENTURE_ERROR_PERMISSION_DENIED, "Refused by the test");
+}
+
+/*
+ * The row-by-row path asks the database for no more rows than the page
+ * could need (VENTURE #936), and for more when the policy refused some.
+ * Breaks if a page behind a long run of refused rows comes back short or
+ * shifted, or if a full page still reads the table.
+ */
+static void
+test_list_page_past_refused_rows(void)
+{
+	/* limit, offset, rows expected */
+	static const guint windows[][3] = { { 5, 0, 5 }, { 5, 2, 5 }, { 80, 0, 80 }, { 5, 98, 2 }, { 5, 100, 0 }, { 0, 0, 100 } };
+	g_autoptr(VentureConfig) config = venture_config_new();
+	g_autoptr(VentureDatabase) db = venture_database_new("sqlite://:memory:", NULL);
+	g_autoptr(VentureContext) context = NULL;
+	g_autoptr(VentureEntity) user = NULL;
+	g_autoptr(VentureAccessScope) scope = NULL;
+	g_autoptr(GArray) made = g_array_new(FALSE, FALSE, sizeof(gint64));
+	VentureAccessPolicy *policy;
+	VentureAuthPrincipal actor;
+	guint64 streamed;
+	gint64 home, last_refused, none_refused = 0;
+	gulong handler;
+	guint i, j;
+
+	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), NULL));
+	context = venture_context_new(config, db);
+	policy = venture_database_get_access_policy(db);
+	home = venture_context_get_default_organization_id(context);
+	user = g_object_new(VENTURE_TYPE_USER, "username", "refused", "active", TRUE, "role", VENTURE_USER_ROLE_EDITOR, NULL);
+	g_assert_true(venture_database_save(db, user, NULL, NULL));
+	paging_member(db, "refused", venture_entity_get_id(user), home, VENTURE_ORGANIZATION_ROLE_EDITOR);
+	g_assert_true(venture_database_begin(db, NULL));
+	for (i = 0; i < 400; i++)
+	{
+		g_autoptr(VentureEntity) company = g_object_new(VENTURE_TYPE_COMPANY, "name", "Refused row",
+			"organization-id", home, NULL);
+		gint64 id;
+		g_assert_true(venture_database_save(db, company, NULL, NULL));
+		id = venture_entity_get_id(company);
+		g_array_append_val(made, id);
+	}
+	g_assert_true(venture_database_commit(db, NULL));
+
+	memset(&actor, 0, sizeof actor);
+	actor.authenticated = TRUE;
+	actor.user_id = venture_entity_get_id(user);
+	actor.role = VENTURE_USER_ROLE_EDITOR;
+	scope = venture_access_policy_enter(policy, &actor);
+
+	/* Three hundred refused, then a hundred that may be read. */
+	last_refused = g_array_index(made, gint64, 299);
+	handler = g_signal_connect(policy, "decide", G_CALLBACK(refuse_first), &last_refused);
+	for (i = 0; i < G_N_ELEMENTS(windows); i++)
+	{
+		g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_COMPANY);
+		g_autoptr(GPtrArray) rows = NULL;
+
+		venture_query_add_order(query, "id", VENTURE_SORT_ASCENDING, NULL);
+		venture_query_set_limit(query, windows[i][0]);
+		venture_query_set_offset(query, windows[i][1]);
+		rows = venture_database_find(db, query, NULL);
+		g_assert_nonnull(rows);
+		g_assert_cmpuint(rows->len, ==, windows[i][2]);
+		for (j = 0; j < rows->len; j++)
+			g_assert_cmpint(venture_entity_get_id(g_ptr_array_index(rows, j)), ==,
+			                g_array_index(made, gint64, 300 + windows[i][1] + j));
+	}
+	g_signal_handler_disconnect(policy, handler);
+
+	/* Nothing refused: a page of five hands over five rows. */
+	handler = g_signal_connect(policy, "decide", G_CALLBACK(refuse_first), &none_refused);
+	streamed = venture_database_get_streamed_row_count(db);
+	{
+		g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_COMPANY);
+		g_autoptr(GPtrArray) rows = NULL;
+
+		venture_query_add_order(query, "id", VENTURE_SORT_ASCENDING, NULL);
+		venture_query_set_limit(query, 5);
+		rows = venture_database_find(db, query, NULL);
+		g_assert_cmpuint(rows->len, ==, 5);
+	}
+	g_assert_cmpuint(venture_database_get_streamed_row_count(db) - streamed, ==, 5);
+	g_signal_handler_disconnect(policy, handler);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1427,6 +1524,7 @@ main(int argc, char **argv)
 	g_test_add_func("/orgaccess/list-cost-is-local", test_list_cost_is_local);
 	g_test_add_func("/orgaccess/list-paging-matches-row-by-row", test_list_paging_matches_row_by_row);
 	g_test_add_func("/orgaccess/list-page-stops-early", test_list_page_stops_early);
+	g_test_add_func("/orgaccess/list-page-past-refused-rows", test_list_page_past_refused_rows);
 	g_test_add_func("/orgaccess/household-account-privacy", test_household_account_privacy);
 	g_test_add_func("/orgaccess/household-privacy-upgrade", test_household_privacy_upgrade);
 	return g_test_run();

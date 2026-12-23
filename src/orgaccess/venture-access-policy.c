@@ -1447,6 +1447,7 @@ typedef struct
 	guint				 offset;
 	guint				 limit;
 	gint64				 visible;
+	guint				 seen;		/* rows the cursor gave */
 	/* The reader the rows are judged as, kept while the cursor itself
 	 * runs in the internal scope. */
 	const VentureAuthPrincipal	*actor;
@@ -1475,6 +1476,7 @@ visible_walk_row(VentureEntity *entity, gpointer user_data)
 	gint64 org = VENTURE_IS_ORGANIZATION(entity) ? venture_entity_get_id(entity) : venture_entity_get_organization_id(entity);
 	gboolean readable;
 
+	walk->seen++;
 	if (NULL != walk->members && !g_hash_table_contains(walk->members, &org))
 		return TRUE;
 
@@ -1502,7 +1504,17 @@ visible_walk_row(VentureEntity *entity, gpointer user_data)
  * Reads the query row by row through one cursor, judging each row, until
  * the page is full -- not every row of the table first, as it used to.
  * Counting (result NULL) still reads every row, but keeps none of them.
+ *
+ * The cursor buffers what its statement returns, so a page is asked for with
+ * a LIMIT (VENTURE #936): as many rows as the page needs were every one
+ * readable, which most often they are. When rows were refused and the page is
+ * short, it is asked again for four times as many, from the start and in one
+ * statement, so a page never mixes two states of the table; past
+ * VISIBLE_WALK_MOST the whole table is read, as it always was.
  */
+#define VISIBLE_WALK_LEAST (64)
+#define VISIBLE_WALK_MOST (16384)
+
 static gboolean
 walk_visible(VentureAccessPolicy *self, VentureQuery *query, GPtrArray *result, gint64 *count, GError **error)
 {
@@ -1510,6 +1522,7 @@ walk_visible(VentureAccessPolicy *self, VentureQuery *query, GPtrArray *result, 
 	g_autoptr(VentureQuery) all = venture_query_copy(query);
 	g_autoptr(VentureAccessScope) internal = NULL;
 	VisibleWalk walk;
+	guint ask = 0;
 	gboolean ok;
 
 	members = member_organizations(self, venture_query_get_entity_type(query));
@@ -1548,13 +1561,27 @@ walk_visible(VentureAccessPolicy *self, VentureQuery *query, GPtrArray *result, 
 	walk.offset = (NULL != result) ? venture_query_get_offset(query) : 0;
 	walk.limit = (NULL != result) ? venture_query_get_limit(query) : 0;
 	walk.visible = 0;
+	walk.seen = 0;
 	walk.actor = st(self)->actor;
 	walk.organization_id = st(self)->organization_id;
 	walk.shared_only = st(self)->shared_only;
 	walk.read_action = st(self)->read_action;
 
 	internal = venture_access_policy_enter(self, NULL);
-	ok = venture_database_find_each(self->database, all, visible_walk_row, &walk, error);
+	if (walk.limit > 0 && (guint64)walk.offset + walk.limit <= G_MAXINT)
+		ask = MAX(walk.offset + walk.limit, VISIBLE_WALK_LEAST);
+	for (;;)
+	{
+		venture_query_set_limit(all, ask);
+		ok = venture_database_find_each(self->database, all, visible_walk_row, &walk, error);
+		/* Enough, or nothing more to be had. */
+		if (!ok || 0 == ask || result->len >= walk.limit || walk.seen < ask)
+			break;
+		ask = (ask < VISIBLE_WALK_MOST) ? ask * 4 : 0;
+		walk.visible = 0;
+		walk.seen = 0;
+		g_ptr_array_set_size(result, 0);
+	}
 	g_clear_object(&internal);
 
 	if (NULL != count)

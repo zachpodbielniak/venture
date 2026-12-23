@@ -540,6 +540,11 @@ typedef struct
 	 * (VENTURE_STATEMENT_QUERY_RECORDS): in, their type; out, the array. */
 	GType			 entity_type;
 	GPtrArray		*records;
+
+	/* In: gives the statement up when cancelled, or NULL. Only for a
+	 * read on a read connection. Owned by the caller, or by the DbYield
+	 * the statement was copied into. */
+	GCancellable		*cancellable;
 } VentureStatement;
 
 /* The text the hook is given for a statement that has none of its own. */
@@ -575,19 +580,22 @@ static guint64 db_records_built_off_main;	/* atomic */
  * exponent -- the currency registry under its own lock. A fresh record
  * has one reference, held by the returned array, no signal handler, no
  * toggle or weak reference and no source: the array is handed to the
- * main thread whole.
+ * main thread whole. A cancelled @cancellable stops it short; the caller
+ * looks at it again before the array is used.
  */
 static GPtrArray *
 db_build_records(
 	VentureDatabase	*self,
 	GType		 entity_type,
 	OrmResult	*result,
-	guint		 max
+	guint		 max,
+	GCancellable	*cancellable
 ){
 	GPtrArray *records;
 
 	records = g_ptr_array_new_with_free_func(g_object_unref);
-	while (records->len < max && orm_result_next(result))
+	while (records->len < max && !g_cancellable_is_cancelled(cancellable) &&
+	       orm_result_next(result))
 	{
 		VentureEntity *entity;
 
@@ -646,6 +654,11 @@ venture_database_statement_send(
 			: orm_connection_query(connection, statement->sql, error);
 		if (NULL == statement->result)
 			return FALSE;
+		if (g_cancellable_set_error_if_cancelled(statement->cancellable, error))
+		{
+			g_clear_object(&statement->result);
+			return FALSE;
+		}
 		/* Every row is read here, so the result leaves the worker as
 		 * plain memory. A result that cannot be read whole is closed
 		 * and reported. */
@@ -665,10 +678,20 @@ venture_database_statement_send(
 				? orm_connection_query_with_params(connection, statement->sql,
 				                                   statement->params, error)
 				: orm_connection_query(connection, statement->sql, error);
-			if (NULL == rows || !orm_result_buffer(rows, error))
+			/* The first row is read by the buffering: an interrupt
+			 * before it would find nothing running, so it is looked
+			 * for here, and again once the rows are in. */
+			if (NULL == rows ||
+			    g_cancellable_set_error_if_cancelled(statement->cancellable, error) ||
+			    !orm_result_buffer(rows, error))
 				return FALSE;
 			statement->records = db_build_records(self, statement->entity_type,
-			                                      rows, G_MAXUINT);
+			                                      rows, G_MAXUINT, statement->cancellable);
+			if (g_cancellable_set_error_if_cancelled(statement->cancellable, error))
+			{
+				g_clear_pointer(&statement->records, g_ptr_array_unref);
+				return FALSE;
+			}
 		}
 		return TRUE;
 
@@ -676,7 +699,7 @@ venture_database_statement_send(
 		/* No statement: the next chunk of a buffered result the stack
 		 * already holds (venture_database_find_each()). */
 		statement->records = db_build_records(self, statement->entity_type,
-			statement->result, VENTURE_DATABASE_BUILD_CHUNK);
+			statement->result, VENTURE_DATABASE_BUILD_CHUNK, NULL);
 		return TRUE;
 
 	case VENTURE_STATEMENT_BEGIN:
@@ -718,10 +741,22 @@ venture_database_statement_send(
  * stack lets go of the task as soon as it has finished it. The heap copy
  * is what the worker writes into, so nothing it touches lives on a
  * fiber's stack.
+ *
+ * Giving a read up (VENTURE #935). orm-glib interrupts whatever the
+ * connection is running when a task's cancellable is cancelled, and a read
+ * connection is shared: a statement cancelled while it waits in line would
+ * stop another request's read. So the task is given @interrupt, which only
+ * db_yield_cancelled() cancels, and only while @running says the
+ * connection is on this very statement; @lock is held across both, so the
+ * statement cannot end, and the next begin, in between. One cancelled
+ * before it began is not sent at all (db_yield_send()).
  */
 typedef struct
 {
 	gint			 refs;		/* atomic */
+	GMutex			 lock;		/* @running and @interrupt's cancel */
+	gboolean		 running;
+	GCancellable		*interrupt;	/* NULL: cannot be given up */
 	VentureFiber		*fiber;		/* parked here until done */
 	gboolean		 done;
 	GAsyncResult		*result;
@@ -754,6 +789,9 @@ db_yield_unref(gpointer data)
 	g_clear_object(&yield->statement.result);
 	g_clear_object(&yield->statement.transaction);
 	g_clear_pointer(&yield->statement.records, g_ptr_array_unref);
+	g_clear_object(&yield->statement.cancellable);
+	g_clear_object(&yield->interrupt);
+	g_mutex_clear(&yield->lock);
 	g_free(yield);
 }
 
@@ -770,9 +808,45 @@ db_yield_send(
 	GError		**error
 ){
 	DbYield *yield = user_data;
+	gboolean ok;
 
-	return venture_database_statement_send(connection, &yield->statement,
-	                                       cancellable, error);
+	if (NULL == yield->interrupt)
+		return venture_database_statement_send(connection, &yield->statement,
+		                                       cancellable, error);
+
+	g_mutex_lock(&yield->lock);
+	if (g_cancellable_set_error_if_cancelled(yield->statement.cancellable, error))
+	{
+		g_mutex_unlock(&yield->lock);
+		return FALSE;
+	}
+	yield->running = TRUE;
+	g_mutex_unlock(&yield->lock);
+
+	ok = venture_database_statement_send(connection, &yield->statement,
+	                                     cancellable, error);
+
+	g_mutex_lock(&yield->lock);
+	yield->running = FALSE;
+	g_mutex_unlock(&yield->lock);
+	return ok;
+}
+
+/* The caller's cancellable was cancelled, on whichever thread: the
+ * statement is interrupted if its connection is on it, and otherwise finds
+ * the cancellation itself when its turn comes. */
+static void
+db_yield_cancelled(
+	GCancellable	*cancellable,
+	gpointer	 data
+){
+	DbYield *yield = data;
+
+	(void)cancellable;
+	g_mutex_lock(&yield->lock);
+	if (yield->running)
+		g_cancellable_cancel(yield->interrupt);
+	g_mutex_unlock(&yield->lock);
 }
 
 /* On the main context: the worker has finished; wake the fiber. */
@@ -825,6 +899,7 @@ venture_database_send_on(
 	GError			**error
 ){
 	DbYield *yield;
+	gulong cancelled = 0;
 	gboolean ok;
 
 	statement->database = self;
@@ -837,6 +912,12 @@ venture_database_send_on(
 	yield->refs = 2;
 	yield->fiber = venture_fiber_current();
 	yield->statement = *statement;
+	g_mutex_init(&yield->lock);
+	if (NULL != statement->cancellable)
+	{
+		g_object_ref(yield->statement.cancellable);
+		yield->interrupt = g_cancellable_new();
+	}
 	g_atomic_int_inc(&db_yields_live);
 	g_atomic_int_inc(&db_statement_yields);
 	g_atomic_int_inc(&self->statements_parked);
@@ -845,8 +926,11 @@ venture_database_send_on(
 	 * &yield->statement counted down a pointer inside the statement and
 	 * never freed the DbYield (VENTURE #98 step 5, round 2). */
 	orm_connection_run_async(connection, db_yield_send,
-	                         yield, db_yield_unref, NULL,
+	                         yield, db_yield_unref, yield->interrupt,
 	                         db_yield_ready, yield);
+	if (NULL != yield->interrupt)
+		cancelled = g_cancellable_connect(yield->statement.cancellable,
+		                                  G_CALLBACK(db_yield_cancelled), yield, NULL);
 	while (!yield->done)
 	{
 		db_yield_for_statement = TRUE;
@@ -859,6 +943,8 @@ venture_database_send_on(
 			yield->fiber = venture_fiber_current();
 	}
 	(void)g_atomic_int_dec_and_test(&self->statements_parked);
+	if (0 != cancelled)
+		g_cancellable_disconnect(yield->statement.cancellable, cancelled);
 	ok = orm_connection_run_finish(connection, yield->result, error);
 	/*
 	 * Let the task go now. orm-glib frees the task data -- this DbYield,
@@ -1247,6 +1333,9 @@ struct _VentureDbContext
 	/* How many times this stack took the turn for a write or a begin
 	 * (venture_database_stack_writes()). */
 	guint			 writes;
+	/* What gives up this stack's reads on a read connection, or NULL
+	 * (venture_database_set_read_cancellable()). Borrowed. */
+	GCancellable		*read_cancellable;
 };
 
 static void plain_stack_key_free(gpointer key);
@@ -2523,7 +2612,7 @@ venture_database_test_build_records(
 	g_return_val_if_fail(VENTURE_IS_DATABASE(self), NULL);
 	g_return_val_if_fail(venture_entity_type_is_frozen(entity_type), NULL);
 
-	return db_build_records(self, entity_type, rows, G_MAXUINT);
+	return db_build_records(self, entity_type, rows, G_MAXUINT, NULL);
 }
 
 /*
@@ -2799,6 +2888,9 @@ venture_database_read(
 				g_main_context_release(NULL);
 			}
 		}
+		/* A read connection only: the writer's statement may be inside
+		 * a transaction, which PostgreSQL would then abort. */
+		statement->cancellable = venture_database_context(self)->read_cancellable;
 		reader = reader_pick(self);
 
 		__atomic_add_fetch(&self->statements, 1, __ATOMIC_RELAXED);
@@ -2806,6 +2898,14 @@ venture_database_read(
 		ok = venture_database_send_on(self,
 			g_ptr_array_index(self->readers, reader), statement, &local_error);
 		reader_done(self, reader);
+		if (!ok && g_cancellable_is_cancelled(statement->cancellable))
+		{
+			g_clear_object(&statement->result);
+			g_clear_pointer(&statement->records, g_ptr_array_unref);
+			g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_TIMEOUT,
+			                    "The read was given up: nobody waits for it any more");
+			return FALSE;
+		}
 	}
 	else
 	{
@@ -2837,6 +2937,21 @@ venture_database_read(
 		return FALSE;
 	}
 	return TRUE;
+}
+
+GCancellable *
+venture_database_set_read_cancellable(
+	VentureDatabase	*self,
+	GCancellable	*cancellable
+){
+	VentureDbContext *context;
+	GCancellable *previous;
+
+	g_return_val_if_fail(VENTURE_IS_DATABASE(self), NULL);
+	context = venture_database_context(self);
+	previous = context->read_cancellable;
+	context->read_cancellable = cancellable;
+	return previous;
 }
 
 OrmResult *
@@ -4507,6 +4622,14 @@ venture_database_find_each(
 		gboolean go_on = TRUE;
 		guint i;
 
+		/* The rows are in memory, but building and judging them is most
+		 * of a long walk: given up between chunks as well. */
+		if (g_cancellable_is_cancelled(venture_database_context(self)->read_cancellable))
+		{
+			g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_TIMEOUT,
+			                    "The read was given up: nobody waits for it any more");
+			return FALSE;
+		}
 		chunk = venture_database_build_chunk(self, entity_type, result);
 		if (NULL == chunk || 0 == chunk->len)
 			break;

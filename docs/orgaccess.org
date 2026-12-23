@@ -81,15 +81,21 @@ invoices). Two paths replace that, both in =venture-access-policy.c=:
 - *Row by row, stopping at a full page.* Everything else streams the rows
   through one cursor (=venture_database_find_each()=, which refuses to run
   inside an actor's scope because it judges nothing) and judges each as
-  the reader, stopping at the last row of the page. A total still reads
-  every row but keeps none.
+  the reader, stopping at the last row of the page. The cursor's
+  statement returns everything it selects at once, so it carries a
+  =LIMIT= too (VENTURE #936): the rows the page needs when none is
+  refused, at least 64. When the policy refused some and the page came
+  out short, the walk starts again with four times as many, and past
+  16384 with no limit, so a page always comes from one statement. A
+  total still reads every row but keeps none.
 
 =/orgaccess/list-paging-matches-row-by-row= holds the shortcut to the
 row-by-row answer for every role, both kinds of type (ordinary and
 financial), with and without an organization pinned, across paging
 windows. Connecting any =decide= handler is how it gets the reference
 answer, and how a module that vetoes rows keeps every list judged row by
-row. =/orgaccess/list-page-stops-early= pins the early stop.
+row. =/orgaccess/list-page-stops-early= pins the early stop, and
+=/orgaccess/list-page-past-refused-rows= the pages behind refused rows.
 
 Global owners and admins retain their data authority. Other users require an
 active membership in the record's exact organization; a parent organization
