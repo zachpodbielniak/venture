@@ -513,6 +513,28 @@ calendar_day_cmp(
 	return 0;
 }
 
+/*
+ * The day @date names in @zone, or %NULL when it is a time of day. A calendar
+ * date names its UTC day. So does midnight on the zone's own clock: that is
+ * what a receipt form offers for "today", and nobody means the instant.
+ */
+static GDateTime *
+named_day(
+	GDateTime	*date,
+	GTimeZone	*zone
+){
+	g_autoptr(GDateTime) local = NULL;
+
+	if (venture_time_is_calendar_date(date))
+		return g_date_time_to_utc(date);
+	local = g_date_time_to_timezone(date, zone);
+	if ((NULL == local) || (0 != g_date_time_get_hour(local)) ||
+	    (0 != g_date_time_get_minute(local)) || (0 != g_date_time_get_second(local)) ||
+	    (0 != g_date_time_get_microsecond(local)))
+		return NULL;
+	return g_steal_pointer(&local);
+}
+
 gboolean
 venture_time_precedes(
 	GDateTime	*date,
@@ -526,13 +548,25 @@ venture_time_precedes(
 	if ((NULL == date) || (NULL == earliest))
 		return FALSE;
 
-	/* Two real timestamps keep instant order, so 10:00 still precedes an
-	 * approval stored at 15:00 the same day. */
-	if (!venture_time_is_calendar_date(earliest))
-		return g_date_time_compare(date, earliest) < 0;
-
 	if (NULL == zone)
 		zone = local = g_time_zone_new_local();
+
+	if (!venture_time_is_calendar_date(earliest))
+	{
+		g_autoptr(GDateTime) named = named_day(date, zone);
+		g_autoptr(GDateTime) earliest_local = NULL;
+
+		/* Two real timestamps keep instant order, so 10:00 still precedes
+		 * an approval stored at 15:00 the same day. */
+		if (NULL == named)
+			return g_date_time_compare(date, earliest) < 0;
+		/* A date without a time of day is the whole day: a receipt dated
+		 * today does not precede an invoice sent at ten this morning. */
+		earliest_local = g_date_time_to_timezone(earliest, zone);
+		if (NULL == earliest_local)
+			return g_date_time_compare(date, earliest) < 0;
+		return calendar_day_cmp(named, earliest_local) < 0;
+	}
 
 	earliest_utc = g_date_time_to_utc(earliest);
 	/* A calendar date's day is the UTC day it encodes. Converting that

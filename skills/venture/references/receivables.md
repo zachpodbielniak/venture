@@ -68,7 +68,10 @@ venturectl create payment customer_id=8 invoice_id=5 'amount=40 USD' date=2026-0
   periods"). Check `list fiscal_period` when a create is refused for a date.
 - New payment and refund web forms default to midnight of today's business
   date in the configured zone. Saved datetime values keep their instants
-  when displayed in that zone, including values at midnight UTC.
+  when displayed in that zone, including values at midnight UTC. A date, or
+  that midnight, is the whole business day: same-day payment of an invoice
+  sent today is accepted (0.16.3; older servers refuse it as "must not
+  precede the source event").
 - The receipt and its allocation settle atomically. Omit `invoice_id` to
   keep a deposit, then create `payment_allocation` rows with `payment_id` or
   `credit_id`. Overpayments remain customer credit. Standalone credits use

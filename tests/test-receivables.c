@@ -2415,6 +2415,80 @@ recv_pay(Fixture *f, VentureEntity *invoice, GDateTime *when, gboolean accept, c
 	g_test_message("refused: %s", error->message);
 }
 
+/*
+ * An invoice sent at a time of day takes a receipt dated that day (VENTURE
+ * #964). The client's date and the form's midnight in the business zone both
+ * name the day; the day before is still refused, and so is a real time of day
+ * before the invoice went out. A payment naming no customer is a validation
+ * error: the lookup that found nothing set no error, and the form answered 500.
+ */
+static void
+test_same_day_as_sent(Fixture *f, gconstpointer data)
+{
+	static const struct { const gchar *zone, *sent, *day, *midnight, *before, *before_midnight; } cases[] = {
+		{ "America/New_York", "2026-01-10T15:00:00Z", "2026-01-10",
+		  "2026-01-10T05:00:00Z", "2026-01-09", "2026-01-09T05:00:00Z" },
+		/* Nine in the evening in New York is the next day in UTC. */
+		{ "America/New_York", "2026-01-11T02:00:00Z", "2026-01-10",
+		  "2026-01-10T05:00:00Z", "2026-01-09", "2026-01-09T05:00:00Z" },
+		/* Eight in the morning in Kiritimati is the day before in UTC. */
+		{ "Pacific/Kiritimati", "2026-01-09T18:00:00Z", "2026-01-10",
+		  "2026-01-09T10:00:00Z", "2026-01-09", "2026-01-08T10:00:00Z" },
+		{ "UTC", "2026-01-10T15:00:00Z", "2026-01-10",
+		  "2026-01-10T00:00:00.000Z", "2026-01-09", "2026-01-09T00:00:00.000Z" }
+	};
+	gsize i;
+
+	(void)data;
+	for (i = 0; i < G_N_ELEMENTS(cases); i++)
+	{
+		g_autofree gchar *number = g_strdup_printf("SAME-%" G_GSIZE_FORMAT, i);
+		g_autoptr(VentureEntity) invoice = NULL;
+		g_autoptr(VentureEntity) plain = NULL;
+		g_autoptr(VentureEntity) form = NULL;
+		g_autoptr(VentureEntity) deposit = NULL;
+		g_autoptr(VentureEntity) allocation = NULL;
+		const gchar *early[2];
+		gsize j;
+
+		g_object_set(f->config, "locale-timezone", cases[i].zone, NULL);
+		invoice = issue_on(f, number, cases[i].sent);
+		early[0] = cases[i].before;
+		early[1] = cases[i].before_midnight;
+		for (j = 0; j < G_N_ELEMENTS(early); j++)
+		{
+			g_autoptr(VentureEntity) payment = payment_new(f, venture_entity_get_id(invoice), "10 USD", early[j]);
+			g_autoptr(GError) error = NULL;
+
+			g_assert_false(venture_database_save(f->database, payment, NULL, &error));
+			g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
+			g_assert_nonnull(strstr(error->message, "must not precede the source event"));
+		}
+		plain = payment_new(f, venture_entity_get_id(invoice), "30 USD", cases[i].day);
+		save(f, plain);
+		form = payment_new(f, venture_entity_get_id(invoice), "30 USD", cases[i].midnight);
+		save(f, form);
+		assert_status(f, invoice, "partially_paid");
+		deposit = payment_new(f, 0, "40 USD", cases[i].day);
+		save(f, deposit);
+		allocation = allocation_new(f, venture_entity_get_id(deposit), 0,
+			venture_entity_get_id(invoice), "40 USD", cases[i].day);
+		save(f, allocation);
+		assert_status(f, invoice, "paid");
+	}
+
+	{
+		g_autoptr(VentureEntity) invoice = issue_on(f, "SAME-NOBODY", "2026-01-10");
+		g_autoptr(VentureEntity) payment = payment_new(f, venture_entity_get_id(invoice), "10 USD", "2026-01-10");
+		g_autoptr(GError) error = NULL;
+
+		g_object_set(payment, "customer-id", (gint64)0, NULL);
+		g_assert_false(venture_database_save(f->database, payment, NULL, &error));
+		g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
+		g_assert_nonnull(strstr(error->message, "Choose the customer"));
+	}
+}
+
 static void
 test_midnight_boundary(Fixture *f, gconstpointer data)
 {
@@ -2827,6 +2901,7 @@ main(int argc, char **argv)
 	ADD("immutable-history", test_immutable_history);
 	ADD("external-id-per-organization", test_external_id_per_organization);
 	ADD("midnight-boundary", test_midnight_boundary);
+	ADD("same-day-as-sent", test_same_day_as_sent);
 	ADD("midnight-instant", test_midnight_instant);
 	for (i = 0; refusals[i] != NULL; i++)
 	{

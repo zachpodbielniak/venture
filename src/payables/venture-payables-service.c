@@ -331,8 +331,20 @@ check_vendor(VenturePayablesService *self, VentureEntity *record, GError **error
 {
 	g_autoptr(VentureEntity) vendor = NULL;
 
+	/* A lookup that finds nothing sets no error, so say it here. */
+	if (get_id(record, "vendor-id") <= 0)
+	{
+		venture_set_error_validation(error, "vendor-id", "Choose the vendor");
+		return FALSE;
+	}
 	vendor = venture_database_get(self->database, VENTURE_TYPE_COMPANY, get_id(record, "vendor-id"), error);
-	if (vendor == NULL || !same_owner(record, vendor, error))
+	if (vendor == NULL)
+	{
+		if (error != NULL && *error == NULL)
+			venture_set_error_validation(error, "vendor-id", "That vendor does not exist");
+		return FALSE;
+	}
+	if (!same_owner(record, vendor, error))
 		return FALSE;
 	/* A customer who also supplies you sends bills too. */
 	if (!venture_company_is_supplier(vendor))

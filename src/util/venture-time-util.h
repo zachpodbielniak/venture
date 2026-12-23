@@ -205,13 +205,16 @@ venture_time_is_calendar_date(
  * venture_time_precedes:
  * @date: the event being judged
  * @earliest: (nullable): the event it must not precede
- * @zone: (nullable): the business zone, used when @earliest is a calendar date
+ * @zone: (nullable): the business zone the days are read in
  *
  * A calendar date names a business day, stored as midnight UTC, not the
  * instant of that midnight. An event on that day does not precede it, which
  * is what makes a timestamp from earlier the same morning valid east of UTC,
  * where the day's encoded midnight is still ahead of the clock. A real
  * timestamp precedes another real timestamp only when it is earlier.
+ * The rule holds the other way round: a @date that is a calendar date, or
+ * midnight on @zone's clock (what a receipt form offers for today), names its
+ * whole day and does not precede a timestamp later that day.
  * A calendar date is read as its UTC year-month-day; a real timestamp is
  * read as the year-month-day in @zone (the process zone when @zone is %NULL).
  *

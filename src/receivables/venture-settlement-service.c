@@ -648,8 +648,21 @@ check_customer(VentureSettlementService *self, VentureEntity *record, GError **e
 {
 	g_autoptr(VentureEntity) customer = NULL;
 
+	/* A lookup that finds nothing sets no error, so say it here: a receipt
+	 * form sent without a customer used to answer 500. */
+	if (get_id(record, "customer-id") <= 0)
+	{
+		venture_set_error_validation(error, "customer-id", "Choose the customer");
+		return FALSE;
+	}
 	customer = venture_database_get(self->database, VENTURE_TYPE_COMPANY, get_id(record, "customer-id"), error);
-	return customer != NULL && same_owner(record, customer, error);
+	if (customer == NULL)
+	{
+		if (error != NULL && *error == NULL)
+			venture_set_error_validation(error, "customer-id", "That customer does not exist");
+		return FALSE;
+	}
+	return same_owner(record, customer, error);
 }
 
 /*

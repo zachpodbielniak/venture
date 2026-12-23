@@ -80,6 +80,10 @@ with the invoice, customer, outstanding balance and today's date filled in.
 New payment and refund forms start at midnight of the current business day
 in the configured time zone. Editing a saved receipt preserves its stored
 instant and displays that instant in the business zone.
+A date with no time of day, and that midnight, name the whole business day:
+a receipt or a deposit's allocation dated the day the invoice was sent is
+accepted whatever time it was sent. An earlier business day is refused, and
+so is a real time of day before the invoice (VENTURE #964).
 Review or change the amount, date and method (cash, check, card, transfer
 or manual), then Save to record money already received. This does not
 charge a card. The older status action remains compatible for API clients.
