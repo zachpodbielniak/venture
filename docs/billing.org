@@ -64,6 +64,21 @@ its ID: =renew=, =change=, =change-seats=, =pause=, =resume=, =cancel=,
 alias for =plan_price_id=. =change= and =cancel= accept
 =at_period_end=true=. Seat changes are immediate.
 
+*Resuming does not bill the time paused* (VENTURE #961). A paused subscription
+issues nothing. Resumed inside the period already paid for, it goes on as if
+it had not been paused: same dates, same next bill. Resumed after that period
+ran out, it starts a new period on the day it is resumed: the next =billing
+renew= bills one period from that day, and that day becomes the billing day.
+A subscription started on the 10th, paused in January and resumed on 20 April
+is next billed for 20 April to 20 May. It used to be billed at once for every
+period since the pause. To bill them anyway, say so when resuming:
+=billing resume ID bill_paused=true= (the checkbox beside Resume on the
+subscription's page) keeps the old dates, and the next renewal issues one
+invoice for each period that began meanwhile. Metered usage recorded while it
+was paused was still used, and is on the next invoice either way. A
+subscription set to end at renewal ends on that date, paused or not.
+Migration =001089_billing_resume= checks the column.
+
 A scheduled plan change keeps today's price until renewal. Scheduled
 cancellation keeps the subscription active until its boundary, when a
 renewal sweep cancels it without another period invoice. Immediate

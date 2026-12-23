@@ -313,6 +313,8 @@ static const VentureFieldDecl billing_request_fields[] = {
 		VENTURE_FIELD_KIND_STRING, VENTURE_COLUMN_FLAG_NONE),
 	VENTURE_FIELD("skip-trial", "Skip the free trial", "Start: bill the first period now even when the price has a trial",
 		VENTURE_FIELD_KIND_BOOLEAN, VENTURE_COLUMN_FLAG_NONE),
+	VENTURE_FIELD("bill-paused", "Bill the paused periods", "Resume: also bill every period that began while the subscription was paused",
+		VENTURE_FIELD_KIND_BOOLEAN, VENTURE_COLUMN_FLAG_NONE),
 	VENTURE_FIELD("defer-days", "Deferred start", "Start: override the catalogue trial with this many days; zero uses catalogue terms",
 		VENTURE_FIELD_KIND_INTEGER, VENTURE_COLUMN_FLAG_NONE),
 	VENTURE_FIELD_REF("quote-id", "Quote", "Start: the accepted quote the subscription comes from", "quote", VENTURE_COLUMN_FLAG_NONE),

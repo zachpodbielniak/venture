@@ -231,6 +231,71 @@ test_lifecycle(Fixture *f, gconstpointer data)
 	g_assert_cmpint(count(f, "subscription_event"), ==, 6);
 }
 
+static gint64
+invoices_at(Fixture *f, const gchar *verb, gint64 id, const gchar *date)
+{
+	g_autoptr(VentureEntity) a = request(f, verb, id, date);
+	save(f, a);
+	return count(f, "invoice");
+}
+
+/* The current period's end, as a date. */
+static gchar *
+period_end(Fixture *f, gint64 id)
+{
+	g_autoptr(VentureEntity) s = subscription(f, id);
+	g_autoptr(GDateTime) end = NULL;
+	g_object_get(s, "current-period-end", &end, NULL);
+	return g_date_time_format(end, "%F");
+}
+
+/* Resuming never bills the months a subscription was paused (#961): one
+ * period, from the day it is resumed, and only when the paid one ran out. */
+static void
+test_resume_after_pause(Fixture *f, gconstpointer data)
+{
+	gint64 id = start(f);
+	g_autofree gchar *kept = NULL, *fresh = NULL, *next = NULL;
+	(void)data;
+	/* Inside the paid period nothing moves. */
+	invoices_at(f, "pause", id, "2026-01-05");
+	g_assert_cmpint(invoices_at(f, "resume", id, "2026-01-20"), ==, 1);
+	kept = period_end(f, id);
+	g_assert_cmpstr(kept, ==, "2026-02-01");
+	/* Three months away: nothing while paused, one bill after. */
+	invoices_at(f, "pause", id, "2026-01-20");
+	g_assert_cmpint(invoices_at(f, "renew-sweep", 0, "2026-02-10"), ==, 1);
+	g_assert_cmpint(invoices_at(f, "renew-sweep", 0, "2026-04-10"), ==, 1);
+	g_assert_cmpint(invoices_at(f, "resume", id, "2026-04-20"), ==, 1);
+	g_assert_cmpint(invoices_at(f, "renew-sweep", 0, "2026-04-20"), ==, 2);
+	g_assert_cmpint(invoices_at(f, "renew-sweep", 0, "2026-04-20"), ==, 2);
+	fresh = period_end(f, id);
+	g_assert_cmpstr(fresh, ==, "2026-05-20");
+	g_assert_cmpint(invoices_at(f, "renew-sweep", 0, "2026-05-19"), ==, 2);
+	g_assert_cmpint(invoices_at(f, "renew-sweep", 0, "2026-05-20"), ==, 3);
+	next = period_end(f, id);
+	g_assert_cmpstr(next, ==, "2026-06-20");
+}
+
+/* Billing the paused months is a choice named at resume, and only there. */
+static void
+test_resume_bill_paused(Fixture *f, gconstpointer data)
+{
+	gint64 id = start(f);
+	g_autoptr(VentureEntity) wrong = request(f, "pause", id, "2026-01-20");
+	g_autoptr(VentureEntity) resume = request(f, "resume", id, "2026-04-20");
+	g_autoptr(GError) error = NULL;
+	(void)data;
+	g_object_set(wrong, "bill-paused", TRUE, NULL);
+	g_assert_false(venture_database_save(f->db, wrong, NULL, &error));
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
+	invoices_at(f, "pause", id, "2026-01-20");
+	g_object_set(resume, "bill-paused", TRUE, NULL);
+	save(f, resume);
+	/* February, March and April, each from the 1st. */
+	g_assert_cmpint(invoices_at(f, "renew-sweep", 0, "2026-04-20"), ==, 4);
+}
+
 /*
  * A quarterly price renews three months on, charges the quarter's price,
  * and a change part-way through prorates over the quarter's days. If this
@@ -2269,6 +2334,8 @@ main(int argc, char **argv)
 	g_test_add("/billing/discount-code", Fixture, NULL, setup, test_discount_code, teardown);
 	g_test_add("/billing/renewal", Fixture, NULL, setup, test_renewal, teardown);
 	g_test_add("/billing/trial", Fixture, NULL, setup, test_trial, teardown);
+	g_test_add("/billing/resume-after-pause", Fixture, NULL, setup, test_resume_after_pause, teardown);
+	g_test_add("/billing/resume-bill-paused", Fixture, NULL, setup, test_resume_bill_paused, teardown);
 	g_test_add("/billing/lifecycle", Fixture, NULL, setup, test_lifecycle, teardown);
 	g_test_add("/billing/discounted-proration", Fixture, NULL, setup, test_discounted_proration, teardown);
 	g_test_add("/billing/discounted-proration-expiry", Fixture, GINT_TO_POINTER(1), setup, test_discounted_proration, teardown);

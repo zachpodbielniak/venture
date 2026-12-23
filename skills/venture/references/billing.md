@@ -16,7 +16,7 @@ venturectl billing start company_id=4 plan_price_id=2 seats=5 [discount_id=N | d
 venturectl billing change 9 plan_price=3 [at_period_end=true]
 venturectl billing change-seats 9 seats=8
 venturectl billing cancel 9 [at_period_end=true]
-venturectl billing pause 9; venturectl billing resume 9
+venturectl billing pause 9; venturectl billing resume 9 [bill_paused=true]
 venturectl billing mark-payment-failed 9; venturectl billing recover 9
 venturectl billing usage 9 quantity=120 key=upload-2026-09-30 [at=DATE]
 venturectl billing renew --as-of 2026-10-01 [--dry-run]
@@ -52,6 +52,10 @@ venturectl billing dunning --as-of 2026-10-01 [--dry-run]
   period's usage over `included_units` is a line on the renewal invoice at
   `unit_amount` -- usage counted in [start, end) at the rate in force at the
   period's end.
+- `resume` never bills the paused time (#961): inside the paid period the
+  dates stand; after it, a new period starts the day it is resumed and that
+  is the new billing day. `bill_paused=true` keeps the old dates, so the next
+  `renew` bills every period missed.
 - `renew` sweeps due periods and queues the trial-ending reminder
   (`billing.trial_reminder_days`, default 3) once per subscription; a dry
   run queues none. `change`/`change-seats` queue a price-change notice

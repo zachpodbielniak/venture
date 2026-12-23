@@ -33,7 +33,7 @@ venture_billing_web_action(HtmxRequest *request, GHashTable *params, gpointer us
 	if (ui)
 	{
 		static const gchar *const fields[] = { "at", "plan-price-id", "seats", "at-period-end", "company-id", "contact-id",
-			"discount-id", "discount-code", "skip-trial" };
+			"discount-id", "discount-code", "skip-trial", "bill-paused" };
 		guint i;
 		verb = form_action;
 		for (i = 0; i < G_N_ELEMENTS(fields); i++)
@@ -430,7 +430,7 @@ venture_billing_web_buttons(VentureWebServer *self, GString *html, VentureEntity
 	if (status == 4 || status == 5)
 		g_string_append(html, "This subscription has ended. Nothing more will be invoiced.");
 	else if (status == 3)
-		g_string_append(html, "Paused. Nothing is invoiced until it is resumed.");
+		g_string_append(html, "Paused. Nothing is invoiced until it is resumed, and the time it was paused is not billed then unless you say so.");
 	else if (status == 0 && trial != NULL)
 	{
 		g_string_append(html, "On a free trial until <strong>");
@@ -557,8 +557,10 @@ venture_billing_web_buttons(VentureWebServer *self, GString *html, VentureEntity
 			if (actions[i].when != status && !(actions[i].when == 1 && (status == 0 || status == 2)))
 				continue;
 			g_string_append_printf(html, "<form method=\"post\" action=\"/billing/subscriptions/%" G_GINT64_FORMAT "/action\">"
-				"<input type=\"hidden\" name=\"billing_action\" value=\"%s\"><button class=\"btn\" type=\"submit\">%s</button></form>",
-				id, actions[i].action, actions[i].label);
+				"<input type=\"hidden\" name=\"billing_action\" value=\"%s\">%s<button class=\"btn\" type=\"submit\">%s</button></form>",
+				id, actions[i].action, actions[i].when == 3 ?
+				"<label class=\"checkbox\"><input type=\"checkbox\" name=\"bill-paused\" value=\"true\"> Also bill the periods it was paused</label>" : "",
+				actions[i].label);
 		}
 	}
 	g_string_append(html, "</div></section>");

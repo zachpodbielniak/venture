@@ -1642,6 +1642,8 @@ perform(VentureBillingService *self, VentureEntity *request, const VentureActor 
 	prepaid = !g_strcmp0(verb, "prepay") || !g_strcmp0(verb, "prepay-installments");
 	if (at == NULL || org <= 0)
 		return refuse(error, VENTURE_ERROR_VALIDATION, "an organization and effective date are required");
+	if (flag(request, "bill-paused") && g_strcmp0(verb, "resume") != 0)
+		return refuse(error, VENTURE_ERROR_VALIDATION, "billing the paused periods is a choice made at resume");
 	if (term_end != NULL && (g_strcmp0(verb, "cancel") != 0 || !scheduled))
 		return refuse(error, VENTURE_ERROR_VALIDATION, "term end applies only to prepaid cancellation at period end");
 	if (g_strcmp0(verb, "start") == 0)
@@ -1838,6 +1840,13 @@ perform(VentureBillingService *self, VentureEntity *request, const VentureActor 
 			state = 1;
 			kind = 6;
 			g_object_set(sub, "past-due-at", NULL, NULL);
+			/* The period paid for ran out while it was paused. Left there, the
+			 * next renewal would bill every period since at once; ending it
+			 * today makes the renewal bill one period, from today, and moves
+			 * the billing day. Resumed inside the paid period, nothing moves.
+			 * One already set to end keeps its end: the renewal closes it. */
+			if (!flag(request, "bill-paused") && !flag(sub, "cancel-at-period-end") && g_date_time_compare(end, at) < 0)
+				g_object_set(sub, "current-period-end", at, "billing-anchor", at, NULL);
 		}
 		else if (g_strcmp0(verb, "cancel") == 0 && state < 4)
 		{
