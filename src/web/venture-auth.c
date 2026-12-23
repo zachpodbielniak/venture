@@ -537,7 +537,9 @@ venture_auth_from_token(
 		}
 
 		/* Recording use makes a leaked token visible in the audit
-		 * trail and lets an unused one be retired with confidence. */
+		 * trail and lets an unused one be retired with confidence. The
+		 * trail gets one entry a day for each token used; the token
+		 * itself has the time, to the minute (VENTURE #937). */
 		{
 			g_autoptr(GDateTime) now = venture_time_now();
 			g_autoptr(GDateTime) last = NULL;

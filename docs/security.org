@@ -191,6 +191,14 @@ targets. Renaming a token records that its name changed, with
 name-only edit persistent without disclosing it to viewers of the audit
 trail. Other changed fields retain their normal audit representation.
 
+*A token's use* (VENTURE #937). The token keeps the time of its last use, to the
+minute, and the tokens page shows it. The audit log gets one entry for each day
+(UTC) a token was used, at the day's first use, not one for each minute: enough
+to see that a token thought idle or leaked was used that day, without routine
+use filling the log. The entry holds only the time; it names no address or
+request. Every other change to a token is audited as before. Entries already
+written stay.
+
 Upgrade migrations rewrite the token names already recorded in these places,
 and only these:
 

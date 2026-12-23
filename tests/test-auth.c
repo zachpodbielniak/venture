@@ -6377,6 +6377,163 @@ test_auth_token_last_use_is_bounded(
 	g_assert_cmpint(g_date_time_compare(second, past), >, 0);
 }
 
+/* The entries the audit log holds with token 1 as their target, oldest first. */
+static GPtrArray *
+token_audit_entries(ServerFixture *fixture)
+{
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_AUDIT_ENTRY);
+	g_autoptr(GError) error = NULL;
+	GPtrArray *entries;
+
+	g_assert_true(venture_query_add_filter_string(query, "target-type",
+		VENTURE_FILTER_OP_EQ, "api_token", NULL));
+	g_assert_true(venture_query_add_filter_int(query, "target-id",
+		VENTURE_FILTER_OP_EQ, 1, NULL));
+	g_assert_true(venture_query_add_order(query, "id",
+		VENTURE_SORT_ASCENDING, NULL));
+	entries = venture_database_find(fixture->database, query, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(entries);
+
+	return entries;
+}
+
+static gchar *
+mint_token_for_audit(ServerFixture *fixture)
+{
+	g_autofree gchar *cookie = NULL;
+	gchar *secret;
+
+	server_fixture_create_user(fixture, "example", "example-long-password",
+	                           VENTURE_USER_ROLE_ADMIN, NULL);
+	cookie = server_fixture_login(fixture, "example", "example-long-password");
+	secret = server_fixture_mint_token(fixture, cookie,
+	                                   "name=example&expires_in_days=0", NULL);
+	g_assert_nonnull(secret);
+
+	return secret;
+}
+
+/* Moves the saved time back instead of sleeping. This save is audited too,
+ * so callers count around the request and not around this. */
+static void
+set_token_last_used_seconds_ago(ServerFixture *fixture, gint seconds)
+{
+	g_autoptr(VentureEntity) token = NULL;
+	g_autoptr(GDateTime) now = venture_time_now();
+	g_autoptr(GDateTime) past = g_date_time_add_seconds(now, -seconds);
+
+	token = venture_database_get(fixture->database, VENTURE_TYPE_API_TOKEN, 1, NULL);
+	g_assert_nonnull(token);
+	g_object_set(token, "last-used-at", past, NULL);
+	g_assert_true(venture_database_save(fixture->database, token, NULL, NULL));
+}
+
+/* Sends one read with the token and returns how many entries it added. */
+static guint
+audit_entries_added_by_one_use(ServerFixture *fixture, const gchar *secret)
+{
+	g_autoptr(GPtrArray) before = token_audit_entries(fixture);
+	g_autoptr(GPtrArray) after = NULL;
+
+	g_assert_cmpuint(server_fixture_request_ex(fixture, "GET",
+		"/api/v1/venture", NULL, secret, NULL, NULL, NULL), ==, SOUP_STATUS_OK);
+	after = token_audit_entries(fixture);
+	g_assert_cmpuint(after->len, >=, before->len);
+
+	return after->len - before->len;
+}
+
+/* The first use of a day (UTC) is one entry, and all it records is the time
+ * (VENTURE #937). */
+static void
+test_auth_token_use_audit_entry_holds_only_the_time(
+	ServerFixture	*fixture,
+	gconstpointer	 user_data
+){
+	g_autofree gchar *secret = mint_token_for_audit(fixture);
+	g_autofree gchar *actor = NULL;
+	g_autofree gchar *diff_text = NULL;
+	g_autofree gchar *source = NULL;
+	g_autofree gchar *request_id = NULL;
+	g_autofree gchar *ip_address = NULL;
+	g_autofree gchar *kind = NULL;
+	g_autoptr(GPtrArray) entries = NULL;
+	g_autoptr(JsonNode) diff = NULL;
+	VentureActorKind actor_kind;
+
+	set_token_last_used_seconds_ago(fixture, 24 * 60 * 60);
+	g_assert_cmpuint(audit_entries_added_by_one_use(fixture, secret), ==, 1);
+
+	entries = token_audit_entries(fixture);
+	g_object_get(g_ptr_array_index(entries, entries->len - 1),
+	             "actor-kind", &actor_kind, "actor", &actor,
+	             "diff", &diff_text, "source", &source,
+	             "request-id", &request_id, "ip-address", &ip_address, NULL);
+	kind = g_enum_to_string(VENTURE_TYPE_ACTOR_KIND, actor_kind);
+	g_test_message("actor_kind=%s actor=%s source=%s request_id=%s ip_address=%s diff=%s",
+	               kind, actor ? actor : "(null)", source ? source : "(null)",
+	               request_id ? request_id : "(null)",
+	               ip_address ? ip_address : "(null)", diff_text);
+
+	diff = venture_json_parse(diff_text, NULL);
+	g_assert_nonnull(diff);
+	g_assert_cmpuint(json_object_get_size(json_node_get_object(diff)), ==, 1);
+	g_assert_true(json_object_has_member(json_node_get_object(diff), "last_used_at"));
+}
+
+static void
+test_auth_token_use_audit_same_minute_adds_none(
+	ServerFixture	*fixture,
+	gconstpointer	 user_data
+){
+	g_autofree gchar *secret = mint_token_for_audit(fixture);
+
+	set_token_last_used_seconds_ago(fixture, 61);
+	audit_entries_added_by_one_use(fixture, secret);
+	g_assert_cmpuint(audit_entries_added_by_one_use(fixture, secret), ==, 0);
+}
+
+/* An hour of routine reads by one token adds nothing after the day's first
+ * use; it may cross midnight, and setting the time back can too. The time on
+ * the token still moves. */
+static void
+test_auth_token_use_audit_hour_adds_fewer_than_minutes(
+	ServerFixture	*fixture,
+	gconstpointer	 user_data
+){
+	g_autofree gchar *secret = mint_token_for_audit(fixture);
+	const guint minutes = 60;
+	g_autoptr(VentureEntity) token = NULL;
+	g_autoptr(GDateTime) used = NULL;
+	g_autoptr(GDateTime) now = NULL;
+	guint added = 0;
+	guint minute;
+
+	for (minute = 0; minute < minutes; minute++)
+	{
+		set_token_last_used_seconds_ago(fixture, 61);
+		added += audit_entries_added_by_one_use(fixture, secret);
+	}
+
+	g_assert_cmpuint(added, <=, 3);
+	token = venture_database_get(fixture->database, VENTURE_TYPE_API_TOKEN, 1, NULL);
+	g_object_get(token, "last-used-at", &used, NULL);
+	now = venture_time_now();
+	g_assert_cmpint(g_date_time_difference(now, used), <, 60 * G_TIME_SPAN_SECOND);
+
+	/* Anything else about the token is still audited, beside the time too. */
+	{
+		g_autoptr(GPtrArray) before = token_audit_entries(fixture);
+		g_autoptr(GPtrArray) after = NULL;
+
+		g_object_set(token, "name", "renamed", "last-used-at", now, NULL);
+		g_assert_true(venture_database_save(fixture->database, token, NULL, NULL));
+		after = token_audit_entries(fixture);
+		g_assert_cmpuint(after->len, ==, before->len + 1);
+	}
+}
+
 static void
 test_auth_token_repeated_checks_live_state(
 	ServerFixture *fixture,
@@ -10037,6 +10194,15 @@ main(
 	           server_fixture_tear_down);
 	g_test_add("/auth/token-last-use-is-bounded", ServerFixture, NULL,
 	           server_fixture_set_up, test_auth_token_last_use_is_bounded,
+	           server_fixture_tear_down);
+	g_test_add("/auth/token-use-audit/entry-holds-only-the-time", ServerFixture, NULL,
+	           server_fixture_set_up, test_auth_token_use_audit_entry_holds_only_the_time,
+	           server_fixture_tear_down);
+	g_test_add("/auth/token-use-audit/same-minute-adds-none", ServerFixture, NULL,
+	           server_fixture_set_up, test_auth_token_use_audit_same_minute_adds_none,
+	           server_fixture_tear_down);
+	g_test_add("/auth/token-use-audit/hour-adds-fewer-than-minutes", ServerFixture, NULL,
+	           server_fixture_set_up, test_auth_token_use_audit_hour_adds_fewer_than_minutes,
 	           server_fixture_tear_down);
 	g_test_add("/auth/token-repeat-checks-live-state", ServerFixture, NULL,
 	           server_fixture_set_up, test_auth_token_repeated_checks_live_state,

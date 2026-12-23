@@ -3141,6 +3141,41 @@ venture_database_record_audit(
 	venture_accounting_operation_resume(self);
 }
 
+/*
+ * Whether this save only moves an API token's time of last use within a day
+ * (UTC) the audit log already has a use of it for. A token in steady use saves
+ * that time every minute; one entry a day says it was used, which is what
+ * finds a leaked or an idle token, and the exact time stays on the token. Any
+ * other change to a token, alone or beside this one, is audited as ever.
+ */
+static gboolean
+venture_database_is_repeat_token_use(
+	VentureEntity	*entity,
+	VentureEntity	*previous,
+	JsonNode	*diff
+){
+	g_autoptr(GDateTime) before = NULL;
+	g_autoptr(GDateTime) now = NULL;
+	g_autoptr(GDateTime) before_utc = NULL;
+	g_autoptr(GDateTime) now_utc = NULL;
+	JsonObject *changes;
+
+	if (!VENTURE_IS_API_TOKEN(entity) || (NULL == previous) || (NULL == diff))
+		return FALSE;
+	changes = json_node_get_object(diff);
+	if ((1 != json_object_get_size(changes)) ||
+	    !json_object_has_member(changes, "last_used_at"))
+		return FALSE;
+	g_object_get(previous, "last-used-at", &before, NULL);
+	g_object_get(entity, "last-used-at", &now, NULL);
+	if ((NULL == before) || (NULL == now))
+		return FALSE;
+	before_utc = g_date_time_to_utc(before);
+	now_utc = g_date_time_to_utc(now);
+	return (g_date_time_get_year(before_utc) == g_date_time_get_year(now_utc)) &&
+	       (g_date_time_get_day_of_year(before_utc) == g_date_time_get_day_of_year(now_utc));
+}
+
 /* --- Writing ------------------------------------------------------------- */
 
 static gboolean
@@ -4241,9 +4276,10 @@ database_save_unwrapped(VentureDatabase *self, VentureEntity *entity,
 
 	writer_turn_unlock(self);
 
-	venture_database_record_audit(self,
-		created ? VENTURE_AUDIT_ACTION_CREATE : VENTURE_AUDIT_ACTION_UPDATE,
-		entity, diff, actor);
+	if (created || !venture_database_is_repeat_token_use(entity, previous, diff))
+		venture_database_record_audit(self,
+			created ? VENTURE_AUDIT_ACTION_CREATE : VENTURE_AUDIT_ACTION_UPDATE,
+			entity, diff, actor);
 
 	{
 		g_autoptr(VentureAccessScope) internal = venture_access_policy_enter(venture_database_get_access_policy(self), NULL);
