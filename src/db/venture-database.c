@@ -2640,6 +2640,46 @@ venture_database_set_statement_hook(
 }
 
 /*
+ * What each read connection runs before its first statement: it is made
+ * read-only, and on PostgreSQL it takes the primary connection's
+ * search_path. That setting belongs to one session, so a primary connection
+ * put on another schema with SET would otherwise write to one set of tables
+ * while the readers looked for them in another -- and a reader that cannot
+ * find "users" answers a signed-in owner 403, not an error that names the
+ * schema.
+ *
+ * Returns: (transfer full) (nullable): the SQL, or %NULL with @error set
+ */
+static gchar *
+venture_database_reader_init_sql(
+	VentureDatabase	 *self,
+	GError		**error
+){
+	g_autoptr(OrmResult) result = NULL;
+	g_autoptr(GString) path = NULL;
+	const gchar *value = NULL;
+
+	if (VENTURE_DATABASE_BACKEND_POSTGRES != self->backend)
+		return g_strdup("PRAGMA query_only = 1");
+
+	/* There are no readers yet, so this is the primary's own setting. */
+	result = venture_database_query_raw(self,
+		"SELECT current_setting('search_path')", NULL, error);
+	if (NULL == result)
+		return NULL;
+	if (orm_result_next(result))
+		value = orm_row_get_string(orm_result_get_row(result), 0);
+
+	/* The value is a list of names already quoted as the server wants
+	 * them; set_config() takes it whole, as one string literal. */
+	path = g_string_new((NULL != value) ? value : "");
+	g_string_replace(path, "'", "''", 0);
+	return g_strdup_printf(
+		"SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY; "
+		"SELECT set_config('search_path', '%s', false)", path->str);
+}
+
+/*
  * Every read connection is read-only at the database, not just by
  * convention: a write slipping onto one is an error from SQLite or
  * PostgreSQL, before anything here could notice it.
@@ -2659,6 +2699,7 @@ venture_database_enable_parallel_reads(
 ){
 	g_autoptr(GError) local_error = NULL;
 	g_autoptr(GPtrArray) readers = NULL;
+	g_autofree gchar *init_sql = NULL;
 	OrmConnectionPool *pool;
 	guint i;
 
@@ -2677,10 +2718,18 @@ venture_database_enable_parallel_reads(
 		            (NULL != local_error) ? local_error->message : "no pool");
 		return FALSE;
 	}
-	orm_connection_pool_set_init_sql(pool,
-		(VENTURE_DATABASE_BACKEND_POSTGRES == self->backend)
-			? "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY"
-			: "PRAGMA query_only = 1");
+	init_sql = venture_database_reader_init_sql(self, &local_error);
+	if (NULL == init_sql)
+	{
+		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_DATABASE,
+		            "Parallel reads are not available: %s",
+		            (NULL != local_error) ? local_error->message
+		                                  : "no search path");
+		orm_connection_pool_close(pool);
+		g_object_unref(pool);
+		return FALSE;
+	}
+	orm_connection_pool_set_init_sql(pool, init_sql);
 
 	/* Take every connection now and never give one back until the end:
 	 * a read picks the least busy of them, so none is ever waited for. */
