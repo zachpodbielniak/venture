@@ -290,8 +290,8 @@ gboolean venture_inventory_service_issue_invoice(VentureInventoryService *self, 
  * @actor: (nullable): audit actor; NULL for internal service work
  * @error: (out) (optional): return location for an error
  *
- * Gives back what venture_inventory_service_issue_invoice() took for
- * @invoice: each lot's units at exactly what they cost, standing in first
+ * Gives back what venture_inventory_service_issue_invoice() took for the
+ * invoice: each lot's units at exactly what they cost, standing in first
  * in, first out where they stood, and the cost of goods sold journals
  * reversed at their own valuation. Everything is dated @date, or the issue's
  * own time when that is later. An invoice that took nothing, as one a sales
