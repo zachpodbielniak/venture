@@ -387,6 +387,7 @@ hook_in(Fixture *f, const gchar *json, const gchar *when)
 	hook.headers = NULL;
 	hook.content_type = "application/json";
 	hook.body = bytes;
+	venture_ai_messages_set_clock(f->ai, now);
 	result = venture_telephony_service_receive(f->phone, f->line_token, &hook, now, &reply, &error);
 	g_assert_no_error(error);
 	g_assert_nonnull(result);
@@ -399,9 +400,11 @@ text_in(Fixture *f, const gchar *id, const gchar *from, const gchar *body, const
 	hook_in(f, json, when);
 }
 
+/* @now is the moment the call is logged, @when the moment it rang. */
 static VentureEntity *
-call_in(Fixture *f, VentureEntity *contact, const gchar *outcome, const gchar *when, const gchar *transcript)
+call_in_at(Fixture *f, VentureEntity *contact, const gchar *outcome, const gchar *when, const gchar *now, const gchar *transcript)
 {
+	g_autoptr(GDateTime) present = at(now);
 	g_autoptr(GError) error = NULL;
 	g_autoptr(JsonObject) details = json_object_new();
 	VentureEntity *logged;
@@ -414,10 +417,37 @@ call_in(Fixture *f, VentureEntity *contact, const gchar *outcome, const gchar *w
 	json_object_set_boolean_member(details, "call_inbox_ready", TRUE);
 	if (transcript != NULL)
 		json_object_set_string_member(details, "call_transcript", transcript);
+	venture_ai_messages_set_clock(f->ai, present);
 	logged = venture_activity_service_log_call(venture_database_get_activity_service(f->db), contact, details, NULL, &error);
 	g_assert_no_error(error);
 	g_assert_nonnull(logged);
 	return logged;
+}
+
+static VentureEntity *
+call_in(Fixture *f, VentureEntity *contact, const gchar *outcome, const gchar *when, const gchar *transcript)
+{
+	return call_in_at(f, contact, outcome, when, when, transcript);
+}
+
+/* An email the way the mailbox sync files it: the interaction on the
+ * contact and the mail_inbound row naming the account, in one transaction. */
+static void
+mail_in(Fixture *f, VentureEntity *account, const gchar *key, GDateTime *when)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureEntity) interaction = NULL, inbound = NULL;
+	interaction = g_object_new(VENTURE_TYPE_INTERACTION, "organization-id", f->org, "contact-id", venture_entity_get_id(f->ada),
+		"kind", VENTURE_INTERACTION_KIND_EMAIL, "subject", "A question", "body", "Do you repair furnaces?",
+		"occurred-at", when, "outbound", FALSE, NULL);
+	inbound = g_object_new(VENTURE_TYPE_MAIL_INBOUND, "organization-id", f->org, "account-id", venture_entity_get_id(account),
+		"folder", "INBOX", "uid-key", key, "message-id", key, "subject", "A question", "received-at", when, NULL);
+	g_assert_true(venture_database_begin(f->db, &error));
+	g_assert_no_error(error);
+	persist(f, interaction);
+	persist(f, inbound);
+	g_assert_true(venture_database_commit(f->db, &error));
+	g_assert_no_error(error);
 }
 
 static void
@@ -762,6 +792,70 @@ test_rule_missed_call(Fixture *f, gconstpointer data)
 	g_assert_cmpint(enum_of(sent, "state"), ==, VENTURE_AI_MESSAGE_STATE_SENT);
 	g_assert_cmpint(fake_sends, ==, 1);
 	g_assert_nonnull(strstr(fake_last_body, "ring you back"));
+}
+
+/* A record is new to Venture whenever a mailbox with history is connected,
+ * a folder is read again or a call is logged late. A sending rule answers
+ * only what was written just now, and mail only when it came after its
+ * mailbox was connected; the message itself still arrives. */
+static void
+test_rule_old_messages(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureEntity) after_hours = NULL, missed = NULL, account = NULL, reply = NULL;
+	g_autoptr(GDateTime) connected = NULL, before = NULL, soon = NULL, later = NULL, outage = NULL, year = NULL, ahead = NULL;
+	(void)data;
+	consent(f, f->ada);
+	/* One minute a week, which the times below avoid. */
+	business_hours(f, "Sun 00:00-00:01");
+	after_hours = add_rule(f, "After hours", VENTURE_AI_MESSAGE_TRIGGER_AFTER_HOURS, "text", VENTURE_AI_MESSAGE_WORDING_TEMPLATE,
+		"We are closed now.", TRUE);
+	missed = add_rule(f, "Missed call", VENTURE_AI_MESSAGE_TRIGGER_MISSED_CALL, "text", VENTURE_AI_MESSAGE_WORDING_TEMPLATE,
+		"Sorry we missed you.", TRUE);
+	account = g_object_new(VENTURE_TYPE_MAIL_ACCOUNT, "organization-id", f->org, "address", "ops@example.net",
+		"imap-host", "imap.example.net", "imap-port", (gint64)993, "username", "ops", "active", TRUE, NULL);
+	persist(f, account);
+	/* Noon in the contact's zone, so quiet hours stay out of it, on the
+	 * day after the mailbox was connected. */
+	{
+		g_autoptr(GDateTime) created = g_date_time_add_days(venture_entity_get_created_at(account), 1);
+		soon = g_date_time_new_utc(g_date_time_get_year(created), g_date_time_get_month(created),
+			g_date_time_get_day_of_month(created), 12, 0, 0);
+	}
+	connected = g_date_time_ref(venture_entity_get_created_at(account));
+	/* Written an hour before the mailbox was connected, read at once. */
+	before = g_date_time_add_hours(connected, -1);
+	later = g_date_time_add_minutes(connected, 1);
+	venture_ai_messages_set_clock(f->ai, later);
+	mail_in(f, account, "history-recent", before);
+	year = g_date_time_add_years(soon, -1);
+	venture_ai_messages_set_clock(f->ai, soon);
+	mail_in(f, account, "history-old", year);
+	/* The sync was down for a day. */
+	outage = g_date_time_add_hours(soon, 24);
+	venture_ai_messages_set_clock(f->ai, outage);
+	mail_in(f, account, "outage", soon);
+	/* A clock far ahead says nothing about the message's age. */
+	ahead = g_date_time_add_days(soon, 30);
+	venture_ai_messages_set_clock(f->ai, soon);
+	mail_in(f, account, "ahead", ahead);
+	/* Yesterday's missed call, logged today. */
+	{
+		g_autoptr(VentureEntity) logged = call_in_at(f, f->ada, "missed", "2026-09-15T14:00:00Z", "2026-09-16T14:00:00Z", NULL);
+		g_assert_nonnull(logged);
+	}
+	g_assert_cmpuint(count_kind(f, f->ada, VENTURE_AI_MESSAGE_KIND_AUTO_REPLY), ==, 0);
+	g_assert_cmpint(fake_sends, ==, 0);
+	/* New mail, minutes old, is answered. */
+	{
+		g_autoptr(GDateTime) now = g_date_time_add_minutes(soon, 5);
+		venture_ai_messages_set_clock(f->ai, now);
+		mail_in(f, account, "new", soon);
+	}
+	reply = latest(f, f->ada, VENTURE_AI_MESSAGE_KIND_AUTO_REPLY);
+	g_assert_nonnull(reply);
+	g_assert_cmpint(enum_of(reply, "state"), ==, VENTURE_AI_MESSAGE_STATE_SENT);
+	g_assert_cmpint(number_of(reply, "rule-id"), ==, venture_entity_get_id(after_hours));
+	g_assert_cmpint(fake_sends, ==, 1);
 }
 
 /* --- The send rules -------------------------------------------------------------- */
@@ -1336,6 +1430,7 @@ main(int argc, char **argv)
 	g_test_add("/ai-messages/rules/business-hours", Fixture, NULL, setup, test_business_hours, teardown);
 	g_test_add("/ai-messages/rules/after-hours", Fixture, NULL, setup, test_rule_after_hours, teardown);
 	g_test_add("/ai-messages/rules/missed-call", Fixture, NULL, setup, test_rule_missed_call, teardown);
+	g_test_add("/ai-messages/rules/old-messages", Fixture, NULL, setup, test_rule_old_messages, teardown);
 	g_test_add("/ai-messages/send/consent", Fixture, NULL, setup, test_send_consent, teardown);
 	g_test_add("/ai-messages/send/quiet-hours", Fixture, NULL, setup, test_send_quiet_hours, teardown);
 	g_test_add("/ai-messages/summary", Fixture, NULL, setup, test_summary, teardown);
