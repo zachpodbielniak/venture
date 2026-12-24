@@ -247,7 +247,7 @@ test_stray_arguments_are_refused(
 		/* The commands that read their own arguments strictly. */
 		"feeds sync 1 2", "feeds due now", "feeds runs 1 2", "feeds push 1 - more", "market browse now",
 		"market promote 1 venue k more", "accounts show 1 k more", "accounts attention now",
-		"arbitrage plan remove 4 5", "arbitrage scan spread more", 
+		"arbitrage plan remove 4 5", "arbitrage scan spread more",
 		"plugins list all", "invoice checkout 4 5", "printers test a b", "print payment 4 a b",
 		"release publish 4 now", "quote send 4 now", "lead convert 4 now", "leads rescore 4 now",
 		"token mint name", "report pnl this_month more", "report packs deliver 4 5", "docs build out",
