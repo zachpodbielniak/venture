@@ -65,10 +65,12 @@ venture_sla_install(VentureContext *context);
 /**
  * venture_sla_find_policy:
  * @context: the wiring
+ * @organization_id: the ticket's organization; 0 for the default one
  * @kind: the ticket's kind
  * @priority: the ticket's priority
  *
- * The active policy that covers a ticket: one naming both its kind and
+ * The active policy that covers a ticket, out of the organization's own and
+ * those filed under no organization: one naming both its kind and
  * priority first, then one naming either, then one covering everything.
  * Ties go to the lowest id, so the answer is stable.
  *
@@ -77,6 +79,7 @@ venture_sla_install(VentureContext *context);
 VentureEntity *
 venture_sla_find_policy(
 	VentureContext		*context,
+	gint64			 organization_id,
 	VentureTicketKind	 kind,
 	VenturePriority		 priority
 );
