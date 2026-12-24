@@ -336,6 +336,8 @@ typedef struct
 {
 	gchar	 *name;
 	gint64	  due;		/* G_MAXINT64: not scheduled */
+	gboolean  owed;		/* a cron unit put off for want of budget: it runs
+				 * when it is due, whatever the cron says then */
 	guint	  backoff;
 	gchar	**venues;	/* what the last fetch of it produced */
 } WorkerUnit;
@@ -1906,12 +1908,15 @@ worker_unit_reschedule(
 
 	now = worker_now();
 	kind = worker_schedule_kind(source->spec);
+	unit->owed = FALSE;
 
 	if (UNIT_DEFERRED == outcome)
 	{
 		/* A spent budget is not the far end's fault: wait for the
-		 * window, keep the back-off where it was. */
+		 * window, keep the back-off where it was. A cron expression
+		 * will not match at that moment, so the unit is owed its run. */
 		unit->due = MAX(deferred_until, now + 1);
+		unit->owed = (SCHEDULE_CRON == kind);
 		return;
 	}
 
@@ -2242,6 +2247,7 @@ worker_pass_next(WorkerPass *pass)
 	g_autoptr(JsonObject) settings = NULL;
 	g_autoptr(JsonObject) secrets = NULL;
 	const gchar *unit_name;
+	WorkerUnit *unit;
 	gint64 if_modified_since;
 
 	if (g_atomic_int_get(&self->stopping) || (pass->index >= pass->units->len))
@@ -2260,6 +2266,15 @@ worker_pass_next(WorkerPass *pass)
 		pass->run->failed++;
 		pass->failed = TRUE;
 		worker_run_error(source, pass->run, unit_name, error->message);
+
+		/* The unit was tried and failed like any other: left due, the
+		 * pass would start again the moment it ended, for as long as
+		 * the store stayed shut. */
+		unit = g_hash_table_lookup(source->units, unit_name);
+
+		if ((NULL != unit) && !source->removed)
+			worker_unit_reschedule(source, unit, UNIT_FAILED, 0, 0, pass->started_at);
+
 		pass->index++;
 		worker_pass_next(pass);
 		return;
@@ -2468,7 +2483,9 @@ worker_tick(gpointer data)
 		/*
 		 * A cron schedule is judged at each minute by the same rule a
 		 * report pack's is: due units run, the rest wait for the next
-		 * minute.
+		 * minute. A unit whose run was put off for want of budget is
+		 * owed it as soon as its window opens, match or no match: the
+		 * next match of a daily schedule is a day away.
 		 */
 		if (SCHEDULE_CRON == worker_schedule_kind(source->spec))
 		{
@@ -2478,11 +2495,17 @@ worker_tick(gpointer data)
 			GHashTableIter units;
 			gpointer unit_value;
 			gboolean any_due = FALSE;
+			gboolean any_owed = FALSE;
 
 			g_hash_table_iter_init(&units, source->units);
 
 			while (g_hash_table_iter_next(&units, NULL, &unit_value))
-				any_due = any_due || (((WorkerUnit *)unit_value)->due <= now);
+			{
+				WorkerUnit *unit = unit_value;
+
+				any_due = any_due || (unit->due <= now);
+				any_owed = any_owed || (unit->owed && (unit->due <= now));
+			}
 
 			if (!any_due)
 				continue;
@@ -2496,8 +2519,18 @@ worker_tick(gpointer data)
 
 			g_hash_table_iter_init(&units, source->units);
 
+			/* Only what is due waits for the next minute: a unit put
+			 * off to a later moment keeps it. */
 			while (g_hash_table_iter_next(&units, NULL, &unit_value))
-				((WorkerUnit *)unit_value)->due = worker_next_minute(now);
+			{
+				WorkerUnit *unit = unit_value;
+
+				if ((unit->due <= now) && !unit->owed)
+					unit->due = worker_next_minute(now);
+			}
+
+			if (any_owed)
+				worker_pass_start(source, FALSE);
 
 			continue;
 		}

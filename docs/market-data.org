@@ -592,7 +592,7 @@ A main-thread action that must reach the far end -- the Blizzard plugin's recipe
 |----------+-------------------------------------------------------------------------------------------------------------------------------------------|
 | =auto=   | After new data: 45 seconds before the store expects its venue to update (its newest snapshot plus its learned interval), or in a minute if that has passed, or in an hour if nothing has been learned --- and, when that is twenty minutes or more away, a probe halfway there first, then 1 and 5 minutes after it, because an interval learned from the schedule's own checks never shrinks by itself (checked every two hours, an hourly realm only ever shows two-hour gaps). After nothing new once the update is due, or a failure: 1, 5, 15, then 30 minutes. Never sooner than a Retry-After. |
 | =hourly= | An hour after the last pass began.                                                                                                        |
-| cron     | Looked at each minute with =venture_report_pack_schedule_due()=, the report packs' catch-up-once rule.                                   |
+| cron     | Looked at each minute with =venture_report_pack_schedule_due()=, the report packs' catch-up-once rule. A unit put off for want of budget runs when its window opens, whatever the expression says; that debt is not kept over a restart. |
 | =manual= | Never on its own.                                                                                                                         |
 
 The rule is =venture_feeds_schedule_next_auto()=, a pure function the tests drive directly. The worker sleeps until the earliest due unit, at most a minute.

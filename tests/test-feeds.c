@@ -3662,6 +3662,137 @@ test_feeds_json_number_prices(
 	}
 }
 
+/* Where the worker keeps a source's store. */
+static gchar *
+source_store_dir(
+	Fixture	*fixture,
+	gint64	 source_id
+){
+	g_autoptr(VentureEntity) source = get_source(fixture, source_id);
+
+	return venture_feeds_store_dir(fixture->config, venture_entity_get_uuid(source));
+}
+
+/* Runs the main loop until @source_id has @count runs, or @seconds pass. */
+static gboolean
+wait_for_runs(
+	Fixture	*fixture,
+	gint64	 source_id,
+	gint64	 count,
+	guint	 seconds
+){
+	gint64 deadline = g_get_monotonic_time() + (gint64)seconds * G_TIME_SPAN_SECOND;
+
+	while (g_get_monotonic_time() < deadline)
+	{
+		/* One dispatch at a time: a worker gone wild would keep the
+		 * loop busy past any deadline. */
+		if (!g_main_context_iteration(NULL, FALSE))
+			g_usleep(10000);
+
+		if (count_runs(fixture, source_id) >= count)
+			return TRUE;
+	}
+
+	return FALSE;
+}
+
+/*
+ * A scheduled source whose store will not open waits its schedule out like
+ * any other failure.
+ *
+ * What breaks if this regresses: a full disk or a corrupt store turns the
+ * worker into a spin that writes a failed run into the main database a
+ * hundred times a second, for as long as it lasts.
+ */
+static void
+test_feeds_closed_store_waits_its_turn(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(VentureEntity) run = NULL;
+	g_autofree gchar *dir = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *settings = NULL;
+	gint64 id;
+
+	(void)user_data;
+
+	scripted_add(&fixture->http, "/ok.json", 200, auction_body);
+	settings = http_settings(fixture, "/ok.json", "units: [realm]\n");
+	id = create_source(fixture, "Shut", "http_json", settings, "hourly");
+
+	/* A store that is somebody else's file is refused before anything. */
+	dir = source_store_dir(fixture, id);
+	g_assert_cmpint(g_mkdir_with_parents(dir, 0700), ==, 0);
+	path = g_build_filename(dir, "store.db", NULL);
+	g_assert_true(g_file_set_contents(path, "this is not a database, whatever its name says", -1, NULL));
+
+	venture_feeds_service_refresh(service_of(fixture));
+	g_assert_true(wait_for_runs(fixture, id, 1, 20));
+	run = latest_run(fixture, id);
+	g_assert_cmpint(run_status(run), ==, VENTURE_DATA_SOURCE_RUN_STATUS_FAILED);
+
+	/* A second is long enough for a hundred of them. */
+	g_assert_false(wait_for_runs(fixture, id, 2, 1));
+	g_assert_cmpint(scripted_hits(&fixture->http, "/ok.json"), ==, 0);
+}
+
+/*
+ * A unit a cron source could not afford runs when the budget's window opens,
+ * not at the schedule's next match.
+ *
+ * What breaks if this regresses: the units past the budget of a source on a
+ * daily schedule are fetched a day late, every day.
+ */
+static void
+test_feeds_cron_deferral_catches_up(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(VentureEntity) run = NULL;
+	g_autoptr(GDateTime) today = g_date_time_new_now_utc();
+	g_autofree gchar *schedule = NULL;
+	g_autofree gchar *settings = NULL;
+	gint64 id;
+
+	(void)user_data;
+
+	/* Half a year from now: no minute of this test matches. */
+	schedule = g_strdup_printf("0 0 1 %d *", (g_date_time_get_month(today) + 5) % 12 + 1);
+	scripted_add(&fixture->http, "/c/a.json", 200, auction_body);
+	settings = http_settings(fixture, "/c/{unit}.json", "units: [a]\nrequests_per_hour: 1\n");
+	id = create_source(fixture, "Daily", "http_json", settings, schedule);
+
+	/* An hour's budget spent an hour ago, but for three seconds. */
+	{
+		g_autoptr(VentureSeriesStore) store = NULL;
+		g_autoptr(GError) error = NULL;
+		g_autofree gchar *dir = source_store_dir(fixture, id);
+		g_autofree gchar *window = g_strdup_printf("%" G_GINT64_FORMAT,
+		                                           g_get_real_time() / G_USEC_PER_SEC - 3600 + 3);
+
+		store = venture_series_store_open(dir, &error);
+		g_assert_no_error(error);
+		g_assert_true(venture_series_store_set_meta(store, "quota_window", window, &error));
+		g_assert_true(venture_series_store_set_meta(store, "quota_spent", "1", &error));
+		g_assert_no_error(error);
+	}
+
+	run = sync_and_wait(fixture, id);
+	g_assert_cmpint(run_status(run), ==, VENTURE_DATA_SOURCE_RUN_STATUS_DEFERRED);
+	g_assert_cmpint(scripted_hits(&fixture->http, "/c/a.json"), ==, 0);
+	g_clear_object(&run);
+
+	g_assert_true(wait_for_runs(fixture, id, 2, 20));
+	run = latest_run(fixture, id);
+	g_assert_cmpint(run_status(run), ==, VENTURE_DATA_SOURCE_RUN_STATUS_OK);
+	g_assert_cmpint(scripted_hits(&fixture->http, "/c/a.json"), ==, 1);
+
+	/* Owed one run, not a new schedule. */
+	g_assert_false(wait_for_runs(fixture, id, 3, 1));
+}
+
 /*
  * A source has at most VENTURE_FEEDS_PUSHES_IN_FLIGHT pushes with the
  * worker whose runs have not come back; the next is refused as a
@@ -4171,6 +4302,10 @@ main(
 	           test_feeds_refused_rows_keep_their_state, fixture_tear_down);
 	g_test_add("/feeds/json-number-prices", Fixture, NULL, fixture_set_up,
 	           test_feeds_json_number_prices, fixture_tear_down);
+	g_test_add("/feeds/closed-store-waits-its-turn", Fixture, NULL, fixture_set_up,
+	           test_feeds_closed_store_waits_its_turn, fixture_tear_down);
+	g_test_add("/feeds/cron-deferral-catches-up", Fixture, NULL, fixture_set_up,
+	           test_feeds_cron_deferral_catches_up, fixture_tear_down);
 	g_test_add("/feeds/pushes-in-flight-are-bounded", Fixture, NULL, fixture_set_up,
 	           test_feeds_pushes_in_flight_are_bounded, fixture_tear_down);
 	g_test_add("/feeds/push-waiters-are-bounded", Fixture, NULL, fixture_set_up,
