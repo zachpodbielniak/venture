@@ -1750,6 +1750,270 @@ test_household_private_posting(BankFixture *f, gconstpointer data)
 
 }
 
+/* A sent invoice of 100 USD paid in full on 10 January; returns the payment
+ * and the sale projected from it. */
+static void
+paid_invoice(BankFixture *f, gint64 *payment_id, gint64 *sale_id)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GDateTime) day = g_date_time_new_utc(2026, 1, 10, 0, 0, 0);
+	g_autoptr(VentureMoney) price = venture_money_new_for_currency(10000, "USD");
+	g_autoptr(VentureEntity) customer = g_object_new(VENTURE_TYPE_COMPANY, "organization-id", f->org, "name", "Alder Works", NULL);
+	g_autoptr(VentureEntity) invoice = NULL, line = NULL, payment = NULL, allocation = NULL;
+	g_autoptr(VentureQuery) query = NULL;
+	g_assert_true(venture_database_save(f->database, customer, NULL, &error));
+	g_assert_no_error(error);
+	invoice = g_object_new(VENTURE_TYPE_INVOICE, "organization-id", f->org, "number", "BANK-1",
+		"company-id", venture_entity_get_id(customer), "issued-at", day, "due-at", day, NULL);
+	g_assert_true(venture_database_save(f->database, invoice, NULL, &error));
+	line = g_object_new(VENTURE_TYPE_INVOICE_LINE, "organization-id", f->org, "description", "Work",
+		"invoice-id", venture_entity_get_id(invoice), "quantity", 1.0, "unit-price", price, NULL);
+	g_assert_true(venture_database_save(f->database, line, NULL, &error));
+	g_object_set(invoice, "status", VENTURE_INVOICE_STATUS_SENT, NULL);
+	g_assert_true(venture_database_save(f->database, invoice, NULL, &error));
+	payment = g_object_new(VENTURE_TYPE_PAYMENT, "organization-id", f->org, "customer-id", venture_entity_get_id(customer),
+		"invoice-id", venture_entity_get_id(invoice), "method", "manual", "amount", price, "date", day, NULL);
+	g_assert_true(venture_database_save(f->database, payment, NULL, &error));
+	g_assert_no_error(error);
+	*payment_id = venture_entity_get_id(payment);
+	query = venture_query_new(VENTURE_TYPE_PAYMENT_ALLOCATION);
+	g_assert_true(venture_query_add_filter_int(query, "payment-id", VENTURE_FILTER_OP_EQ, *payment_id, &error));
+	allocation = venture_database_find_one(f->database, query, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(allocation);
+	g_object_get(allocation, "sale-id", sale_id, NULL);
+	g_assert_cmpint(*sale_id, >, 0);
+}
+
+static VentureEntity *
+match_one(BankFixture *f, gint64 transaction, const gchar *type, gint64 id, const gchar *amount, GError **error)
+{
+	g_autofree gchar *part = amount != NULL ? g_strdup_printf(",\"amount\":\"%s\"", amount) : g_strdup("");
+	g_autofree gchar *json = g_strdup_printf("{\"parts\":[{\"type\":\"%s\",\"id\":%" G_GINT64_FORMAT "%s}]}", type, id, part);
+	return bank_action(f, "match", transaction, json, error);
+}
+
+static guint
+candidates_of(BankFixture *f, gint64 transaction)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureEntity) line = venture_database_get(f->database, VENTURE_TYPE_BANK_TRANSACTION, transaction, &error);
+	g_autoptr(GPtrArray) found = NULL;
+	g_assert_no_error(error);
+	found = venture_bank_transaction_candidates(f->database, line, &error);
+	g_assert_no_error(error);
+	return found->len;
+}
+
+/*
+ * A receipt is a payment, the sale projected from it and the journal it
+ * posted. Whichever of them a bank line was matched to, the others are the
+ * same cash: they are not offered to a second line, automatic matching
+ * leaves that line alone and a match by hand is refused.
+ */
+static void
+test_receipt_clears_one_line(BankFixture *f, gconstpointer data)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureEntity) statement = NULL, result = NULL;
+	g_autoptr(GPtrArray) journals = NULL;
+	gint64 payment = 0, sale = 0;
+	(void)data;
+	paid_invoice(f, &payment, &sale);
+	statement = bank_import(f, "csv", "date,amount,memo,ref,id\n2026-01-10,100,Alder,x,r-1\n2026-01-11,100,Something else,x,r-2\n", "200 USD", &error);
+	g_assert_no_error(error);
+	result = match_one(f, 1, "payment", payment, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(result);
+	g_clear_object(&result);
+	g_assert_cmpuint(candidates_of(f, 2), ==, 0);
+	result = bank_action(f, "auto", venture_entity_get_id(statement), "{}", &error);
+	g_assert_no_error(error);
+	g_clear_object(&result);
+	g_assert_cmpuint(bank_count(f, VENTURE_TYPE_BANK_MATCH), ==, 1);
+	result = match_one(f, 2, "sale", sale, NULL, &error);
+	g_assert_null(result);
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
+	g_clear_error(&error);
+	journals = venture_posting_service_find_source(venture_database_get_posting_service(f->database), "payment", payment, f->org, &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(journals->len, ==, 1);
+	result = match_one(f, 2, "journal", venture_entity_get_id(g_ptr_array_index(journals, 0)), NULL, &error);
+	g_assert_null(result);
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
+	g_clear_error(&error);
+	/* The other way about: matched as the sale, the payment is spent. */
+	result = bank_action(f, "unmatch", 1, "{}", &error);
+	g_assert_no_error(error);
+	g_clear_object(&result);
+	result = match_one(f, 1, "sale", sale, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(result);
+	g_clear_object(&result);
+	g_assert_cmpuint(candidates_of(f, 2), ==, 0);
+	result = match_one(f, 2, "payment", payment, NULL, &error);
+	g_assert_null(result);
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
+}
+
+/* Matched as its sale, a payment is no longer a deposit in transit; and one
+ * receipt that arrived in two lines may still be matched in two parts. */
+static void
+test_receipt_parts_reconcile(BankFixture *f, gconstpointer data)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureEntity) statement = NULL, result = NULL;
+	g_autoptr(VentureMoney) deposits = NULL;
+	gint64 payment = 0, sale = 0;
+	(void)data;
+	paid_invoice(f, &payment, &sale);
+	statement = bank_import(f, "csv", "date,amount,memo,ref,id\n2026-01-10,60,Alder,x,p-1\n2026-01-11,41,Alder,x,p-2\n2026-01-11,40,Alder,x,p-3\n2026-01-12,-41,Returned,x,p-4\n", "100 USD", &error);
+	g_assert_no_error(error);
+	result = match_one(f, 1, "payment", payment, "60 USD", &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(result);
+	g_clear_object(&result);
+	/* 40 is left of the receipt, under whatever name. */
+	result = match_one(f, 2, "sale", sale, "41 USD", &error);
+	g_assert_null(result);
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
+	g_clear_error(&error);
+	result = match_one(f, 3, "sale", sale, "40 USD", &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(result);
+	g_clear_object(&result);
+	result = bank_action(f, "exclude", 2, "{\"reason\":\"bank error\"}", &error);
+	g_assert_no_error(error);
+	g_clear_object(&result);
+	result = bank_action(f, "exclude", 4, "{\"reason\":\"bank error\"}", &error);
+	g_assert_no_error(error);
+	g_clear_object(&result);
+	result = bank_action(f, "reconcile", venture_entity_get_id(statement), "{}", &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(result);
+	g_object_get(result, "deposits-in-transit", &deposits, NULL);
+	g_assert_cmpint(venture_money_get_amount(deposits), ==, 0);
+}
+
+/* A statement of @bank for one month of 2026 whose only movement is an error
+ * and its correction, excluded from review. */
+static VentureEntity *
+quiet_statement(BankFixture *f, gint64 bank, guint month, const gchar *closing)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonObject) args = json_object_new();
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_BANK_TRANSACTION);
+	g_autoptr(GPtrArray) lines = NULL;
+	g_autofree gchar *data = g_strdup_printf("<OFX><STMTTRN><DTPOSTED>2026%02u15<TRNAMT>5<FITID>q%u-1</STMTTRN>"
+		"<STMTTRN><DTPOSTED>2026%02u15<TRNAMT>-5<FITID>q%u-2</STMTTRN></OFX>", month, month, month, month);
+	g_autofree gchar *start = g_strdup_printf("2026-%02u-01", month), *end = g_strdup_printf("2026-%02u-28", month);
+	VentureEntity *statement;
+	guint i;
+	json_object_set_string_member(args, "format", "ofx");
+	json_object_set_string_member(args, "data", data);
+	json_object_set_string_member(args, "period_start", start);
+	json_object_set_string_member(args, "period_end", end);
+	json_object_set_string_member(args, "opening_balance", closing);
+	json_object_set_string_member(args, "closing_balance", closing);
+	statement = venture_bank_match_service_execute(venture_database_get_bank_match_service(f->database),
+		"import", bank, args, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(statement);
+	g_assert_true(venture_query_add_filter_int(query, "statement-id", VENTURE_FILTER_OP_EQ, venture_entity_get_id(statement), &error));
+	lines = venture_database_find(f->database, query, &error);
+	g_assert_no_error(error);
+	for (i = 0; i < lines->len; i++)
+	{
+		g_autoptr(VentureEntity) excluded = bank_action(f, "exclude", venture_entity_get_id(g_ptr_array_index(lines, i)),
+			"{\"reason\":\"bank error\"}", &error);
+		g_assert_no_error(error);
+	}
+	return statement;
+}
+
+/*
+ * A transfer is a line on each bank's statement. Matching the debit says
+ * nothing about the credit: the receiving bank still has a deposit in
+ * transit until its own line is matched. Finished reconciliations from when
+ * one match cleared both sides stay finished.
+ */
+static void
+test_transfer_sides(BankFixture *f, gconstpointer data)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureEntity) ledger = g_object_new(VENTURE_TYPE_ACCOUNT, "organization-id", f->org, "name", "Savings",
+		"code", "1010", "kind", VENTURE_ACCOUNT_KIND_ASSET, "active", TRUE, NULL);
+	g_autoptr(VentureEntity) other = NULL, source = NULL, january = NULL, february = NULL, march = NULL, result = NULL;
+	g_autoptr(VentureMoney) deposits = NULL, checks = NULL;
+	g_autofree gchar *body = NULL, *evidence = NULL;
+	gint64 bank;
+	(void)data;
+	g_assert_true(venture_database_save(f->database, ledger, NULL, &error));
+	other = g_object_new(VENTURE_TYPE_BANK_ACCOUNT, "organization-id", f->org, "name", "Savings", "currency", "USD",
+		"account-id", venture_entity_get_id(ledger), NULL);
+	g_assert_true(venture_database_save(f->database, other, NULL, &error));
+	g_assert_no_error(error);
+	bank = venture_entity_get_id(other);
+	source = bank_import(f, "csv", "date,amount,memo,ref,id\n2026-01-10,-100,Move,x,t-1\n", "-100 USD", &error);
+	g_assert_no_error(error);
+	body = g_strdup_printf("{\"counterparty_bank_account_id\":%" G_GINT64_FORMAT
+		",\"amount\":\"100 USD\",\"date\":\"2026-01-10\",\"from_transaction_id\":1}", bank);
+	result = bank_action(f, "transfer", venture_entity_get_id(f->bank), body, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(result);
+	g_clear_object(&result);
+	/* The bank it left has seen it. */
+	result = bank_action(f, "reconcile", venture_entity_get_id(source), "{}", &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(result);
+	g_object_get(result, "outstanding-checks", &checks, NULL);
+	g_assert_cmpint(venture_money_get_amount(checks), ==, 0);
+	g_clear_object(&result);
+	/* The bank it is going to has not. */
+	january = quiet_statement(f, bank, 1, "0 USD");
+	result = bank_action(f, "reconcile", venture_entity_get_id(january), "{}", &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(result);
+	g_object_get(result, "deposits-in-transit", &deposits, "outstanding-items", &evidence, NULL);
+	g_assert_cmpint(venture_money_get_amount(deposits), ==, 10000);
+	g_assert_nonnull(strstr(evidence, "journal_id"));
+	g_clear_object(&result);
+	/* It arrives in February, and its line is matched to the journal. */
+	{
+		g_autoptr(JsonObject) args = json_object_new();
+		json_object_set_string_member(args, "format", "ofx");
+		json_object_set_string_member(args, "data", "<OFX><STMTTRN><DTPOSTED>20260202<TRNAMT>100<FITID>in-1<MEMO>Move</STMTTRN></OFX>");
+		json_object_set_string_member(args, "period_start", "2026-02-01");
+		json_object_set_string_member(args, "period_end", "2026-02-28");
+		json_object_set_string_member(args, "opening_balance", "0 USD");
+		json_object_set_string_member(args, "closing_balance", "100 USD");
+		february = venture_bank_match_service_execute(venture_database_get_bank_match_service(f->database),
+			"import", bank, args, NULL, &error);
+		g_assert_no_error(error);
+	}
+	{
+		g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_JOURNAL);
+		g_autoptr(VentureEntity) journal = venture_database_find_one(f->database, query, &error);
+		g_assert_no_error(error);
+		result = match_one(f, 4, "journal", venture_entity_get_id(journal), NULL, &error);
+		g_assert_no_error(error);
+		g_assert_nonnull(result);
+		g_clear_object(&result);
+	}
+	result = bank_action(f, "reconcile", venture_entity_get_id(february), "{}", &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(result);
+	g_clear_object(&result);
+	/* As it was before: no match on this side, and a finished
+	 * reconciliation that did not call the transfer outstanding. */
+	g_assert_true(venture_database_execute(f->database, "DELETE FROM bank_matches WHERE transaction_id = 4", NULL, &error));
+	g_assert_no_error(error);
+	march = quiet_statement(f, bank, 3, "100 USD");
+	result = bank_action(f, "reconcile", venture_entity_get_id(march), "{}", &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(result);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1784,6 +2048,9 @@ main(int argc, char **argv)
 	g_test_add("/banking/grouped-deposit-adjustment", BankFixture, NULL, bank_setup, test_grouped_deposit_adjustment, bank_teardown);
 	g_test_add("/banking/refund-and-journal-candidates", BankFixture, NULL, bank_setup, test_refund_and_journal_candidates, bank_teardown);
 	g_test_add("/banking/searchable-window", BankFixture, NULL, bank_setup, test_searchable_window, bank_teardown);
+	g_test_add("/banking/receipt-clears-one-line", BankFixture, NULL, bank_setup, test_receipt_clears_one_line, bank_teardown);
+	g_test_add("/banking/receipt-parts-reconcile", BankFixture, NULL, bank_setup, test_receipt_parts_reconcile, bank_teardown);
+	g_test_add("/banking/transfer-sides", BankFixture, NULL, bank_setup, test_transfer_sides, bank_teardown);
 	g_test_add_func("/banking/disabled-upgrade", test_disabled_upgrade);
 	g_test_add_func("/banking/records", test_records);
 	g_test_add_func("/banking/report", test_report_registration);

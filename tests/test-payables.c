@@ -1851,6 +1851,76 @@ test_date_spellings(Fixture *f, gconstpointer unused)
 	}
 }
 
+/*
+ * A bill's cash is its payments. The cash expense a paid bill line becomes
+ * repeats them, so once the payments are matched to their bank lines a third
+ * line of the bill's amount must not be matched to that expense.
+ */
+static void
+test_bank_match_once(Fixture *f, gconstpointer unused)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureEntity) b = bill(f, "BANK");
+	g_autoptr(VentureEntity) bank = record(f, "bank_account");
+	g_autoptr(VentureEntity) ledger = record(f, "account");
+	g_autoptr(VentureEntity) expense = record(f, "expense");
+	g_autoptr(VentureEntity) statement = NULL, line = NULL, third = NULL;
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_VENDOR_BILL_LINE);
+	g_autoptr(GPtrArray) candidates = NULL;
+	g_autoptr(JsonNode) args = NULL;
+	g_autofree gchar *external = NULL, *refused = NULL;
+	VentureBankMatchService *service = venture_database_get_bank_match_service(f->db);
+	guint i;
+
+	approve(f, b);
+	line = venture_database_find_one(f->db, query, &error);
+	g_assert_no_error(error);
+	g_object_set(ledger, "code", "1090", "name", "Bill bank", "kind", VENTURE_ACCOUNT_KIND_ASSET, "active", TRUE, NULL);
+	save(f, ledger);
+	g_object_set(bank, "name", "Bill bank", "currency", "USD", "account-id", venture_entity_get_id(ledger), NULL);
+	save(f, bank);
+	args = venture_json_parse("{\"format\":\"ofx\",\"period_start\":\"2026-01-01\",\"period_end\":\"2026-01-31\","
+		"\"opening_balance\":\"0 USD\",\"closing_balance\":\"-200 USD\",\"data\":\"<OFX>"
+		"<STMTTRN><DTPOSTED>20260115<TRNAMT>-60<FITID>b1</STMTTRN>"
+		"<STMTTRN><DTPOSTED>20260115<TRNAMT>-40<FITID>b2</STMTTRN>"
+		"<STMTTRN><DTPOSTED>20260116<TRNAMT>-100<FITID>b3</STMTTRN></OFX>\"}", &error);
+	g_assert_no_error(error);
+	statement = venture_bank_match_service_execute(service, "import", venture_entity_get_id(bank),
+		json_node_get_object(args), NULL, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(statement);
+	for (i = 0; i < 2; i++)
+	{
+		g_autoptr(VentureEntity) p = payment(f, b, i == 0 ? "60 USD" : "40 USD", "2026-01-15");
+		g_autoptr(VentureEntity) matched = NULL;
+		g_autoptr(JsonNode) parts = NULL;
+		g_autofree gchar *json = NULL;
+		save(f, p);
+		json = g_strdup_printf("{\"parts\":[{\"type\":\"bill_payment\",\"id\":%" G_GINT64_FORMAT "}]}", venture_entity_get_id(p));
+		parts = venture_json_parse(json, &error);
+		matched = venture_bank_match_service_execute(service, "match", i + 1, json_node_get_object(parts), NULL, &error);
+		g_assert_no_error(error);
+		g_assert_nonnull(matched);
+	}
+	external = g_strdup_printf("bill_line:%s", venture_entity_get_uuid(line));
+	g_object_set(expense, "external-id", external, NULL);
+	save(f, expense);
+	third = venture_database_get(f->db, VENTURE_TYPE_BANK_TRANSACTION, 3, &error);
+	g_assert_no_error(error);
+	candidates = venture_bank_transaction_candidates(f->db, third, &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(candidates->len, ==, 0);
+	refused = g_strdup_printf("{\"parts\":[{\"type\":\"expense\",\"id\":%" G_GINT64_FORMAT "}]}", venture_entity_get_id(expense));
+	{
+		g_autoptr(JsonNode) parts = venture_json_parse(refused, &error);
+		g_autoptr(VentureEntity) matched = venture_bank_match_service_execute(service, "match", 3,
+			json_node_get_object(parts), NULL, &error);
+		g_assert_null(matched);
+		g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
+		g_assert_nonnull(strstr(error->message, "already matched"));
+	}
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1861,6 +1931,7 @@ main(int argc, char **argv)
 	g_test_add("/payables/approval", Fixture, NULL, setup, test_approval, teardown);
 	g_test_add("/payables/recoverable-tax", Fixture, NULL, setup, test_recoverable_tax, teardown);
 	g_test_add("/payables/existing-namespaced-chart", Fixture, NULL, setup, test_existing_namespaced_chart, teardown);
+	g_test_add("/payables/bank-match-once", Fixture, NULL, setup, test_bank_match_once, teardown);
 	g_test_add("/payables/partial-payment", Fixture, NULL, setup, test_partial_payment, teardown);
 	g_test_add("/payables/currency", Fixture, NULL, setup, test_currency, teardown);
 	g_test_add("/payables/atomic", Fixture, NULL, setup, test_atomic, teardown);

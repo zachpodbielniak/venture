@@ -468,13 +468,15 @@ document_amount(VentureDatabase *db, VentureEntity *record, gint64 ledger_id, GE
 	return venture_bank_candidate_amount(record);
 }
 
+#include "venture-bank-cash.inc"
+
 GPtrArray *
 venture_bank_transaction_candidates_search(VentureDatabase *db, VentureEntity *transaction, const gchar *search, GError **error)
 {
 	g_auto(GStrv) names = venture_entity_registry_list_names(venture_entity_registry_get_default());
 	g_autoptr(VentureMoney) amount = NULL;
 	g_autoptr(GDateTime) date = NULL;
-	g_autoptr(GPtrArray) matches = NULL;
+	g_autoptr(CashIndex) cash = NULL;
 	g_autoptr(GPtrArray) result = g_ptr_array_new_with_free_func(g_object_unref);
 	g_autoptr(VentureEntity) bank = NULL;
 	gint64 org = venture_entity_get_organization_id(transaction);
@@ -491,8 +493,8 @@ venture_bank_transaction_candidates_search(VentureDatabase *db, VentureEntity *t
 	bank = venture_database_get(db, VENTURE_TYPE_BANK_ACCOUNT, number(transaction, "bank-account-id"), error);
 	if (bank == NULL) return NULL;
 	ledger = number(bank, "account-id");
-	matches = rows(db, VENTURE_TYPE_BANK_MATCH, org, NULL, 0, error);
-	if (matches == NULL) return NULL;
+	cash = cash_index_new(db, org);
+	if (!cash_load_all(cash, error)) return NULL;
 	for (i = 0; names[i] != NULL; i++)
 	{
 		GType type = venture_entity_registry_lookup(venture_entity_registry_get_default(), names[i]);
@@ -510,8 +512,8 @@ venture_bank_transaction_candidates_search(VentureDatabase *db, VentureEntity *t
 			g_autoptr(VentureMoney) value = document_amount(db, record, ledger, error);
 			g_autoptr(GDateTime) when = venture_bank_candidate_date(record);
 			g_autoptr(VentureMoney) delta = NULL;
-			gboolean used = FALSE;
-			guint k;
+			g_autoptr(VentureMoney) own = NULL, family = NULL;
+			g_autofree gchar *key = NULL;
 			if (error != NULL && *error != NULL) return NULL;
 			if (value == NULL || when == NULL || strcmp(venture_money_get_currency(value), venture_money_get_currency(amount))) continue;
 			if (!strcmp(names[i], "journal"))
@@ -528,14 +530,12 @@ venture_bank_transaction_candidates_search(VentureDatabase *db, VentureEntity *t
 			if (delta == NULL) return NULL;
 			/* Near means at most 100 minor units, never a percentage float. */
 			if (venture_money_get_amount(delta) > 100 || venture_money_get_amount(delta) < -100) continue;
-			for (k = 0; k < matches->len; k++)
-			{
-				VentureEntity *match = g_ptr_array_index(matches, k);
-				g_autofree gchar *record_type = NULL;
-				g_object_get(match, "record-type", &record_type, NULL);
-				if (!g_strcmp0(record_type, names[i]) && number(match, "record-id") == venture_entity_get_id(record)) used = TRUE;
-			}
-			if (!used) g_ptr_array_add(result, g_object_ref(record));
+			/* Not offered once it is matched, nor once another record of
+			 * the same cash has cleared it. */
+			key = cash_key(record, ledger);
+			if (cash_used(cash, key)) continue;
+			if (!cash_left(cash, key, value, &own, &family, error)) return NULL;
+			if (cash_fits(value, family)) g_ptr_array_add(result, g_object_ref(record));
 		}
 	}
 	return g_steal_pointer(&result);
@@ -594,6 +594,7 @@ match_records(VentureBankMatchService *self, VentureEntity *transaction, JsonArr
 	g_autoptr(VentureMoney) amount = NULL;
 	g_autoptr(VentureMoney) sum = NULL;
 	g_autoptr(GPtrArray) pending = g_ptr_array_new_with_free_func(g_object_unref);
+	g_autoptr(CashIndex) cash = cash_index_new(self->database, venture_entity_get_organization_id(transaction));
 	g_autoptr(VentureEntity) bank = NULL;
 	guint i;
 	gint64 first = 0, org = venture_entity_get_organization_id(transaction);
@@ -616,10 +617,9 @@ match_records(VentureBankMatchService *self, VentureEntity *transaction, JsonArr
 		g_autoptr(VentureEntity) match = NULL;
 		g_autoptr(VentureMoney) value = NULL;
 		g_autoptr(VentureMoney) contribution = NULL;
-		g_autoptr(VentureMoney) remaining = NULL;
+		g_autoptr(VentureMoney) remaining = NULL, shared = NULL;
 		g_autoptr(VentureMoney) next = NULL;
-		g_autoptr(GPtrArray) existing = NULL;
-		guint j;
+		g_autofree gchar *key = NULL;
 		if (!JSON_NODE_HOLDS_OBJECT(node)) return refuse(error, "match parts must be objects");
 		part = json_node_get_object(node);
 		name = option(part, "type");
@@ -663,28 +663,17 @@ match_records(VentureBankMatchService *self, VentureEntity *transaction, JsonArr
 		if ((venture_money_get_amount(value) >= 0 && (venture_money_get_amount(contribution) <= 0 || venture_money_compare(contribution, value) > 0)) ||
 			(venture_money_get_amount(value) < 0 && (venture_money_get_amount(contribution) >= 0 || venture_money_compare(contribution, value) < 0)))
 			return refuse(error, "match amount exceeds the document");
-		existing = rows(self->database, VENTURE_TYPE_BANK_MATCH, org, "record-id", venture_entity_get_id(target), error);
-		if (existing == NULL) return FALSE;
-		remaining = venture_money_copy(value);
-		for (j = 0; j < existing->len + pending->len; j++)
-		{
-			VentureEntity *old = j < existing->len ? g_ptr_array_index(existing, j) : g_ptr_array_index(pending, j - existing->len);
-			g_autofree gchar *old_type = NULL;
-			g_object_get(old, "record-type", &old_type, NULL);
-			if (!g_strcmp0(old_type, name) && number(old, "record-id") == venture_entity_get_id(target))
-			{
-				g_autoptr(VentureMoney) used = NULL;
-				VentureMoney *available;
-				g_object_get(old, "amount", &used, NULL);
-				available = venture_money_subtract(remaining, used, error);
-				if (available == NULL) return FALSE;
-				g_clear_pointer(&remaining, venture_money_free);
-				remaining = available;
-			}
-		}
-		if ((venture_money_get_amount(value) > 0 && venture_money_compare(contribution, remaining) > 0) ||
-			(venture_money_get_amount(value) < 0 && venture_money_compare(contribution, remaining) < 0))
+		key = cash_key(target, ledger);
+		if (!cash_load_family(cash, target, key, error) ||
+			!cash_left(cash, key, value, &remaining, &shared, error)) return FALSE;
+		if (!cash_fits(contribution, remaining))
 			return refuse(error, "match exceeds the document's remaining unmatched amount");
+		/* The same receipt under another name: its payment, a sale projected
+		 * from it, or the journal it posted. */
+		if (!cash_fits(contribution, shared))
+			return refuse(error, "this cash is already matched through another record of the same payment");
+		/* The parts still to come must see this one. */
+		cash_add_use(cash, key, contribution, NULL);
 		next = venture_money_add(sum, contribution, error);
 		if (next == NULL) return FALSE;
 		g_clear_pointer(&sum, venture_money_free);
@@ -1059,47 +1048,60 @@ import_statement(VentureBankMatchService *self, VentureEntity *bank, JsonObject 
 	return g_steal_pointer(&statement);
 }
 
+/* Journals that move cash a bank statement is expected to show: those of
+ * cash documents and of transfers. A household transfer posts one journal a
+ * side, filed under the bank account rather than the transfer. */
 static gboolean
-cash_document_source(const gchar *source_type)
+cash_document_source(const gchar *source_type, const gchar *rule_name)
 {
 	return source_type != NULL && (!strcmp(source_type, "expense") || !strcmp(source_type, "payment") ||
 		!strcmp(source_type, "sale") || !strcmp(source_type, "vendor_bill_payment") ||
-		!strcmp(source_type, "bill_payment") || !strcmp(source_type, "bank_transfer"));
+		!strcmp(source_type, "bill_payment") || !strcmp(source_type, "bank_transfer") ||
+		(!strcmp(source_type, "bank_account") && !g_strcmp0(rule_name, "bank_transfer")));
 }
 
+/* Whether an outstanding-items list names @journal_id. */
 static gboolean
-cleared_amount(VentureBankMatchService *self, const gchar *source_type, gint64 source_id,
-	gint64 org, GDateTime *end, gint64 *cleared, GError **error)
+evidence_names(const gchar *evidence, gint64 journal_id)
 {
-	g_autoptr(GPtrArray) matches = NULL;
+	g_autoptr(JsonNode) node = evidence != NULL && *evidence ? venture_json_parse(evidence, NULL) : NULL;
+	JsonArray *items;
 	guint i;
-	*cleared = 0;
-	if (source_type == NULL || source_id <= 0)
-		return TRUE;
-	matches = rows(self->database, VENTURE_TYPE_BANK_MATCH, org, "record-id", source_id, error);
-	if (matches == NULL)
-		return FALSE;
-	for (i = 0; i < matches->len; i++)
+	if (node == NULL || !JSON_NODE_HOLDS_ARRAY(node)) return FALSE;
+	items = json_node_get_array(node);
+	for (i = 0; i < json_array_get_length(items); i++)
 	{
-		VentureEntity *match = g_ptr_array_index(matches, i);
-		g_autofree gchar *type = NULL;
-		g_autoptr(GDateTime) when = NULL;
-		g_autoptr(VentureMoney) amount = NULL;
-		g_object_get(match, "record-type", &type, "cleared-at", &when, "amount", &amount, NULL);
-		if (g_strcmp0(type, source_type) != 0)
-			continue;
-		if (when == NULL)
-		{
-			g_autoptr(VentureEntity) txn = venture_database_get(self->database, VENTURE_TYPE_BANK_TRANSACTION,
-				number(match, "transaction-id"), error);
-			if (txn == NULL)
-				return FALSE;
-			g_object_get(txn, "date", &when, NULL);
-		}
-		if (when != NULL && g_date_time_compare(when, end) <= 0 && amount != NULL)
-			*cleared += llabs(venture_money_get_amount(amount));
+		JsonNode *item = json_array_get_element(items, i);
+		if (JSON_NODE_HOLDS_OBJECT(item) &&
+			venture_json_object_get_int(json_node_get_object(item), "journal_id", 0) == journal_id) return TRUE;
 	}
-	return TRUE;
+	return FALSE;
+}
+
+/*
+ * A transfer matched on one statement used to clear both. The other bank
+ * may have been reconciled on that footing, perhaps with its own line
+ * excluded, and finished evidence is not reopened by a stricter rule: a
+ * reconciliation that balanced over the transfer without listing it as
+ * outstanding saw it on its statement.
+ */
+static gboolean
+settled_by_reconciliation(GPtrArray *reconciliations, VentureEntity *journal, GDateTime *date, GDateTime *end)
+{
+	GDateTime *created = venture_entity_get_created_at(journal);
+	guint i;
+	for (i = 0; i < reconciliations->len; i++)
+	{
+		VentureEntity *rec = g_ptr_array_index(reconciliations, i);
+		g_autoptr(GDateTime) rec_end = NULL, at = NULL;
+		g_autofree gchar *evidence = NULL;
+		if (!state_is(rec, "reconciled")) continue;
+		g_object_get(rec, "period-end", &rec_end, "reconciled-at", &at, "outstanding-items", &evidence, NULL);
+		if (rec_end == NULL || at == NULL || created == NULL || g_date_time_compare(rec_end, date) < 0 ||
+			g_date_time_compare(rec_end, end) > 0 || g_date_time_compare(at, created) < 0) continue;
+		if (!evidence_names(evidence, venture_entity_get_id(journal))) return TRUE;
+	}
+	return FALSE;
 }
 
 static gboolean
@@ -1113,11 +1115,19 @@ outstanding_items(VentureBankMatchService *self, VentureEntity *bank, GDateTime 
 	g_autoptr(VentureMoney) out = NULL;
 	g_autoptr(VentureMoney) inn = NULL;
 	g_autofree gchar *currency = NULL;
+	g_autoptr(CashIndex) cash = NULL;
+	g_autoptr(GPtrArray) reconciliations = NULL;
+	g_autoptr(GHashTable) pools = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	gint64 account_id, org;
 	guint i;
 	g_object_get(bank, "currency", &currency, "account-id", &account_id, NULL);
 	(void)start;
 	org = venture_entity_get_organization_id(bank);
+	cash = cash_index_new(self->database, org);
+	if (!cash_load_all(cash, error)) return FALSE;
+	reconciliations = rows(self->database, VENTURE_TYPE_RECONCILIATION, org, "bank-account-id",
+		venture_entity_get_id(bank), error);
+	if (reconciliations == NULL) return FALSE;
 	out = venture_money_new_zero(currency);
 	inn = venture_money_new_zero(currency);
 	json_builder_begin_array(builder);
@@ -1133,22 +1143,36 @@ outstanding_items(VentureBankMatchService *self, VentureEntity *bank, GDateTime 
 		g_autoptr(GDateTime) date = NULL;
 		g_autoptr(GPtrArray) lines = NULL;
 		g_autoptr(VentureQuery) lines_query = NULL;
-		g_autofree gchar *source_type = NULL;
-		gint64 source_id;
+		g_autofree gchar *source_type = NULL, *rule_name = NULL, *key = NULL;
+		const gchar *root;
+		gint64 *pool;
 		gint64 remaining_cleared = 0;
 		gint64 reverses_id = 0;
+		gboolean transfer;
 		VentureJournalState state;
 		guint j;
 		g_object_get(journal, "state", &state, "occurred-at", &date, "source-type", &source_type,
-			"source-id", &source_id, "reverses-id", &reverses_id, NULL);
+			"rule-name", &rule_name, "reverses-id", &reverses_id, NULL);
 		if (state != VENTURE_JOURNAL_POSTED || reverses_id != 0 || date == NULL)
 			continue;
 		if (g_date_time_compare(date, end) > 0)
 			continue;
-		if (!cash_document_source(source_type))
+		if (!cash_document_source(source_type, rule_name))
 			continue;
-		if (!cleared_amount(self, source_type, source_id, org, end, &remaining_cleared, error))
-			return FALSE;
+		transfer = !g_strcmp0(rule_name, "bank_transfer");
+		/* The document's own matches clear its journal, and so do those of
+		 * the records projected from it. What the projections cleared is
+		 * spent once, however many payments share it. */
+		key = cash_journal_key(journal, account_id);
+		remaining_cleared = cash_cleared(cash, key, FALSE, end);
+		root = cash_root(cash, key);
+		pool = g_hash_table_lookup(pools, root);
+		if (pool == NULL)
+		{
+			pool = g_new0(gint64, 1);
+			*pool = cash_cleared(cash, key, TRUE, end);
+			g_hash_table_insert(pools, g_strdup(root), pool);
+		}
 		lines_query = venture_query_new(VENTURE_TYPE_JOURNAL_LINE);
 		venture_query_set_limit(lines_query, 0);
 		venture_query_add_filter_int(lines_query, "journal-id", VENTURE_FILTER_OP_EQ, venture_entity_get_id(journal), NULL);
@@ -1173,7 +1197,15 @@ outstanding_items(VentureBankMatchService *self, VentureEntity *bank, GDateTime 
 					apply = line_amount;
 				remaining_cleared -= apply;
 				remaining = line_amount - apply;
+				if (remaining > 0)
+				{
+					gint64 projected = MIN(remaining, *pool);
+					*pool -= projected;
+					remaining -= projected;
+				}
 				if (remaining <= 0)
+					continue;
+				if (transfer && settled_by_reconciliation(reconciliations, journal, date, end))
 					continue;
 				uncleared = venture_money_new(remaining, venture_money_get_currency(amount),
 					venture_money_get_exponent(amount));

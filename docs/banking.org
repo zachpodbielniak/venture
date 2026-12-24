@@ -185,6 +185,14 @@ The ordinary migration suite checks upgrade and restart with retained data.
 
 Matching refuses soft-deleted cash documents even though their records remain available for historical lookup. A failed match leaves the transaction and match evidence unchanged.
 
+* One receipt, one bank line
+
+A receipt is on file more than once: the payment, the cash sale projected from its allocation, and the journal it posted. So are a refund and its cash adjustment, and a bill payment and the expense a paid bill line became. They are one movement of cash. Whichever of them a bank line is matched to, the amount is taken from all of them: the others are no longer offered, suggested or matched automatically, a match by hand past what is left is refused with "this cash is already matched through another record of the same payment", and reconciliation counts the cash as cleared once.
+
+A payment that arrived in several lines may still be matched in parts, and a line may still be split over several records. What is shared is the total. A payment that settled two invoices has two projected sales; each may be matched on its own, up to the payment. Before any match both the payment and its sale are offered; choose either.
+
+Matches made before this rule are not changed. A receipt matched twice then stays matched twice until one of them is undone with =unmatch=.
+
 * Outstanding items
 
 Finalize requires =statement = book + outstanding checks − deposits in transit=.
@@ -196,6 +204,10 @@ required reason; the bank reconciliation report exposes outstanding check and
 deposit-in-transit totals.
 
 * Transfer matching
+
+A transfer is one line on each of two statements, and each side clears on its own. Until the receiving bank's line is matched, its reconciliation shows a deposit in transit; the sending bank shows an outstanding check until its line is matched. This holds for household transfers between a private and a shared account too. Link both lines when making the transfer (=from_transaction_id=, =to_transaction_id=), or match a line that arrives later to the transfer's journal: =match= with ={"parts":[{"type":"journal","id":N}]}=.
+
+One match used to clear both sides. A finished reconciliation that balanced on that footing, without listing the transfer as outstanding, still counts as having seen it, so later statements of that bank are not thrown out by it. A side that was never reconciled becomes outstanding until its line is matched.
 
 A transfer requires two bank accounts in the same currency, a positive amount and a nonnegative fee in that currency. Linked statement rows must belong to the corresponding bank and organization and match the signed amount exactly: the source debit includes the fee, and the destination credit is the transfer amount. A refused link rolls back the transfer, journal and every earlier link together. An explicitly invalid date is refused.
 
