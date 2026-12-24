@@ -1556,6 +1556,86 @@ test_ai_briefing_reads_the_actions(
 	g_assert_nonnull(strstr(fixture->provider->prompt, "Checkout is down"));
 }
 
+/*
+ * Every bound in these prompts counts bytes. Cut inside a character, the
+ * prompt is not UTF-8 and cannot be put in a JSON request. Shifting the
+ * text by one byte each time puts a cut inside a character in most rounds,
+ * whatever comes before it.
+ */
+static void
+test_ai_prompts_stay_utf8(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	guint shift;
+
+	(void)user_data;
+
+	for (shift = 0; shift < 4; shift++)
+	{
+		g_autoptr(GString) wide = g_string_new(NULL);
+		g_autoptr(VentureEntity) build = NULL;
+		g_autoptr(VentureEntity) release = NULL;
+		g_autoptr(VentureIncident) incident = NULL;
+		g_autoptr(JsonNode) triage = NULL;
+		g_autoptr(GError) error = NULL;
+		g_autofree gchar *notes = NULL;
+		g_autofree gchar *postmortem = NULL;
+		g_autofree gchar *number = NULL;
+		g_autoptr(VentureTicket) ticket = NULL;
+		gint64 release_id;
+		guint i;
+
+		for (i = 0; i < shift; i++)
+			g_string_append_c(wide, 'x');
+
+		/* Four bytes each, 20000 in all: past every bound. */
+		for (i = 0; i < 5000; i++)
+			g_string_append(wide, "\xf0\x9f\x94\xa5");
+
+		/* The end of a long log. */
+		fixture_answer(fixture, "{\"category\":\"test\",\"summary\":\"s\"}");
+		build = reload(fixture, VENTURE_TYPE_BUILD,
+			make_build(fixture, VENTURE_BUILD_STATUS_FAILED, "main", 0, wide->str));
+		triage = venture_ai_factory_build_triage(fixture->context, build, &error);
+		g_assert_no_error(error);
+		g_assert_nonnull(triage);
+		g_assert_true(g_utf8_validate(fixture->provider->prompt, -1, NULL));
+
+		/* A ticket's description, then the whole transcript. */
+		number = g_strdup_printf("9.0.%u", shift);
+		release_id = make_release(fixture, number, VENTURE_RELEASE_STATUS_IN_PROGRESS, NULL);
+		ticket = venture_ticket_new();
+		g_object_set(ticket, "title", "Wide", "description", wide->str,
+		             "status", VENTURE_TICKET_STATUS_DONE,
+		             "issue-type", VENTURE_ISSUE_TYPE_BUG, "release-id", release_id, NULL);
+		save(fixture, ticket);
+		release = reload(fixture, VENTURE_TYPE_RELEASE, release_id);
+		fixture_answer(fixture, "Notes");
+		notes = venture_ai_factory_release_notes(fixture->context, release, NULL, &error);
+		g_assert_no_error(error);
+		g_assert_true(g_utf8_validate(fixture->provider->prompt, -1, NULL));
+
+		g_object_set(release, "changelog", wide->str, NULL);
+		save(fixture, release);
+		g_free(notes);
+		notes = venture_ai_factory_release_notes(fixture->context, release, NULL, &error);
+		g_assert_no_error(error);
+		g_assert_nonnull(strstr(fixture->provider->prompt, "the rest is omitted"));
+		g_assert_true(g_utf8_validate(fixture->provider->prompt, -1, NULL));
+
+		/* The head of the changelog, in a postmortem. */
+		incident = venture_incident_new();
+		g_object_set(incident, "title", "Wide", "severity", VENTURE_INCIDENT_SEVERITY_SEV2,
+		             "status", VENTURE_INCIDENT_STATUS_OPEN, "release-id", release_id, NULL);
+		save(fixture, incident);
+		postmortem = venture_ai_factory_postmortem(fixture->context, VENTURE_ENTITY(incident), &error);
+		g_assert_no_error(error);
+		g_assert_nonnull(strstr(fixture->provider->prompt, "What it changed"));
+		g_assert_true(g_utf8_validate(fixture->provider->prompt, -1, NULL));
+	}
+}
+
 int
 main(
 	int	  argc,
@@ -1601,5 +1681,6 @@ main(
 	ADD("/factory-ops/ai/briefing-reads-the-actions",
 	    test_ai_briefing_reads_the_actions);
 
+	ADD("/factory-ops/ai/prompts-stay-utf8", test_ai_prompts_stay_utf8);
 	return g_test_run();
 }

@@ -93,6 +93,22 @@ venture_ai_factory_line_time(
 }
 
 /*
+ * The byte offset at or before @at where a character of @text starts. The
+ * bounds here count bytes, and a cut inside a character makes the prompt
+ * invalid UTF-8, which cannot be put in a JSON request.
+ */
+static gsize
+venture_ai_factory_boundary(
+	const gchar	*text,
+	gsize		 at
+){
+	while ((at > 0) && (0x80 == ((guchar)text[at] & 0xc0)))
+		at--;
+
+	return at;
+}
+
+/*
  * Closes a bounded transcript, saying so when it was cut.
  */
 static gchar *
@@ -100,7 +116,8 @@ venture_ai_factory_finish(GString *text)
 {
 	if (text->len > VENTURE_AI_FACTORY_MAX_CHARS)
 	{
-		g_string_truncate(text, VENTURE_AI_FACTORY_MAX_CHARS);
+		g_string_truncate(text, venture_ai_factory_boundary(text->str,
+			VENTURE_AI_FACTORY_MAX_CHARS));
 		g_string_append(text, "\n[...the rest is omitted]\n");
 	}
 
@@ -186,7 +203,9 @@ venture_ai_factory_release_notes(
 			g_autofree gchar *first = NULL;
 			gchar *newline;
 
-			first = g_strndup(description, 240);
+			first = (strlen(description) > 240)
+				? g_strndup(description, venture_ai_factory_boundary(description, 240))
+				: g_strdup(description);
 			newline = strchr(first, '\n');
 
 			if (NULL != newline)
@@ -403,7 +422,9 @@ venture_ai_factory_postmortem(
 		{
 			g_autofree gchar *head = NULL;
 
-			head = g_strndup(changelog, 2000);
+			head = (strlen(changelog) > 2000)
+				? g_strndup(changelog, venture_ai_factory_boundary(changelog, 2000))
+				: g_strdup(changelog);
 			g_string_append_printf(text, "What it changed:\n%s\n", head);
 		}
 	}
@@ -555,8 +576,8 @@ venture_ai_factory_build_triage(
 	 * and cache noise. So a long one keeps its tail. */
 	if (strlen(log_excerpt) > VENTURE_AI_FACTORY_MAX_CHARS)
 		g_string_append_printf(text, "\nLog (the end of it):\n%s\n",
-			log_excerpt + strlen(log_excerpt) - VENTURE_AI_FACTORY_MAX_CHARS
-			+ 1000);
+			log_excerpt + venture_ai_factory_boundary(log_excerpt,
+				strlen(log_excerpt) - VENTURE_AI_FACTORY_MAX_CHARS + 1000));
 	else
 		g_string_append_printf(text, "\nLog:\n%s\n", log_excerpt);
 
