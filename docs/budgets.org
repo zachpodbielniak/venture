@@ -14,6 +14,14 @@ Period strings must match =YYYY= or =YYYY-MM= exactly (years 1 to 9998, months 1
 =VentureLedgerBalances=. Expense actuals are period debits less credits;
 income actuals are credits less debits -- each account's normal side, =vk_ledger_normal_balance= -- computed as checked money at the balances' exponent, never as raw minor units: 40.005 USD spent is 40.005 USD, not 400.05. Balances in another currency than the line's are refused rather than relabelled. Variance is actual less budget.
 
+A posting is charged to one line only, so the actuals add up to what was posted to the budgeted accounts:
+
+- A line with a dimension answers for what was posted to its account in that dimension. A line that names none has its plan's default dimension, when the plan has one.
+- A line with no dimension at all answers for the rest of its account: everything posted there less the dimensions other lines of that account name. Alone, it is the whole account.
+- Several lines for the same account and dimension (a month's and the year's, or two plans') share that actual: each takes up to its own amount, the oldest line first, and the last takes what is left.
+
+With the =dimension= option the report shows that dimension's lines only. The cash forecast below reads the same actuals.
+
 * Cash forecast
 
 The cash forecast starts from unpaid receivables and payables (control-account
