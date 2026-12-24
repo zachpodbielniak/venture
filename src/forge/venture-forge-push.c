@@ -211,8 +211,12 @@ push_branch_closes(
 	return FALSE;
 }
 
-/* The commit already recorded on @ticket_id from @repo_id, if any. */
-static gboolean
+/*
+ * The commit already recorded on @ticket_id from @repo_id, or NULL -- with
+ * no error when there is none. A deleted record counts: whoever deleted it
+ * did not ask for the next delivery to put it back.
+ */
+static VentureEntity *
 push_commit_recorded(
 	VentureDatabase	 *database,
 	gint64		  ticket_id,
@@ -221,20 +225,12 @@ push_commit_recorded(
 	GError		**error
 ){
 	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_TICKET_COMMIT);
-	g_autoptr(GError) local = NULL;
-	gint64 count;
 
 	venture_query_add_filter_int(query, "ticket-id", VENTURE_FILTER_OP_EQ, ticket_id, NULL);
 	venture_query_add_filter_int(query, "repo-id", VENTURE_FILTER_OP_EQ, repo_id, NULL);
 	venture_query_add_filter_string(query, "sha", VENTURE_FILTER_OP_EQ, sha, NULL);
 	venture_query_set_include_deleted(query, TRUE);
-	count = venture_database_count(database, query, &local);
-	if (NULL != local)
-	{
-		g_propagate_error(error, g_steal_pointer(&local));
-		return TRUE;
-	}
-	return count > 0;
+	return venture_database_find_one(database, query, error);
 }
 
 /* The first line of a commit message, bounded. */
@@ -285,6 +281,7 @@ push_apply_reference(
 ){
 	g_autoptr(VentureEntity) ticket = NULL;
 	g_autoptr(VentureTicketCommit) record = NULL;
+	g_autoptr(VentureEntity) recorded = NULL;
 	g_autoptr(GError) local = NULL;
 	g_autofree gchar *summary = NULL;
 	const gchar *sha = venture_json_object_get_string(commit, "id", "");
@@ -308,31 +305,53 @@ push_apply_reference(
 		return TRUE;
 	}
 
-	/* Already recorded: a redelivery, or the same commit pushed to a
-	 * second branch. It neither links again nor closes again. */
-	if (push_commit_recorded(database, reference->ticket_id, repo_id, sha, &local))
+	recorded = push_commit_recorded(database, reference->ticket_id, repo_id, sha, &local);
+	if (NULL != local)
 	{
-		if (NULL != local)
-		{
-			g_propagate_error(error, g_steal_pointer(&local));
-			return FALSE;
-		}
-		result->ignored++;
-		return TRUE;
-	}
-
-	summary = push_summary(venture_json_object_get_string(commit, "message", ""));
-	record = venture_ticket_commit_new();
-	venture_entity_set_organization_id(VENTURE_ENTITY(record), organization);
-	g_object_set(record, "ticket-id", reference->ticket_id, "repo-id", repo_id,
-	             "sha", sha, "branch", branch,
-	             "url", venture_json_object_get_string(commit, "url", ""),
-	             "summary", summary, "author", push_author(commit),
-	             "closes", closes,
-	             "delivery-id", (NULL != delivery_id) ? delivery_id : "", NULL);
-	if (!venture_database_save(database, VENTURE_ENTITY(record), actor, error))
+		g_propagate_error(error, g_steal_pointer(&local));
 		return FALSE;
-	result->linked++;
+	}
+	if (NULL != recorded)
+	{
+		gboolean closed_already = FALSE;
+
+		/*
+		 * Already recorded: a redelivery, or the same commit pushed to a
+		 * second branch. It never links again, and never closes twice --
+		 * a ticket somebody reopened since stays open.
+		 *
+		 * The one thing left to do is the close the first delivery could
+		 * not make: the commit arrived on a feature branch, which only
+		 * links, and is now on a branch that closes. The record is
+		 * marked as having closed, so the delivery after this one is a
+		 * repeat like any other.
+		 */
+		g_object_get(recorded, "closes", &closed_already, NULL);
+		if (!closes || closed_already || venture_entity_is_deleted(recorded))
+		{
+			result->ignored++;
+			return TRUE;
+		}
+		g_object_set(recorded, "closes", TRUE, "branch", branch,
+		             "delivery-id", (NULL != delivery_id) ? delivery_id : "", NULL);
+		if (!venture_database_save(database, recorded, actor, error))
+			return FALSE;
+	}
+	else
+	{
+		summary = push_summary(venture_json_object_get_string(commit, "message", ""));
+		record = venture_ticket_commit_new();
+		venture_entity_set_organization_id(VENTURE_ENTITY(record), organization);
+		g_object_set(record, "ticket-id", reference->ticket_id, "repo-id", repo_id,
+		             "sha", sha, "branch", branch,
+		             "url", venture_json_object_get_string(commit, "url", ""),
+		             "summary", summary, "author", push_author(commit),
+		             "closes", closes,
+		             "delivery-id", (NULL != delivery_id) ? delivery_id : "", NULL);
+		if (!venture_database_save(database, VENTURE_ENTITY(record), actor, error))
+			return FALSE;
+		result->linked++;
+	}
 
 	/* A closed ticket stays as it is: done is done, and cancelled is a
 	 * decision somebody made that a commit does not overturn. */

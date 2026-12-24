@@ -365,7 +365,7 @@ The keywords are =close=, =closes=, =closed=, =fix=, =fixes=, =fixed=, =resolve=
 *What it never does.*
 
 - It never touches another organization's ticket. Ticket numbers are ids, shared across organizations, so =closes T-12= where ticket 12 is somebody else's records nothing and closes nothing, and says nothing to the pusher about which it was.
-- It never applies a commit twice. A commit already recorded on a ticket is skipped whole: a redelivered push (the forge retries one it thinks failed), or the same commit pushed to a second branch, neither links again nor closes a ticket somebody has reopened since.
+- It never applies a commit twice. A commit is recorded on a ticket once, and closes it at most once: a redelivered push (the forge retries one it thinks failed), or the same commit pushed to a second branch, neither links again nor closes a ticket somebody has reopened since. A commit recorded from a feature branch has not closed anything yet, so its later push to a branch that closes does close the ticket; the existing record is updated (=closes=, =branch=, =delivery_id=) rather than a second one added.
 - It never reopens or overrides a closed ticket. A /Done/ or /Cancelled/ ticket is linked and left as it is.
 - A push made by VENTURE's own forge account is ignored, by the same loop guard as an issue event.
 
