@@ -125,6 +125,29 @@ test_transactions_list_equity(Fixture *f, gconstpointer data)
 	g_assert_nonnull(strstr(text, "-25000"));
 	/* 1000.00 in, 250.00 out. */
 	g_assert_nonnull(strstr(text, "75000"));
+	/* Moved between the owner's own cash accounts: listed, not earned. */
+	{
+		g_autoptr(VentureMoney) moved = venture_money_new_for_currency(5000, "USD");
+		g_autoptr(VentureEntity) transfer = NULL;
+		g_autoptr(VentureReportResult) after = NULL;
+		GPtrArray *metrics;
+		guint i, nets = 0;
+		gint64 cash = account(f, "1000");
+		transfer = venture_capital_service_post(venture_capital_service_get(f->db), f->org,
+			VENTURE_EQUITY_KIND_TRANSFER, moved, when, "Cash transfer", cash, cash, NULL, &error);
+		g_assert_no_error(error);
+		after = venture_report_generate(report, f->context, NULL, NULL, &error);
+		g_assert_no_error(error);
+		g_assert_cmpuint(venture_report_result_get_row_count(after), ==, 3);
+		metrics = venture_report_result_get_metrics(after);
+		for (i = 0; i < metrics->len; i++)
+			if (g_strcmp0(venture_metric_get_key(g_ptr_array_index(metrics, i)), "net_USD") == 0)
+			{
+				g_assert_cmpint(venture_metric_get_money(g_ptr_array_index(metrics, i))->amount, ==, 75000);
+				nets++;
+			}
+		g_assert_cmpuint(nets, ==, 1);
+	}
 	html = venture_report_result_render_html_body(result, TRUE, TRUE, 0);
 	link = g_strdup_printf("href=\"/e/equity_transaction/%" G_GINT64_FORMAT "\"", venture_entity_get_id(draw));
 	g_assert_nonnull(strstr(html, link));

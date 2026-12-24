@@ -34,6 +34,7 @@ typedef struct
 	VentureMoney	*amount;	/* signed: in positive, out negative */
 	gchar		*account;
 	const gchar	*matched;	/* matched, unmatched, or "" when it does not apply */
+	gboolean	 internal;	/* moved between the organization's own accounts: no part of the net */
 	gchar		*recorded_by;
 } TransactionRow;
 
@@ -337,6 +338,7 @@ tx_more(VentureDatabase *database, GHashTable *names, gint64 organization, Ventu
 		 * nor out, so its amount is shown as moved, unsigned. */
 		row = tx_row("transfer", "bank_transfer", record, at, amount, 1, g_strdup(""),
 			tx_text(record, "memo"), g_strdup_printf("%s \xe2\x86\x92 %s", from, to));
+		row->internal = TRUE;
 		if (tx_keep(row, matched, search)) g_ptr_array_add(rows, row); else transaction_row_free(row);
 		if ((NULL != fee) && (0 != fee->amount))
 		{
@@ -387,6 +389,7 @@ tx_more(VentureDatabase *database, GHashTable *names, gint64 organization, Ventu
 				(0 == g_strcmp0(what, "transfer"))
 					? g_strdup_printf("%s \xe2\x86\x92 %s", from, to)
 					: tx_name(database, names, VENTURE_TYPE_ACCOUNT, cash));
+			row->internal = (0 == g_strcmp0(what, "transfer"));
 		}
 		if (tx_keep(row, matched, search)) g_ptr_array_add(rows, row); else transaction_row_free(row);
 	}
@@ -604,7 +607,18 @@ transactions_report(VentureContext *context, VentureDateRange *period, JsonObjec
 
 			venture_report_result_set_text(result, "record", ref);
 		}
-		tx_total(totals, row->amount);
+		/* What moved between the organization's own accounts came from
+		 * nowhere and went nowhere: it is listed, and its currency has a
+		 * net, but the net is not raised by it. A transfer's fee was
+		 * spent and is its own, counted, row. */
+		if (row->internal)
+		{
+			g_autoptr(VentureMoney) nothing = venture_money_new(0, row->amount->currency, row->amount->exponent);
+
+			tx_total(totals, nothing);
+		}
+		else
+			tx_total(totals, row->amount);
 	}
 
 	/* One net figure per currency; never two currencies added. */
