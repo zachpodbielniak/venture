@@ -977,6 +977,62 @@ test_entry_points(void)
 
 /* ------------------------------------------------------------------------ */
 
+/*
+ * The deploy example is used the way it says: every setting compose.env.example
+ * offers is handed on by compose.deploy.yaml, and every command shown on that
+ * file names compose.env, which compose does not read by itself.
+ *
+ * What breaks if this regresses: the documented command refuses to start for
+ * want of the secrets somebody just wrote, or a switch set in compose.env is
+ * silently ignored.
+ */
+static void
+test_deploy_example(void)
+{
+	static const gchar *const documents[] = {
+		"README.org", "compose.deploy.yaml", "compose.env.example", "docs/containers.org"
+	};
+	g_autofree gchar *compose = NULL;
+	g_autofree gchar *example = NULL;
+	g_autoptr(GRegex) setting = NULL;
+	g_autoptr(GMatchInfo) match = NULL;
+	guint settings = 0;
+	guint i;
+
+	compose = read_file(".", "compose.deploy.yaml");
+	example = read_file(".", "compose.env.example");
+	setting = g_regex_new("^#? ?([A-Z][A-Z0-9_]+)=", G_REGEX_MULTILINE, 0, NULL);
+
+	for (g_regex_match(setting, example, 0, &match); g_match_info_matches(match);
+	     g_match_info_next(match, NULL))
+	{
+		g_autofree gchar *name = g_match_info_fetch(match, 1);
+		g_autofree gchar *use = g_strdup_printf("${%s", name);
+
+		settings++;
+
+		if (NULL == strstr(compose, use))
+			g_error("compose.env.example offers %s, and compose.deploy.yaml never uses it", name);
+	}
+
+	g_assert_cmpuint(settings, >, 5);
+
+	for (i = 0; i < G_N_ELEMENTS(documents); i++)
+	{
+		g_autofree gchar *text = read_file(".", documents[i]);
+		g_auto(GStrv) lines = g_strsplit(text, "\n", -1);
+		guint j;
+
+		for (j = 0; NULL != lines[j]; j++)
+		{
+			if ((NULL != strstr(lines[j], "podman-compose")) &&
+			    (NULL != strstr(lines[j], "-f compose.deploy.yaml")) &&
+			    (NULL == strstr(lines[j], "--env-file compose.env")))
+				g_error("%s:%u: %s", documents[i], j + 1, lines[j]);
+		}
+	}
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1014,6 +1070,7 @@ main(int argc, char **argv)
 	           server_fixture_set_up, test_served_module_off, server_fixture_tear_down);
 
 	g_test_add_func("/docs/entry-points", test_entry_points);
+	g_test_add_func("/docs/deploy-example", test_deploy_example);
 	g_test_add_func("/docs/quickstart", test_quickstart);
 
 	return g_test_run();

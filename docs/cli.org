@@ -191,6 +191,31 @@ list — the full grammar is:
 | explicit range           | =2026-01-01..2026-03-31=                     |
 | everything               | =all=                                        |
 
+* Arguments and flags
+
+Everything a command is given is either in what it sends or refused with exit code 2 before anything is sent. A word too many (=get invoice 5 6=), an argument that is not =name=value= where only those are taken (=update invoice 5 status sent=), an =update= that names no field and a flag the command does not read (=list sale --state open=) are usage errors; none of them is dropped. Quote a value that has spaces in it: =note='two words'=.
+
+The flags that belong to one command work where they are documented, with no =--= before them, and nowhere else:
+
+| Flag                          | Belongs to                                  |
+|-------------------------------+---------------------------------------------|
+| =--delete=                    | =bulk TYPE IDS= (alone, not beside a change) |
+| =--apply=                     | =ticket ID triage=                          |
+| =--all=                       | =inbox=                                     |
+| =--state S=                   | =runs=                                      |
+| =--kb KB=                     | =kb search= (a slug), =kb article= (an id)  |
+| =--limit N=                   | =kb search=, =mail deliver=                 |
+| =--force=                     | =kb reindex=                                |
+| =--format zip=, =--format tar.gz= | =kb export=; everywhere else =--format= is the output format |
+| =--html FILE=                 | =mail send=                                 |
+| =--matcher NAME=, =--threshold N= | =reconcile suggest=                     |
+| =--from D=, =--to D=          | =money calendar=, =support rollup=          |
+| =--kind K=                    | =money calendar=                            |
+| =--sort C=                    | =support rollup=                            |
+| =--dry-run=                   | =post backfill=, =billing=, =recurring=, =batch=, =assets run-period= and =run-tax-period=, =market alerts evaluate= |
+
+What each command takes is one table in the client, =src/cli/venture-cli-arguments.inc=; a command without a row in it does not run.
+
 * Output
 
 A terminal gets an aligned table; a pipe gets JSON, so this works with no

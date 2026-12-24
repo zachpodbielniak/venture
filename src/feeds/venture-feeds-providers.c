@@ -148,7 +148,7 @@ feed_path_lookup(
 /*
  * A scalar as text. A JSON number with a fraction is a double by the time
  * json-glib hands it over, so it is spelt back in its shortest exact form
- * (what the producer wrote, for any price of seventeen digits or fewer)
+ * (what the producer wrote, for any price of fifteen digits or fewer)
  * and then parsed as a decimal: no arithmetic ever happens on the double.
  */
 static gchar *
@@ -168,11 +168,7 @@ feed_value_text(JsonNode *node)
 		return g_strdup_printf("%" G_GINT64_FORMAT, json_node_get_int(node));
 
 	if (G_TYPE_DOUBLE == type)
-	{
-		gchar buffer[G_ASCII_DTOSTR_BUF_SIZE];
-
-		return g_strdup(g_ascii_dtostr(buffer, sizeof(buffer), json_node_get_double(node)));
-	}
+		return venture_double_to_decimal(json_node_get_double(node));
 
 	if (G_TYPE_BOOLEAN == type)
 		return g_strdup(json_node_get_boolean(node) ? "true" : "false");
@@ -361,6 +357,8 @@ feed_map_item(
 
 		g_hash_table_add(seen_venues, g_strdup(venue));
 	}
+	else if (!venture_feeds_batch_join_currency(batch, venue, currency, error))
+		return FALSE;
 
 	if (0 == g_strcmp0(mapping->record_as, "stat"))
 	{
@@ -444,6 +442,35 @@ feed_mapping_init(
 	return TRUE;
 }
 
+/*
+ * An item the batch could not use, told to the snapshot it belonged to: the
+ * venue does list the instrument, so a complete snapshot must not take it
+ * for sold out. A listing of none left is the exception -- that is what
+ * sold out looks like when a source says it in so many words.
+ */
+static void
+feed_refuse_item(
+	VentureFeedBatch	*batch,
+	FeedMapping		*mapping,
+	JsonNode		*item
+){
+	g_autofree gchar *venue = NULL;
+	g_autofree gchar *instrument = NULL;
+
+	if ((0 == g_strcmp0(mapping->record_as, "quote")) ||
+	    ((0 == g_strcmp0(mapping->record_as, "listing")) &&
+	     (0 == feed_field_count(mapping, item, "quantity", 1))))
+	{
+		venture_feed_batch_add_refused(batch, 1);
+		return;
+	}
+
+	venue = feed_field(mapping, item, "venue");
+	instrument = feed_field(mapping, item, "instrument");
+	venture_feed_batch_refuse_row(batch, (NULL != venue) ? venue : mapping->default_venue,
+	                              venture_string_is_empty(instrument) ? NULL : instrument);
+}
+
 static void
 feed_map_items(
 	VentureFeedBatch	*batch,
@@ -467,7 +494,7 @@ feed_map_items(
 		                  seen_instruments, seen_venues, &error))
 			continue;
 
-		venture_feed_batch_add_refused(batch, 1);
+		feed_refuse_item(batch, mapping, json_array_get_element(items, i));
 
 		if (notes++ < FEED_MAX_ITEM_NOTES)
 		{

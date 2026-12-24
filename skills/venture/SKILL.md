@@ -106,6 +106,17 @@ memberships, which is how an agent is confined to one organization.
 
 ## Skill baseline -- maintained
 
+`venturectl` refuses what it does not read (exit 2, nothing sent): stray
+words, arguments that are not `name=value`, `update` with no field, a flag
+on the wrong verb. `--delete`, `--apply`, `--kb`, `--force`, `--all`,
+`--state`, `kb export --format` and `assets run-period --dry-run` work as
+written, with no `--` before them (cli.md "Global flags").
+
+A complete feed snapshot no longer calls an item sold out when its row was
+refused, a snapshot dated in the future is filed under its fetch, and one
+snapshot holds one currency (`docs/plugins.org`). No route or answer shape
+changed.
+
 Opening an external run (`POST /runs/external`) honours `Idempotency-Key`,
 as record, link and worklog creates do: a retry after a lost answer gets
 the first run back (api.md "Errors", api-routes.md). No verb, route or

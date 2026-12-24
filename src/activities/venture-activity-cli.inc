@@ -22,7 +22,7 @@ venture_cli_command_activity(VentureCli *cli, gchar **args, GError **error)
 		const gchar *value = args[3];
 		if (id <= 0 || *end || !g_str_equal(args[1], "complete"))
 			goto usage;
-		if (value != NULL && !g_str_has_prefix(value, "outcome="))
+		if (value != NULL && (!g_str_has_prefix(value, "outcome=") || args[4] != NULL))
 			goto usage;
 		body = json_node_new(JSON_NODE_OBJECT);
 		object = json_object_new();

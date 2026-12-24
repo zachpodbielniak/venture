@@ -91,12 +91,10 @@ wow_fee_percent(
 		text = g_strdup(json_node_get_string(node));
 	else if (JSON_NODE_HOLDS_VALUE(node) && (G_TYPE_DOUBLE == json_node_get_value_type(node)))
 	{
-		gchar buffer[G_ASCII_DTOSTR_BUF_SIZE];
-
 		/* The shortest spelling that reads back as the same double,
 		 * so 2.5 is "2.5" and a parser held to four places can judge
 		 * what was written rather than a binary approximation. */
-		text = g_strdup(g_ascii_dtostr(buffer, sizeof(buffer), json_node_get_double(node)));
+		text = venture_double_to_decimal(json_node_get_double(node));
 	}
 
 	if ((NULL == text) || !venture_arbitrage_parse_percent(text, FALSE, out_ppm, NULL))

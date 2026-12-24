@@ -183,8 +183,10 @@ plugins in a directory nothing was installed to. The Containerfile sets
 cp compose.env.example compose.env
 chmod 600 compose.env
 $EDITOR compose.env
-podman-compose -f compose.deploy.yaml up -d
+podman-compose --env-file compose.env -f compose.deploy.yaml up -d
 #+end_src
+
+=--env-file compose.env= is needed on every =podman-compose= command for this file (=down=, =logs=, =pull=): compose reads =.env= by itself and no other name, so without it the secrets are unset and it refuses to start. A setting in =compose.env= reaches the server only when =compose.deploy.yaml= hands it on under =environment:=; every setting in =compose.env.example= is, and one you add yourself needs a line there too.
 
 Two secrets are required and compose refuses to start without them:
 

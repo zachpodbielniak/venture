@@ -27,12 +27,7 @@ member_text(JsonObject *fields, const gchar *name)
 	if (json_node_get_value_type(node) == G_TYPE_INT64)
 		return g_strdup_printf("%" G_GINT64_FORMAT, json_node_get_int(node));
 	if (json_node_get_value_type(node) == G_TYPE_DOUBLE)
-	{
-		gchar buffer[G_ASCII_DTOSTR_BUF_SIZE];
-
-		return g_strdup(g_ascii_dtostr(buffer, sizeof buffer,
-		                               json_node_get_double(node)));
-	}
+		return venture_double_to_decimal(json_node_get_double(node));
 	if (json_node_get_value_type(node) == G_TYPE_BOOLEAN)
 		return g_strdup(json_node_get_boolean(node) ? "true" : "false");
 

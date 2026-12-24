@@ -291,10 +291,7 @@ value_text(const GValue *value)
 	if (G_VALUE_HOLDS_INT(value)) return g_strdup_printf("%d", g_value_get_int(value));
 	if (G_VALUE_HOLDS_UINT(value)) return g_strdup_printf("%u", g_value_get_uint(value));
 	if (G_VALUE_HOLDS_DOUBLE(value))
-	{
-		gchar buffer[G_ASCII_DTOSTR_BUF_SIZE];
-		return g_strdup(g_ascii_dtostr(buffer, sizeof(buffer), g_value_get_double(value)));
-	}
+		return venture_double_to_decimal(g_value_get_double(value));
 	if (G_VALUE_HOLDS_BOOLEAN(value)) return g_strdup(g_value_get_boolean(value) ? "yes" : "no");
 	if (G_VALUE_HOLDS_ENUM(value)) return g_strdup(venture_enum_to_nick(G_VALUE_TYPE(value), g_value_get_enum(value)));
 	if (G_VALUE_HOLDS(value, VENTURE_TYPE_MONEY)) return venture_money_to_string(g_value_get_boxed(value));

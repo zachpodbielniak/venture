@@ -2035,9 +2035,7 @@ venture_arbitrage_expected_profit(const gchar *expected)
 				/* Its shortest decimal spelling: read as an integer,
 				 * 12.75 was 12. One the currency cannot hold is
 				 * refused by the parser below and left out. */
-				gchar buffer[G_ASCII_DTOSTR_BUF_SIZE];
-
-				text = g_strdup(g_ascii_dtostr(buffer, sizeof(buffer), json_node_get_double(item)));
+				text = venture_double_to_decimal(json_node_get_double(item));
 			}
 			else
 				continue;

@@ -336,6 +336,8 @@ typedef struct
 {
 	gchar	 *name;
 	gint64	  due;		/* G_MAXINT64: not scheduled */
+	gboolean  owed;		/* a cron unit put off for want of budget: it runs
+				 * when it is due, whatever the cron says then */
 	guint	  backoff;
 	gchar	**venues;	/* what the last fetch of it produced */
 } WorkerUnit;
@@ -1472,6 +1474,127 @@ worker_ingest_accounts(
 	return TRUE;
 }
 
+/* A time later than the fetch, by more than two clocks may differ, moved to
+ * the fetch: whether it was. NONE and any honest time are left alone. */
+static gboolean
+worker_time_from_the_future(
+	gint64	*at,
+	gint64	 fetched_at
+){
+	if ((VENTURE_SERIES_NONE == *at) || (*at <= fetched_at + VENTURE_SERIES_CLOCK_SKEW))
+		return FALSE;
+
+	*at = fetched_at;
+	return TRUE;
+}
+
+/*
+ * What a source dates later than the moment it was fetched was dated by a
+ * wrong clock or a wrong zone. Stored as written it would be the newest
+ * there is until that day comes, and every true snapshot before then would
+ * be filed as late and change no current price. So its time is moved back to
+ * the fetch, and the run says so; the figures themselves are sound.
+ *
+ * A venue's snapshots move by the same amount, so several sent at once keep
+ * their order and their distance instead of landing on one moment, where all
+ * but the first would read as duplicates.
+ */
+static void
+worker_correct_times(
+	VentureFeedBatch	*batch,
+	gint64			 fetched_at,
+	const gchar		*unit,
+	VentureFeedRun		*run
+){
+	g_autoptr(GHashTable) ahead = NULL;
+	gint64 rows;
+	guint i;
+
+	ahead = g_hash_table_new_full(g_str_hash, g_str_equal, NULL, g_free);
+
+	for (i = 0; i < batch->snapshots->len; i++)
+	{
+		FeedBatchSnapshot *snapshot = g_ptr_array_index(batch->snapshots, i);
+		gint64 at = snapshot->taken_at;
+		gint64 *known;
+
+		if (!worker_time_from_the_future(&at, fetched_at))
+			continue;
+
+		known = g_hash_table_lookup(ahead, snapshot->venue_key);
+
+		if (NULL == known)
+		{
+			known = g_new0(gint64, 1);
+			g_hash_table_insert(ahead, snapshot->venue_key, known);
+		}
+
+		*known = MAX(*known, snapshot->taken_at - fetched_at);
+	}
+
+	for (i = 0; i < batch->snapshots->len; i++)
+	{
+		FeedBatchSnapshot *snapshot = g_ptr_array_index(batch->snapshots, i);
+		const gint64 *by = g_hash_table_lookup(ahead, snapshot->venue_key);
+		gint64 at = snapshot->taken_at;
+
+		/* Never to before 1970: a garbage year beside a merely wrong
+		 * zone would push the other one there. */
+		if ((NULL != by) && worker_time_from_the_future(&at, fetched_at))
+			snapshot->taken_at = MAX(snapshot->taken_at - *by, 1);
+	}
+
+	{
+		GHashTableIter iter;
+		gpointer key;
+		gpointer value;
+
+		g_hash_table_iter_init(&iter, ahead);
+
+		while (g_hash_table_iter_next(&iter, &key, &value))
+		{
+			g_autofree gchar *note = g_strdup_printf(
+				"%s: its snapshot is dated %" G_GINT64_FORMAT " seconds after it was fetched; "
+				"the source's clock or time zone is wrong, and it was filed under the time of "
+				"the fetch", (const gchar *)key, *(const gint64 *)value);
+
+			venture_feed_run_add_note(run, note);
+		}
+	}
+
+	rows = 0;
+
+	for (i = 0; i < batch->quotes->len; i++)
+	{
+		FeedBatchQuote *quote = g_ptr_array_index(batch->quotes, i);
+
+		rows += worker_time_from_the_future(&quote->taken_at, fetched_at) ? 1 : 0;
+	}
+
+	for (i = 0; i < batch->account_snapshots->len; i++)
+		rows += worker_time_from_the_future(
+			&g_array_index(batch->account_snapshots, VentureSeriesAccountSnapshot, i).at,
+			fetched_at) ? 1 : 0;
+
+	for (i = 0; i < batch->balances->len; i++)
+		rows += worker_time_from_the_future(
+			&g_array_index(batch->balances, VentureSeriesBalance, i).at, fetched_at) ? 1 : 0;
+
+	for (i = 0; i < batch->holdings->len; i++)
+		rows += worker_time_from_the_future(
+			&g_array_index(batch->holdings, VentureSeriesHolding, i).at, fetched_at) ? 1 : 0;
+
+	if (rows > 0)
+	{
+		g_autofree gchar *note = g_strdup_printf(
+			"%s: %" G_GINT64_FORMAT " quotes or account rows are dated after they were fetched; "
+			"the source's clock or time zone is wrong, and they were filed under the time of "
+			"the fetch", unit, rows);
+
+		venture_feed_run_add_note(run, note);
+	}
+}
+
 /*
  * Writes a batch into the store in one transaction. Every string a
  * provider handed over goes through the source's redaction first: a far
@@ -1499,6 +1622,8 @@ worker_ingest(
 	fetched_at = venture_feed_request_get_fetched_at(request);
 	venues_seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 	skipped = 0;
+
+	worker_correct_times(batch, fetched_at, venture_feed_request_get_unit(request), run);
 
 	if (!venture_series_store_begin(store, error))
 		return FALSE;
@@ -1565,6 +1690,8 @@ worker_ingest(
 		FeedBatchSnapshot *snapshot = g_ptr_array_index(batch->snapshots, i);
 		g_autoptr(VentureSeriesSnapshot) open = NULL;
 		VentureSeriesCommitResult result;
+		GHashTableIter kept;
+		gpointer kept_key;
 		const gchar *currency;
 		guint j;
 
@@ -1592,6 +1719,15 @@ worker_ingest(
 		if (NULL == open)
 			goto fail;
 
+		/* What a refused row was about is not missing from the venue. */
+		g_hash_table_iter_init(&kept, snapshot->kept);
+
+		while (g_hash_table_iter_next(&kept, &kept_key, NULL))
+			venture_series_snapshot_keep(open, (const gchar *)kept_key);
+
+		if (snapshot->unread)
+			venture_series_snapshot_keep(open, NULL);
+
 		for (j = 0; j < snapshot->listings->len; j++)
 		{
 			FeedBatchListing *listing = &g_array_index(snapshot->listings, FeedBatchListing, j);
@@ -1612,7 +1748,10 @@ worker_ingest(
 
 			/* Refused alone: counted, and the snapshot goes on. */
 			if (!venture_series_snapshot_add_listing(open, &row, NULL))
+			{
 				run->refused++;
+				venture_series_snapshot_keep(open, row.instrument_key);
+			}
 		}
 
 		for (j = 0; j < snapshot->stats->len; j++)
@@ -1641,7 +1780,10 @@ worker_ingest(
 			row.sold = stats->sold;
 
 			if (!venture_series_snapshot_add_stats(open, &row, NULL))
+			{
 				run->refused++;
+				venture_series_snapshot_keep(open, row.instrument_key);
+			}
 		}
 
 		memset(&result, 0, sizeof(result));
@@ -1658,6 +1800,23 @@ worker_ingest(
 			out->new_data = TRUE;
 			g_ptr_array_add(out->venues, g_strdup(snapshot->venue_key));
 			venture_feed_run_add_venue(run, snapshot->venue_key);
+		}
+
+		if (snapshot->complete && snapshot->unread)
+		{
+			g_autofree gchar *note = g_strdup_printf(
+				"%s: a refused row did not say what it was about, so nothing the snapshot "
+				"left out was marked out of stock", snapshot->venue_key);
+
+			venture_feed_run_add_note(run, note);
+		}
+		else if (snapshot->complete && (g_hash_table_size(snapshot->kept) > 0))
+		{
+			g_autofree gchar *note = g_strdup_printf(
+				"%s: %u instruments had a refused row; what is stored of them is kept, not "
+				"marked out of stock", snapshot->venue_key, g_hash_table_size(snapshot->kept));
+
+			venture_feed_run_add_note(run, note);
 		}
 	}
 
@@ -1906,12 +2065,15 @@ worker_unit_reschedule(
 
 	now = worker_now();
 	kind = worker_schedule_kind(source->spec);
+	unit->owed = FALSE;
 
 	if (UNIT_DEFERRED == outcome)
 	{
 		/* A spent budget is not the far end's fault: wait for the
-		 * window, keep the back-off where it was. */
+		 * window, keep the back-off where it was. A cron expression
+		 * will not match at that moment, so the unit is owed its run. */
 		unit->due = MAX(deferred_until, now + 1);
+		unit->owed = (SCHEDULE_CRON == kind);
 		return;
 	}
 
@@ -2242,6 +2404,7 @@ worker_pass_next(WorkerPass *pass)
 	g_autoptr(JsonObject) settings = NULL;
 	g_autoptr(JsonObject) secrets = NULL;
 	const gchar *unit_name;
+	WorkerUnit *unit;
 	gint64 if_modified_since;
 
 	if (g_atomic_int_get(&self->stopping) || (pass->index >= pass->units->len))
@@ -2260,6 +2423,15 @@ worker_pass_next(WorkerPass *pass)
 		pass->run->failed++;
 		pass->failed = TRUE;
 		worker_run_error(source, pass->run, unit_name, error->message);
+
+		/* The unit was tried and failed like any other: left due, the
+		 * pass would start again the moment it ended, for as long as
+		 * the store stayed shut. */
+		unit = g_hash_table_lookup(source->units, unit_name);
+
+		if ((NULL != unit) && !source->removed)
+			worker_unit_reschedule(source, unit, UNIT_FAILED, 0, 0, pass->started_at);
+
 		pass->index++;
 		worker_pass_next(pass);
 		return;
@@ -2468,7 +2640,9 @@ worker_tick(gpointer data)
 		/*
 		 * A cron schedule is judged at each minute by the same rule a
 		 * report pack's is: due units run, the rest wait for the next
-		 * minute.
+		 * minute. A unit whose run was put off for want of budget is
+		 * owed it as soon as its window opens, match or no match: the
+		 * next match of a daily schedule is a day away.
 		 */
 		if (SCHEDULE_CRON == worker_schedule_kind(source->spec))
 		{
@@ -2478,11 +2652,17 @@ worker_tick(gpointer data)
 			GHashTableIter units;
 			gpointer unit_value;
 			gboolean any_due = FALSE;
+			gboolean any_owed = FALSE;
 
 			g_hash_table_iter_init(&units, source->units);
 
 			while (g_hash_table_iter_next(&units, NULL, &unit_value))
-				any_due = any_due || (((WorkerUnit *)unit_value)->due <= now);
+			{
+				WorkerUnit *unit = unit_value;
+
+				any_due = any_due || (unit->due <= now);
+				any_owed = any_owed || (unit->owed && (unit->due <= now));
+			}
 
 			if (!any_due)
 				continue;
@@ -2496,8 +2676,18 @@ worker_tick(gpointer data)
 
 			g_hash_table_iter_init(&units, source->units);
 
+			/* Only what is due waits for the next minute: a unit put
+			 * off to a later moment keeps it. */
 			while (g_hash_table_iter_next(&units, NULL, &unit_value))
-				((WorkerUnit *)unit_value)->due = worker_next_minute(now);
+			{
+				WorkerUnit *unit = unit_value;
+
+				if ((unit->due <= now) && !unit->owed)
+					unit->due = worker_next_minute(now);
+			}
+
+			if (any_owed)
+				worker_pass_start(source, FALSE);
 
 			continue;
 		}

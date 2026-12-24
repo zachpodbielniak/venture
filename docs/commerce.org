@@ -42,7 +42,7 @@ that response before importing any of it.
 =VentureDocumentService= composes invoices and =VentureSettlementService=
 records paid orders; there is no second ledger. Imports are atomic, including
 new customers and identity evidence. Line prices preserve the explicit order
-currency. Cancelled, voided and refunded orders are skipped.
+currency. Cancelled, voided and refunded orders are skipped, and so is an order whose =total_price= is zero (a free sample, or one discounted whole): there is nothing to invoice. If the shop later edits it into costing something, the next import whose window covers it takes it.
 
 =commerce_import_link= retains the organization, provider, immutable account,
 environment, original remote identity and local invoice or customer. Its
@@ -153,7 +153,7 @@ entry. An in-progress operation holds its own factory/client references.
 
 Orders with taxes, discounts, tips, shipping lines, refunds or partial
 payments are refused before importing the batch because this adapter does not
-yet map those components to accounting entries. When supplied, =total_price=
+yet map those components to accounting entries; an order that comes to zero is skipped instead, whatever its discounts. When supplied, =total_price=
 must exactly equal the composed invoice before any receipt is recorded. A
 mismatch rolls back the whole import, including customers and identity links.
 Resolve unsupported orders through explicit document and settlement workflows.

@@ -92,6 +92,11 @@ tsmctl export --format venture | venturectl feeds push 4 - --wait organization_i
   `failed` run (a malformed line, named) exits 1; an answer without the run
   (too slow, or two other pushes already being waited on) prints the queued
   answer and exits 7 with the push still queued.
+- A refused `listing` or `stat` in a complete snapshot leaves its
+  instrument as stored, not sold out (one naming no instrument makes the
+  snapshot incomplete); a time over five minutes ahead of the fetch is
+  filed under the fetch; an item in another currency than its snapshot is
+  refused. The run's `notes` say each.
 - Money in the JSON-lines protocol is a decimal **string**; a JSON number is
   refused. `docs/plugins.org` defines the protocol (`file_jsonl` reads the
   same vocabulary). Market kinds ignore unknown members; the

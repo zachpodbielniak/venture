@@ -792,6 +792,7 @@ accounts_begin_snapshot(
 	g_autoptr(SeriesCachedStmt) times = NULL;
 	AccountsTouched *touched;
 	gint64 stored[4];
+	gint64 horizon;
 	guint i;
 	gint rc;
 
@@ -836,13 +837,17 @@ accounts_begin_snapshot(
 
 	g_clear_pointer(&times, series_cached_stmt_release);
 	touched->at = snapshot->at;
+	horizon = venture_series_store_internal_horizon();
 
 	for (i = 0; i < G_N_ELEMENTS(kinds); i++)
 	{
 		if (0 == (snapshot->covers & kinds[i]))
 			continue;
 
-		if ((VENTURE_SERIES_NONE != stored[i]) && (snapshot->at < stored[i]))
+		/* A stored time that has not come yet is a wrong clock's:
+		 * nothing is stale against it. */
+		if ((VENTURE_SERIES_NONE != stored[i]) && (snapshot->at < stored[i]) &&
+		    (stored[i] <= horizon))
 		{
 			touched->stale |= kinds[i];
 			continue;
@@ -914,6 +919,9 @@ static const gchar accounts_sql_balance_update[] =
 	" WHERE account_id = ?1 AND currency = ?2 AND at = ?3";
 static const gchar accounts_sql_balance_delete[] =
 	"DELETE FROM account_balances WHERE account_id = ?1 AND currency = ?2 AND at = ?3";
+
+static const gchar accounts_sql_balance_delete_after[] =
+	"DELETE FROM account_balances WHERE account_id = ?1 AND currency = ?2 AND at > ?3";
 
 /* Reads one neighbour: TRUE with *found FALSE when there is none. */
 static gboolean
@@ -989,7 +997,7 @@ accounts_balance_write(
 	series_bind_text(stmt, 2, currency);
 	sqlite3_bind_int64(stmt, 3, at);
 
-	if (sql != accounts_sql_balance_delete)
+	if ((sql != accounts_sql_balance_delete) && (sql != accounts_sql_balance_delete_after))
 		sqlite3_bind_int64(stmt, 4, amount);
 
 	if (!venture_series_store_internal_step_done(apply->store, stmt, "writing a balance", error))
@@ -1025,6 +1033,17 @@ accounts_balance_put(
 	gint64 next_amount = 0;
 	gint64 next_at = 0;
 	gint64 ignored = 0;
+	gint64 horizon;
+
+	/* A point dated past the horizon was a wrong clock's, and as the
+	 * newest one it would be the balance everybody reads until that day:
+	 * the first point with an honest time takes its place. */
+	horizon = venture_series_store_internal_horizon();
+
+	if ((at <= horizon) &&
+	    !accounts_balance_write(apply, accounts_sql_balance_delete_after, account_id, currency,
+	                            horizon, 0, error))
+		return FALSE;
 
 	if (!accounts_balance_neighbour(apply, accounts_sql_balance_prev, account_id, currency, at,
 	                                &has_prev, &ignored, &prev_amount, error) ||

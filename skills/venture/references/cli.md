@@ -50,12 +50,17 @@ follow redirects. The ordinary `act`, `list` and `get` keep their forms.
 `--format/-f table|json|yaml|csv`, `--quiet/-q`, `--version`, `--license`.
 One-verb flags are refused anywhere else (a flag that does nothing teaches
 that it did something): `--wait` (feeds sync|push), `--dry-run` (post
-backfill, billing, recurring, batch, market alerts evaluate -- `assets
-run-period` and `dunning sweep` take `dry_run=true` instead), `--as-of` (sequence run, billing, recurring, collections, money
+backfill, billing, recurring, batch, assets run-period and
+run-tax-period, market alerts evaluate -- `dunning sweep` takes
+`dry_run=true` instead), `--as-of` (sequence run, billing, recurring, collections, money
 calendar), `--stake` (arbitrage calc), `-o/--output` (arbitrage export),
 `--from`/`--to` (money calendar, support rollup -- **not** `report`),
 `--kind` (money calendar), `--sort` (support rollup), `--matcher`/
-`--threshold` (reconcile), `--html`/`--limit` (mail), `--replace` (release
+`--threshold` (reconcile suggest), `--html` (mail send), `--limit` (mail
+deliver, kb search -- a list takes `limit=N`), `--kb` (kb search, kb
+article), `--force` (kb reindex), `--format zip|tar.gz` (kb export only),
+`--all` (inbox), `--state` (runs), `--apply` (ticket ID triage),
+`--delete` (bulk TYPE IDS, never beside `field=value`), `--replace` (release
 changelog), `--prerelease` (release publish), `--internal` (comments add
 ticket), `--apply-writes` (mcp only).
 
@@ -111,6 +116,10 @@ $VENTURE_TOKEN" $VENTURE_SERVER/api/v1/schema/TYPE | jq '.actions'`
 
 Traps in arguments:
 
+- Nothing is dropped: a word too many, an argument that is not
+  `name=value` where only pairs are taken, `update` with no field, or a
+  flag the command does not read is exit 2 with nothing sent. Quote values
+  with spaces (`note='two words'`).
 - `key=value` values reach the server as JSON strings; the generic record
   routes and `act` convert them by the schema, but hand-written verbs over
   an action do it themselves. Booleans and numbers in `act` are typed for

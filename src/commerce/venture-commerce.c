@@ -283,6 +283,25 @@ malformed:
 	return FALSE;
 }
 
+/*
+ * An order that comes to nothing: a free sample, or one discounted whole.
+ * There is no invoice to make of it -- a receivable of zero cannot be issued
+ * or paid -- so it is left out like a cancelled one instead of refusing every
+ * import whose window holds it. Should the shop edit it into costing
+ * something, a later import takes it.
+ */
+static gboolean
+shopify_free(JsonObject *order, const gchar *currency)
+{
+	g_autoptr(VentureMoney) total = NULL;
+	const gchar *text = venture_json_object_get_string(order, "total_price", NULL);
+
+	if (text == NULL)
+		return FALSE;
+	total = venture_money_from_string(text, currency, NULL);
+	return total != NULL && venture_money_is_zero(total);
+}
+
 static GPtrArray *
 shopify_parse_orders(JsonArray *orders, GError **error)
 {
@@ -310,6 +329,8 @@ shopify_parse_orders(JsonArray *orders, GError **error)
 				"Shopify order is missing a currency");
 			return NULL;
 		}
+		if (shopify_free(raw, currency))
+			continue;
 		if (!shopify_amounts_supported(raw, currency, error))
 		{
 			g_ptr_array_unref(items);

@@ -2937,6 +2937,10 @@ struct _VentureSeriesSnapshot
 	/* Sell listings with ids; instrument is the accumulator's index. */
 	GArray			*marks;
 	gint64			 listings;
+
+	/* Instruments listed in a row that was refused: neither absent nor
+	 * sold. Keys, a set. */
+	GHashTable		*kept;
 };
 
 void
@@ -2950,7 +2954,27 @@ venture_series_snapshot_free(VentureSeriesSnapshot *snapshot)
 	g_clear_pointer(&snapshot->by_key, g_hash_table_unref);
 	g_clear_pointer(&snapshot->accumulators, g_ptr_array_unref);
 	g_clear_pointer(&snapshot->marks, g_array_unref);
+	g_clear_pointer(&snapshot->kept, g_hash_table_unref);
 	g_free(snapshot);
+}
+
+/*
+ * The latest moment a stored snapshot can honestly claim: now, and a few
+ * minutes for two clocks that disagree. A time past it came from a source
+ * whose clock or zone is wrong, and believing it would make every true
+ * snapshot after it "late" until the calendar caught up. The wall clock,
+ * not the snapshot's fetch time: a backfill's fetch time may be old.
+ */
+static gint64
+series_horizon(void)
+{
+	return g_get_real_time() / G_USEC_PER_SEC + VENTURE_SERIES_CLOCK_SKEW;
+}
+
+gint64
+venture_series_store_internal_horizon(void)
+{
+	return series_horizon();
 }
 
 guint64
@@ -3032,8 +3056,27 @@ venture_series_store_begin_snapshot(
 	snapshot->accumulators =
 		g_ptr_array_new_with_free_func((GDestroyNotify)series_accumulator_free);
 	snapshot->marks = g_array_new(FALSE, TRUE, sizeof(VentureSeriesListingMark));
+	snapshot->kept = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 
 	return snapshot;
+}
+
+void
+venture_series_snapshot_keep(
+	VentureSeriesSnapshot	*snapshot,
+	const gchar		*instrument_key
+){
+	g_return_if_fail(NULL != snapshot);
+
+	/* A row that does not say what it is about could be about anything
+	 * the venue had, so nothing may be called missing any more. */
+	if ((NULL == instrument_key) || ('\0' == instrument_key[0]))
+	{
+		snapshot->complete = FALSE;
+		return;
+	}
+
+	g_hash_table_add(snapshot->kept, g_strdup(instrument_key));
 }
 
 static SeriesAccumulator *
@@ -3372,7 +3415,10 @@ static const gchar series_sql_insert_snapshot[] =
 /*
  * pct_vs_region is kept fresh against the stored region median at every
  * snapshot, so browsing by it is right between region recomputes; the
- * median itself only moves when the region is recomputed.
+ * median itself only moves when the region is recomputed. A row whose
+ * currency changes drops the median and the deal price with it: they are
+ * amounts in the old currency, and the row has only one currency to read
+ * them in. The next recompute fills them again.
  *
  * stock_changed_at moves only when the quantity crosses zero, in either
  * direction, and stays put when either side is unknown: a stats row that
@@ -3405,6 +3451,10 @@ static const gchar series_sql_upsert_current[] =
 	"  source_historical = excluded.source_historical,"
 	"  source_sale_rate = excluded.source_sale_rate,"
 	"  source_sold_per_day = excluded.source_sold_per_day,"
+	"  region_median = CASE WHEN excluded.currency <> currency THEN NULL"
+	"                  ELSE region_median END,"
+	"  deal_price = CASE WHEN excluded.currency <> currency THEN NULL"
+	"               ELSE deal_price END,"
 	"  stock_changed_at = CASE"
 	"    WHEN excluded.quantity IS NULL OR quantity IS NULL THEN stock_changed_at"
 	"    WHEN (quantity > 0) <> (excluded.quantity > 0) THEN excluded.taken_at"
@@ -3420,6 +3470,11 @@ static const gchar series_sql_upsert_current[] =
  * at nothing are left alone, so an instrument that sold out a week ago is
  * not rewritten every hour since. A row that had units is stamped as
  * having gone out of stock at this snapshot.
+ *
+ * ?3 is a JSON array of the instruments the snapshot did list but in a row
+ * nobody could read: those are not absent. ?4 is the horizon past which a
+ * stored time is a wrong clock's (series_horizon()), so a row stamped there
+ * is older than this snapshot whatever it says.
  */
 static const gchar series_sql_mark_absent[] =
 	"UPDATE current SET taken_at = ?2,"
@@ -3428,7 +3483,8 @@ static const gchar series_sql_mark_absent[] =
 	"  min_price = NULL, market_value = NULL, median = NULL, p15 = NULL,"
 	"  mean = NULL, stddev = NULL, bid_price = NULL, bid_quantity = 0,"
 	"  tiers = NULL, pct_vs_region = NULL"
-	" WHERE venue_id = ?1 AND taken_at < ?2"
+	" WHERE venue_id = ?1 AND (taken_at < ?2 OR taken_at > ?4)"
+	"   AND instrument_id NOT IN (SELECT value FROM json_each(?3))"
 	"   AND (quantity IS NULL OR quantity <> 0 OR bid_quantity <> 0"
 	"        OR min_price IS NOT NULL)";
 
@@ -3917,6 +3973,49 @@ series_apply_sales(
 	return TRUE;
 }
 
+/*
+ * The row ids of the instruments the snapshot keeps, as a set and as the
+ * JSON array series_sql_mark_absent reads. One the store never heard of has
+ * no row to keep.
+ */
+static gboolean
+series_snapshot_kept_ids(
+	VentureSeriesStore	 *self,
+	VentureSeriesSnapshot	 *snapshot,
+	GHashTable		**out_ids,
+	gchar			**out_json,
+	GError			**error
+){
+	g_autoptr(GHashTable) ids = NULL;
+	g_autoptr(GString) json = NULL;
+	GHashTableIter iter;
+	gpointer key;
+
+	ids = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, NULL);
+	json = g_string_new("[");
+	g_hash_table_iter_init(&iter, snapshot->kept);
+
+	while (g_hash_table_iter_next(&iter, &key, NULL))
+	{
+		gint64 id;
+
+		if (!series_instrument_lookup(self, (const gchar *)key, &id, NULL, error))
+			return FALSE;
+
+		if (0 == id)
+			continue;
+
+		g_string_append_printf(json, "%s%" G_GINT64_FORMAT, (json->len > 1) ? "," : "", id);
+		g_hash_table_add(ids, g_memdup2(&id, sizeof(id)));
+	}
+
+	g_string_append_c(json, ']');
+	*out_ids = g_steal_pointer(&ids);
+	*out_json = g_string_free(g_steal_pointer(&json), FALSE);
+
+	return TRUE;
+}
+
 static gboolean
 series_snapshot_apply(
 	VentureSeriesStore		 *self,
@@ -3928,6 +4027,9 @@ series_snapshot_apply(
 	g_autoptr(GArray) listing_set = NULL;
 	g_autoptr(GByteArray) gaps_blob = NULL;
 	g_autoptr(GByteArray) set_blob = NULL;
+	g_autoptr(GHashTable) kept_ids = NULL;
+	g_autofree gchar *kept_json = NULL;
+	gint64 horizon;
 	gint64 venue_id;
 	gint64 interval;
 	gboolean over;
@@ -3980,7 +4082,12 @@ series_snapshot_apply(
 
 	ok = FALSE;
 
+	/* A venue whose newest snapshot claims a time that has not come yet
+	 * was dated by a wrong clock. Nothing is late against that, or the
+	 * venue would stand still until the clock on the wall reached it. */
+	horizon = series_horizon();
 	result->late = (VENTURE_SERIES_NONE != state.last_taken_at) &&
+	               (state.last_taken_at <= horizon) &&
 	               (snapshot->taken_at < state.last_taken_at);
 
 	if (!series_over_cap(self, &over, error))
@@ -4044,12 +4151,19 @@ series_snapshot_apply(
 	{
 		g_autoptr(SeriesCachedStmt) stmt = NULL;
 
+		if (!series_snapshot_kept_ids(self, snapshot, &kept_ids, &kept_json, error))
+			goto out;
+
 		stmt = series_stmt(self, series_sql_mark_absent, error);
 		if (NULL == stmt)
 			goto out;
 
 		sqlite3_bind_int64(stmt, 1, venue_id);
 		sqlite3_bind_int64(stmt, 2, snapshot->taken_at);
+		series_bind_text(stmt, 3, kept_json);
+		/* A snapshot itself dated past the horizon has no wrong clock
+		 * to correct: its own rows are not to be swept. */
+		sqlite3_bind_int64(stmt, 4, MAX(horizon, snapshot->taken_at));
 
 		if (!series_step_done(self, stmt, "marking instruments out of stock",
 		                      error))
@@ -4105,7 +4219,29 @@ series_snapshot_apply(
 	{
 		listing_set = series_build_listing_set(snapshot);
 
+		/* A listing in a row nobody could read has not gone: the
+		 * instruments it may belong to are left out of the comparison,
+		 * and start again from the next snapshot that reads. */
+		if (g_hash_table_size(kept_ids) > 0)
+		{
+			VentureSeriesListingMark *marks;
+			guint left;
+
+			marks = (VentureSeriesListingMark *)(gpointer)state.listing_set->data;
+			left = 0;
+
+			for (i = 0; i < state.listing_set->len; i++)
+			{
+				if (!g_hash_table_contains(kept_ids, &marks[i].instrument))
+					marks[left++] = marks[i];
+			}
+
+			g_array_set_size(state.listing_set, left);
+		}
+
+		/* A set from the future (a wrong clock's) is no "before". */
 		if ((VENTURE_SERIES_NONE != state.listing_set_at) &&
+		    (state.listing_set_at < snapshot->taken_at) &&
 		    (state.listing_set->len > 0) &&
 		    (NULL != state.listing_set_currency) &&
 		    (0 == g_strcmp0(state.listing_set_currency, snapshot->currency)) &&
@@ -4118,8 +4254,10 @@ series_snapshot_apply(
 			goto out;
 	}
 
-	/* The gap since the last snapshot teaches the interval. */
-	if (VENTURE_SERIES_NONE != state.last_taken_at)
+	/* The gap since the last snapshot teaches the interval; back from a
+	 * wrong clock's time there is no gap to learn from. */
+	if ((VENTURE_SERIES_NONE != state.last_taken_at) &&
+	    (snapshot->taken_at > state.last_taken_at))
 	{
 		gint64 gap;
 
@@ -4249,7 +4387,9 @@ static const gchar series_sql_upsert_quote[] =
 	" ON CONFLICT (venue_id, instrument_id, side) DO UPDATE SET"
 	"  taken_at = excluded.taken_at, value = excluded.value,"
 	"  currency = excluded.currency, liquidity = excluded.liquidity"
-	" WHERE excluded.taken_at >= quotes.taken_at";
+	/* ?8: a stored time past the horizon is a wrong clock's and does not
+	 * hold a true quote off (series_horizon()). */
+	" WHERE excluded.taken_at >= quotes.taken_at OR quotes.taken_at > ?8";
 
 static const gchar series_sql_quote_history[] =
 	"INSERT OR IGNORE INTO quote_history (venue_id, instrument_id, side,"
@@ -4327,10 +4467,13 @@ series_quotes_apply(
 	GError				**error
 ){
 	gboolean over;
+	gint64 horizon;
 	gsize i;
 
 	if (!series_over_cap(self, &over, error))
 		return FALSE;
+
+	horizon = series_horizon();
 
 	for (i = 0; i < n_quotes; i++)
 	{
@@ -4382,6 +4525,9 @@ series_quotes_apply(
 			sqlite3_bind_int64(stmt, 5, quote->value);
 			series_bind_text(stmt, 6, ('\0' != currency[0]) ? currency : NULL);
 			series_bind_figure(stmt, 7, quote->liquidity);
+
+			if (sql[s] == series_sql_upsert_quote)
+				sqlite3_bind_int64(stmt, 8, horizon);
 
 			if (!series_step_done(self, stmt, "writing a quote", error))
 				return FALSE;

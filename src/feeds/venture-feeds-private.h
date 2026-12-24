@@ -76,6 +76,15 @@ typedef struct
 	gboolean	 complete;
 	GArray		*listings;	/* FeedBatchListing */
 	GArray		*stats;		/* FeedBatchStats */
+
+	/* What a refused row says about the venue: the instruments listed in
+	 * one (keys, a set), and whether one did not say which it was about.
+	 * Neither may read as sold out. */
+	GHashTable	*kept;
+	gboolean	 unread;
+
+	/* A row with an amount of money is in: the currency is settled. */
+	gboolean	 priced;
 } FeedBatchSnapshot;
 
 typedef struct
@@ -115,6 +124,9 @@ struct _VentureFeedBatch
 	GPtrArray	*instruments;	/* FeedBatchInstrument */
 	GPtrArray	*snapshots;	/* FeedBatchSnapshot, in order */
 	GHashTable	*open_snapshots;/* venue key -> FeedBatchSnapshot, borrowed */
+	GHashTable	*refused_early;	/* venue key -> set of instrument keys whose
+					 * row was refused before a snapshot began;
+					 * "" for a row that did not say */
 	GPtrArray	*quotes;	/* FeedBatchQuote */
 	GPtrArray	*entries;	/* FeedBatchEntry */
 	GPtrArray	*records;	/* FeedBatchRecord */
@@ -360,6 +372,16 @@ venture_feeds_session_new(void);
 
 void
 venture_feeds_record_free(gpointer data);
+
+/* Whether a row in @currency (NULL: it names none) may join the venue's open
+ * snapshot, which takes the currency when it has none yet. */
+gboolean
+venture_feeds_batch_join_currency(
+	VentureFeedBatch	 *self,
+	const gchar		 *venue_key,
+	const gchar		 *currency,
+	GError			**error
+);
 
 /* --- Redaction -------------------------------------------------------------- */
 

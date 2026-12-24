@@ -83,6 +83,7 @@ feed_batch_snapshot_free(gpointer data)
 	g_free(snapshot->currency);
 	g_array_unref(snapshot->listings);
 	g_array_unref(snapshot->stats);
+	g_hash_table_unref(snapshot->kept);
 	g_free(snapshot);
 }
 
@@ -139,6 +140,8 @@ venture_feed_batch_new(void)
 	self->instruments = g_ptr_array_new_with_free_func(feed_batch_instrument_free);
 	self->snapshots = g_ptr_array_new_with_free_func(feed_batch_snapshot_free);
 	self->open_snapshots = g_hash_table_new(g_str_hash, g_str_equal);
+	self->refused_early = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+	                                            (GDestroyNotify)g_hash_table_unref);
 	self->quotes = g_ptr_array_new_with_free_func(feed_batch_quote_free);
 	self->entries = g_ptr_array_new_with_free_func(feed_batch_entry_free);
 	self->records = g_ptr_array_new_with_free_func(feed_batch_record_free);
@@ -182,6 +185,7 @@ venture_feed_batch_unref(VentureFeedBatch *self)
 		return;
 
 	g_hash_table_unref(self->open_snapshots);
+	g_hash_table_unref(self->refused_early);
 	g_ptr_array_unref(self->venues);
 	g_ptr_array_unref(self->instruments);
 	g_ptr_array_unref(self->snapshots);
@@ -372,6 +376,118 @@ venture_feed_batch_add_instrument(
 	return TRUE;
 }
 
+static FeedBatchSnapshot *
+feed_batch_open_snapshot(
+	VentureFeedBatch	 *self,
+	const gchar		 *venue_key,
+	GError			**error
+){
+	FeedBatchSnapshot *snapshot;
+
+	snapshot = (NULL != venue_key)
+		? g_hash_table_lookup(self->open_snapshots, venue_key) : NULL;
+
+	if (NULL == snapshot)
+		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,
+		                    "A listing or figure names a venue with no snapshot begun");
+
+	return snapshot;
+}
+
+/* A refused row of @snapshot's: about @instrument_key, or about anything. */
+static void
+feed_batch_snapshot_refuse(
+	FeedBatchSnapshot	*snapshot,
+	const gchar		*instrument_key
+){
+	if ('\0' == instrument_key[0])
+		snapshot->unread = TRUE;
+	else
+		g_hash_table_add(snapshot->kept, g_strdup(instrument_key));
+}
+
+void
+venture_feed_batch_refuse_row(
+	VentureFeedBatch	*self,
+	const gchar		*venue_key,
+	const gchar		*instrument_key
+){
+	FeedBatchSnapshot *snapshot;
+	GHashTable *early;
+
+	g_return_if_fail(NULL != self);
+
+	self->refused++;
+
+	/* Nobody can say which venue it was about: a provider that cannot
+	 * either has nothing better than the count. */
+	if (venture_string_is_empty(venue_key))
+		return;
+
+	if (NULL == instrument_key)
+		instrument_key = "";
+
+	snapshot = g_hash_table_lookup(self->open_snapshots, venue_key);
+
+	if (NULL != snapshot)
+	{
+		feed_batch_snapshot_refuse(snapshot, instrument_key);
+		return;
+	}
+
+	early = g_hash_table_lookup(self->refused_early, venue_key);
+
+	if (NULL == early)
+	{
+		early = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+		g_hash_table_insert(self->refused_early, g_strdup(venue_key), early);
+	}
+
+	g_hash_table_add(early, g_strdup(instrument_key));
+}
+
+/*
+ * One snapshot, one currency: a row in another is a different market, and
+ * is refused rather than filed under the snapshot's code. A snapshot begun
+ * with no currency takes the first row's that names one, unless a row
+ * already put an amount in it whose currency nobody named.
+ */
+gboolean
+venture_feeds_batch_join_currency(
+	VentureFeedBatch	 *self,
+	const gchar		 *venue_key,
+	const gchar		 *currency,
+	GError			**error
+){
+	FeedBatchSnapshot *snapshot;
+
+	snapshot = feed_batch_open_snapshot(self, venue_key, error);
+
+	if (NULL == snapshot)
+		return FALSE;
+
+	if (NULL == currency)
+		return TRUE;
+
+	if (!feed_batch_check_currency(currency, error))
+		return FALSE;
+
+	if ((NULL == snapshot->currency) && !snapshot->priced)
+	{
+		snapshot->currency = g_ascii_strup(currency, -1);
+		return TRUE;
+	}
+
+	if ((NULL != snapshot->currency) && (0 == g_ascii_strcasecmp(snapshot->currency, currency)))
+		return TRUE;
+
+	g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,
+	            "in %s, but the snapshot of \"%s\" is in %s: one snapshot, one currency",
+	            currency, venue_key,
+	            (NULL != snapshot->currency) ? snapshot->currency : "a currency nobody named");
+	return FALSE;
+}
+
 gboolean
 venture_feed_batch_begin_snapshot(
 	VentureFeedBatch	 *self,
@@ -382,6 +498,7 @@ venture_feed_batch_begin_snapshot(
 	GError			**error
 ){
 	FeedBatchSnapshot *snapshot;
+	GHashTable *early;
 
 	g_return_val_if_fail(NULL != self, FALSE);
 
@@ -405,31 +522,31 @@ venture_feed_batch_begin_snapshot(
 	g_array_set_clear_func(snapshot->listings, feed_batch_listing_clear);
 	snapshot->stats = g_array_new(FALSE, TRUE, sizeof(FeedBatchStats));
 	g_array_set_clear_func(snapshot->stats, feed_batch_stats_clear);
+	snapshot->kept = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 
 	g_ptr_array_add(self->snapshots, snapshot);
+
+	/* Rows of the venue refused before its snapshot could begin: the
+	 * first item of a list, usually. */
+	early = g_hash_table_lookup(self->refused_early, venue_key);
+
+	if (NULL != early)
+	{
+		GHashTableIter iter;
+		gpointer key;
+
+		g_hash_table_iter_init(&iter, early);
+
+		while (g_hash_table_iter_next(&iter, &key, NULL))
+			feed_batch_snapshot_refuse(snapshot, (const gchar *)key);
+
+		g_hash_table_remove(self->refused_early, venue_key);
+	}
 
 	/* The newest snapshot of a venue is the one its listings join. */
 	g_hash_table_replace(self->open_snapshots, snapshot->venue_key, snapshot);
 
 	return TRUE;
-}
-
-static FeedBatchSnapshot *
-feed_batch_open_snapshot(
-	VentureFeedBatch	 *self,
-	const gchar		 *venue_key,
-	GError			**error
-){
-	FeedBatchSnapshot *snapshot;
-
-	snapshot = (NULL != venue_key)
-		? g_hash_table_lookup(self->open_snapshots, venue_key) : NULL;
-
-	if (NULL == snapshot)
-		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,
-		                    "A listing or figure names a venue with no snapshot begun");
-
-	return snapshot;
 }
 
 gboolean
@@ -471,6 +588,7 @@ venture_feed_batch_add_listing(
 	listing.side = buy ? VENTURE_SERIES_SIDE_BUY : VENTURE_SERIES_SIDE_SELL;
 	listing.expires_in_min = (expires_in_min < 0) ? -1 : expires_in_min;
 	g_array_append_val(snapshot->listings, listing);
+	snapshot->priced = TRUE;
 
 	return TRUE;
 }
@@ -563,6 +681,13 @@ venture_feed_batch_add_stats_full(
 	row.sale_rate = stats->sale_rate;
 	row.sold_per_day = stats->sold_per_day;
 	g_array_append_val(snapshot->stats, row);
+	snapshot->priced = snapshot->priced ||
+	                   (VENTURE_SERIES_NONE != row.min_price) ||
+	                   (VENTURE_SERIES_NONE != row.market_value) ||
+	                   (VENTURE_SERIES_NONE != row.mean) ||
+	                   (VENTURE_SERIES_NONE != row.median) ||
+	                   (VENTURE_SERIES_NONE != row.sale_avg) ||
+	                   (VENTURE_SERIES_NONE != row.historical);
 
 	return TRUE;
 }
@@ -2279,11 +2404,9 @@ venture_feed_batch_add_jsonl(
 			currency = jsonl_currency_for(object, venue_currency, default_currency);
 			snapshot = jsonl_snapshot_for(self, object, currency, fetched_at);
 
-			/* One snapshot, one currency: a listing in another is a
-			 * different market and is refused, not converted. */
 			if ((NULL == snapshot) ||
-			    ((NULL != snapshot->currency) && (NULL != currency) &&
-			     (0 != g_ascii_strcasecmp(snapshot->currency, currency))) ||
+			    !venture_feeds_batch_join_currency(self, snapshot->venue_key, currency,
+			                                       &local_error) ||
 			    !jsonl_price(object, "price", (NULL != snapshot->currency) ? snapshot->currency : currency, &price) ||
 			    (VENTURE_SERIES_NONE == price))
 			{
@@ -2316,7 +2439,9 @@ venture_feed_batch_add_jsonl(
 			currency = jsonl_currency_for(object, venue_currency, default_currency);
 			snapshot = jsonl_snapshot_for(self, object, currency, fetched_at);
 
-			if (NULL == snapshot)
+			if ((NULL == snapshot) ||
+			    !venture_feeds_batch_join_currency(self, snapshot->venue_key, currency,
+			                                       &local_error))
 			{
 				ok = FALSE;
 				break;
@@ -2483,7 +2608,15 @@ venture_feed_batch_add_jsonl(
 		{
 			guint kind = 0;
 
-			self->refused++;
+			/* A listing or figure the batch cannot use still says its
+			 * instrument is there: a complete snapshot must not read
+			 * as if it had sold out. */
+			if ((VENTURE_JSONL_MESSAGE_LISTING == venture_jsonl_message_get_kind(message)) ||
+			    (VENTURE_JSONL_MESSAGE_STAT == venture_jsonl_message_get_kind(message)))
+				venture_feed_batch_refuse_row(self, jsonl_string(object, "venue"),
+				                              jsonl_string(object, "instrument"));
+			else
+				self->refused++;
 
 			switch (venture_jsonl_message_get_kind(message))
 			{

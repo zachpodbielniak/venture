@@ -213,13 +213,12 @@ venture_forms_pipe_answer(const VentureFormsField *field, JsonNode *answer)
 	{
 		JsonNode *value = array != NULL ? json_array_get_element(array, i) : answer;
 		g_autofree gchar *number = NULL;
-		gchar buffer[G_ASCII_DTOSTR_BUF_SIZE];
 		const gchar *shown = NULL;
 		guint j;
 		if (!JSON_NODE_HOLDS_VALUE(value)) continue;
 		if (json_node_get_value_type(value) == G_TYPE_STRING) shown = json_node_get_string(value);
 		else if (json_node_get_value_type(value) == G_TYPE_BOOLEAN) shown = venture_forms_field_text(field, json_node_get_boolean(value) ? "message.yes" : "message.no", json_node_get_boolean(value) ? "Yes" : "No");
-		else if (json_node_get_value_type(value) == G_TYPE_DOUBLE) shown = g_ascii_dtostr(buffer, sizeof(buffer), json_node_get_double(value));
+		else if (json_node_get_value_type(value) == G_TYPE_DOUBLE) { number = venture_double_to_decimal(json_node_get_double(value)); shown = number; }
 		else { number = json_to_string(value, FALSE); shown = number; }
 		if (venture_forms_kind_has_choices(field->kind))
 			for (j = 0; field->choices != NULL && j < field->choices->len; j++)

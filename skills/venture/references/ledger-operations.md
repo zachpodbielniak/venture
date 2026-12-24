@@ -14,7 +14,7 @@ consolidation. The journal itself is in [ledger.md](ledger.md). Sources:
 venturectl asset place 12                                  # in_service_at= optional
 venturectl asset dispose 12 'proceeds=500 USD' disposed_at=2026-07-15
 venturectl asset write-off 12 disposed_at=2026-07-15
-venturectl assets run-period 2026-01 organization_id=1 dry_run=true   # preview
+venturectl assets run-period 2026-01 organization_id=1 --dry-run      # preview
 venturectl assets run-period 2026-01 organization_id=1                # post
 ```
 
@@ -23,9 +23,8 @@ venturectl assets run-period 2026-01 organization_id=1                # post
   through the actions (`POST /api/v1/fixed_assets/:id/place-in-service|
   dispose|write-off`, all stageable with `?stage=1`).
 - A period run posts the whole organization-month or nothing; retries post
-  once; a closed period is refused. **Pass `dry_run=true`, not
-  `--dry-run`**: the global flag is refused for `assets` (exit 2) even
-  though the usage line mentions it. `assets run-tax-period` posts the tax
+  once; a closed period is refused. `--dry-run` (or `dry_run=true`)
+  previews. `assets run-tax-period` posts the tax
   book (`tax_book` journals statements ignore).
 - `create deferral` builds a prepayment/accrual schedule; stage
   `operation=settle` with a settlement account after an accrual's releases
