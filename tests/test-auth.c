@@ -7807,6 +7807,93 @@ test_orgaccess_account_only(ServerFixture *fixture, gconstpointer user_data)
 	g_assert_true(venture_user_check_password(VENTURE_USER(user), "new-long-password"));
 }
 
+/* The cookie of a Set-Cookie header, without its attributes. */
+static gchar *
+cookie_of(const gchar *set_cookie)
+{
+	g_assert_nonnull(set_cookie);
+
+	return g_strndup(set_cookie, strcspn(set_cookie, ";"));
+}
+
+/*
+ * What breaks if this regresses: a password is changed because somebody else
+ * has it, and the session they opened with it goes on for days. The browser
+ * that made the change stays signed in -- through the account page, the
+ * owner's list and the API alike -- and nobody else's session is touched.
+ */
+static void
+test_auth_password_change_ends_other_sessions(
+	ServerFixture	*fixture,
+	gconstpointer	 user_data
+){
+	g_autofree gchar *mine = NULL;
+	g_autofree gchar *stolen = NULL;
+	g_autofree gchar *owner = NULL;
+	g_autofree gchar *set_cookie = NULL;
+	g_autofree gchar *renewed = NULL;
+	g_autofree gchar *path = NULL;
+	gint64 id;
+	gint64 owner_id;
+
+	(void)user_data;
+
+	server_fixture_create_user(fixture, "changer", "old-password",
+	                           VENTURE_USER_ROLE_EDITOR, &id);
+	server_fixture_create_user(fixture, "boss", "boss-password",
+	                           VENTURE_USER_ROLE_OWNER, &owner_id);
+	mine = server_fixture_login(fixture, "changer", "old-password");
+	stolen = server_fixture_login(fixture, "changer", "old-password");
+	owner = server_fixture_login(fixture, "boss", "boss-password");
+
+	/* A session's age is kept to the microsecond; let some pass. */
+	g_usleep(2000);
+	g_assert_cmpuint(server_fixture_request(fixture, "POST", "/account/password",
+		mine, "current_password=old-password&new_password=new-long-password"
+		"&confirm_password=new-long-password", NULL, &set_cookie), ==, 302);
+	g_assert_cmpuint(server_fixture_request(fixture, "GET", "/account", stolen,
+		NULL, NULL, NULL), ==, 302);
+	renewed = cookie_of(set_cookie);
+	g_assert_cmpuint(server_fixture_request(fixture, "GET", "/account", renewed,
+		NULL, NULL, NULL), ==, 200);
+	g_assert_cmpuint(server_fixture_request(fixture, "GET", "/users", owner,
+		NULL, NULL, NULL), ==, 200);
+
+	/* An owner's reset ends every session of the account, and hands the
+	 * owner no session of somebody else's. */
+	g_clear_pointer(&set_cookie, g_free);
+	g_usleep(2000);
+	path = g_strdup_printf("/users/%" G_GINT64_FORMAT "/password", id);
+	g_assert_cmpuint(server_fixture_request(fixture, "POST", path, owner,
+		"new_password=reset-long-password", NULL, &set_cookie), ==, 302);
+	g_assert_null(set_cookie);
+	g_assert_cmpuint(server_fixture_request(fixture, "GET", "/account", renewed,
+		NULL, NULL, NULL), ==, 302);
+	g_assert_cmpuint(server_fixture_request(fixture, "GET", "/users", owner,
+		NULL, NULL, NULL), ==, 200);
+
+	/* The owner's own, from the same list and then from the API. */
+	g_usleep(2000);
+	g_free(path);
+	path = g_strdup_printf("/users/%" G_GINT64_FORMAT "/password", owner_id);
+	g_assert_cmpuint(server_fixture_request(fixture, "POST", path, owner,
+		"new_password=boss-second-password", NULL, &set_cookie), ==, 302);
+	g_assert_cmpuint(server_fixture_request(fixture, "GET", "/users", owner,
+		NULL, NULL, NULL), ==, 302);
+	g_free(owner);
+	owner = cookie_of(set_cookie);
+	g_assert_cmpuint(server_fixture_request(fixture, "GET", "/users", owner,
+		NULL, NULL, NULL), ==, 200);
+
+	g_usleep(2000);
+	g_free(path);
+	path = g_strdup_printf("/api/v1/user/%" G_GINT64_FORMAT, owner_id);
+	g_assert_cmpuint(server_fixture_json(fixture, "PATCH", path, owner,
+		"{\"password\":\"boss-third-password\"}", NULL), ==, 200);
+	g_assert_cmpuint(server_fixture_request(fixture, "GET", "/users", owner,
+		NULL, NULL, NULL), ==, 302);
+}
+
 /*
  * What breaks if this regresses: a contact's page lists the unfinished
  * personal-link answers bound to it, which is what the sensitive reference on
@@ -10747,6 +10834,7 @@ main(
 	g_test_add("/auth/telephony-routes", ServerFixture, NULL, server_fixture_set_up, test_auth_telephony_routes, server_fixture_tear_down);
 	g_test_add("/auth/inbox-routes", ServerFixture, NULL, server_fixture_set_up, test_auth_inbox_routes, server_fixture_tear_down);
 	g_test_add("/auth/ai-messages-routes", ServerFixture, NULL, server_fixture_set_up, test_auth_ai_messages_routes, server_fixture_tear_down);
+	g_test_add("/auth/password-change-ends-other-sessions", ServerFixture, NULL, server_fixture_set_up, test_auth_password_change_ends_other_sessions, server_fixture_tear_down);
 	g_test_add("/auth/related-skips-sensitive-references", ServerFixture, NULL, server_fixture_set_up, test_auth_related_skips_sensitive_references, server_fixture_tear_down);
 	g_test_add("/auth/bulk-refuses-unwritable-types", ServerFixture, NULL, server_fixture_set_up, test_auth_bulk_refuses_unwritable_types, server_fixture_tear_down);
 	g_test_add("/auth/settings-routes", ServerFixture, NULL, server_fixture_set_up, test_auth_settings_routes, server_fixture_tear_down);

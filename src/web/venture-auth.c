@@ -192,6 +192,9 @@ venture_auth_is_required(VentureAuth *self)
 	return self->required;
 }
 
+static const gchar *
+venture_auth_bearer_token(HtmxRequest *request);
+
 /* --- Session cookies ----------------------------------------------------- */
 
 static gchar *
@@ -412,6 +415,57 @@ venture_auth_end_sessions(
 
 	return venture_database_save(venture_context_get_database(self->context),
 	                             user, NULL, error);
+}
+
+gchar *
+venture_auth_renew_session(
+	VentureAuth	*self,
+	HtmxRequest	*request,
+	gint64		 user_id
+){
+	g_autoptr(VentureAccessScope) internal = NULL;
+	g_autoptr(GHashTable) cookies = NULL;
+	g_auto(GStrv) parts = NULL;
+	SoupServerMessage *message;
+	const gchar *header;
+	const gchar *value;
+	gint64 identity = 0;
+
+	g_return_val_if_fail(VENTURE_IS_AUTH(self), NULL);
+	g_return_val_if_fail(HTMX_IS_REQUEST(request), NULL);
+
+	/* A bearer token wins over a cookie sent beside it, and has no
+	 * session to renew. */
+	if (!self->required || (0 == user_id) || (NULL != venture_auth_bearer_token(request)))
+		return NULL;
+
+	message = htmx_request_get_message(request);
+	header = (NULL != message)
+		? soup_message_headers_get_list(soup_server_message_get_request_headers(message), "Cookie")
+		: NULL;
+	cookies = (NULL != header) ? htmx_cookie_parse_request(header) : NULL;
+	value = (NULL != cookies) ? g_hash_table_lookup(cookies, VENTURE_AUTH_COOKIE_NAME) : NULL;
+
+	if (NULL == value)
+		return NULL;
+
+	internal = venture_access_policy_enter(venture_database_get_access_policy(
+		venture_context_get_database(self->context)), NULL);
+
+	if (user_id != venture_auth_verify_cookie(self, value, NULL))
+		return NULL;
+
+	/* A session an identity provider opened stays tied to it, so that
+	 * switching the provider off still ends it. */
+	parts = g_strsplit(value, ":", -1);
+
+	if (5 == g_strv_length(parts))
+	{
+		identity = g_ascii_strtoll(parts[3], NULL, 10);
+		return venture_auth_make_identity_cookie(self, user_id, identity, FALSE);
+	}
+
+	return venture_auth_make_cookie(self, user_id);
 }
 
 gchar *
@@ -1242,8 +1296,26 @@ venture_auth_set_password(
 		return FALSE;
 	}
 
-	return venture_user_set_password(user, password,
-	                                 self->password_iterations, error);
+	if (!venture_user_set_password(user, password,
+	                               self->password_iterations, error))
+		return FALSE;
+
+	/*
+	 * The sessions the old password opened go with it. A password is
+	 * changed because somebody else may know it, and a session cookie
+	 * outlives the password that made it by days. The cut-off is a field
+	 * of the account, so it is written by the save that writes the
+	 * password, or not at all. An account not yet stored has no sessions.
+	 */
+	if (venture_entity_is_persisted(VENTURE_ENTITY(user)))
+	{
+		g_autoptr(GDateTime) now = NULL;
+
+		now = venture_time_now();
+		g_object_set(user, "sessions-invalidated-at", now, NULL);
+	}
+
+	return TRUE;
 }
 
 guint

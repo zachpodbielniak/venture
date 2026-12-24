@@ -83,6 +83,11 @@ saving it? Delete the state directory and start again, or pass
 though the session already proves who you are — that is what stops somebody
 who walked up to an unlocked browser from locking you out of your own books.
 
+Every other session of the account ends with the old password, because a
+password is often changed when somebody else may know it. The browser that made
+the change stays signed in. API tokens are not sessions and go on working;
+revoke those one by one on =/account/tokens=.
+
 ** Your picture
 
 =/account= also takes a picture: a PNG, JPEG or WebP of at most 5 MB, of
@@ -110,7 +115,8 @@ that is the useful behaviour.
 
 =/users=, owner only. Add an account with a username, role and password;
 change a role; deactivate somebody; reset a password without knowing the old
-one, which is the point of a reset; set or remove somebody's picture (see
+one, which is the point of a reset and signs that person out everywhere; set or
+remove somebody's picture (see
 [[file:avatars.org][Profile pictures]]).
 
 A deactivated account fails authentication before the password is even

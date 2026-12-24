@@ -278,6 +278,29 @@ venture_auth_end_sessions(
 );
 
 /**
+ * venture_auth_renew_session:
+ * @self: a #VentureAuth
+ * @request: the request that is changing its own account's password
+ * @user_id: the account whose password was set
+ *
+ * Mints a session to replace the one @request carries, for the browser that
+ * made the change: venture_auth_set_password() ends every session the account
+ * had, and signing out the person who just proved who they are would say the
+ * change went wrong. Call it after venture_auth_set_password(), which decides
+ * the cut-off, and before the account is saved, while the request's own
+ * session still verifies; send the cookie only once the save succeeded.
+ *
+ * Returns: (transfer full) (nullable): a Set-Cookie value, or %NULL when
+ * @request is not a browser session of @user_id
+ */
+gchar *
+venture_auth_renew_session(
+	VentureAuth	*self,
+	HtmxRequest	*request,
+	gint64		 user_id
+);
+
+/**
  * venture_auth_logout_cookie:
  * @self: a #VentureAuth
  *
