@@ -697,8 +697,14 @@ book_invoke(VentureAction *action, VentureEntity *entity, GHashTable *params, co
 		return NULL;
 	/* From the day it was due, not from today: a visit booked late does
 	 * not push every later one back. */
+	/* A plan with no date yet starts from the business's own day. */
 	if (due == NULL)
-		due = venture_time_now();
+		due = venture_settlement_service_today(venture_settlement_service_get(database));
+	if (due == NULL)
+	{
+		refuse(error, "next-visit", "Today's date could not be read in the business's zone");
+		return NULL;
+	}
 	moved = g_date_time_add_months(due, (gint)every);
 	g_object_set(plan, "next-visit", moved, NULL);
 	if (!venture_database_save(database, plan, actor, error))

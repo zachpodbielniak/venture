@@ -136,12 +136,14 @@ date-and-time box is read.
 Booked jobs are also on the calendar (the Jobs layer: whose and where, by
 technician when filtered by assignee), in a "Jobs today" card at the top of
 My day, and in a Today card at the top of the home page with the quotes
-waiting for an answer and the overdue invoices.
+waiting for an answer and the overdue invoices. An invoice is overdue from
+the day after its due date, in the configured time zone.
 
 * Maintenance visits
 
 =/jobs/visits= (Visits due, under Customers) lists the plans whose next
-visit is in the next 30 days or overdue, soonest first, with the customer
+visit is in the next 30 days or overdue, soonest first (the next visit is a
+calendar date and reads the same in every time zone), with the customer
 and the property's address. *Book the visit*
 (=POST /api/v1/maintenance_plan/:id/actions/book=) makes the job -- the
 visit as its title, the plan's customer and property, the equipment in its

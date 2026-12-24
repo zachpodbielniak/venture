@@ -405,8 +405,10 @@ static gint64
 jobs_web_count_overdue(VentureWebServer *self, gint64 organization)
 {
 	static const gchar *const open[] = { "sent", "partially_paid", NULL };
-	g_autoptr(GDateTime) now = venture_time_now();
-	g_autofree gchar *now_text = venture_time_to_string(now);
+	/* A due date is a calendar day and is owed to its end, so what is
+	 * overdue was due before today in the business's zone. */
+	g_autoptr(GDateTime) today = venture_time_today(venture_context_get_timezone(self->context));
+	g_autofree gchar *today_text = venture_time_to_string(today);
 	gint64 count = 0;
 	guint i;
 	for (i = 0; open[i] != NULL; i++)
@@ -415,7 +417,7 @@ jobs_web_count_overdue(VentureWebServer *self, gint64 organization)
 		if (organization > 0)
 			venture_query_set_organization(query, organization);
 		venture_query_add_filter_string(query, "status", VENTURE_FILTER_OP_EQ, open[i], NULL);
-		venture_query_add_filter_string(query, "due-at", VENTURE_FILTER_OP_LT, now_text, NULL);
+		venture_query_add_filter_string(query, "due-at", VENTURE_FILTER_OP_LT, today_text, NULL);
 		count += venture_database_count(venture_context_get_database(self->context), query, NULL);
 	}
 	return count;
@@ -645,8 +647,9 @@ venture_jobs_web_visits(HtmxRequest *request, GHashTable *params, gpointer user_
 	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_MAINTENANCE_PLAN);
 	g_autoptr(GPtrArray) plans = NULL;
 	g_autoptr(GPtrArray) due = g_ptr_array_new_with_free_func(g_object_unref);
-	g_autoptr(GDateTime) now = venture_time_now();
-	g_autoptr(GDateTime) horizon = g_date_time_add_days(now, 30);
+	GTimeZone *zone = venture_context_get_timezone(self->context);
+	g_autoptr(GDateTime) today = venture_time_today(zone);
+	g_autoptr(GDateTime) horizon = g_date_time_add_days(today, 30);
 	gint64 organization = venture_web_active_organization(self, request);
 	HtmxResponse *gate;
 	guint i;
@@ -673,7 +676,7 @@ venture_jobs_web_visits(HtmxRequest *request, GHashTable *params, gpointer user_
 		VentureEntity *plan = g_ptr_array_index(plans, i);
 		g_autoptr(GDateTime) next = NULL, ended = NULL;
 		g_object_get(plan, "next-visit", &next, "ended-at", &ended, NULL);
-		if (next == NULL || ended != NULL || g_date_time_compare(next, horizon) > 0)
+		if (next == NULL || ended != NULL || venture_time_precedes(horizon, next, zone))
 			continue;
 		g_ptr_array_add(due, g_object_ref(plan));
 	}
@@ -701,8 +704,9 @@ venture_jobs_web_visits(HtmxRequest *request, GHashTable *params, gpointer user_
 		gint64 company_id = 0, property_id = 0, id = venture_entity_get_id(plan);
 		g_object_get(plan, "visit", &visit, "next-visit", &next, "company-id", &company_id,
 			"property-id", &property_id, NULL);
-		local = g_date_time_to_timezone(next, venture_context_get_timezone(self->context));
-		when = g_date_time_format(local, "%-d %B %Y");
+		/* The next visit is a calendar date, the same day in every zone. */
+		local = venture_time_on_calendar(next, zone);
+		when = local != NULL ? g_date_time_format(local, "%-d %B %Y") : NULL;
 		company = venture_database_get(database, VENTURE_TYPE_COMPANY, company_id, NULL);
 		who = company != NULL ? venture_entity_get_display_name(company) : NULL;
 		if (property_id > 0)
