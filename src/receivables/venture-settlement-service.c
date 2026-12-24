@@ -2641,10 +2641,122 @@ venture_settlement_service_apply_payment(VentureSettlementService *self,
 	return ok;
 }
 
+/* The share of @whole that passes when a cumulative figure out of @total
+ * moves from @before to @after. Each end is rounded and the two subtracted,
+ * so all the steps together make exactly @whole. */
+static VentureMoney *
+cumulative_share(const VentureMoney *whole, gint64 before, gint64 after, gint64 total, GError **error)
+{
+	g_autoptr(VentureMoney) low = venture_money_multiply_rational(whole, before, total, error);
+	g_autoptr(VentureMoney) high = low != NULL ? venture_money_multiply_rational(whole, after, total, error) : NULL;
+
+	return high != NULL ? venture_money_subtract(high, low, error) : NULL;
+}
+
+/*
+ * What refunding @amount of @allocation gives back when book-currency cash
+ * settled a foreign invoice. The refund is in the invoice's currency, like
+ * its allocation; @cash is the same share of the money that came in, in the
+ * currency it came in, and @restored the receivable at the value frozen when
+ * the invoice was issued. No rate of today enters: the exchange gain or loss
+ * of the receipt is taken back with it. Both stay NULL for an allocation in
+ * the currency of its cash.
+ */
+static gboolean
+foreign_refund(VentureSettlementService *self, VentureEntity *allocation, VentureEntity *invoice,
+	const VentureMoney *amount, const VentureMoney *available, VentureMoney **cash,
+	VentureMoney **restored, GError **error)
+{
+	g_autoptr(VentureEntity) sale = NULL;
+	g_autoptr(VentureEntity) issued = NULL;
+	g_autoptr(VentureMoney) gross = NULL;
+	g_autoptr(VentureMoney) applied = NULL;
+	g_autoptr(VentureMoney) issued_total = NULL;
+	g_autoptr(VentureMoney) issued_book = NULL;
+	g_autoptr(VentureMoney) balance = NULL;
+	g_autoptr(GError) cause = NULL;
+	gint64 refunded, settled;
+
+	if (get_id(allocation, "sale-id") == 0)
+		return TRUE;
+	sale = venture_database_get(self->database, VENTURE_TYPE_SALE, get_id(allocation, "sale-id"), &cause);
+	if (cause != NULL)
+	{
+		g_propagate_error(error, g_steal_pointer(&cause));
+		return FALSE;
+	}
+	if (sale == NULL)
+		return TRUE;
+	g_object_get(sale, "gross", &gross, NULL);
+	g_object_get(allocation, "amount", &applied, NULL);
+	if (gross == NULL || applied == NULL ||
+		g_strcmp0(venture_money_get_currency(gross), venture_money_get_currency(applied)) == 0)
+		return TRUE;
+	if (!check_amount(amount, error) || !within(amount, available, error))
+		return FALSE;
+	issued = issue_event(self, venture_entity_get_id(invoice), NULL, error);
+	if (issued == NULL)
+		return (error != NULL && *error != NULL) ? FALSE :
+			refuse(error, VENTURE_ERROR_VALIDATION, "The invoice has no issue event");
+	g_object_get(issued, "amount", &issued_total, "book-amount", &issued_book, NULL);
+	balance = venture_settlement_service_invoice_balance(self, venture_entity_get_id(invoice), NULL, error);
+	if (balance == NULL)
+		return FALSE;
+	if (issued_total == NULL || venture_money_is_zero(issued_total) || issued_book == NULL ||
+		g_strcmp0(venture_money_get_currency(issued_book), venture_money_get_currency(gross)) != 0)
+		return refuse(error, VENTURE_ERROR_VALIDATION, "The invoice has no frozen value in the currency it was paid in");
+	refunded = applied->amount - available->amount;
+	*cash = cumulative_share(gross, refunded, refunded + amount->amount, applied->amount, error);
+	if (*cash == NULL)
+		return FALSE;
+	/* The mirror of what a receipt releases: the receivable is worth the
+	 * issued value less the rounded value of what is settled, always. */
+	settled = issued_total->amount - balance->amount;
+	*restored = cumulative_share(issued_book, settled - amount->amount, settled, issued_total->amount, error);
+	return *restored != NULL;
+}
+
+/* The opposite of post_fx_receipt(): the receivable returns at its frozen
+ * value, the cash leaves, and account 7600 takes the difference back. */
+static gboolean
+post_fx_refund(VentureSettlementService *self, VentureEntity *refund, GDateTime *date,
+	const VentureMoney *cash, const VentureMoney *restored, const VentureActor *actor, GError **error)
+{
+	g_autoptr(GPtrArray) entries = g_ptr_array_new_with_free_func(g_object_unref);
+	g_autoptr(VentureMoney) gain = NULL;
+	g_autoptr(VentureMoney) loss = NULL;
+	g_autofree gchar *transaction = NULL;
+	gint64 cash_account = 0, ar = 0, fx = 0;
+	gint64 org = venture_entity_get_organization_id(refund);
+
+	if (!resolve_code(self, "1000", org, &cash_account, error) ||
+		!resolve_code(self, "1100", org, &ar, error) ||
+		!resolve_code(self, "7600", org, &fx, error))
+		return FALSE;
+	gain = venture_money_subtract(cash, restored, error);
+	loss = gain != NULL ? venture_money_subtract(restored, cash, error) : NULL;
+	if (loss == NULL)
+		return FALSE;
+	transaction = g_strdup_printf("receivables:%s:%s", venture_entity_get_entity_name(refund),
+		venture_entity_get_uuid(refund));
+	add_leg(entries, refund, date, transaction, ar, VENTURE_LEDGER_SIDE_DEBIT, restored);
+	add_leg(entries, refund, date, transaction, cash_account, VENTURE_LEDGER_SIDE_CREDIT, cash);
+	if (venture_money_get_amount(gain) > 0)
+		add_leg(entries, refund, date, transaction, fx, VENTURE_LEDGER_SIDE_DEBIT, gain);
+	else
+		add_leg(entries, refund, date, transaction, fx, VENTURE_LEDGER_SIDE_CREDIT, loss);
+	/* A few minor units of the invoice may be worth none of the book's. */
+	return entries->len == 0 || venture_receivables_post_batch(self, entries, NULL, actor, error);
+}
+
 static gboolean
 perform_refund(VentureSettlementService *self, VentureEntity *refund,
 	const VentureActor *actor, GError **error)
 {
+	g_autoptr(VentureEntity) payment = NULL;
+	g_autoptr(VentureMoney) cash_back = NULL;
+	g_autoptr(VentureMoney) restored = NULL;
+	VentureEntity *source;
 	g_autoptr(VentureEntity) allocation = NULL;
 	g_autoptr(VentureEntity) credit = NULL;
 	g_autoptr(VentureEntity) invoice = NULL;
@@ -2674,12 +2786,6 @@ perform_refund(VentureSettlementService *self, VentureEntity *refund,
 		if (allocation == NULL || !same_owner(refund, allocation, error))
 			return FALSE;
 		payment_id = get_id(allocation, "payment-id");
-		credit = payment_id != 0 ? payment_credit(self, payment_id, error) :
-			venture_database_get(self->database, VENTURE_TYPE_CUSTOMER_CREDIT, get_id(allocation, "credit-id"), error);
-		if (credit == NULL)
-			return FALSE;
-		if (get_id(credit, "payment-id") == 0)
-			return refuse(error, VENTURE_ERROR_VALIDATION, "An applied credit note is not a cash receipt to refund");
 		invoice = venture_database_get(self->database, VENTURE_TYPE_INVOICE, get_id(allocation, "invoice-id"), error);
 		if (invoice == NULL)
 			return FALSE;
@@ -2690,6 +2796,27 @@ perform_refund(VentureSettlementService *self, VentureEntity *refund,
 		for (i = 0; i < refunds->len; i++)
 			if (!accumulate_record(&available, g_ptr_array_index(refunds, i), TRUE, error))
 				return FALSE;
+		if (!foreign_refund(self, allocation, invoice, amount, available, &cash_back, &restored, error))
+			return FALSE;
+		/* Cash that settled a foreign invoice left a credit only when there
+		 * was too much of it, and that credit is not what is refunded here:
+		 * the receipt itself is the source. */
+		if (cash_back == NULL)
+		{
+			credit = payment_id != 0 ? payment_credit(self, payment_id, error) :
+				venture_database_get(self->database, VENTURE_TYPE_CUSTOMER_CREDIT, get_id(allocation, "credit-id"), error);
+			if (credit == NULL)
+				return FALSE;
+			if (get_id(credit, "payment-id") == 0)
+				return refuse(error, VENTURE_ERROR_VALIDATION, "An applied credit note is not a cash receipt to refund");
+		}
+		else
+		{
+			payment = venture_database_get(self->database, VENTURE_TYPE_PAYMENT, payment_id, error);
+			if (payment == NULL)
+				return (error != NULL && *error != NULL) ? FALSE :
+					refuse(error, VENTURE_ERROR_VALIDATION, "The receipt of this allocation is missing");
+		}
 	}
 	else
 	{
@@ -2701,12 +2828,14 @@ perform_refund(VentureSettlementService *self, VentureEntity *refund,
 		if (available == NULL)
 			return FALSE;
 	}
-	if (get_id(credit, "payment-id") > 0) {
-		g_autoptr(VentureEntity) payment = venture_database_get(self->database, VENTURE_TYPE_PAYMENT, get_id(credit, "payment-id"), error);
+	if (payment == NULL && get_id(credit, "payment-id") > 0) {
+		payment = venture_database_get(self->database, VENTURE_TYPE_PAYMENT, get_id(credit, "payment-id"), error);
+		if (!payment) return FALSE;
+	}
+	if (payment != NULL) {
 		g_autoptr(VentureEntity) cash = NULL;
 		VentureAccessPolicy *policy = venture_database_get_access_policy(self->database);
 		gint64 cash_owner = 0;
-		if (!payment) return FALSE;
 		if (self->cash_account > 0) {
 			cash = venture_database_get(self->database, VENTURE_TYPE_ACCOUNT, self->cash_account, error);
 			if (!cash) return FALSE;
@@ -2717,17 +2846,22 @@ perform_refund(VentureSettlementService *self, VentureEntity *refund,
 			return refuse(error, VENTURE_ERROR_VALIDATION,
 				"Refund a personal receipt from its original account; record account transfers separately");
 	}
-	if (!same_owner(refund, credit, error) || !check_customer(self, refund, error))
+	source = credit != NULL ? credit : payment;
+	if (!same_owner(refund, source, error) || !check_customer(self, refund, error))
 		return FALSE;
-	if (get_id(refund, "customer-id") != get_id(credit, "customer-id"))
+	if (get_id(refund, "customer-id") != get_id(source, "customer-id"))
 		return refuse(error, VENTURE_ERROR_VALIDATION, "The refund must belong to the source customer");
 	if (!check_date(self, date, source_date, error) || !within(amount, available, error))
 		return FALSE;
 	if (invoice != NULL && !check_invoice_chronology(self, venture_entity_get_id(invoice), date, error))
 		return FALSE;
-	if (!write_record(self, refund, actor, error) || !post(self, refund, date, amount, "1100", "1000", actor, error))
+	if (!write_record(self, refund, actor, error))
 		return FALSE;
-	if (allocation != NULL && opening_invoice(invoice))
+	if (cash_back != NULL ? !post_fx_refund(self, refund, date, cash_back, restored, actor, error) :
+		!post(self, refund, date, amount, "1100", "1000", actor, error))
+		return FALSE;
+	/* A foreign receipt always counted a sale, whatever the invoice. */
+	if (allocation != NULL && cash_back == NULL && opening_invoice(invoice))
 	{
 		if (!derive_invoice(self, invoice, date, actor, error))
 			return FALSE;
@@ -2735,8 +2869,9 @@ perform_refund(VentureSettlementService *self, VentureEntity *refund,
 	else if (allocation != NULL)
 	{
 		g_autoptr(VentureSale) adjustment = venture_sale_new();
-		g_autoptr(VentureMoney) zero = venture_money_new_zero(amount->currency);
-		g_autoptr(VentureMoney) negative = venture_money_subtract(zero, amount, error);
+		const VentureMoney *paid_out = cash_back != NULL ? cash_back : amount;
+		g_autoptr(VentureMoney) zero = venture_money_new_zero(paid_out->currency);
+		g_autoptr(VentureMoney) negative = venture_money_subtract(zero, paid_out, error);
 		g_autofree gchar *external = g_strdup_printf("refund:%s", venture_entity_get_uuid(refund));
 
 		/* A later refund belongs to its own cash-report period. Rewriting
@@ -2752,7 +2887,7 @@ perform_refund(VentureSettlementService *self, VentureEntity *refund,
 		if (!write_record(self, refund, actor, error) || !derive_invoice(self, invoice, date, actor, error))
 			return FALSE;
 	}
-	return update_credit(self, credit, actor, error);
+	return credit == NULL || update_credit(self, credit, actor, error);
 }
 
 static gboolean

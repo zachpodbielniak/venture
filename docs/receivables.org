@@ -254,7 +254,7 @@ invoice in a foreign currency is valued into the organization's
 =default-currency= through a stored =exchange_rate= and the posting
 =VentureExchangePolicy=. A book-currency receipt against that invoice
 releases the frozen book AR and posts the difference to Exchange gain/loss
-7600. If no rate exists at issuance, the invoice and its journal stay in document currency; a later book-currency receipt is refused because no book valuation was frozen. Record the rate before issuing an invoice that needs book-currency settlement. Nothing invents a market quote. Same-currency receipts are unchanged. Every journal checks the fiscal calendar at its own
+7600. A refund of that receipt undoes it: its amount is in the invoice's currency, like the allocation it refunds; the cash that leaves is the same share of the money that came in, the receivable returns at its frozen value, and 7600 takes the difference back. No rate of the refund's day enters, and refunds in parts add up to the receipt to the last minor unit. If no rate exists at issuance, the invoice and its journal stay in document currency; a later book-currency receipt is refused because no book valuation was frozen. Record the rate before issuing an invoice that needs book-currency settlement. Nothing invents a market quote. Same-currency receipts are unchanged. Every journal checks the fiscal calendar at its own
 effective date, so a February payment can settle a January invoice after
 January closes without rewriting January.
 
