@@ -592,6 +592,44 @@ pay(VentureDatabase *database, VentureEntity *reward, VentureEntity *referral, V
 	return FALSE;
 }
 
+/*
+ * The referral, deleted since, that already earned a reward for the person
+ * @referral names, or 0. "Once per referral" does not reach it: recorded
+ * again, by hand or by the next save of its lead, the same person is a new
+ * referral. A reward that was never given does not count.
+ */
+static gint64
+rewarded_before(VentureDatabase *database, VentureEntity *referral, GError **error)
+{
+	static const gchar *const fields[] = { "lead-id", "company-id", "contact-id" };
+	gint64 org = venture_entity_get_organization_id(referral);
+	guint f, i, j;
+	for (f = 0; f < G_N_ELEMENTS(fields); f++)
+	{
+		g_autoptr(GPtrArray) others = NULL;
+		if (number(referral, fields[f]) == 0)
+			continue;
+		others = find(database, VENTURE_TYPE_REFERRAL, org, fields[f], number(referral, fields[f]), TRUE, error);
+		if (others == NULL)
+			return -1;
+		for (i = 0; i < others->len; i++)
+		{
+			VentureEntity *other = g_ptr_array_index(others, i);
+			g_autoptr(GPtrArray) rewards = NULL;
+			if (!venture_entity_is_deleted(other) || venture_entity_get_id(other) == venture_entity_get_id(referral))
+				continue;
+			rewards = find(database, VENTURE_TYPE_REFERRAL_REWARD, org, "referral-id",
+				venture_entity_get_id(other), TRUE, error);
+			if (rewards == NULL)
+				return -1;
+			for (j = 0; j < rewards->len; j++)
+				if (choice(g_ptr_array_index(rewards, j), "status") != VENTURE_REFERRAL_REWARD_FAILED)
+					return venture_entity_get_id(other);
+		}
+	}
+	return 0;
+}
+
 static void
 give_reward(VentureReferralService *self, gint64 referral_id)
 {
@@ -601,7 +639,7 @@ give_reward(VentureReferralService *self, gint64 referral_id)
 	g_autoptr(VentureEntity) reward = NULL;
 	g_autoptr(GPtrArray) existing = NULL;
 	g_autoptr(GError) error = NULL;
-	gint64 org;
+	gint64 org, before;
 	if (!enabled("referral_reward"))
 		return;
 	referral = venture_database_get(database, VENTURE_TYPE_REFERRAL, referral_id, &error);
@@ -622,6 +660,19 @@ give_reward(VentureReferralService *self, gint64 referral_id)
 		"kind", choice(program, "reward-kind"), "company-id", paid_company(database, referral),
 		"contact-id", number(referral, "referrer-contact-id"),
 		"referred-company-id", number(referral, "company-id"), NULL);
+	/* Recorded, not paid: whether the second referral deserves its own
+	 * reward is for a person to say, with the reward's apply action. */
+	before = rewarded_before(database, referral, &error);
+	if (before < 0)
+		goto done;
+	if (before > 0)
+	{
+		g_autofree gchar *why = g_strdup_printf("Referral #%" G_GINT64_FORMAT
+			", since deleted, was already rewarded for this customer; apply this reward to give another", before);
+		g_object_set(reward, "status", VENTURE_REFERRAL_REWARD_FAILED, "failure", why, NULL);
+		(void)write_reward(database, reward, NULL, &error);
+		goto done;
+	}
 	/* A refusal is recorded on the reward itself, and that is its error
 	 * code; anything else means even the record could not be written. */
 	if (!pay(database, reward, referral, program, NULL, &error) &&
