@@ -231,6 +231,8 @@ rather than imported. Cash back on a deposit is named, not imported.
 Contacts carry =qbo-c-<id>= / =qbo-v-<id>=, so a QuickBooks customer never
 takes over a Zoho contact with the same number.
 
+QuickBooks calls a deleted account, customer, vendor or item inactive and leaves it out of an ordinary answer, though its balance and documents stay. The importer asks for those too. They arrive with their history and are inactive here as well: an account is active while the documents replay, because nothing posts to an inactive one, and is put away when the import ends. An account or company that was already in VENTURE and active stays active. A Zoho chart's =Account Status= works the same way.
+
 ** Reconciled against QuickBooks itself
 
 Besides the checks every import runs, a QuickBooks batch is held to the

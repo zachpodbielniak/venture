@@ -49,7 +49,7 @@ static const gchar *const qbo_chart_columns[] = {
 static const gchar *const qbo_party_columns[] = {
 	"Contact ID", "Display Name", "Company Name", "First Name", "Last Name", "Primary Contact ID", "EmailID",
 	"Phone", "MobilePhone", "Website", "Billing Address", "Billing City", "Billing State", "Billing Code",
-	"Billing Country", "Notes", "Opening Balance", "Payment Terms Label", NULL
+	"Billing Country", "Notes", "Opening Balance", "Payment Terms Label", "Status", NULL
 };
 static const gchar *const qbo_invoice_columns[] = {
 	"Invoice Date", "Invoice ID", "Invoice Number", "Invoice Status", "Customer ID", "Customer Name", "Due Date",
@@ -369,6 +369,15 @@ qbo_discount(Qbo *qbo, JsonArray *lines, const gchar **account)
 
 /* --- the chart and the people ------------------------------------------ */
 
+/* "Active", or "Inactive" for a list record QuickBooks calls deleted: it
+ * only leaves the pick lists, and its history stays. */
+static const gchar *
+qbo_status(JsonObject *object)
+{
+	return !json_object_has_member(object, "Active") || json_object_get_boolean_member(object, "Active")
+		? "Active" : "Inactive";
+}
+
 static void
 qbo_chart(Qbo *qbo)
 {
@@ -380,8 +389,6 @@ qbo_chart(Qbo *qbo)
 		JsonObject *account = json_array_get_object_element(accounts, i);
 		const gchar *name = *qbo_text(account, "FullyQualifiedName") != '\0'
 			? qbo_text(account, "FullyQualifiedName") : qbo_text(account, "Name");
-		gboolean active = !json_object_has_member(account, "Active") ||
-			json_object_get_boolean_member(account, "Active");
 		g_hash_table_insert(qbo->accounts, g_strdup(qbo_text(account, "Id")), g_strdup(name));
 		if (g_strcmp0(qbo_text(account, "AccountSubType"), "UndepositedFunds") == 0)
 			qbo->undeposited = g_hash_table_lookup(qbo->accounts, qbo_text(account, "Id"));
@@ -392,7 +399,7 @@ qbo_chart(Qbo *qbo)
 			g_hash_table_insert(qbo->roles, g_strdup(qbo_text(account, "Id")), (gpointer)"tax");
 		qbo_row(table, "Account ID", qbo_text(account, "Id"), "Account Name", name,
 			"Account Code", qbo_text(account, "AcctNum"), "Account Type", qbo_text(account, "AccountType"),
-			"Account Status", active ? "Active" : "Inactive", "Currency", qbo->currency, NULL);
+			"Account Status", qbo_status(account), "Currency", qbo->currency, NULL);
 	}
 	/* QuickBooks' account number stays in the chart's Account Code
 	 * column, which the planner does not read: the manifest's "accounts"
@@ -423,7 +430,8 @@ qbo_parties(Qbo *qbo, const gchar *entity, const gchar *file)
 			"Billing Address", qbo_text(address, "Line1"), "Billing City", qbo_text(address, "City"),
 			"Billing State", qbo_text(address, "CountrySubDivisionCode"), "Billing Code", qbo_text(address, "PostalCode"),
 			"Billing Country", qbo_text(address, "Country"), "Notes", qbo_text(party, "Notes"),
-			"Payment Terms Label", qbo_ref(party, customers ? "SalesTermRef" : "TermRef", "name"), NULL);
+			"Payment Terms Label", qbo_ref(party, customers ? "SalesTermRef" : "TermRef", "name"),
+			"Status", qbo_status(party), NULL);
 	}
 }
 

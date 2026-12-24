@@ -233,6 +233,7 @@ typedef struct
 	gchar *code;		/* manifest mapping, or NULL */
 	gint64 id;		/* resolved at import and reconcile */
 	gboolean create;	/* preview: will be created */
+	gboolean opened;	/* active for the replay only; retire_accounts() */
 } Account;
 
 static void
@@ -250,6 +251,7 @@ typedef struct
 	gchar *source_id;	/* Zoho contact id */
 	gchar *name;
 	gboolean vendor;
+	gboolean active;
 	gchar *email, *phone, *website, *address, *notes, *terms;
 	gint64 id;		/* resolved company */
 } Party;
@@ -628,6 +630,7 @@ plan_parties(Plan *plan, const gchar *file, gboolean vendor)
 		party->source_id = g_strdup(id);
 		party->name = g_strdup(name);
 		party->vendor = vendor;
+		party->active = g_ascii_strcasecmp(cell(table, i, "Status"), "Inactive") != 0;
 		party->email = g_strdup(cell(table, i, "EmailID"));
 		party->phone = g_strdup(*cell(table, i, "Phone") != '\0' ? cell(table, i, "Phone") : cell(table, i, "MobilePhone"));
 		party->website = g_strdup(cell(table, i, "Website"));

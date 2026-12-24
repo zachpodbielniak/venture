@@ -1147,7 +1147,7 @@ import_impl(VentureBooksImportService *self, VentureEntity *batch, const Venture
 	companies = companies_load(self, plan->org, error);
 	replay.companies = companies;
 	if (companies == NULL || !resolve_accounts(plan, TRUE, actor, error) ||
-		!replay_contacts(&replay, plan->customers, error) || !replay_contacts(&replay, plan->vendors, error) ||
+		!open_accounts(plan, actor, error) || !replay_contacts(&replay, plan->customers, error) || !replay_contacts(&replay, plan->vendors, error) ||
 		!replay_persons(&replay, error) || !replay_opening(&replay, error))
 		goto fail;
 	for (i = 0; i < plan->events->len; i++)
@@ -1168,7 +1168,8 @@ import_impl(VentureBooksImportService *self, VentureEntity *batch, const Venture
 	g_string_append_printf(block, "Replayed %u documents in date order from %s.\n", plan->events->len, plan->start_text);
 	for (i = 0; i < plan->warnings->len; i++)
 		g_string_append_printf(block, "WARNING %s\n", (const gchar *)g_ptr_array_index(plan->warnings, i));
-	if (!append_report(self, batch, "imported", block, actor, error) || !venture_database_commit(self->database, error))
+	if (!retire_accounts(plan, actor, error) ||
+		!append_report(self, batch, "imported", block, actor, error) || !venture_database_commit(self->database, error))
 		goto fail;
 	ok = TRUE;
 	goto done;
