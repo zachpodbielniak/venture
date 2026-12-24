@@ -300,6 +300,67 @@ test_import_reconcile(Fixture *f, gconstpointer data)
 	g_assert_null(strstr(text, "FAIL"));
 }
 
+typedef struct
+{
+	const gchar *from;
+	const gchar *to;
+	const gchar *number;
+	gdouble quantity;
+	gint64 price;
+	guint exponent;
+} PriceCase;
+
+static const PriceCase price_cases[] = {
+	/* A fraction of a cent, whole and with the product to round. */
+	{ "\"UnitPrice\": 150, \"Qty\": 2 }", "\"UnitPrice\": 0.0125, \"Qty\": 24000 }", "INV-101", 24000, 125, 4 },
+	{ "\"UnitPrice\": 150, \"Qty\": 2 }", "\"UnitPrice\": 0.33333, \"Qty\": 900 }", "INV-101", 900, 33333, 5 },
+	/* A quantity finer than VENTURE holds: the Amount is what counts. */
+	{ "\"UnitPrice\": 150, \"Qty\": 2 }", "\"UnitPrice\": 900, \"Qty\": 0.33333 }", "INV-101", 1, 30000, 2 },
+	/* A whole percent off such a price. */
+	{ "\"UnitPrice\": 1000, \"Qty\": 1 }", "\"UnitPrice\": 0.0625, \"Qty\": 16000 }", "INV-102", 16000, 625, 4 },
+};
+
+/*
+ * The unit price arrives as QuickBooks states it, to the fraction of a
+ * cent, and the line comes to QuickBooks' Amount. Breaks if the price is
+ * rounded to cents before it is multiplied: 24000 at 0.0125 was then 240.00
+ * for a line of 300.00 and the difference went to the discount account.
+ */
+static void
+test_unit_prices(Fixture *f, gconstpointer data)
+{
+	const PriceCase *c = data;
+	g_autoptr(JsonObject) manifest = manifest_editing(c->from, c->to);
+	g_autoptr(VentureBooksImport) batch = preview_of(f, manifest);
+	g_autoptr(VentureEntity) invoice = NULL;
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_INVOICE_LINE);
+	g_autoptr(VentureEntity) line = NULL;
+	g_autoptr(VentureMoney) price = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *text = NULL;
+	gdouble quantity = 0;
+	import(f, batch);
+	g_assert_cmpint(balance(f, "Sales"), ==, -135000);
+	g_assert_cmpint(balance(f, "Discount"), ==, 20000);
+	g_assert_cmpint(balance_at(f, account_coded(f, "1100"), "2025-03-31T23:59:59Z"), ==, 38000);
+	invoice = invoice_numbered(f, c->number);
+	g_assert_true(venture_query_add_filter_int(query, "invoice-id", VENTURE_FILTER_OP_EQ, venture_entity_get_id(invoice), NULL));
+	venture_query_add_order(query, "position", VENTURE_SORT_ASCENDING, NULL);
+	line = venture_database_find_one(f->db, query, NULL);
+	g_assert_nonnull(line);
+	g_object_get(line, "quantity", &quantity, "unit-price", &price, NULL);
+	g_assert_cmpfloat(quantity, ==, c->quantity);
+	g_assert_cmpint(price->amount, ==, c->price);
+	g_assert_cmpuint(price->exponent, ==, c->exponent);
+	(void)venture_books_import_service_reconcile(service(f), batch, NULL, &error);
+	text = report(f, batch);
+	g_test_message("%s", text);
+	g_assert_no_error(error);
+	g_assert_nonnull(strstr(text, "Result: reconciled"));
+	g_assert_true(venture_books_import_service_rollback(service(f), batch, NULL, &error));
+	g_assert_no_error(error);
+}
+
 /*
  * A trial balance that disagrees with the history is a failed reconcile,
  * named by account: the check is QuickBooks' own figure, not the
@@ -372,6 +433,84 @@ test_no_company(Fixture *f, gconstpointer data)
 	g_assert_nonnull(strstr(error->message, "quickbooks"));
 }
 
+/* Marks the list record @id of @entity as QuickBooks marks a deleted one. */
+static void
+retire(JsonObject *company, const gchar *entity, const gchar *id)
+{
+	JsonArray *rows = json_object_get_array_member(company, entity);
+	guint i;
+	for (i = 0; i < json_array_get_length(rows); i++)
+	{
+		JsonObject *row = json_array_get_object_element(rows, i);
+		if (g_strcmp0(json_object_get_string_member(row, "Id"), id) == 0)
+		{
+			json_object_set_boolean_member(row, "Active", FALSE);
+			return;
+		}
+	}
+	g_assert_not_reached();
+}
+
+static gboolean
+is_active(Fixture *f, GType type, const gchar *name)
+{
+	g_autoptr(VentureQuery) q = venture_query_new(type);
+	g_autoptr(VentureEntity) found = NULL;
+	gboolean active = FALSE;
+	venture_query_set_organization(q, f->org);
+	g_assert_true(venture_query_add_filter_string(q, "name", VENTURE_FILTER_OP_EQ, name, NULL));
+	found = venture_database_find_one(f->db, q, NULL);
+	g_assert_nonnull(found);
+	g_object_get(found, "active", &active, NULL);
+	return active;
+}
+
+/*
+ * What QuickBooks has retired arrives with its history and arrives
+ * retired: the documents post to its accounts, which are inactive once the
+ * import is done, and a rollback and a second import find them that way
+ * and still work. Breaks if a document posts to an account that is already
+ * closed, or a retired one comes back to life in the chart.
+ */
+static void
+test_retired_records(Fixture *f, gconstpointer data)
+{
+	g_autoptr(JsonObject) manifest = manifest_editing(NULL, NULL);
+	JsonObject *company = json_object_get_object_member(manifest, "quickbooks");
+	guint round;
+	(void)data;
+	retire(company, "Account", "2");
+	retire(company, "Account", "8");
+	retire(company, "Account", "9");
+	retire(company, "Account", "10");
+	retire(company, "Customer", "2");
+	retire(company, "Vendor", "51");
+	for (round = 0; round < 2; round++)
+	{
+		g_autoptr(VentureBooksImport) batch = preview_of(f, manifest);
+		g_autoptr(GError) error = NULL;
+		import(f, batch);
+		/* A rollback is dated today, so in March both rounds stand. */
+		g_assert_cmpint(balance(f, "Stripe Clearing"), ==, 10000 * (round + 1));
+		g_assert_cmpint(balance(f, "Late Fee Income"), ==, -500 * ((gint64)round + 1));
+		g_assert_cmpint(balance(f, "Discount"), ==, 20000 * (round + 1));
+		g_assert_cmpint(balance(f, "Software"), ==, 21000 * (round + 1));
+		g_assert_false(is_active(f, VENTURE_TYPE_ACCOUNT, "Stripe Clearing"));
+		g_assert_false(is_active(f, VENTURE_TYPE_ACCOUNT, "Late Fee Income"));
+		g_assert_true(is_active(f, VENTURE_TYPE_ACCOUNT, "Card Fees"));
+		g_assert_false(is_active(f, VENTURE_TYPE_COMPANY, "Bluebird Bakery"));
+		g_assert_false(is_active(f, VENTURE_TYPE_COMPANY, "Hosting Hut"));
+		g_assert_true(is_active(f, VENTURE_TYPE_COMPANY, "Acme Widgets"));
+		g_assert_true(venture_books_import_service_reconcile(service(f), batch, NULL, &error));
+		g_assert_no_error(error);
+		if (round == 0)
+			g_assert_true(venture_books_import_service_rollback(service(f), batch, NULL, &error));
+		else
+			g_assert_true(venture_books_import_service_activate(service(f), batch, NULL, &error));
+		g_assert_no_error(error);
+	}
+}
+
 /* --- Connect: a fake Intuit on its own thread -------------------------------- */
 
 typedef struct
@@ -403,6 +542,25 @@ fake_json(SoupServerMessage *message, guint status, JsonNode *node)
 	g_autofree gchar *text = json_to_string(node, FALSE);
 	soup_server_message_set_status(message, status, NULL);
 	soup_server_message_set_response(message, "application/json", SOUP_MEMORY_COPY, text, strlen(text));
+}
+
+/* The rows a query on @entity is answered with. Like Intuit, a list leaves
+ * out its inactive records unless Active is asked for, and a transaction
+ * has no Active to ask for. */
+static JsonArray *
+fake_rows(FakeIntuit *fake, const gchar *entity, gboolean asked)
+{
+	static const gchar *const lists[] = { "Account", "Customer", "Vendor", "Item", NULL };
+	JsonArray *all, *rows = json_array_new();
+	guint i;
+	g_assert_true(!asked || g_strv_contains(lists, entity));
+	if (!json_object_has_member(fake->company, entity))
+		return rows;
+	all = json_object_get_array_member(fake->company, entity);
+	for (i = 0; i < json_array_get_length(all); i++)
+		if (asked || json_object_get_boolean_member_with_default(json_array_get_object_element(all, i), "Active", TRUE))
+			json_array_add_element(rows, json_node_copy(json_array_get_element(all, i)));
+	return rows;
 }
 
 static void
@@ -451,11 +609,14 @@ fake_handler(SoupServer *server, SoupServerMessage *message, const char *path, G
 		guint start = 1, size = 0, i;
 		g_autoptr(JsonBuilder) builder = json_builder_new();
 		g_autoptr(JsonNode) answer = NULL;
-		JsonArray *rows = NULL;
+		g_autoptr(JsonArray) rows = NULL;
+		gboolean asked;
 		g_assert_nonnull(statement);
-		g_assert_cmpint(sscanf(statement, "select * from %63s startposition %u maxresults %u", entity, &start, &size), ==, 3);
-		if (json_object_has_member(fake->company, entity))
-			rows = json_object_get_array_member(fake->company, entity);
+		asked = strstr(statement, " where Active in (true, false) ") != NULL;
+		g_assert_cmpint(asked
+			? sscanf(statement, "select * from %63s where Active in (true, false) startposition %u maxresults %u", entity, &start, &size)
+			: sscanf(statement, "select * from %63s startposition %u maxresults %u", entity, &start, &size), ==, 3);
+		rows = fake_rows(fake, entity, asked);
 		json_builder_begin_object(builder);
 		json_builder_set_member_name(builder, "QueryResponse");
 		json_builder_begin_object(builder);
@@ -477,7 +638,7 @@ fake_handler(SoupServer *server, SoupServerMessage *message, const char *path, G
 			json_builder_end_object(builder);
 		}
 		else
-			for (i = start; rows != NULL && i < start + size && i <= json_array_get_length(rows); i++)
+			for (i = start; i < start + size && i <= json_array_get_length(rows); i++)
 				json_builder_add_value(builder, json_node_copy(json_array_get_element(rows, i - 1)));
 		json_builder_end_array(builder);
 		json_builder_end_object(builder);
@@ -516,6 +677,9 @@ fake_thread(gpointer data)
 	g_assert_true(g_file_get_contents("tests/fixtures/qbo/company.json", &text, NULL, NULL));
 	g_assert_true(json_parser_load_from_data(parser, text, -1, NULL));
 	fake->company = json_object_ref(json_node_get_object(json_parser_get_root(parser)));
+	retire(fake->company, "Account", "8");
+	retire(fake->company, "Customer", "2");
+	retire(fake->company, "Vendor", "51");
 	fake->server = soup_server_new(NULL, NULL);
 	soup_server_add_handler(fake->server, NULL, fake_handler, fake, NULL);
 	g_assert_true(soup_server_listen_local(fake->server, 0, SOUP_SERVER_LISTEN_IPV4_ONLY, &error));
@@ -646,6 +810,21 @@ test_connect_reads_company(Fixture *f, gconstpointer data)
 	g_assert_nonnull(strstr(text, "Result: ready to import"));
 	/* Every page: 1001 estimates is two pages of a thousand. */
 	g_assert_nonnull(strstr(text, "QuickBooks Estimate: 1001 not imported"));
+	/* Retired records came too: documents still name them. */
+	{
+		static const struct { const gchar *entity; guint rows; } lists[] = {
+			{ "Account", 15 }, { "Customer", 2 }, { "Vendor", 2 }
+		};
+		g_autofree gchar *manifest = NULL;
+		g_autoptr(JsonNode) node = NULL;
+		JsonObject *company;
+		guint i;
+		g_object_get(batch, "manifest", &manifest, NULL);
+		node = json_from_string(manifest, NULL);
+		company = json_object_get_object_member(json_node_get_object(node), "quickbooks");
+		for (i = 0; i < G_N_ELEMENTS(lists); i++)
+			g_assert_cmpuint(json_array_get_length(json_object_get_array_member(company, lists[i].entity)), ==, lists[i].rows);
+	}
 	/* The token is nowhere in what was kept. */
 	{
 		g_autofree gchar *manifest = NULL;
@@ -724,8 +903,13 @@ main(int argc, char **argv)
 	g_test_init(&argc, &argv, NULL);
 	g_test_add("/books-import-qbo/preview", Fixture, NULL, setup, test_preview, teardown);
 	g_test_add("/books-import-qbo/import-reconcile", Fixture, NULL, setup, test_import_reconcile, teardown);
+	g_test_add("/books-import-qbo/unit-price/fraction", Fixture, &price_cases[0], setup, test_unit_prices, teardown);
+	g_test_add("/books-import-qbo/unit-price/rounded", Fixture, &price_cases[1], setup, test_unit_prices, teardown);
+	g_test_add("/books-import-qbo/unit-price/fine-quantity", Fixture, &price_cases[2], setup, test_unit_prices, teardown);
+	g_test_add("/books-import-qbo/unit-price/discounted", Fixture, &price_cases[3], setup, test_unit_prices, teardown);
 	g_test_add("/books-import-qbo/trial-balance-disagrees", Fixture, NULL, setup, test_trial_balance_disagrees, teardown);
 	g_test_add("/books-import-qbo/rollback-and-activate", Fixture, NULL, setup, test_rollback_and_activate, teardown);
+	g_test_add("/books-import-qbo/retired-records", Fixture, NULL, setup, test_retired_records, teardown);
 	g_test_add("/books-import-qbo/no-company", Fixture, NULL, setup, test_no_company, teardown);
 	g_test_add("/books-import-qbo/connect-url", Fixture, NULL, setup, test_connect_url, teardown);
 	g_test_add("/books-import-qbo/connect-reads-company", Fixture, NULL, setup, test_connect_reads_company, teardown);

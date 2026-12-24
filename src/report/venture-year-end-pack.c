@@ -138,6 +138,14 @@ year_end_pack(VentureContext *context, VentureDateRange *period, JsonObject *opt
 	guint files = 0;
 	guint i;
 
+	/* The pack is one year's: its 1099 summary is chosen by the year the
+	 * period ends in, which "all" does not have. */
+	if (venture_date_range_get_start(period) == NULL || venture_date_range_get_end(period) == NULL)
+	{
+		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,
+			"The year-end pack needs a period with a start and an end, for example 2025");
+		return NULL;
+	}
 	if (org == 0)
 		org = venture_context_get_default_organization_id(context);
 	json_object_set_int_member(passed, "organization_id", org);

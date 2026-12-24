@@ -1423,7 +1423,15 @@ line_income_legs(VentureSettlementService *self, VentureEntity *invoice, GPtrArr
 		leg = g_new0(IncomeLeg, 1);
 		leg->account = income;
 		leg->side = VENTURE_LEDGER_SIDE_CREDIT;
-		leg->amount = g_steal_pointer(&credit);
+		/* A line that takes something off -- a discount or a rounding cent
+		 * on a line of its own -- is a debit: no ledger line is negative. */
+		if (venture_money_is_negative(credit))
+		{
+			leg->side = VENTURE_LEDGER_SIDE_DEBIT;
+			leg->amount = venture_money_negate(credit);
+		}
+		else
+			leg->amount = g_steal_pointer(&credit);
 		g_ptr_array_add(*legs, leg);
 		if (discount_account != 0 && discount != NULL && !venture_money_is_zero(discount))
 		{

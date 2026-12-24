@@ -220,6 +220,73 @@ add_amounts(VentureMoney **slot, const VentureMoney *add, const gchar *currency,
 	return TRUE;
 }
 
+/* The organization's output tax codes: the ones whose sales are on the pack. */
+static GPtrArray *
+output_codes(VentureDatabase *database, gint64 org, GError **error)
+{
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_TAX_CODE);
+	GPtrArray *codes;
+	guint i;
+	venture_query_set_limit(query, 0);
+	venture_query_set_organization(query, org);
+	codes = venture_database_find(database, query, error);
+	for (i = codes != NULL ? codes->len : 0; i > 0; i--)
+	{
+		gboolean recoverable = FALSE;
+		g_object_get(g_ptr_array_index(codes, i - 1), "recoverable", &recoverable, NULL);
+		if (recoverable)
+			g_ptr_array_remove_index(codes, i - 1);
+	}
+	return codes;
+}
+
+/*
+ * Whether a credit note's tax comes off this return, and @where it is shown.
+ *
+ * The pack holds the sales that name a tax code, so it can only take back
+ * tax those sales put on it. A credit that names its jurisdiction is taken
+ * off when that is part of the filing and one of the codes covers it: tax
+ * levied by a customer's address is on sales_tax_return, not here. A credit
+ * that names none is this filing's only when every code the organization
+ * charges is, because then it can be nobody else's. Anything else is for
+ * the preparer to decide, and is @disclosed instead of deducted.
+ */
+static gboolean
+credit_belongs(VentureDatabase *database, GPtrArray *codes, const gchar *filed, gint64 jurisdiction_id,
+	gchar **where, gboolean *disclosed, GError **error)
+{
+	g_autofree gchar *named = NULL;
+	gboolean all = codes->len > 0, covered = FALSE;
+	guint i;
+	*where = NULL;
+	*disclosed = FALSE;
+	if (jurisdiction_id > 0)
+	{
+		g_autoptr(VentureEntity) record = venture_database_get(database, VENTURE_TYPE_TAX_JURISDICTION,
+			jurisdiction_id, error);
+		if (record == NULL && error != NULL && *error != NULL)
+			return FALSE;
+		if (record != NULL)
+			g_object_get(record, "code", &named, NULL);
+		if (named != NULL && !jurisdiction_matches(filed, named))
+			return TRUE;
+	}
+	for (i = 0; i < codes->len; i++)
+	{
+		g_autofree gchar *jurisdiction = NULL;
+		g_object_get(g_ptr_array_index(codes, i), "jurisdiction", &jurisdiction, NULL);
+		if (venture_string_is_empty(jurisdiction) || !jurisdiction_matches(filed, jurisdiction))
+			all = FALSE;
+		else if (named != NULL && (jurisdiction_matches(jurisdiction, named) || jurisdiction_matches(named, jurisdiction)))
+			covered = TRUE;
+	}
+	if (named != NULL ? covered : all)
+		*where = g_strdup(named != NULL ? named : "");
+	else
+		*disclosed = TRUE;
+	return TRUE;
+}
+
 static gboolean
 us_prepare(VentureTaxFilingAdapter *self, VentureDatabase *database, VentureEntity *filing, GError **error)
 {
@@ -237,6 +304,7 @@ us_prepare(VentureTaxFilingAdapter *self, VentureDatabase *database, VentureEnti
 	g_autoptr(VentureMoney) total_taxable = NULL;
 	g_autoptr(VentureMoney) total_tax = NULL;
 	g_autoptr(VentureMoney) event_tax = NULL;
+	g_autoptr(VentureMoney) unassigned_tax = NULL;
 	g_autofree gchar *json = NULL;
 	GHashTableIter iter;
 	TaxLine *row;
@@ -377,6 +445,70 @@ us_prepare(VentureTaxFilingAdapter *self, VentureDatabase *database, VentureEnti
 				return FALSE;
 		}
 	}
+	/* Tax handed back by a credit note is not owed: it comes off in the
+	 * period of the note, as a void does in its own. */
+	if (venture_entity_registry_is_type_enabled(venture_entity_registry_get_default(), "customer_credit"))
+	{
+		g_autoptr(VentureQuery) credit_query = venture_query_new(VENTURE_TYPE_CUSTOMER_CREDIT);
+		g_autoptr(GPtrArray) credits = NULL;
+		g_autoptr(GPtrArray) codes = output_codes(database, org, error);
+		if (codes == NULL)
+			return FALSE;
+		venture_query_set_limit(credit_query, 0);
+		/* A deleted note is still in the ledger, as on tax_liability. */
+		venture_query_set_include_deleted(credit_query, TRUE);
+		venture_query_set_organization(credit_query, org);
+		if (!venture_query_add_filter_string(credit_query, "kind", VENTURE_FILTER_OP_EQ, "credit_note", error))
+			return FALSE;
+		credits = venture_database_find(database, credit_query, error);
+		if (credits == NULL)
+			return FALSE;
+		for (i = 0; i < credits->len; i++)
+		{
+			VentureEntity *credit = g_ptr_array_index(credits, i);
+			g_autoptr(GDateTime) when = NULL;
+			g_autoptr(GDateTime) opening = NULL;
+			g_autoptr(VentureMoney) amount = NULL;
+			g_autoptr(VentureMoney) tax = NULL;
+			g_autoptr(VentureMoney) net = NULL;
+			g_autoptr(VentureMoney) less_tax = NULL;
+			g_autofree gchar *where = NULL;
+			gboolean disclosed = FALSE;
+			gint64 jurisdiction_id = 0;
+			gint key;
+			TaxLine *slot;
+			g_object_get(credit, "date", &when, "opening-at", &opening, "amount", &amount,
+				"tax-amount", &tax, "tax-jurisdiction-id", &jurisdiction_id, NULL);
+			if (tax == NULL || amount == NULL || venture_money_is_zero(tax) || opening != NULL ||
+				!in_period(when, start, end))
+				continue;
+			if (!credit_belongs(database, codes, jurisdiction, jurisdiction_id, &where, &disclosed, error))
+				return FALSE;
+			if (disclosed && !add_amounts(&unassigned_tax, tax, currency, error))
+				return FALSE;
+			if (where == NULL)
+				continue;
+			net = venture_money_subtract(tax, amount, error);
+			less_tax = venture_money_negate(tax);
+			if (net == NULL || less_tax == NULL)
+				return FALSE;
+			/* Below zero, so never a tax code's row. */
+			key = -1 - (gint)jurisdiction_id;
+			slot = g_hash_table_lookup(grouped, GINT_TO_POINTER(key));
+			if (slot == NULL)
+			{
+				slot = g_new0(TaxLine, 1);
+				slot->code = g_strdup("credit notes");
+				slot->jurisdiction = g_strdup(where);
+				g_hash_table_insert(grouped, GINT_TO_POINTER(key), slot);
+			}
+			if (!add_amounts(&slot->taxable, net, currency, error) ||
+				!add_amounts(&slot->tax, less_tax, currency, error) ||
+				!add_amounts(&total_taxable, net, currency, error) ||
+				!add_amounts(&total_tax, less_tax, currency, error))
+				return FALSE;
+		}
+	}
 	json_builder_begin_object(builder);
 	json_builder_set_member_name(builder, "rule_id");
 	json_builder_add_string_value(builder, "us-sales-tax:1");
@@ -417,6 +549,13 @@ us_prepare(VentureTaxFilingAdapter *self, VentureDatabase *database, VentureEnti
 		g_autofree gchar *frozen = venture_money_to_string(event_tax);
 		json_builder_set_member_name(builder, "invoice_event_tax");
 		json_builder_add_string_value(builder, frozen);
+	}
+	/* Credited tax this pack could not place: not deducted above. */
+	if (unassigned_tax != NULL)
+	{
+		g_autofree gchar *undecided = venture_money_to_string(unassigned_tax);
+		json_builder_set_member_name(builder, "unassigned_credit_tax");
+		json_builder_add_string_value(builder, undecided);
 	}
 	json_builder_end_object(builder);
 	root = json_builder_get_root(builder);

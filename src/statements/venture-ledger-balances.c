@@ -251,6 +251,33 @@ add_currency(Books *books, const gchar *currency)
 	g_ptr_array_add(books->currencies, g_strdup(currency));
 }
 
+/*
+ * Where a period with no start begins: at its first entry, so that every
+ * amount is the period's own movement and none of it an opening balance, and
+ * a report that walks the months has a month to begin at. Books with nothing
+ * in them begin where they end.
+ */
+static void
+open_start(Books *books, VentureDateRange *period)
+{
+	GDateTime *first = NULL;
+	guint i;
+
+	if (venture_date_range_get_start(period) != NULL)
+		return;
+	for (i = 0; i < books->entries->len; i++)
+	{
+		Evidence *e = g_ptr_array_index(books->entries, i);
+		if (first == NULL || g_date_time_compare(e->date, first) < 0)
+			first = e->date;
+	}
+	if (first == NULL)
+		first = books->end;
+	g_date_time_ref(first);
+	g_clear_pointer(&books->start, g_date_time_unref);
+	books->start = first;
+}
+
 static Books *
 read_books(VentureDatabase *db, gint64 org, const gchar *currency,
 	VentureDateRange *period, GDateTime *as_of, const gchar *dimension, GError **error)
@@ -279,8 +306,17 @@ read_books(VentureDatabase *db, gint64 org, const gchar *currency,
 	books->book = venture_posting_service_book_currency(venture_database_get_posting_service(db), org, error);
 	if (books->book == NULL)
 		return NULL;
-	books->start = g_date_time_ref(venture_date_range_get_start(period));
-	books->end = g_date_time_ref(venture_date_range_get_end(period));
+	/* "all" has neither bound. Its end is now, as the trial balance reads
+	 * it; its start is set from the entries once they are read. */
+	if (venture_date_range_get_end(period) != NULL)
+		books->end = g_date_time_ref(venture_date_range_get_end(period));
+	else
+	{
+		g_autoptr(GDateTime) now = venture_time_now();
+		books->end = g_date_time_add(now, 1);
+	}
+	if (venture_date_range_get_start(period) != NULL)
+		books->start = g_date_time_ref(venture_date_range_get_start(period));
 	if (as_of != NULL && g_date_time_compare(as_of, books->end) < 0)
 	{
 		g_date_time_unref(books->end);
@@ -406,6 +442,7 @@ read_books(VentureDatabase *db, gint64 org, const gchar *currency,
 	if (currency != NULL || books->currencies->len == 0)
 		add_currency(books, currency != NULL ? currency : books->book);
 	sort_currencies(books);
+	open_start(books, period);
 	return g_steal_pointer(&books);
 }
 
@@ -1542,7 +1579,9 @@ generate(const gchar *name, VentureContext *context, VentureDateRange *period,
 		prior_period = venture_context_parse_period(context, compare, error);
 		if (prior_period == NULL)
 			return NULL;
-		if (g_date_time_compare(venture_date_range_get_end(prior_period), venture_date_range_get_start(period)) > 0)
+		/* "all" is before nothing and nothing is before "all". */
+		if (venture_date_range_get_end(prior_period) == NULL || venture_date_range_get_start(period) == NULL ||
+			g_date_time_compare(venture_date_range_get_end(prior_period), venture_date_range_get_start(period)) > 0)
 		{
 			g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT, "compare_to must end before the current period starts");
 			return NULL;
@@ -1565,7 +1604,11 @@ generate(const gchar *name, VentureContext *context, VentureDateRange *period,
 		if (g_strcmp0(basis, "cash") == 0 && !apply_cash_basis(books, db, org, error))
 			goto fail;
 		if (g_strcmp0(basis, "cash") == 0)
+		{
+			/* Recognition moved to the cash dates, which can be earlier. */
+			open_start(books, period);
 			json_object_set_string_member(previous_options, "basis", "cash");
+		}
 	}
 	if (prior_period != NULL)
 	{
@@ -1576,6 +1619,7 @@ generate(const gchar *name, VentureContext *context, VentureDateRange *period,
 		if (g_strcmp0(venture_json_object_get_string(options, "basis", "accrual"), "cash") == 0 &&
 			!apply_cash_basis(previous, db, org, error))
 			goto fail;
+		open_start(previous, prior_period);
 		for (i = 0; i < previous->currencies->len; i++)
 			add_currency(books, g_ptr_array_index(previous->currencies, i));
 		for (i = 0; i < books->currencies->len; i++)

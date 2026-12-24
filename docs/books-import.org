@@ -70,7 +70,7 @@ supplier.
 
 | Zoho | VENTURE |
 |------+---------|
-| invoice | draft with its lines, each naming its income account, then issued on its date; a line discount keeps its own discount account; draft stays a draft; void is issued and voided |
+| invoice | draft with its lines, each naming its income account, then issued on its date; a line discount keeps its own discount account, as a whole percent of its line or, when it is not one, as a line of its own below it; a unit price keeps its fractions of a cent; draft stays a draft; void is issued and voided |
 | customer payment | receipt applied to its invoices, marked as bookkeeping; the deposit account and bank charges are a dated journal from the cash account |
 | payment before its invoice | the receipt's credit, applied when the invoice is issued |
 | bill | draft with a line per item and one for purchase tax, approved on its date; draft and void as for invoices |
@@ -212,7 +212,7 @@ accounts) and every reference is resolved through the account's id.
 |-----------------------------+-----------------------------------------------------------------------------|
 | Account | the chart; =AccountType= is the kind (=Cost of Goods Sold= an expense) |
 | Customer, Vendor | contacts and vendors; a person's name gives the company a contact |
-| Invoice | an invoice; a discount line comes off the lines' totals to its discount account |
+| Invoice | an invoice; a line's =Amount= is what it came to, its =UnitPrice= kept to six decimals; a discount line comes off the lines' totals to its discount account |
 | SalesReceipt | an invoice (=SR-<number>=) paid the same day into its deposit account |
 | Payment | a payment per invoice it settles; credit memos it applies become credit applications |
 | Payment with no deposit account | deposited to Undeposited Funds, QuickBooks' own default |
@@ -230,6 +230,8 @@ it posted nothing, has nothing to void from, and is named in the preview
 rather than imported. Cash back on a deposit is named, not imported.
 Contacts carry =qbo-c-<id>= / =qbo-v-<id>=, so a QuickBooks customer never
 takes over a Zoho contact with the same number.
+
+QuickBooks calls a deleted account, customer, vendor or item inactive and leaves it out of an ordinary answer, though its balance and documents stay. The importer asks for those too. They arrive with their history and are inactive here as well: an account is active while the documents replay, because nothing posts to an inactive one, and is put away when the import ends. An account or company that was already in VENTURE and active stays active. A Zoho chart's =Account Status= works the same way.
 
 ** Reconciled against QuickBooks itself
 

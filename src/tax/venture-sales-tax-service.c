@@ -775,8 +775,11 @@ venture_sales_tax_service_export_csv(VentureSalesTaxService *self, VentureContex
 	result = venture_report_generate(report, context, period, options, error);
 	if (result == NULL)
 		return NULL;
-	start_text = g_date_time_format(venture_date_range_get_start(period), "%Y-%m-%d");
-	end_text = g_date_time_format(venture_date_range_get_end(period), "%Y-%m-%d");
+	/* An open bound ("all" has two) is a blank cell. */
+	start_text = venture_date_range_get_start(period) != NULL
+		? g_date_time_format(venture_date_range_get_start(period), "%Y-%m-%d") : g_strdup("");
+	end_text = venture_date_range_get_end(period) != NULL
+		? g_date_time_format(venture_date_range_get_end(period), "%Y-%m-%d") : g_strdup("");
 	text = g_string_new("report,period_start,period_end,jurisdiction,name,kind,rate_percent,"
 		"gross_sales,exempt_sales,taxable_sales,tax_collected,tax_credited,net_due\n");
 	for (i = 0; i < venture_report_result_get_row_count(result); i++)

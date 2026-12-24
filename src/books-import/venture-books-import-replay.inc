@@ -225,6 +225,26 @@ number_taken(Plan *plan, GType type, const gchar *number, GError **error)
 static gboolean apply_waiting(Replay *replay, gboolean vendor, const gchar *key, gint64 document_id, const gchar *date,
 	GError **error);
 
+/* Saves one line of an invoice being replayed, its income frozen as the
+ * source booked it. */
+static gboolean
+invoice_line(Replay *replay, VentureInvoice *invoice, gint64 position, const gchar *description, gint64 quantity,
+	const VentureMoney *price, gint64 percent, gint64 income, gint64 tax, const gchar *account, GError **error)
+{
+	Plan *plan = replay->plan;
+	g_autoptr(VentureInvoiceLine) line = venture_invoice_line_new();
+	g_autoptr(VentureMoney) net = money(plan, income);
+	g_autoptr(VentureMoney) tax_amount = money(plan, tax);
+	g_object_set(line, "invoice-id", venture_entity_get_id(VENTURE_ENTITY(invoice)),
+		"description", description, "quantity", quantity / 1000.0, "unit-price", price,
+		"discount-percent", percent, "income-amount", net, "tax-amount", tax_amount,
+		"position", position, "income-account-id", account_id(plan, account), NULL);
+	if (percent != 0)
+		g_object_set(line, "discount-account-id", account_id(plan, plan->discount_account), NULL);
+	venture_entity_set_organization_id(VENTURE_ENTITY(line), plan->org);
+	return venture_database_save(plan->self->database, VENTURE_ENTITY(line), replay->actor, error);
+}
+
 static gboolean
 replay_invoice(Replay *replay, Event *event, GError **error)
 {
@@ -237,7 +257,7 @@ replay_invoice(Replay *replay, Event *event, GError **error)
 	g_autoptr(GDateTime) due = parse_date(cell(table, head, "Due Date"));
 	g_autofree gchar *external = g_strdup_printf("zoho-inv-%" G_GINT64_FORMAT "-%s", venture_entity_get_id(replay->batch), event->source_id);
 	gint64 customer = party_of(replay, table, head, FALSE, error);
-	gint64 adjustment = 0;
+	gint64 adjustment = 0, position = 0;
 	guint l;
 	if (customer <= 0)
 		return FALSE;
@@ -258,58 +278,55 @@ replay_invoice(Replay *replay, Event *event, GError **error)
 	for (l = 0; l < event->rows->len; l++)
 	{
 		guint row = g_array_index(event->rows, guint, l);
-		g_autoptr(VentureInvoiceLine) line = venture_invoice_line_new();
-		g_autoptr(VentureMoney) price = NULL;
-		g_autoptr(VentureMoney) net = NULL;
-		g_autoptr(VentureMoney) tax = NULL;
 		const gchar *name = cell(table, row, "Item Name");
 		const gchar *description = *cell(table, row, "Item Desc") != '\0' ? cell(table, row, "Item Desc") : name;
-		gint64 quantity = 0, unit = 0, line_total, line_tax, gross, percent = 0;
-		parse_thousandths(cell(table, row, "Quantity"), &quantity);
-		parse_amount(cell(table, row, "Item Price"), plan->exponent, &unit);
-		line_total = amount_at(plan, table, row, "Item Total");
-		line_tax = amount_at(plan, table, row, "Item Tax Amount");
-		gross = (gint64)(((__int128)quantity * unit + 500) / 1000);
-		if (gross != line_total)
+		const gchar *account = cell(table, row, "Account");
+		g_autoptr(VentureMoney) price = NULL;
+		SalesLine line;
+		gint64 discount, percent = 0;
+		sales_line(plan, table, row, &line);
+		if (*description == '\0')
+			description = "Item";
+		discount = line.gross - line.total;
+		/* A line states its quantity and price when they make its amount.
+		 * A quantity finer than a thousandth, or a return, does not. */
+		if (line.product)
+			price = venture_money_new(line.price, plan->currency, (guint8)line.places);
+		else
 		{
-			/* VENTURE keeps a line discount as a whole percent of the line;
-			 * a discount that is not one is priced into the line instead. */
-			if (gross != 0 && ((__int128)(gross - line_total) * 100) % gross == 0)
-				percent = (gint64)(((__int128)(gross - line_total) * 100) / gross);
-			else
-			{
-				quantity = 1000;
-				unit = line_total;
-				g_ptr_array_add(plan->warnings, g_strdup_printf("invoice %s: a line discount that is not a whole percent is priced into the line",
-					number));
-			}
+			line.quantity = 1000;
+			price = money(plan, line.gross);
+			g_ptr_array_add(plan->warnings, g_strdup_printf(
+				"invoice %s: quantity times price does not make a line's amount; the line is one unit at that amount", number));
 		}
-		price = money(plan, unit);
-		net = money(plan, line_total);
-		tax = money(plan, line_tax);
-		g_object_set(line, "invoice-id", venture_entity_get_id(VENTURE_ENTITY(invoice)),
-			"description", *description != '\0' ? description : "Item", "quantity", quantity / 1000.0,
-			"unit-price", price, "discount-percent", percent, "income-amount", net, "tax-amount", tax,
-			"position", (gint64)l, "income-account-id", account_id(plan, cell(table, row, "Account")), NULL);
-		if (percent != 0)
-			g_object_set(line, "discount-account-id", account_id(plan, plan->discount_account), NULL);
-		venture_entity_set_organization_id(VENTURE_ENTITY(line), plan->org);
-		if (!venture_database_save(plan->self->database, VENTURE_ENTITY(line), replay->actor, error))
+		/* VENTURE keeps a line discount as a whole percent of the line. One
+		 * that is not -- or one off an amount that had to be rounded, where
+		 * the percent would give another cent -- is a line of its own, so
+		 * that income keeps the full price and the discount account the
+		 * discount, as in the source's ledger. */
+		if (discount != 0 && (line.exact || !line.product) && line.places == plan->exponent &&
+			line.gross != 0 && ((__int128)discount * 100) % line.gross == 0)
+			percent = (gint64)(((__int128)discount * 100) / line.gross);
+		if (percent < 0 || percent > 100)
+			percent = 0;
+		if (!invoice_line(replay, invoice, position++, description, line.quantity, price, percent,
+			percent != 0 ? line.total : line.gross, line.tax, account, error))
 			return FALSE;
+		if (discount != 0 && percent == 0)
+		{
+			g_autoptr(VentureMoney) off = money(plan, -discount);
+			g_autofree gchar *label = g_strdup_printf("Discount: %s", description);
+			if (!invoice_line(replay, invoice, position++, label, 1000, off, 0, -discount, 0, plan->discount_account, error))
+				return FALSE;
+		}
 	}
 	parse_amount(cell(table, head, "Adjustment"), plan->exponent, &adjustment);
 	if (adjustment != 0)
 	{
-		g_autoptr(VentureInvoiceLine) line = venture_invoice_line_new();
 		g_autoptr(VentureMoney) price = money(plan, adjustment);
-		g_autoptr(VentureMoney) zero = money(plan, 0);
 		const gchar *account = *cell(table, head, "Adjustment Account") != '\0' ? cell(table, head, "Adjustment Account") : plan->adjustment_account;
-		g_object_set(line, "invoice-id", venture_entity_get_id(VENTURE_ENTITY(invoice)),
-			"description", *cell(table, head, "Adjustment Description") != '\0' ? cell(table, head, "Adjustment Description") : "Adjustment",
-			"quantity", 1.0, "unit-price", price, "income-amount", price, "tax-amount", zero,
-			"position", (gint64)event->rows->len, "income-account-id", account_id(plan, account), NULL);
-		venture_entity_set_organization_id(VENTURE_ENTITY(line), plan->org);
-		if (!venture_database_save(plan->self->database, VENTURE_ENTITY(line), replay->actor, error))
+		const gchar *description = *cell(table, head, "Adjustment Description") != '\0' ? cell(table, head, "Adjustment Description") : "Adjustment";
+		if (!invoice_line(replay, invoice, position++, description, 1000, price, 0, adjustment, 0, account, error))
 			return FALSE;
 	}
 	if (is_status(event->status, "Draft"))
@@ -1130,7 +1147,7 @@ import_impl(VentureBooksImportService *self, VentureEntity *batch, const Venture
 	companies = companies_load(self, plan->org, error);
 	replay.companies = companies;
 	if (companies == NULL || !resolve_accounts(plan, TRUE, actor, error) ||
-		!replay_contacts(&replay, plan->customers, error) || !replay_contacts(&replay, plan->vendors, error) ||
+		!open_accounts(plan, actor, error) || !replay_contacts(&replay, plan->customers, error) || !replay_contacts(&replay, plan->vendors, error) ||
 		!replay_persons(&replay, error) || !replay_opening(&replay, error))
 		goto fail;
 	for (i = 0; i < plan->events->len; i++)
@@ -1151,7 +1168,8 @@ import_impl(VentureBooksImportService *self, VentureEntity *batch, const Venture
 	g_string_append_printf(block, "Replayed %u documents in date order from %s.\n", plan->events->len, plan->start_text);
 	for (i = 0; i < plan->warnings->len; i++)
 		g_string_append_printf(block, "WARNING %s\n", (const gchar *)g_ptr_array_index(plan->warnings, i));
-	if (!append_report(self, batch, "imported", block, actor, error) || !venture_database_commit(self->database, error))
+	if (!retire_accounts(plan, actor, error) ||
+		!append_report(self, batch, "imported", block, actor, error) || !venture_database_commit(self->database, error))
 		goto fail;
 	ok = TRUE;
 	goto done;

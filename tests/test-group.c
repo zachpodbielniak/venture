@@ -221,6 +221,18 @@ test_consolidated_and_fx(Fixture *f, gconstpointer data)
 		g_assert_cmpint(cell_org(income, "4000", child_label, "current"), ==, 10000);
 	}
 	g_assert_cmpint(cell_key(income, "income", "current"), ==, 20000);
+	/* "all" is every entry up to now, not a consolidation of nothing. */
+	{
+		g_autoptr(VentureDateRange) all = venture_context_parse_period(f->context, "all", &error);
+		g_autoptr(VentureReportResult) every = NULL;
+		g_assert_no_error(error);
+		post_in(f, f->parent, "USD", "2026-07-10T00:00:00Z", "1000", "4000", 500);
+		every = venture_group_service_consolidated(venture_group_service_get(f->db),
+			f->parent, "consolidated_income_statement", all, "USD", &error);
+		g_assert_no_error(error);
+		g_assert_nonnull(every);
+		g_assert_cmpint(cell_key(every, "income", "current"), ==, 20500);
+	}
 }
 
 static void
@@ -276,6 +288,68 @@ test_elimination(Fixture *f, gconstpointer data)
 			g_assert_cmpint(cell_org(balances, "equity", parent_label, "current"), ==, 10000);
 			g_assert_cmpint(cell_org(trial, "4000", parent_label, "credits"), ==, 10000);
 		}
+	}
+}
+
+/*
+ * A balance eliminated in each month it was carried comes off a quarter's
+ * sheet once, at the closing date, not once a month; the quarter's income
+ * statement still takes off every month's. The sheet and the trial balance
+ * of a quarter are those of its last month.
+ */
+static void
+test_elimination_closing(Fixture *f, gconstpointer data)
+{
+	static const struct { const gchar *period; gint64 amount; } months[] = {
+		{ "2026-07", 10000 }, { "2026-08", 15000 }, { "2026-09", 15000 }
+	};
+	static const gchar *const labels[] = { "2026-09", "2026-Q3" };
+	static const gchar *const reports[] = { "consolidated_balance_sheet", "consolidated_trial_balance" };
+	VentureGroupService *service = venture_group_service_get(f->db);
+	g_autoptr(VentureEntity) link = VENTURE_ENTITY(venture_intercompany_link_new());
+	g_autoptr(GError) error = NULL;
+	gint64 receivable = account_in(f, f->parent, "1100"), payable = account_in(f, f->parent, "2000");
+	gint64 sales = account_in(f, f->parent, "4000"), costs = account_in(f, f->parent, "6900");
+	guint i, r;
+	(void)data;
+	g_object_set(link, "organization-id", f->parent, "child-organization-id", f->child, NULL);
+	g_assert_true(venture_database_save(f->db, link, NULL, &error));
+	g_assert_no_error(error);
+	post_in(f, f->parent, "USD", "2026-07-10T00:00:00Z", "1100", "4000", 50000);
+	for (i = 0; i < G_N_ELEMENTS(months); i++)
+	{
+		g_autoptr(VentureMoney) amount = venture_money_new_for_currency(months[i].amount, "USD");
+		g_autoptr(VentureEntity) balance = NULL;
+		g_autoptr(VentureEntity) flow = NULL;
+		balance = venture_group_service_eliminate(service, f->parent, f->child, payable, receivable, amount,
+			months[i].period, "Unpaid intercompany balance", NULL, &error);
+		g_assert_no_error(error);
+		flow = venture_group_service_eliminate(service, f->parent, f->child, sales, costs, amount,
+			months[i].period, "Intercompany sales", NULL, &error);
+		g_assert_no_error(error);
+	}
+	for (i = 0; i < G_N_ELEMENTS(labels); i++)
+		for (r = 0; r < G_N_ELEMENTS(reports); r++)
+		{
+			g_autoptr(VentureDateRange) period = venture_context_parse_period(f->context, labels[i], &error);
+			g_autoptr(VentureReportResult) result = NULL;
+			gint64 off = 0;
+			guint row;
+			g_assert_no_error(error);
+			result = venture_group_service_consolidated(service, f->parent, reports[r], period, "USD", &error);
+			g_assert_no_error(error);
+			for (row = 0; row < venture_report_result_get_row_count(result); row++)
+				if (g_strcmp0(g_value_get_string(venture_report_result_get_cell(result, row, "organization")), "elimination") == 0 &&
+					g_strcmp0(g_value_get_string(venture_report_result_get_cell(result, row, "key")), "1100") == 0)
+					off += ((const VentureMoney *)g_value_get_boxed(venture_report_result_get_cell(result, row, "current")))->amount;
+			g_assert_cmpint(off, ==, -15000);
+		}
+	{
+		g_autoptr(VentureDateRange) period = venture_context_parse_period(f->context, "2026-Q3", &error);
+		g_autoptr(VentureReportResult) income = venture_group_service_consolidated(service, f->parent,
+			"consolidated_income_statement", period, "USD", &error);
+		g_assert_no_error(error);
+		g_assert_cmpint(cell_key(income, "income", "current"), ==, 50000 - 40000);
 	}
 }
 
@@ -376,6 +450,7 @@ main(int argc, char **argv)
 	g_test_add("/group/records", Fixture, NULL, setup, test_records, teardown);
 	g_test_add("/group/consolidated-fx", Fixture, NULL, setup, test_consolidated_and_fx, teardown);
 	g_test_add("/group/elimination", Fixture, NULL, setup, test_elimination, teardown);
+	g_test_add("/group/elimination-closing", Fixture, NULL, setup, test_elimination_closing, teardown);
 	g_test_add("/group/elimination-credit-income", Fixture, NULL, setup, test_elimination_credit_income, teardown);
 	g_test_add("/group/consolidation-leaves-out", Fixture, NULL, setup, test_consolidation_leaves_out, teardown);
 	return g_test_run();

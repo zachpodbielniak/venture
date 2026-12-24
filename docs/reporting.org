@@ -545,6 +545,8 @@ is never copied) and the fixed-asset register with accumulated
 depreciation. =organization_id=, =basis=, =currency= and =dimension= pass
 through to every member so the statements agree with each other.
 
+The period has to have a start and an end; =all= is refused, because the 1099 summary is chosen by the year the period ends in.
+
 It is one =VentureReportResult= whose rows are the lines of every file:
 =file=, =line=, =content=, followed by the lines of =index.txt=, which
 names each file, its title and row count, carries each member's own note

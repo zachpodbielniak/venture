@@ -467,6 +467,64 @@ resolve_accounts(Plan *plan, gboolean create, const VentureActor *actor, GError 
 	return TRUE;
 }
 
+static gboolean
+set_account_active(Plan *plan, gint64 id, gboolean active, gboolean *changed, const VentureActor *actor, GError **error)
+{
+	g_autoptr(VentureEntity) record = venture_database_get(plan->self->database, VENTURE_TYPE_ACCOUNT, id, error);
+	gboolean now = FALSE;
+	if (record == NULL)
+		return error != NULL && *error != NULL ? FALSE : refuse(error, "an account of the import is gone");
+	g_object_get(record, "active", &now, NULL);
+	*changed = now != active;
+	if (now == active)
+		return TRUE;
+	g_object_set(record, "active", active, NULL);
+	return venture_database_save(plan->self->database, record, actor, error);
+}
+
+/*
+ * An account the source has retired arrives retired, but its history has
+ * to post first, and nothing posts to an inactive account. So it is active
+ * while the documents replay -- one this chart already holds as inactive,
+ * from a batch that was rolled back, is opened again -- and is put away
+ * after the last. An account that was active here before the import is the
+ * owner's, and stays so.
+ */
+static gboolean
+open_accounts(Plan *plan, const VentureActor *actor, GError **error)
+{
+	GHashTableIter iter;
+	gpointer value;
+	g_hash_table_iter_init(&iter, plan->accounts);
+	while (g_hash_table_iter_next(&iter, NULL, &value))
+	{
+		Account *account = value;
+		gboolean changed = FALSE;
+		if (account->active || account->id <= 0 || account->role == ROLE_RECEIVABLES || account->role == ROLE_PAYABLES)
+			continue;
+		if (!set_account_active(plan, account->id, TRUE, &changed, actor, error))
+			return FALSE;
+		account->opened = changed || account->create;
+	}
+	return TRUE;
+}
+
+static gboolean
+retire_accounts(Plan *plan, const VentureActor *actor, GError **error)
+{
+	GHashTableIter iter;
+	gpointer value;
+	g_hash_table_iter_init(&iter, plan->accounts);
+	while (g_hash_table_iter_next(&iter, NULL, &value))
+	{
+		Account *account = value;
+		gboolean changed = FALSE;
+		if (account->opened && !set_account_active(plan, account->id, FALSE, &changed, actor, error))
+			return FALSE;
+	}
+	return TRUE;
+}
+
 static gint64
 account_id(Plan *plan, const gchar *name)
 {
@@ -577,7 +635,7 @@ resolve_party(Plan *plan, Companies *companies, Party *party, gboolean create, g
 		if (party->terms != NULL && *party->terms != '\0')
 			g_string_append_printf(notes, "%sPayment terms (%s): %s", notes->len > 0 ? "\n" : "",
 				g_strcmp0(plan->source, "quickbooks_online") == 0 ? "QuickBooks Online" : "Zoho Books", party->terms);
-		g_object_set(company, "name", party->name, "external-id", external, "active", TRUE, "source", plan->source,
+		g_object_set(company, "name", party->name, "external-id", external, "active", party->active, "source", plan->source,
 			"kind", party->vendor ? VENTURE_COMPANY_KIND_SUPPLIER : VENTURE_COMPANY_KIND_CUSTOMER,
 			"address", party->address, "notes", notes->len > 0 ? notes->str : NULL, NULL);
 		if (party->website != NULL && *party->website != '\0')

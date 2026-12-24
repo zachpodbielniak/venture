@@ -1543,6 +1543,25 @@ test_transfer_balanced(BankFixture *f, gconstpointer data)
 		}
 		g_assert_true(debit_dest);
 	}
+	/* The transactions report lists the move, and earns nothing by it: what
+	 * is left is the unrelated 10 USD statement debit. */
+	{
+		g_autoptr(VentureReportResult) report = NULL;
+		GPtrArray *metrics;
+		guint i, nets = 0;
+		report = venture_report_generate(venture_report_registry_lookup(
+			venture_context_get_report_registry(f->context), "transactions"), f->context, NULL, NULL, &error);
+		g_assert_no_error(error);
+		g_assert_cmpuint(venture_report_result_get_row_count(report), >=, 1);
+		metrics = venture_report_result_get_metrics(report);
+		for (i = 0; i < metrics->len; i++)
+			if (g_strcmp0(venture_metric_get_key(g_ptr_array_index(metrics, i)), "net_USD") == 0)
+			{
+				g_assert_cmpint(venture_metric_get_money(g_ptr_array_index(metrics, i))->amount, ==, -1000);
+				nets++;
+			}
+		g_assert_cmpuint(nets, ==, 1);
+	}
 	again = bank_action(f, "transfer", venture_entity_get_id(f->bank), payload, &error);
 	g_assert_null(again);
 	g_assert_nonnull(error);
