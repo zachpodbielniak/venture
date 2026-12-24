@@ -210,6 +210,82 @@ test_us_sales_tax_pack(Fixture *f, gconstpointer unused)
 	g_assert_null(strstr(json, "production"));
 }
 
+static gint64
+credit_note(Fixture *f, const gchar *amount, const gchar *tax, gint64 jurisdiction)
+{
+	g_autoptr(VentureEntity) credit = g_object_new(VENTURE_TYPE_CUSTOMER_CREDIT, "organization-id", f->org,
+		"customer-id", f->customer, "kind", "credit_note", NULL);
+	g_autoptr(GError) error = NULL;
+	if (jurisdiction > 0)
+		g_object_set(credit, "tax-jurisdiction-id", jurisdiction, NULL);
+	g_assert_true(venture_entity_set_field_from_string(credit, "date", "2026-01-20", &error));
+	g_assert_true(venture_entity_set_field_from_string(credit, "amount", amount, &error));
+	g_assert_true(venture_entity_set_field_from_string(credit, "tax-amount", tax, &error));
+	save(f, credit);
+	return venture_entity_get_id(credit);
+}
+
+/* The totals of a US-NY pack prepared now, and what it left undecided. */
+static JsonObject *
+ny_pack(Fixture *f)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureEntity) filing = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	g_autofree gchar *json = NULL;
+	VentureActor actor = actor_named("clerk");
+	filing = venture_tax_filing_service_prepare(venture_tax_filing_service_get(f->db),
+		f->org, "US", "US-NY", f->period, NULL, NULL, &actor, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(filing);
+	g_object_get(filing, "json-pack", &json, NULL);
+	g_test_message("%s", json);
+	node = json_from_string(json, &error);
+	g_assert_no_error(error);
+	return json_object_ref(json_node_get_object(node));
+}
+
+/*
+ * Tax given back by a credit note is not remitted: it comes off the pack in
+ * the note's period, and a note that could belong to more than one return
+ * is named instead of guessed. What breaks if this regresses: the owner
+ * pays the state tax the customer was already given back, or takes one
+ * state's credit off another state's return.
+ */
+static void
+test_us_pack_credit_notes(Fixture *f, gconstpointer unused)
+{
+	g_autoptr(VentureEntity) code = tax_code(f, "NY-8875", "US-NY");
+	g_autoptr(VentureEntity) jersey = NULL;
+	g_autoptr(VentureEntity) place = g_object_new(VENTURE_TYPE_TAX_JURISDICTION, "organization-id", f->org,
+		"code", "US-NJ", "name", "New Jersey", "kind", "sales", "rate-scaled", (gint64)66250, NULL);
+	(void)unused;
+	g_assert_true(venture_entity_set_field_from_string(place, "effective-from", "2025-01-01", NULL));
+	issue_taxed_invoice(f, code, "TAX-1", "80 USD");
+	credit_note(f, "21.78 USD", "1.78 USD", 0);
+	{
+		g_autoptr(JsonObject) pack = ny_pack(f);
+		g_assert_cmpstr(json_object_get_string_member(pack, "taxable"), ==, "60.00 USD");
+		g_assert_cmpstr(json_object_get_string_member(pack, "tax"), ==, "5.32 USD");
+		g_assert_false(json_object_has_member(pack, "unassigned_credit_tax"));
+	}
+	/* With a second state's code the unnamed note may be either's. */
+	jersey = tax_code(f, "NJ", "US-NJ");
+	{
+		g_autoptr(JsonObject) pack = ny_pack(f);
+		g_assert_cmpstr(json_object_get_string_member(pack, "tax"), ==, "7.10 USD");
+		g_assert_cmpstr(json_object_get_string_member(pack, "unassigned_credit_tax"), ==, "1.78 USD");
+	}
+	/* A note that names New Jersey is not New York's business at all. */
+	save(f, place);
+	credit_note(f, "10.66 USD", "0.66 USD", venture_entity_get_id(place));
+	{
+		g_autoptr(JsonObject) pack = ny_pack(f);
+		g_assert_cmpstr(json_object_get_string_member(pack, "tax"), ==, "7.10 USD");
+		g_assert_cmpstr(json_object_get_string_member(pack, "unassigned_credit_tax"), ==, "1.78 USD");
+	}
+}
+
 /*
  * A US return is filed in dollars, so an organization keeping its books in
  * euros gets a refusal that names both currencies -- not a pack of euro
@@ -428,6 +504,7 @@ main(gint argc, gchar **argv)
 	g_test_add("/tax-filing/registry", Fixture, NULL, setup, test_registry_and_fake_adapter, teardown);
 	g_test_add("/tax-filing/fake-adapter", Fixture, NULL, setup, test_fake_adapter_prepare, teardown);
 	g_test_add("/tax-filing/us-pack", Fixture, NULL, setup, test_us_sales_tax_pack, teardown);
+	g_test_add("/tax-filing/us-pack-credit-notes", Fixture, NULL, setup, test_us_pack_credit_notes, teardown);
 	g_test_add("/tax-filing/us-pack-other-currency", Fixture, NULL, setup,
 		test_us_pack_refuses_other_currency, teardown);
 	g_test_add("/tax-filing/missing-country", Fixture, NULL, setup,

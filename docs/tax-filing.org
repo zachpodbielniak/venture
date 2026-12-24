@@ -33,6 +33,13 @@ books in euros used to get a pack of euro totals labelled USD. A filing is
 created in the organization's book currency and the adapter sets its own;
 the US adapter sets USD.
 
+A credit note's tax comes off the pack of the period the note is dated in, as a line of its own (=credit notes=, with negative =taxable= and =tax=) and in the totals. A migrated opening credit never does: the source system filed it. Which jurisdiction it belongs to is the note's =tax-jurisdiction-id=, the same field =sales_tax_return= reads:
+
+- It names a jurisdiction inside the one being filed, and one of the organization's tax codes covers it: deducted.
+- It names a jurisdiction outside the one being filed: not on this pack.
+- It names none: deducted only when every output tax code the organization has is inside the jurisdiction being filed, because then it can belong nowhere else.
+- Otherwise -- no jurisdiction named and more than one possible, or one named that only address-based rates cover, whose sales this pack does not hold -- it is not deducted. The JSON carries the sum as =unassigned_credit_tax= for the preparer: name the jurisdiction on the note, or file from =sales_tax_return=.
+
 States are =draft= then =reviewed= then =submitted= then =acknowledged=.
 Submit keeps the JSON and CSV bytes already on the pack. Acknowledge
 stores the id the filing window gave back. Amend prepares a new draft and
