@@ -1444,6 +1444,8 @@ test_database_restore(
 	gconstpointer	 user_data
 ){
 	g_autoptr(VentureVenture) venture = NULL;
+	g_autofree gchar *changed_by = NULL;
+	VentureActor restorer = { VENTURE_ACTOR_KIND_USER, "restorer", NULL, NULL, NULL };
 	g_autoptr(VentureQuery) visible = NULL;
 
 	venture = create_venture(fixture, "books");
@@ -1451,7 +1453,11 @@ test_database_restore(
 	g_assert_true(venture_database_delete(fixture->database,
 	                                      VENTURE_ENTITY(venture), NULL, NULL));
 	g_assert_true(venture_database_restore(fixture->database,
-	                                       VENTURE_ENTITY(venture), NULL, NULL));
+	                                       VENTURE_ENTITY(venture), &restorer, NULL));
+
+	/* Whoever restored it is who last changed it. */
+	g_object_get(venture, "changed-by", &changed_by, NULL);
+	g_assert_cmpstr(changed_by, ==, "restorer");
 
 	g_assert_false(venture_entity_is_deleted(VENTURE_ENTITY(venture)));
 
