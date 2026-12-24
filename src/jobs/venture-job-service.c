@@ -51,6 +51,18 @@ load(VentureDatabase *database, GType type, gint64 id, gint64 org, const gchar *
 	return row;
 }
 
+/* Whether this save names a new record in @field. A record's references are
+ * checked when they are named and not again: a customer, estimate or
+ * property deleted since, or a module switched off, says nothing about the
+ * work, and must not stop a technician pressing "On my way". */
+static gboolean
+names(VentureEntity *row, VentureEntity *previous, const gchar *field)
+{
+	return number(row, field) != 0 && (previous == NULL ||
+		venture_entity_get_organization_id(previous) != venture_entity_get_organization_id(row) ||
+		number(previous, field) != number(row, field));
+}
+
 /* The next free J- number in the business, deleted jobs included so a
  * number is never handed out twice. */
 static gchar *
@@ -82,12 +94,12 @@ next_number(VentureDatabase *database, gint64 org)
 
 /* An estimate or invoice the job names must be this customer's. */
 static gboolean
-same_customer(VentureDatabase *database, VentureEntity *job, const gchar *type_name, GType type,
+same_customer(VentureDatabase *database, VentureEntity *job, VentureEntity *previous, const gchar *type_name, GType type,
 	const gchar *field, const gchar *what, GError **error)
 {
 	g_autoptr(VentureEntity) row = NULL;
 	gint64 id = number(job, field);
-	if (id == 0)
+	if (id == 0 || (!names(job, previous, field) && !names(job, previous, "company-id")))
 		return TRUE;
 	if (!enabled(type_name))
 	{
@@ -113,7 +125,7 @@ validate_job(VentureDatabase *database, VentureEntity *job, VentureEntity *previ
 	g_autoptr(GDateTime) end = NULL;
 	g_autoptr(VentureEntity) company = NULL;
 	gint64 org = venture_entity_get_organization_id(job);
-	(void)previous;
+	gboolean customer;
 	(void)data;
 	g_object_get(job, "number", &code, "window-start", &start, "window-end", &end, NULL);
 	if (venture_string_is_empty(code))
@@ -126,10 +138,15 @@ validate_job(VentureDatabase *database, VentureEntity *job, VentureEntity *previ
 		g_strstrip(code);
 		g_object_set(job, "number", code, NULL);
 	}
-	company = load(database, VENTURE_TYPE_COMPANY, number(job, "company-id"), org, "company-id", error);
-	if (company == NULL)
-		return FALSE;
-	if (number(job, "contact-id") != 0)
+	customer = names(job, previous, "company-id");
+	if (customer || number(job, "company-id") == 0)
+	{
+		company = load(database, VENTURE_TYPE_COMPANY, number(job, "company-id"), org, "company-id", error);
+		if (company == NULL)
+			return FALSE;
+	}
+	/* A new customer puts every other reference in question again. */
+	if (names(job, previous, "contact-id") || (customer && number(job, "contact-id") != 0))
 	{
 		g_autoptr(VentureEntity) contact = load(database, VENTURE_TYPE_CONTACT, number(job, "contact-id"), org,
 			"contact-id", error);
@@ -138,7 +155,7 @@ validate_job(VentureDatabase *database, VentureEntity *job, VentureEntity *previ
 		if (number(contact, "company-id") != 0 && number(contact, "company-id") != number(job, "company-id"))
 			return refuse(error, "contact-id", "The contact works for another customer");
 	}
-	if (number(job, "property-id") != 0)
+	if (names(job, previous, "property-id") || (customer && number(job, "property-id") != 0))
 	{
 		g_autoptr(VentureEntity) property = load(database, VENTURE_TYPE_PROPERTY, number(job, "property-id"), org,
 			"property-id", error);
@@ -154,7 +171,7 @@ validate_job(VentureDatabase *database, VentureEntity *job, VentureEntity *previ
 		if (venture_string_is_empty(where) && !venture_string_is_empty(address))
 			g_object_set(job, "service-address", address, NULL);
 	}
-	if (number(job, "maintenance-plan-id") != 0)
+	if (names(job, previous, "maintenance-plan-id") || (customer && number(job, "maintenance-plan-id") != 0))
 	{
 		g_autoptr(VentureEntity) plan = load(database, VENTURE_TYPE_MAINTENANCE_PLAN, number(job, "maintenance-plan-id"), org,
 			"maintenance-plan-id", error);
@@ -167,8 +184,8 @@ validate_job(VentureDatabase *database, VentureEntity *job, VentureEntity *previ
 		return refuse(error, "window-start", "An arrival window needs its start as well as its end");
 	if (start != NULL && end != NULL && g_date_time_compare(end, start) <= 0)
 		return refuse(error, "window-end", "The arrival window must end after it starts");
-	if (!same_customer(database, job, "quote", VENTURE_TYPE_QUOTE, "quote-id", "Quotes", error) ||
-	    !same_customer(database, job, "invoice", VENTURE_TYPE_INVOICE, "invoice-id", "Invoices", error))
+	if (!same_customer(database, job, previous, "quote", VENTURE_TYPE_QUOTE, "quote-id", "Quotes", error) ||
+	    !same_customer(database, job, previous, "invoice", VENTURE_TYPE_INVOICE, "invoice-id", "Invoices", error))
 		return FALSE;
 	if (previous == NULL && number(job, "quote-id") != 0)
 	{
@@ -195,18 +212,23 @@ validate_technician(VentureDatabase *database, VentureEntity *row, VentureEntity
 	g_autoptr(GPtrArray) rows = NULL;
 	gboolean active = FALSE;
 	guint i;
-	(void)previous;
 	(void)data;
 	if (venture_entity_is_deleted(row))
 		return TRUE;
-	job = load(database, VENTURE_TYPE_JOB, number(row, "job-id"), venture_entity_get_organization_id(row), "job-id", error);
-	if (job == NULL)
-		return FALSE;
-	user = venture_database_get(database, VENTURE_TYPE_USER, number(row, "user-id"), NULL);
-	if (user != NULL)
-		g_object_get(user, "active", &active, NULL);
-	if (user == NULL || venture_entity_is_deleted(user) || !active)
-		return refuse(error, "user-id", "A technician is a person who can sign in");
+	if (names(row, previous, "job-id") || number(row, "job-id") == 0)
+	{
+		job = load(database, VENTURE_TYPE_JOB, number(row, "job-id"), venture_entity_get_organization_id(row), "job-id", error);
+		if (job == NULL)
+			return FALSE;
+	}
+	if (names(row, previous, "user-id") || number(row, "user-id") == 0)
+	{
+		user = venture_database_get(database, VENTURE_TYPE_USER, number(row, "user-id"), NULL);
+		if (user != NULL)
+			g_object_get(user, "active", &active, NULL);
+		if (user == NULL || venture_entity_is_deleted(user) || !active)
+			return refuse(error, "user-id", "A technician is a person who can sign in");
+	}
 	query = venture_query_new(VENTURE_TYPE_JOB_TECHNICIAN);
 	venture_query_set_organization(query, venture_entity_get_organization_id(row));
 	venture_query_set_limit(query, 0);
@@ -227,15 +249,17 @@ validate_property(VentureDatabase *database, VentureEntity *row, VentureEntity *
 	g_autoptr(VentureEntity) company = NULL;
 	g_autofree gchar *address = NULL;
 	gint64 org = venture_entity_get_organization_id(row);
-	(void)previous;
 	(void)data;
 	g_object_get(row, "address", &address, NULL);
 	if (venture_string_is_empty(address) || g_strstrip(address)[0] == '\0')
 		return refuse(error, "address", "A property needs its address");
-	company = load(database, VENTURE_TYPE_COMPANY, number(row, "company-id"), org, "company-id", error);
-	if (company == NULL)
-		return FALSE;
-	if (number(row, "contact-id") != 0)
+	if (names(row, previous, "company-id") || number(row, "company-id") == 0)
+	{
+		company = load(database, VENTURE_TYPE_COMPANY, number(row, "company-id"), org, "company-id", error);
+		if (company == NULL)
+			return FALSE;
+	}
+	if (names(row, previous, "contact-id"))
 	{
 		g_autoptr(VentureEntity) contact = load(database, VENTURE_TYPE_CONTACT, number(row, "contact-id"), org,
 			"contact-id", error);
@@ -251,12 +275,14 @@ validate_equipment(VentureDatabase *database, VentureEntity *row, VentureEntity 
 	g_autoptr(VentureEntity) property = NULL;
 	g_autoptr(GDateTime) now = venture_time_now();
 	gint64 year = number(row, "installed-year");
-	(void)previous;
 	(void)data;
-	property = load(database, VENTURE_TYPE_PROPERTY, number(row, "property-id"), venture_entity_get_organization_id(row),
-		"property-id", error);
-	if (property == NULL)
-		return FALSE;
+	if (names(row, previous, "property-id") || number(row, "property-id") == 0)
+	{
+		property = load(database, VENTURE_TYPE_PROPERTY, number(row, "property-id"), venture_entity_get_organization_id(row),
+			"property-id", error);
+		if (property == NULL)
+			return FALSE;
+	}
 	/* Blank is "nobody knows"; anything else is a year it could have gone in. */
 	if (year != 0 && (year < 1900 || year > g_date_time_get_year(now) + 1))
 		return refuse(error, "installed-year", "Give the year it was installed, like 2009, or leave it blank");
@@ -272,15 +298,22 @@ validate_plan(VentureDatabase *database, VentureEntity *row, VentureEntity *prev
 	g_autofree gchar *visit = NULL;
 	gint64 org = venture_entity_get_organization_id(row);
 	gint64 every = number(row, "every-months");
-	(void)previous;
+	gboolean customer, place, unit;
 	(void)data;
 	if (venture_entity_is_deleted(row))
 		return TRUE;
-	company = load(database, VENTURE_TYPE_COMPANY, number(row, "company-id"), org, "company-id", error);
-	if (company == NULL)
-		return FALSE;
+	customer = names(row, previous, "company-id") || number(row, "company-id") == 0;
+	/* Clearing the property takes the equipment's again. */
+	place = names(row, previous, "property-id") || number(row, "property-id") == 0;
+	unit = names(row, previous, "equipment-id");
+	if (customer)
+	{
+		company = load(database, VENTURE_TYPE_COMPANY, number(row, "company-id"), org, "company-id", error);
+		if (company == NULL)
+			return FALSE;
+	}
 	/* A derived property must pass the same ownership check as a typed one. */
-	if (number(row, "equipment-id") != 0)
+	if (number(row, "equipment-id") != 0 && (unit || place))
 	{
 		g_autoptr(VentureEntity) equipment = load(database, VENTURE_TYPE_EQUIPMENT, number(row, "equipment-id"), org,
 			"equipment-id", error);
@@ -291,7 +324,7 @@ validate_plan(VentureDatabase *database, VentureEntity *row, VentureEntity *prev
 		else if (number(equipment, "property-id") != number(row, "property-id"))
 			return refuse(error, "equipment-id", "That equipment is at another property");
 	}
-	if (number(row, "property-id") != 0)
+	if (number(row, "property-id") != 0 && (customer || place || unit))
 	{
 		g_autoptr(VentureEntity) property = load(database, VENTURE_TYPE_PROPERTY, number(row, "property-id"), org,
 			"property-id", error);
@@ -429,7 +462,7 @@ take_invoice(VentureDatabase *database, VentureEntity *job, GHashTable *params, 
 	if (invoice == 0)
 		return refuse(error, "invoice-id", "Name the invoice: the job has none and its estimate has not been invoiced");
 	g_object_set(job, "invoice-id", invoice, NULL);
-	return same_customer(database, job, "invoice", VENTURE_TYPE_INVOICE, "invoice-id", "Invoices", error);
+	return same_customer(database, job, NULL, "invoice", VENTURE_TYPE_INVOICE, "invoice-id", "Invoices", error);
 }
 
 static VentureEntity *

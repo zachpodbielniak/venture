@@ -58,6 +58,10 @@ serial. Saving any new record opens it, rather than the list.
 - The estimate and the invoice must be the job's customer's own. With
   =quotes= or =invoicing= switched off, naming one is refused with the
   switch named.
+- These references are checked when they are named, not at every save. A
+  contact, property, plan, estimate or invoice deleted since, or a module
+  switched off, does not stop the job moving on; changing the customer has
+  all of them checked again.
 - An =invoiced= job names its invoice.
 - A technician is an active user who can sign in, on a job in the same
   business, once per job.
