@@ -37,7 +37,15 @@ VentureCollectionService *venture_collection_service_get(VentureDatabase *databa
  * @actor: (nullable): audit actor; NULL for internal service work
  * @error: (out) (optional): return location for an error
  *
- * Returns: number processed, or -1 on failure
+ * Generates every occurrence due. Each is a transaction of its own: one that
+ * fails is kept with its error on the occurrence and its schedule, is tried
+ * again by the next sweep, and stops neither the other schedules nor the
+ * occurrences made before it. The sweep then still returns -1, with @error
+ * naming the schedules that failed. A run a second person had to approve, a
+ * run inside the caller's transaction and a dry run stop at the first
+ * failure and keep nothing.
+ *
+ * Returns: number processed, or -1 when a schedule or the sweep failed
  */
 gint venture_recurring_service_run(VentureRecurringService *self, gint64 organization_id,
 	GDateTime *as_of, gboolean dry_run, const VentureActor *actor, GError **error);

@@ -810,6 +810,127 @@ test_omitted_date_approval(Fixture *f, gconstpointer unused)
 	g_assert_cmpint(count(f, "accounting_approval"), ==, 1);
 }
 
+/* A schedule whose template names nobody to bill: it saves, and cannot be
+ * generated. */
+static VentureEntity *
+broken_invoice(Fixture *f, const gchar *start)
+{
+	VentureEntity *schedule = record(f, "recurring_schedule");
+
+	g_object_set(schedule, "name", "Broken", "timezone", "UTC", "auto-post", TRUE,
+		"template", "{\"lines\":[]}", NULL);
+	field(schedule, "kind", "invoice");
+	field(schedule, "frequency", "monthly");
+	field(schedule, "start-at", start);
+	save(f, schedule);
+	return schedule;
+}
+
+/* The failed attempt kept for @schedule, and the note on the schedule. */
+static void
+assert_failure_kept(Fixture *f, VentureEntity *schedule)
+{
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_RECURRING_OCCURRENCE);
+	g_autoptr(VentureEntity) occurrence = NULL;
+	g_autoptr(VentureEntity) stored = NULL;
+	g_autofree gchar *why = NULL, *last = NULL;
+	gint status = 0;
+	gint64 cycle = -1;
+
+	venture_query_add_filter_int(query, "schedule-id", VENTURE_FILTER_OP_EQ, venture_entity_get_id(schedule), NULL);
+	occurrence = venture_database_find_one(f->db, query, NULL);
+	g_assert_nonnull(occurrence);
+	g_object_get(occurrence, "status", &status, "error", &why, NULL);
+	g_assert_cmpint(status, ==, 2);
+	g_assert_nonnull(strstr(why, "needs lines"));
+	stored = venture_database_get(f->db, VENTURE_TYPE_RECURRING_SCHEDULE, venture_entity_get_id(schedule), NULL);
+	g_object_get(stored, "last-error", &last, "cycle-index", &cycle, NULL);
+	g_assert_cmpstr(last, ==, why);
+	g_assert_cmpint(cycle, ==, 0);
+}
+
+/* One schedule that cannot be generated stops neither the one before it nor
+ * the one after it, says so, and is done once it is corrected. */
+static void
+test_failure_is_contained(Fixture *f, gconstpointer unused)
+{
+	g_autoptr(VentureEntity) before = monthly_invoice(f, "2026-01-15");
+	g_autoptr(VentureEntity) broken = broken_invoice(f, "2026-01-15");
+	g_autoptr(VentureEntity) after = monthly_invoice(f, "2026-01-15");
+	g_autoptr(VentureEntity) stored = NULL;
+	g_autoptr(GDateTime) as_of = venture_time_from_string("2026-02-15", NULL);
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *template = invoice_template(f);
+	g_autofree gchar *last = NULL;
+	guint i;
+	(void)unused;
+
+	for (i = 0; i < 2; i++)
+	{
+		/* Once as the scheduler runs it, once as a person does. */
+		if (i == 0)
+			g_assert_cmpint(venture_recurring_service_run(venture_recurring_service_get(f->db),
+				f->org, as_of, FALSE, NULL, &error), ==, -1);
+		else
+		{
+			g_autoptr(JsonNode) body = json_from_string("{\"as_of\":\"2026-02-15\"}", NULL);
+			g_autoptr(GHashTable) params = NULL;
+			VentureActor alice = { VENTURE_ACTOR_KIND_USER, "alice", NULL, NULL, NULL };
+
+			json_object_set_int_member(json_node_get_object(body), "organization_id", f->org);
+			params = venture_action_parameters_from_json(body, NULL);
+			g_assert_null(venture_action_registry_perform(venture_database_get_action_registry(f->db),
+				"recurring_schedule", 0, "run", params, &alice, VENTURE_USER_ROLE_OWNER, &error));
+		}
+		g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
+		g_assert_nonnull(strstr(error->message, "needs lines"));
+		g_clear_error(&error);
+		/* The second sweep makes nothing twice. */
+		g_assert_cmpint(count(f, "invoice"), ==, 4);
+		g_assert_cmpint(count(f, "recurring_occurrence"), ==, 5);
+		assert_failure_kept(f, broken);
+	}
+	stored = venture_database_get(f->db, VENTURE_TYPE_RECURRING_SCHEDULE, venture_entity_get_id(broken), NULL);
+	g_object_set(stored, "template", template, NULL);
+	save(f, stored);
+	g_assert_cmpint(venture_recurring_service_run(venture_recurring_service_get(f->db),
+		f->org, as_of, FALSE, NULL, &error), ==, 2);
+	g_assert_no_error(error);
+	g_assert_cmpint(count(f, "invoice"), ==, 6);
+	g_assert_cmpint(count(f, "recurring_occurrence"), ==, 6);
+	g_clear_object(&stored);
+	stored = venture_database_get(f->db, VENTURE_TYPE_RECURRING_SCHEDULE, venture_entity_get_id(broken), NULL);
+	g_object_get(stored, "last-error", &last, NULL);
+	g_assert_true(venture_string_is_empty(last));
+}
+
+/* A run a second person approved is one decision: it happens whole or not at
+ * all. The failure is still kept. */
+static void
+test_approved_run_is_whole(Fixture *f, gconstpointer unused)
+{
+	g_autoptr(VentureEntity) before = monthly_invoice(f, "2026-01-15");
+	g_autoptr(VentureEntity) broken = broken_invoice(f, "2026-01-15");
+	g_autoptr(VentureEntity) rule = record(f, "accounting_approval_rule");
+	g_autoptr(GDateTime) as_of = venture_time_from_string("2026-01-15", NULL);
+	g_autoptr(GError) error = NULL;
+	VentureActor alice = { VENTURE_ACTOR_KIND_USER, "alice", NULL, NULL, NULL };
+	VentureActor bob = { VENTURE_ACTOR_KIND_USER, "bob", NULL, NULL, NULL };
+	(void)unused;
+
+	g_object_set(rule, "action", "post", "require-second-actor", TRUE, NULL);
+	save(f, rule);
+	g_assert_cmpint(venture_recurring_service_run(venture_recurring_service_get(f->db),
+		f->org, as_of, FALSE, &alice, &error), ==, -1);
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_PERMISSION_DENIED);
+	g_clear_error(&error);
+	g_assert_cmpint(venture_recurring_service_run(venture_recurring_service_get(f->db),
+		f->org, as_of, FALSE, &bob, &error), ==, -1);
+	g_assert_nonnull(strstr(error->message, "needs lines"));
+	g_assert_cmpint(count(f, "invoice"), ==, 0);
+	assert_failure_kept(f, broken);
+}
+
 /* A schedule whose start is a precise instant in the business zone, saved as a
  * GDateTime so it keeps its time of day. */
 static VentureEntity *
@@ -925,6 +1046,8 @@ main(int argc, char **argv)
 	g_test_add("/batch/saved-action", Fixture, NULL, setup, test_saved_batch_action, teardown);
 	g_test_add("/collections/negative-offset", Fixture, NULL, setup, test_collection_negative_offset, teardown);
 	g_test_add("/recurring/timezone", Fixture, NULL, setup, test_schedule_timezone, teardown);
+	g_test_add("/recurring/failure-contained", Fixture, NULL, setup, test_failure_is_contained, teardown);
+	g_test_add("/recurring/approved-run-whole", Fixture, NULL, setup, test_approved_run_is_whole, teardown);
 	g_test_add("/recurring/date-in-zone", Fixture, NULL, setup, test_schedule_date_in_zone, teardown);
 	g_test_add("/batch/invalid-csv", Fixture, NULL, setup, test_batch_invalid_csv, teardown);
 	g_test_add("/batch/cli", Fixture, NULL, setup, test_batch_cli, teardown);
