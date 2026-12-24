@@ -824,10 +824,90 @@ csv_amount_text(gchar **line, gint n, gint amount_col, gint debit_col, gint cred
 	return text;
 }
 
+/*
+ * Lines without a bank's own ID are told apart by what they say: a stamp of
+ * date, amount and description, and which one of its kind the line is. A
+ * file's second identical coffee is a second coffee; a later file's first
+ * one is the first again. ImportStamps counts both for one import.
+ */
+typedef struct
+{
+	GHashTable *stored;	/* stamp to the lines on file before this import */
+	GHashTable *highest;	/* stamp to the highest occurrence number given out */
+	GHashTable *seen;	/* stamp to the lines this import has read */
+} ImportStamps;
+
+static void
+import_stamps_free(ImportStamps *stamps)
+{
+	g_clear_pointer(&stamps->stored, g_hash_table_unref);
+	g_clear_pointer(&stamps->highest, g_hash_table_unref);
+	g_clear_pointer(&stamps->seen, g_hash_table_unref);
+	g_free(stamps);
+}
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(ImportStamps, import_stamps_free)
+
+static guint
+stamp_count(GHashTable *table, const gchar *stamp)
+{
+	return GPOINTER_TO_UINT(g_hash_table_lookup(table, stamp));
+}
+
+/* Reads the stamps on file, deleted lines included: a line someone deleted
+ * is not wanted back, as with a line that has the bank's ID. */
+static gboolean
+import_stamps_load(VentureBankMatchService *self, VentureEntity *bank, ImportStamps *stamps, GError **error)
+{
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_BANK_TRANSACTION);
+	g_autoptr(GPtrArray) lines = NULL;
+	guint i;
+	venture_query_set_organization(query, venture_entity_get_organization_id(bank));
+	venture_query_set_include_deleted(query, TRUE);
+	venture_query_set_limit(query, 0);
+	if (!venture_query_add_filter_int(query, "bank-account-id", VENTURE_FILTER_OP_EQ, venture_entity_get_id(bank), error))
+		return FALSE;
+	lines = venture_database_find(self->database, query, error);
+	if (lines == NULL) return FALSE;
+	stamps->stored = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	stamps->highest = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	stamps->seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	for (i = 0; i < lines->len; i++)
+	{
+		g_autofree gchar *external = NULL, *stamp = NULL;
+		const gchar *mark;
+		guint64 n = 0;
+		g_object_get(g_ptr_array_index(lines, i), "external-id", &external, NULL);
+		mark = external != NULL ? g_strrstr(external, "|#") : NULL;
+		if (mark == NULL || !g_ascii_string_to_unsigned(mark + 2, 10, 1, G_MAXUINT, &n, NULL)) continue;
+		stamp = g_strndup(external, mark - external);
+		g_hash_table_insert(stamps->stored, g_strdup(stamp), GUINT_TO_POINTER(stamp_count(stamps->stored, stamp) + 1));
+		if ((guint)n > stamp_count(stamps->highest, stamp))
+			g_hash_table_insert(stamps->highest, g_steal_pointer(&stamp), GUINT_TO_POINTER((guint)n));
+	}
+	return TRUE;
+}
+
+/*
+ * The ID of the next line of this import that reads @stamp, or NULL without
+ * an error when it is one already on file. The nth line of its kind in a
+ * file is the nth on file, wherever two statements overlap.
+ */
+static gchar *
+import_stamps_next(ImportStamps *stamps, const gchar *stamp)
+{
+	guint nth = stamp_count(stamps->seen, stamp) + 1;
+	guint fresh;
+	g_hash_table_insert(stamps->seen, g_strdup(stamp), GUINT_TO_POINTER(nth));
+	if (nth <= stamp_count(stamps->stored, stamp)) return NULL;
+	fresh = stamp_count(stamps->highest, stamp) + 1;
+	g_hash_table_insert(stamps->highest, g_strdup(stamp), GUINT_TO_POINTER(fresh));
+	return g_strdup_printf("%s|#%u", stamp, fresh);
+}
+
 static gboolean
 import_line(VentureBankMatchService *self, VentureEntity *bank, VentureEntity *statement,
 	const gchar *date_text, const gchar *amount_text, const gchar *description, const gchar *reference,
-	const gchar *external, const gchar *format, gboolean invert, gboolean *stored,
+	const gchar *external, const gchar *format, gboolean invert, ImportStamps *stamps, gboolean *stored,
 	const VentureActor *actor, GError **error)
 {
 	g_autofree gchar *currency = NULL;
@@ -852,24 +932,9 @@ import_line(VentureBankMatchService *self, VentureEntity *bank, VentureEntity *s
 	{
 		g_autofree gchar *stamp = g_strdup_printf("%s|%s|%s", date_text, amount_text,
 			description != NULL ? description : "");
-		g_autoptr(VentureQuery) derived_query = venture_query_new(VENTURE_TYPE_BANK_TRANSACTION);
-		g_autoptr(GPtrArray) similar = NULL;
-		guint n = 1, i;
-		venture_query_set_organization(derived_query, org);
-		venture_query_set_include_deleted(derived_query, TRUE);
-		if (!venture_query_add_filter_int(derived_query, "bank-account-id", VENTURE_FILTER_OP_EQ,
-			venture_entity_get_id(bank), error))
-			return FALSE;
-		similar = venture_database_find(self->database, derived_query, error);
-		if (similar == NULL) return FALSE;
-		for (i = 0; i < similar->len; i++)
-		{
-			g_autofree gchar *existing_id = NULL;
-			g_object_get(g_ptr_array_index(similar, i), "external-id", &existing_id, NULL);
-			if (existing_id != NULL && g_str_has_prefix(existing_id, stamp))
-				n++;
-		}
-		derived = g_strdup_printf("%s|#%u", stamp, n);
+		if (stamps->stored == NULL && !import_stamps_load(self, bank, stamps, error)) return FALSE;
+		derived = import_stamps_next(stamps, stamp);
+		if (derived == NULL) return TRUE;
 		external = derived;
 	}
 	amount = venture_money_from_string(amount_text, currency, error);
@@ -953,6 +1018,7 @@ import_statement(VentureBankMatchService *self, VentureEntity *bank, JsonObject 
 	g_autofree gchar *currency = NULL, *hash = NULL;
 	g_autoptr(VentureEntity) statement = NULL;
 	g_autoptr(GPtrArray) previous_mapping = NULL;
+	g_autoptr(ImportStamps) stamps = g_new0(ImportStamps, 1);
 	guint count = 0;
 	if (data == NULL || start == NULL || end == NULL || g_date_time_compare(start, end) > 0)
 	{
@@ -1012,7 +1078,7 @@ import_statement(VentureBankMatchService *self, VentureEntity *bank, JsonObject 
 			{ refuse(error, "CSV row is missing mapped columns"); return NULL; }
 			amount_text = csv_amount_text(line, n, a, debit, credit, locale);
 			if (!import_line(self, bank, statement, line[d], amount_text, cell(line, n, m), cell(line, n, r),
-				cell(line, n, x), df, !g_strcmp0(sign, "invert"), &stored, actor, error)) return NULL;
+				cell(line, n, x), df, !g_strcmp0(sign, "invert"), stamps, &stored, actor, error)) return NULL;
 			if (stored) count++;
 		}
 	}
@@ -1032,7 +1098,7 @@ import_statement(VentureBankMatchService *self, VentureEntity *bank, JsonObject 
 			memo = ofx_value(block, "MEMO"); ref = ofx_value(block, "CHECKNUM"); id = ofx_value(block, "FITID");
 			{
 				gboolean stored = FALSE;
-				if (!import_line(self, bank, statement, date, amount, memo, ref, id, "ofx", FALSE, &stored, actor, error))
+				if (!import_line(self, bank, statement, date, amount, memo, ref, id, "ofx", FALSE, stamps, &stored, actor, error))
 					return NULL;
 				if (stored) count++;
 			}
@@ -2235,6 +2301,7 @@ import_feed(VentureBankMatchService *self, VentureEntity *bank, JsonObject *args
 	g_autoptr(VentureMoney) opening = NULL;
 	g_autofree gchar *currency = NULL, *hash = NULL;
 	g_autoptr(VentureEntity) statement = NULL;
+	g_autoptr(ImportStamps) stamps = g_new0(ImportStamps, 1);
 	guint i, count = 0;
 	if (node == NULL || !JSON_NODE_HOLDS_ARRAY(node) || start == NULL || end == NULL)
 	{
@@ -2270,7 +2337,7 @@ import_feed(VentureBankMatchService *self, VentureEntity *bank, JsonObject *args
 		description = venture_json_object_get_string(row, "description", "Bank transaction");
 		reference = venture_json_object_get_string(row, "reference", NULL);
 		external = venture_json_object_get_string(row, "external_id", NULL);
-		if (!import_line(self, bank, statement, date, amount, description, reference, external, "%Y-%m-%d", FALSE, &stored, actor, error))
+		if (!import_line(self, bank, statement, date, amount, description, reference, external, "%Y-%m-%d", FALSE, stamps, &stored, actor, error))
 			return NULL;
 		if (stored) count++;
 	}

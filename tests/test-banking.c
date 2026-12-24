@@ -2014,6 +2014,56 @@ test_transfer_sides(BankFixture *f, gconstpointer data)
 	g_assert_nonnull(result);
 }
 
+/*
+ * A file with no IDs: importing it again, or a file that overlaps it, adds
+ * only what is new, while two identical purchases on one day are two. A
+ * description that starts with another's is no repeat of it.
+ */
+static void
+test_import_without_ids(BankFixture *f, gconstpointer data)
+{
+	static const gchar *const first = "date,amount,memo,ref\n2026-01-10,-5,Coffee,\n2026-01-10,-5,Coffee,\n"
+		"2026-01-10,-5,Coffee shop,\n2026-01-12,-7,Lunch,\n";
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureEntity) statement = NULL;
+	guint i;
+	(void)data;
+	statement = bank_import(f, "csv", first, "-22 USD", &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(statement);
+	g_assert_cmpuint(bank_count(f, VENTURE_TYPE_BANK_TRANSACTION), ==, 4);
+	g_clear_object(&statement);
+	/* The same file again, twice over. */
+	for (i = 0; i < 2; i++)
+	{
+		statement = bank_import(f, "csv", first, "-22 USD", &error);
+		g_assert_null(statement);
+		g_assert_nonnull(error);
+		g_assert_nonnull(strstr(error->message, "already imported"));
+		g_clear_error(&error);
+		g_assert_cmpuint(bank_count(f, VENTURE_TYPE_BANK_TRANSACTION), ==, 4);
+		g_assert_cmpuint(bank_count(f, VENTURE_TYPE_BANK_STATEMENT), ==, 1);
+	}
+	/* A later window: one more coffee on the tenth, the lunch again, and
+	 * a new day. */
+	statement = bank_import(f, "csv", "date,amount,memo,ref\n2026-01-10,-5,Coffee,\n2026-01-10,-5,Coffee,\n"
+		"2026-01-10,-5,Coffee,\n2026-01-12,-7,Lunch,\n2026-01-20,-7,Lunch,\n", "-34 USD", &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(statement);
+	g_assert_cmpuint(bank_count(f, VENTURE_TYPE_BANK_TRANSACTION), ==, 6);
+	g_clear_object(&statement);
+	/* Rows an earlier version stored carry numbers with gaps; they count
+	 * as what they are, one line each. */
+	g_assert_true(venture_database_execute(f->database, "UPDATE bank_transactions SET "
+		"external_id = '2026-01-12|-7|Lunch|#5', external_key = organization_id || ':' || bank_account_id || ':2026-01-12|-7|Lunch|#5' "
+		"WHERE external_id = '2026-01-12|-7|Lunch|#1'", NULL, &error));
+	g_assert_no_error(error);
+	statement = bank_import(f, "csv", "date,amount,memo,ref\n2026-01-12,-7,Lunch,\n2026-01-12,-7,Lunch,\n", "-14 USD", &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(statement);
+	g_assert_cmpuint(bank_count(f, VENTURE_TYPE_BANK_TRANSACTION), ==, 7);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2050,6 +2100,7 @@ main(int argc, char **argv)
 	g_test_add("/banking/searchable-window", BankFixture, NULL, bank_setup, test_searchable_window, bank_teardown);
 	g_test_add("/banking/receipt-clears-one-line", BankFixture, NULL, bank_setup, test_receipt_clears_one_line, bank_teardown);
 	g_test_add("/banking/receipt-parts-reconcile", BankFixture, NULL, bank_setup, test_receipt_parts_reconcile, bank_teardown);
+	g_test_add("/banking/import-without-ids", BankFixture, NULL, bank_setup, test_import_without_ids, bank_teardown);
 	g_test_add("/banking/transfer-sides", BankFixture, NULL, bank_setup, test_transfer_sides, bank_teardown);
 	g_test_add_func("/banking/disabled-upgrade", test_disabled_upgrade);
 	g_test_add_func("/banking/records", test_records);

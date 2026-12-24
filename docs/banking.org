@@ -49,7 +49,14 @@ SGML leaf tags without closing tags. FITID supplies the external ID.
 Every line needs an external ID. OFX FITID supplies it. CSV may omit the
 column: the importer derives a stable identity from date, amount, description
 and a same-day occurrence index so two equal purchases on one day stay
-distinct. A derived UNIQUE key combines organization, bank account and
+distinct. Importing such a file again, or one whose dates overlap it, adds
+only the lines not yet on file: the second identical coffee in a file is the
+second one on record, so it is new only while fewer than two are stored.
+Lines imported by earlier versions are recognised the same way; duplicates
+they already made are kept, and =exclude= removes them from review. The bank
+says nothing more, so if two files each hold a different one of two identical
+purchases of one day, the second is taken for the first; add it by hand.
+A derived UNIQUE key combines organization, bank account and
 external ID. A FITID already stored for this bank is skipped so overlapping
 statement windows cannot duplicate it; a file that repeats a FITID inside
 itself is still refused. If every line is an overlap, the import is refused
