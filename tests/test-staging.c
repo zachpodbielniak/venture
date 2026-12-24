@@ -1397,6 +1397,242 @@ test_staging_refuses_an_empty_change(
 	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
 }
 
+/* A saved company called @name. */
+static VentureEntity *
+fixture_create_company(
+	Fixture		*fixture,
+	const gchar	*name
+){
+	VentureEntity *company;
+
+	company = VENTURE_ENTITY(venture_company_new());
+	g_object_set(company, "name", name, NULL);
+	venture_entity_set_organization_id(company, fixture->organization_id);
+	g_assert_true(venture_database_save(fixture->database, company, NULL, NULL));
+
+	return company;
+}
+
+/* Stages setting one text field of the stored @company. */
+static VentureConfirmation *
+stage_company_edit(
+	Fixture		*fixture,
+	VentureEntity	*company,
+	const gchar	*property,
+	const gchar	*value
+){
+	g_autoptr(VentureEntity) original = NULL;
+	g_autoptr(VentureEntity) staged = NULL;
+	VentureActor origin;
+
+	fixture_agent_actor(&origin);
+	original = venture_database_get(fixture->database, VENTURE_TYPE_COMPANY,
+	                                venture_entity_get_id(company), NULL);
+	staged = venture_database_get(fixture->database, VENTURE_TYPE_COMPANY,
+	                              venture_entity_get_id(company), NULL);
+	g_object_set(staged, property, value, NULL);
+
+	return venture_confirmation_store_stage(fixture->store,
+		VENTURE_AUDIT_ACTION_UPDATE, staged, original, &origin, "rest-api",
+		NULL);
+}
+
+/*
+ * What breaks if this regresses: a card is found by what it says, so a change
+ * to one record replaces the waiting change to another that shares its name,
+ * and a retried rename gets a second card for the same record.
+ */
+static void
+test_staging_card_is_the_records(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(VentureEntity) first = NULL;
+	g_autoptr(VentureEntity) second = NULL;
+	g_autoptr(VentureEntity) stored = NULL;
+	g_autofree gchar *notes = NULL;
+	g_autofree gchar *id = NULL;
+	VentureConfirmation *one;
+	VentureConfirmation *two;
+
+	(void)user_data;
+
+	first = fixture_create_company(fixture, "Twin");
+	second = fixture_create_company(fixture, "Twin");
+
+	one = stage_company_edit(fixture, first, "notes", "for the first");
+	two = stage_company_edit(fixture, second, "notes", "for the second");
+	g_assert_true(one != two);
+	g_assert_cmpuint(confirmations_waiting(fixture->store), ==, 2);
+
+	id = g_strdup(venture_confirmation_get_id(one));
+	g_assert_true(venture_confirmation_store_approve(fixture->store, id, "zach",
+	                                                 NULL));
+	stored = venture_database_get(fixture->database, VENTURE_TYPE_COMPANY,
+	                              venture_entity_get_id(first), NULL);
+	g_object_get(stored, "notes", &notes, NULL);
+	g_assert_cmpstr(notes, ==, "for the first");
+
+	/* The same record under a new name is still the same record, and the
+	 * card reads as the newest attempt does. */
+	g_assert_true(two == stage_company_edit(fixture, second, "name", "Renamed"));
+	g_assert_cmpuint(confirmations_waiting(fixture->store), ==, 1);
+	g_assert_nonnull(strstr(venture_confirmation_get_summary(two), "Renamed"));
+}
+
+/*
+ * What breaks if this regresses: an edit staged over a waiting completion
+ * shows the edit and, approved, completes the activity and drops it.
+ */
+static void
+test_staging_edit_replaces_the_operation(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(VentureEntity) activity = NULL;
+	g_autoptr(VentureEntity) original = NULL;
+	g_autoptr(VentureEntity) stored = NULL;
+	g_autoptr(GDateTime) due = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *details = NULL;
+	g_autofree gchar *id = NULL;
+	VentureConfirmation *completion;
+	VentureConfirmation *edit;
+	VentureActivityStatus status;
+	VentureActor origin;
+
+	(void)user_data;
+
+	fixture_agent_actor(&origin);
+	due = venture_time_from_string("2026-09-13T10:00:00Z", NULL);
+	activity = VENTURE_ENTITY(venture_activity_new());
+	g_object_set(activity, "subject", "Ring them", "owner", "local",
+	             "due-at", due, NULL);
+	venture_entity_set_organization_id(activity, fixture->organization_id);
+	g_assert_true(venture_database_save(fixture->database, activity, NULL,
+	                                    &error));
+	g_assert_no_error(error);
+
+	completion = venture_confirmation_store_stage_activity_complete(
+		fixture->store, activity, "Done", &origin, "rest-api", &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(completion);
+
+	original = venture_database_get(fixture->database, VENTURE_TYPE_ACTIVITY,
+	                                venture_entity_get_id(activity), NULL);
+	g_object_set(activity, "body", "Ask about the invoice", NULL);
+	edit = venture_confirmation_store_stage(fixture->store,
+		VENTURE_AUDIT_ACTION_UPDATE, activity, original, &origin, "rest-api",
+		&error);
+	g_assert_no_error(error);
+	g_assert_true(edit == completion);
+
+	id = g_strdup(venture_confirmation_get_id(edit));
+	g_assert_true(venture_confirmation_store_approve(fixture->store, id, "zach",
+	                                                 &error));
+	g_assert_no_error(error);
+
+	stored = venture_database_get(fixture->database, VENTURE_TYPE_ACTIVITY,
+	                              venture_entity_get_id(activity), NULL);
+	g_object_get(stored, "body", &details, "status", &status, NULL);
+	g_assert_cmpstr(details, ==, "Ask about the invoice");
+	g_assert_cmpint(status, ==, VENTURE_ACTIVITY_STATUS_PLANNED);
+}
+
+/* What the policy hook below decides while it is being asked. */
+typedef struct
+{
+	VentureConfirmationStore	*store;
+	gchar				*id;
+} Interloper;
+
+/*
+ * Stands in for the request that runs while the listing's own read has
+ * yielded: the first question asked rejects the card.
+ */
+static GError *
+interloper_decide(
+	VentureAccessPolicy	*policy,
+	gpointer		 actor,
+	const gchar		*action,
+	VentureEntity		*entity,
+	gpointer		 user_data
+){
+	Interloper *interloper = user_data;
+	g_autofree gchar *id = g_steal_pointer(&interloper->id);
+
+	(void)policy;
+	(void)actor;
+	(void)action;
+	(void)entity;
+
+	if (NULL != id)
+		g_assert_true(venture_confirmation_store_reject(interloper->store, id,
+		                                                "somebody", NULL));
+
+	return NULL;
+}
+
+/*
+ * What breaks if this regresses: listing or finding a card while another
+ * request decides it walks a table that changed under it and hands out a
+ * freed card.
+ */
+static void
+test_staging_list_survives_a_decision(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(VentureUser) user = NULL;
+	g_autoptr(VentureAccessScope) scope = NULL;
+	g_autoptr(GPtrArray) pending = NULL;
+	g_autofree gchar *kept = NULL;
+	VentureAccessPolicy *policy;
+	VentureAuthPrincipal principal;
+	Interloper interloper;
+	gulong handler;
+
+	(void)user_data;
+
+	user = venture_user_new();
+	g_object_set(user, "username", "lister", "role", VENTURE_USER_ROLE_OWNER,
+	             "active", TRUE, NULL);
+	g_assert_true(venture_database_save(fixture->database, VENTURE_ENTITY(user),
+	                                    NULL, NULL));
+	memset(&principal, 0, sizeof(principal));
+	principal.user_id = venture_entity_get_id(VENTURE_ENTITY(user));
+	principal.role = VENTURE_USER_ROLE_OWNER;
+	principal.authenticated = TRUE;
+
+	interloper.store = fixture->store;
+	interloper.id = g_strdup(venture_confirmation_get_id(
+		stage_expense_create(fixture, "Decided meanwhile", "12.00")));
+	kept = g_strdup(venture_confirmation_get_id(
+		stage_expense_create(fixture, "Still waiting", "15.00")));
+
+	policy = venture_database_get_access_policy(fixture->database);
+	handler = g_signal_connect(policy, "decide",
+	                           G_CALLBACK(interloper_decide), &interloper);
+	scope = venture_access_policy_enter(policy, &principal);
+
+	pending = venture_confirmation_store_list_pending(fixture->store);
+	g_assert_null(interloper.id);
+	g_assert_cmpuint(pending->len, ==, 1);
+	g_assert_cmpstr(venture_confirmation_get_id(g_ptr_array_index(pending, 0)),
+	                ==, kept);
+
+	/* The one card, decided while finding it asks. */
+	interloper.id = g_strdup(kept);
+	g_assert_null(venture_confirmation_store_find(fixture->store, kept));
+	g_assert_null(interloper.id);
+
+	/* The list still owns what it returned. */
+	g_assert_cmpstr(venture_confirmation_get_id(g_ptr_array_index(pending, 0)),
+	                ==, kept);
+
+	g_signal_handler_disconnect(policy, handler);
+}
+
 int
 main(
 	int	  argc,
@@ -1458,6 +1694,16 @@ main(
 	           fixture_tear_down);
 	g_test_add("/staging/refuses-an-empty-change", Fixture, NULL,
 	           fixture_set_up, test_staging_refuses_an_empty_change,
+	           fixture_tear_down);
+
+	g_test_add("/staging/card-is-the-records", Fixture, NULL,
+	           fixture_set_up, test_staging_card_is_the_records,
+	           fixture_tear_down);
+	g_test_add("/staging/edit-replaces-the-operation", Fixture, NULL,
+	           fixture_set_up, test_staging_edit_replaces_the_operation,
+	           fixture_tear_down);
+	g_test_add("/staging/list-survives-a-decision", Fixture, NULL,
+	           fixture_set_up, test_staging_list_survives_a_decision,
 	           fixture_tear_down);
 
 	g_test_add_func("/staging/flag-refuses-what-it-does-not-know",

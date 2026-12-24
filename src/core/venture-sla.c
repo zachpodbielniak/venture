@@ -20,11 +20,13 @@
 VentureEntity *
 venture_sla_find_policy(
 	VentureContext		*context,
+	gint64			 organization_id,
 	VentureTicketKind	 kind,
 	VenturePriority		 priority
 ){
 	g_autoptr(VentureQuery) query = NULL;
 	g_autoptr(GPtrArray) policies = NULL;
+	g_autoptr(GPtrArray) scope = NULL;
 	VentureEntity *best;
 	gint best_score;
 	guint i;
@@ -37,6 +39,18 @@ venture_sla_find_policy(
 	query = venture_query_new(VENTURE_TYPE_SLA_POLICY);
 	venture_query_add_filter_string(query, "active", VENTURE_FILTER_OP_EQ,
 	                                "true", NULL);
+
+	/* One business's promise to its customers is not another's: its own
+	 * policies, and the ones filed under no business, which cover every
+	 * one. A ticket filed under none is the default business's. */
+	if (0 == organization_id)
+		organization_id = venture_context_get_default_organization_id(context);
+
+	scope = g_ptr_array_new_with_free_func(g_free);
+	g_ptr_array_add(scope, g_strdup("0"));
+	g_ptr_array_add(scope, g_strdup_printf("%" G_GINT64_FORMAT, organization_id));
+	venture_query_add_filter(query, "organization-id", VENTURE_FILTER_OP_IN,
+	                         scope, NULL);
 	venture_query_add_order(query, "id", VENTURE_SORT_ASCENDING, NULL);
 	venture_query_set_limit(query, 0);
 	policies = venture_database_find(venture_context_get_database(context),
@@ -301,7 +315,8 @@ venture_sla_validate_ticket(
 		gdouble response_hours = 0.0;
 		gdouble resolution_hours = 0.0;
 
-		policy = venture_sla_find_policy(context, kind, priority);
+		policy = venture_sla_find_policy(context,
+			venture_entity_get_organization_id(entity), kind, priority);
 
 		if (NULL == policy)
 			return TRUE;

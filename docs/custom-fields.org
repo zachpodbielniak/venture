@@ -54,6 +54,11 @@ ignored by generated forms. No operator writes C to add a field.
 =GET /settings/fields= lists definitions and layouts. Editors may add them
 there.
 
+A field or layout that was deleted can be defined again under the same name.
+The new definition takes over the deleted record -- the same id, with the kind,
+options and requirement now asked for -- and the values records already carry
+under that name show again.
+
 #+begin_src sh
 venturectl fields define record_type=vendor_bill name=po_number kind=string required=true
 venturectl fields layout record_type=vendor_bill field_order='["number","po_number"]'

@@ -429,9 +429,13 @@ curl -X POST -H "Authorization: Bearer $VENTURE_TOKEN" \
 Staging the same change again returns the card that is already waiting
 rather than a second one, and that card says so with ="restaged": true= in
 =confirmation= (the member is absent on a card nobody has re-staged). What
-counts as the same change: an update or delete of the same record from the
-same origin, where the newest attempt replaces the waiting one; and a create
-only when its diff is identical. A create has no id yet, so two creates that
+counts as the same change: an update or delete of the same record -- its type
+and id, never its name -- from the same origin, where the newest attempt
+replaces the waiting one; and a create only when its diff is identical. The
+whole attempt is replaced, so the card describes what approving it does: an
+edit staged over a waiting deal move or activity completion leaves the edit
+alone on the card, and the move or completion is asked for again if it is
+still wanted. A create has no id yet, so two creates that
 differ in any field are two changes with two cards and two ids.
 
 This is what an outside agent uses. Give it a token, tell it to stage, and
@@ -768,7 +772,9 @@ consumer that does not understand minor units still reports the right figure:
 
 Fields flagged sensitive — password hashes, token secrets, tax identifiers —
 are omitted entirely rather than nulled, so a client cannot tell "unset" from
-"withheld".
+"withheld". Nor can one be named in a filter, an =order= or a =period_field=:
+that is =403=, the same whatever is stored, because a comparison reads a value
+as surely as a response does.
 
 * Errors
 

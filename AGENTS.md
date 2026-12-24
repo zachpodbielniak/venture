@@ -186,6 +186,12 @@ order the data flows.
 - **Sensitive fields** (`VENTURE_COLUMN_FLAG_SENSITIVE`) must never reach a
   response, a log line, a form or the AI. A URI carrying a password gets
   `venture_string_redact_uri()` before it is shown anywhere.
+- **A field name a caller typed goes through
+  `venture_query_check_caller_field()`** before it reaches
+  `venture_query_add_filter()`, `_add_order()` or `_set_date_range()`.
+  Those take sensitive fields, because the server finds tokens by hash;
+  a caller's comparison on one reads it a guess at a time. The JSON and
+  query-string parsers call it already.
 - **A request body is wiped, never truncated.** It is where passwords
   arrive. Release a request `SoupMessageBody` with
   `htmx_secret_wipe_message_body()`, not `soup_message_body_truncate()`,

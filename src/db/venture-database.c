@@ -4938,6 +4938,7 @@ venture_database_restore(
 	g_object_set(entity, "deleted-at", NULL, NULL);
 
 	expected_version = venture_entity_get_version(entity);
+	venture_database_stamp_actor(entity, actor, FALSE);
 	venture_entity_touch(entity);
 
 	if (!venture_database_update(self, entity, expected_version, error))

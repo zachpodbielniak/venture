@@ -336,6 +336,40 @@ venture_query_resolve_field(
 	return TRUE;
 }
 
+gboolean
+venture_query_check_caller_field(
+	VentureQuery	 *self,
+	const gchar	 *field,
+	GError		**error
+){
+	g_autoptr(VentureEntityClass) klass = NULL;
+	g_autoptr(VentureEntity) prototype = NULL;
+	g_autofree gchar *property_name = NULL;
+	GParamSpec *pspec;
+
+	g_return_val_if_fail(VENTURE_IS_QUERY(self), FALSE);
+	g_return_val_if_fail(NULL != field, FALSE);
+
+	property_name = venture_entity_column_to_property(field);
+	klass = g_type_class_ref(self->entity_type);
+	pspec = g_object_class_find_property(G_OBJECT_CLASS(klass), property_name);
+
+	/* An unknown name is refused where it is resolved, which can list the
+	 * fields there are. */
+	if ((NULL == pspec) ||
+	    (0 == (venture_entity_class_get_column_flags(klass, pspec->name) &
+	           VENTURE_COLUMN_FLAG_SENSITIVE)))
+		return TRUE;
+
+	/* Before the operand is looked at and before any row is read, so the
+	 * refusal is the same whatever is stored. */
+	prototype = g_object_new(self->entity_type, NULL);
+	g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_PERMISSION_DENIED,
+	            "%s.%s is sensitive: it cannot be filtered or sorted on",
+	            venture_entity_get_entity_name(prototype), field);
+	return FALSE;
+}
+
 /* --- Filters ------------------------------------------------------------- */
 
 gboolean
@@ -1134,6 +1168,22 @@ venture_query_get_limit(VentureQuery *self)
 
 /* --- JSON and query strings ---------------------------------------------- */
 
+/*
+ * One operand out of a JSON filter, as the text a filter carries. A string
+ * is its characters: serialised, it would keep its JSON quotes and compare
+ * equal to nothing ever stored. Everything else is spelled as JSON spells
+ * it, which is what the binder reads back.
+ */
+static gchar *
+venture_query_json_operand(JsonNode *node)
+{
+	if (JSON_NODE_HOLDS_VALUE(node) &&
+	    (G_TYPE_STRING == json_node_get_value_type(node)))
+		return g_strdup(json_node_get_string(node));
+
+	return venture_json_to_string(node, FALSE);
+}
+
 gboolean
 venture_query_apply_json(
 	VentureQuery	 *self,
@@ -1212,32 +1262,18 @@ venture_query_apply_json(
 
 				for (j = 0; j < json_array_get_length(list); j++)
 				{
-					g_ptr_array_add(values,
-						venture_json_to_string(
-							json_array_get_element(list, j),
-							FALSE));
+					g_ptr_array_add(values, venture_query_json_operand(
+						json_array_get_element(list, j)));
 				}
 			}
 			else if (json_object_has_member(filter, "value"))
 			{
-				JsonNode *value_node;
-
-				value_node = json_object_get_member(filter, "value");
-
-				if (JSON_NODE_HOLDS_VALUE(value_node) &&
-				    (G_TYPE_STRING == json_node_get_value_type(value_node)))
-				{
-					g_ptr_array_add(values,
-						g_strdup(json_node_get_string(value_node)));
-				}
-				else
-				{
-					g_ptr_array_add(values,
-						venture_json_to_string(value_node, FALSE));
-				}
+				g_ptr_array_add(values, venture_query_json_operand(
+					json_object_get_member(filter, "value")));
 			}
 
-			if (!venture_query_add_filter(self, field,
+			if (!venture_query_check_caller_field(self, field, error) ||
+			    !venture_query_add_filter(self, field,
 			                              (VentureFilterOp)op_value,
 			                              values, error))
 				return FALSE;
@@ -1267,7 +1303,8 @@ venture_query_apply_json(
 		if (NULL == range)
 			return FALSE;
 
-		if (!venture_query_set_date_range(self, period_field, range, error))
+		if (!venture_query_check_caller_field(self, period_field, error) ||
+		    !venture_query_set_date_range(self, period_field, range, error))
 			return FALSE;
 	}
 
@@ -1297,7 +1334,8 @@ venture_query_apply_json(
 			                            direction_nick, &direction_value))
 				direction_value = VENTURE_SORT_ASCENDING;
 
-			if (!venture_query_add_order(self, field,
+			if (!venture_query_check_caller_field(self, field, error) ||
+			    !venture_query_add_order(self, field,
 			                             (VentureSortDirection)direction_value,
 			                             error))
 				return FALSE;
@@ -1411,7 +1449,8 @@ venture_query_apply_query_string_real(
 				order_field = ('-' == fields[i][0])
 					? (fields[i] + 1) : fields[i];
 
-				if (!venture_query_add_order(self, order_field,
+				if (!venture_query_check_caller_field(self, order_field, error) ||
+				    !venture_query_add_order(self, order_field,
 				                             direction, error))
 					return FALSE;
 			}
@@ -1426,14 +1465,18 @@ venture_query_apply_query_string_real(
 
 			period_field = g_hash_table_lookup(params, "period_field");
 
+			if (NULL == period_field)
+				period_field = "occurred_at";
+
+			if (!venture_query_check_caller_field(self, period_field, error))
+				return FALSE;
+
 			range = venture_date_range_parse(text, NULL, 1, error);
 
 			if (NULL == range)
 				return FALSE;
 
-			if (!venture_query_set_date_range(self,
-				(NULL != period_field) ? period_field : "occurred_at",
-				range, error))
+			if (!venture_query_set_date_range(self, period_field, range, error))
 				return FALSE;
 
 			continue;
@@ -1466,6 +1509,9 @@ venture_query_apply_query_string_real(
 		{
 			field = g_strdup(name);
 		}
+
+		if (!venture_query_check_caller_field(self, field, error))
+			return FALSE;
 
 		values = g_ptr_array_new_with_free_func(g_free);
 
@@ -2034,7 +2080,10 @@ venture_query_append_search(
 		flags = venture_entity_class_get_column_flags(klass,
 		                                              properties[i]->name);
 
-		if (0 == (flags & VENTURE_COLUMN_FLAG_SEARCHABLE))
+		/* Searchable or not, a sensitive column is never searched: a hit
+		 * would say what it holds. */
+		if ((0 == (flags & VENTURE_COLUMN_FLAG_SEARCHABLE)) ||
+		    (0 != (flags & VENTURE_COLUMN_FLAG_SENSITIVE)))
 			continue;
 
 		if (G_TYPE_INT64 == properties[i]->value_type)

@@ -88,7 +88,7 @@ Every widget has a kind, a title (or the kind supplies one), a width — one col
 
 A *filter* is written exactly as on a list page's URL: =status=open&priority__in=high,urgent=. The same parser reads both, so what a widget shows is what that URL shows, and every count and list carries a link to its rows. Two placeholders are substituted for whoever is looking: ={me}= is their username and ={user_id}= their id, so a work dashboard's "my tickets" is =assignee={me}= and the same page answers for everyone who opens it. ={venture_id}= is the dashboard's venture.
 
-An *order* is a field name, with a leading =-= for descending. A *period* is anything a report accepts: =this_month=, =last_30_days=, =ytd=, =2026-Q2=, =all_time=. *Columns* are field names in the wire spelling, comma separated; sensitive fields are never shown whatever was asked. *Options* are a JSON object, for the few settings a kind needs beyond these.
+An *order* is a field name, with a leading =-= for descending. A *period* is anything a report accepts: =this_month=, =last_30_days=, =ytd=, =2026-Q2=, =all_time=. *Columns* are field names in the wire spelling, comma separated; sensitive fields are never shown whatever was asked, and an order, a filter, a breakdown or a date naming one is an error in place. *Options* are a JSON object, for the few settings a kind needs beyond these.
 
 A widget's *scope* is the viewer's: the entity picked in the sidebar and everything beneath it, the same as every list and report. A widget never scopes itself, so the same widget on a page and in an API call answers about the same rows.
 

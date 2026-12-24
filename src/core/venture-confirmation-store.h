@@ -276,7 +276,10 @@ venture_confirmation_store_stage_compose(
  * Lists changes still awaiting a decision, oldest first, dropping any that
  * have expired.
  *
- * Returns: (transfer container) (element-type VentureConfirmation): the
+ * The list holds a reference on each, so one decided while the caller works
+ * through them stays readable.
+ *
+ * Returns: (transfer full) (element-type VentureConfirmation): the
  *   pending confirmations
  */
 GPtrArray *

@@ -778,12 +778,12 @@ test_desk_service_levels(
 	                         VENTURE_TICKET_KIND_EXTERNAL, FALSE,
 	                         VENTURE_PRIORITY_HIGH, 1.0, 8.0);
 
-	policy = venture_sla_find_policy(fixture->context,
+	policy = venture_sla_find_policy(fixture->context, 0,
 	                                 VENTURE_TICKET_KIND_EXTERNAL,
 	                                 VENTURE_PRIORITY_HIGH);
 	g_assert_cmpint(venture_entity_get_id(policy), ==, specific);
 	g_clear_object(&policy);
-	policy = venture_sla_find_policy(fixture->context,
+	policy = venture_sla_find_policy(fixture->context, 0,
 	                                 VENTURE_TICKET_KIND_INTERNAL,
 	                                 VENTURE_PRIORITY_LOW);
 	g_assert_cmpint(venture_entity_get_id(policy), ==, catch_all);
@@ -1882,6 +1882,57 @@ test_desk_handlers_go_with_the_context(
 	                              fixture->context), >=, 2);
 }
 
+/*
+ * What breaks if this regresses: one business's tickets are held to another's
+ * promise. A policy filed under no organization covers every one.
+ */
+static void
+test_desk_policies_stay_in_their_organization(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(VentureOrganization) other = NULL;
+	g_autoptr(VentureEntity) mine = NULL;
+	g_autoptr(VentureEntity) theirs = NULL;
+	g_autoptr(VentureEntity) shared = NULL;
+	g_autoptr(VentureEntity) policy = NULL;
+	gint64 home;
+	gint64 away;
+
+	(void)user_data;
+
+	home = create_policy(fixture, "Home", TRUE, VENTURE_TICKET_KIND_INTERNAL,
+	                     TRUE, VENTURE_PRIORITY_NORMAL, 24.0, 72.0);
+	other = venture_organization_new();
+	g_object_set(other, "name", "Elsewhere", NULL);
+	g_assert_true(venture_database_save(fixture->database,
+	                                    VENTURE_ENTITY(other), NULL, NULL));
+	away = venture_entity_get_id(VENTURE_ENTITY(other));
+
+	mine = venture_sla_find_policy(fixture->context,
+		venture_context_get_default_organization_id(fixture->context),
+		VENTURE_TICKET_KIND_EXTERNAL, VENTURE_PRIORITY_HIGH);
+	g_assert_nonnull(mine);
+	g_assert_cmpint(venture_entity_get_id(mine), ==, home);
+
+	theirs = venture_sla_find_policy(fixture->context, away,
+	                                 VENTURE_TICKET_KIND_EXTERNAL,
+	                                 VENTURE_PRIORITY_HIGH);
+	g_assert_null(theirs);
+
+	/* As an older install's policies are, written before every record had
+	 * an organization. */
+	policy = venture_database_get(fixture->database, VENTURE_TYPE_SLA_POLICY,
+	                              home, NULL);
+	g_assert_true(venture_database_execute(fixture->database,
+		"UPDATE sla_policies SET organization_id = 0", NULL, NULL));
+	shared = venture_sla_find_policy(fixture->context, away,
+	                                 VENTURE_TICKET_KIND_EXTERNAL,
+	                                 VENTURE_PRIORITY_HIGH);
+	g_assert_nonnull(shared);
+	g_assert_cmpint(venture_entity_get_id(shared), ==, home);
+}
+
 int
 main(
 	int	 argc,
@@ -1917,6 +1968,8 @@ main(
 	ADD("/desk/reinstall-does-not-double", test_desk_reinstall_does_not_double);
 	ADD("/desk/handlers-go-with-the-context",
 	    test_desk_handlers_go_with_the_context);
+	ADD("/desk/policies-stay-in-their-organization",
+	    test_desk_policies_stay_in_their_organization);
 	ADD("/desk/delivery-report", test_desk_delivery_report);
 
 #undef ADD

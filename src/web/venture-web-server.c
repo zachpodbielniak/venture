@@ -4579,6 +4579,8 @@ venture_web_api_write(
 	g_autoptr(JsonNode) node = NULL;
 	g_autoptr(GError) error = NULL;
 	g_autofree gchar *before_reply_alias = NULL, *after_reply_alias = NULL;
+	g_autofree gchar *cookie = NULL;
+	HtmxResponse *response;
 	VentureActor actor;
 	gboolean send;
 
@@ -4662,6 +4664,11 @@ venture_web_api_write(
 
 		if (!set)
 			return venture_web_error_response(error);
+
+		/* The sessions the old password opened end with the save; a
+		 * browser setting its own account's keeps the one it has. */
+		cookie = venture_auth_renew_session(self->auth, request,
+		                                    venture_entity_get_id(record));
 	}
 
 	/* A record that names no organisation belongs to the caller's, rather
@@ -4726,8 +4733,12 @@ venture_web_api_write(
 		return venture_web_error_response(error);
 
 	node = venture_serializable_to_json(VENTURE_SERIALIZABLE(record), FALSE);
+	response = venture_web_json_response(node, created ? 201 : 200);
 
-	return venture_web_json_response(node, created ? 201 : 200);
+	if (NULL != cookie)
+		htmx_response_add_header(response, "Set-Cookie", cookie);
+
+	return response;
 }
 
 
@@ -12850,6 +12861,12 @@ venture_web_append_related(
 			                   own_name))
 				continue;
 
+			/* Listing what points here through a sensitive reference
+			 * would say what that reference holds. */
+			if (0 != (venture_field_spec_get_flags(spec) &
+			          VENTURE_COLUMN_FLAG_SENSITIVE))
+				continue;
+
 			query = venture_query_new(types[i]);
 			venture_query_set_limit(query, 50);
 
@@ -17639,6 +17656,7 @@ venture_web_ui_account_password(
 	g_autoptr(VentureAuthPrincipal) principal = NULL;
 	g_autoptr(VentureUser) user = NULL;
 	g_autoptr(GError) error = NULL;
+	g_autofree gchar *cookie = NULL;
 	VentureActor actor;
 	HtmxResponse *redirect;
 	const gchar *current;
@@ -17676,13 +17694,20 @@ venture_web_ui_account_password(
 	if (!venture_auth_set_password(self->auth, user, replacement, &error))
 		return venture_web_redirect_to("/account?notice=failed");
 
+	/* Every other session of the account ends; this one goes on. */
+	cookie = venture_auth_renew_session(self->auth, request,
+	                                    venture_entity_get_id(VENTURE_ENTITY(user)));
 	venture_auth_to_actor(principal, &actor);
 
 	if (!venture_database_save(venture_context_get_database(self->context),
 	                           VENTURE_ENTITY(user), &actor, &error))
 		return venture_web_redirect_to("/account?notice=failed");
 
-	return venture_web_redirect_to("/account?notice=changed");
+	redirect = venture_web_redirect_to("/account?notice=changed");
+	if (NULL != cookie)
+		htmx_response_add_header(redirect, "Set-Cookie", cookie);
+
+	return redirect;
 }
 
 /*
@@ -19049,6 +19074,7 @@ venture_web_ui_users_password(
 	g_autoptr(VentureAuthPrincipal) principal = NULL;
 	g_autoptr(VentureUser) user = NULL;
 	g_autoptr(GError) error = NULL;
+	g_autofree gchar *cookie = NULL;
 	VentureActor actor;
 	HtmxResponse *redirect;
 	gint64 id;
@@ -19081,13 +19107,19 @@ venture_web_ui_users_password(
 		htmx_request_get_form_value(request, "new_password"), &error))
 		return venture_web_redirect_to("/users?notice=short");
 
+	/* An owner may reset their own from here too, and stays signed in. */
+	cookie = venture_auth_renew_session(self->auth, request, id);
 	venture_auth_to_actor(principal, &actor);
 
 	if (!venture_database_save(venture_context_get_database(self->context),
 	                           VENTURE_ENTITY(user), &actor, &error))
 		return venture_web_redirect_to("/users?notice=failed");
 
-	return venture_web_redirect_to("/users?notice=password-ok");
+	redirect = venture_web_redirect_to("/users?notice=password-ok");
+	if (NULL != cookie)
+		htmx_response_add_header(redirect, "Set-Cookie", cookie);
+
+	return redirect;
 }
 
 /* --- Settings ------------------------------------------------------------ */
@@ -36523,6 +36555,11 @@ venture_web_ui_bulk(
 
 	if (!venture_web_require_for_type(self, principal, entity_type,
 	                                  VENTURE_USER_ROLE_EDITOR, &error))
+		return venture_web_error_response(error);
+
+	/* As the API's bulk route asks: an editor may read the audit log, and
+	 * nobody may rewrite it. */
+	if (!venture_web_type_accepts_writes(entity_type, &error))
 		return venture_web_error_response(error);
 
 	type_name = g_hash_table_lookup(params, "type");

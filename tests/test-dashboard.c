@@ -2630,6 +2630,62 @@ test_dashboard_http_today_home(
 
 #include "test-dashboard-forms.inc"
 
+/*
+ * What breaks if this regresses: a widget anybody may add shows what a
+ * sensitive field holds -- a list sorted or dated by it, a breakdown with a
+ * group per value.
+ */
+static void
+test_dashboard_refuses_sensitive_fields(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(VentureDashboard) dashboard = NULL;
+	g_autoptr(VentureForge) forge = NULL;
+	g_autoptr(GError) error = NULL;
+	guint i;
+
+	(void)user_data;
+
+	forge = venture_forge_new();
+	g_object_set(forge, "name", "Home", "base-url", "https://forge.example",
+	             NULL);
+	file_under_default(fixture, forge);
+	g_assert_true(venture_database_save(fixture->database,
+	                                    VENTURE_ENTITY(forge), NULL, &error));
+	g_assert_no_error(error);
+	dashboard = create_dashboard(fixture, "Secrets");
+
+	for (i = 0; i < 3; i++)
+	{
+		g_autoptr(VentureDashboardWidget) widget = NULL;
+		g_autoptr(VentureWidgetResult) result = NULL;
+
+		widget = venture_dashboard_widget_new();
+		g_object_set(widget, "dashboard-id",
+		             venture_entity_get_id(VENTURE_ENTITY(dashboard)),
+		             "entity-type", "forge", NULL);
+
+		if (0 == i)
+			g_object_set(widget, "kind", "list", "order", "token", NULL);
+		else if (1 == i)
+			g_object_set(widget, "kind", "breakdown", "field", "token", NULL);
+		else
+			g_object_set(widget, "kind", "count", "period", "this_year",
+			             "field", "token", NULL);
+
+		file_under_default(fixture, widget);
+
+		/* Refused when saved or when drawn. */
+		if (!venture_database_save(fixture->database, VENTURE_ENTITY(widget),
+		                           NULL, NULL))
+			continue;
+
+		result = venture_dashboard_render_widget(fixture->context, widget, NULL);
+		g_assert_nonnull(result->error);
+	}
+}
+
 int
 main(
 	int	 argc,
@@ -2671,6 +2727,9 @@ main(
 	g_test_add(path, ServerFixture, NULL, server_fixture_set_up, func, \
 	           server_fixture_tear_down)
 
+	g_test_add("/dashboard/refuses-sensitive-fields", Fixture, NULL,
+	           fixture_set_up, test_dashboard_refuses_sensitive_fields,
+	           fixture_tear_down);
 	ADD("/dashboard/http/round-trip", test_dashboard_http_round_trip);
 	ADD("/dashboard/http/personal-is-private",
 	    test_dashboard_http_personal_is_private);
