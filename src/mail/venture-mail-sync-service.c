@@ -381,6 +381,17 @@ static void walk_mime(Parsed *p, GMimeObject *object, gboolean forwarded, guint 
 		if (inner) walk_mime(p, g_mime_message_get_mime_part(inner), TRUE, level + 1);
 	} else if (GMIME_IS_PART(object)) take_part(p, GMIME_PART(object), forwarded);
 }
+/* When the last relay took a message that carries no Date of its own.
+ * Calling it new would put years-old mail at the top of the timeline and
+ * let an after-hours rule answer it; the present moment is only what is
+ * left when no relay stamped it either. */
+static GDateTime *relay_date(GMimeMessage *message)
+{
+	const gchar *received = g_mime_object_get_header(GMIME_OBJECT(message), "Received");
+	const gchar *stamp = received ? strrchr(received, ';') : NULL;
+	g_autoptr(GDateTime) date = stamp ? g_mime_utils_header_decode_date(stamp + 1) : NULL;
+	return date ? g_date_time_to_utc(date) : g_date_time_new_now_utc();
+}
 static gboolean parse_message(GBytes *raw, const gchar *capture_address, Parsed *p, GError **error)
 {
 	static const gchar *fallback[] = { "utf-8", "windows-1252", NULL };
@@ -457,7 +468,7 @@ static gboolean parse_message(GBytes *raw, const gchar *capture_address, Parsed 
 	{
 		GDateTime *date = g_mime_message_get_date(message);
 		/* GMime 3.2 returns a date owned by the message; do not unref it. */
-		p->date = date ? g_date_time_to_utc(date) : g_date_time_new_now_utc();
+		p->date = date ? g_date_time_to_utc(date) : relay_date(message);
 	}
 	/* Kept if the recipient cap already marked it bulk. */
 	p->bulk = p->bulk || message_is_bulk(GMIME_OBJECT(message));
@@ -1012,6 +1023,14 @@ void venture_mail_sync_add_inbound_hook(VentureMailInboundHook hook)
 		if (g_array_index(inbound_hooks, VentureMailInboundHook, i) == hook) return;
 	g_array_append_val(inbound_hooks, hook);
 }
+/* A deleted ticket is on nobody's list: a reply filed on it is a reply
+ * nobody reads, so it does not count as the conversation's ticket. */
+static VentureEntity *support_live_ticket(SyncRun *run, gint64 id, GError **error)
+{
+	g_autoptr(VentureEntity) ticket = venture_database_get(run->db, VENTURE_TYPE_TICKET, id, error);
+	if (ticket && venture_entity_is_deleted(ticket)) return NULL;
+	return g_steal_pointer(&ticket);
+}
 static VentureEntity *support_ticket_for_message(SyncRun *run, const gchar *message_id,
 	GError **error)
 {
@@ -1025,8 +1044,7 @@ static VentureEntity *support_ticket_for_message(SyncRun *run, const gchar *mess
 	inbound = venture_database_find_one(run->db, query, error);
 	if (!inbound) return NULL;
 	g_object_get(inbound, "ticket-id", &ticket_id, NULL);
-	return ticket_id > 0 ? venture_database_get(run->db, VENTURE_TYPE_TICKET,
-	                                             ticket_id, error) : NULL;
+	return ticket_id > 0 ? support_live_ticket(run, ticket_id, error) : NULL;
 }
 
 static gboolean support_file_message(SyncRun *run, Parsed *p, VentureEntity *inbound,
@@ -1049,7 +1067,7 @@ static gboolean support_file_message(SyncRun *run, Parsed *p, VentureEntity *inb
 		gchar *end = NULL;
 		gint64 id = g_ascii_strtoll(reference + 2, &end, 10);
 		if (id > 0 && end && *end == ']')
-			ticket = venture_database_get(run->db, VENTURE_TYPE_TICKET, id, error);
+			ticket = support_live_ticket(run, id, error);
 		if (error && *error) return FALSE;
 	}
 	if (!ticket && p->in_reply_to && *p->in_reply_to) {
