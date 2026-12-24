@@ -18,6 +18,7 @@
 
 #include <string.h>
 
+#include "ai/venture-ai-fetch-private.h"
 #include "venture-test-util.h"
 
 typedef struct
@@ -2395,6 +2396,13 @@ test_ai_fetch_refuses_private_addresses(
 		"http://172.16.4.4/",
 		/* Carrier-grade NAT, which no GLib predicate covers. */
 		"http://100.64.0.1/",
+		/* IPv6 spellings of the same places: a mapped loopback, a mapped
+		 * and a translated private address, and the unique local range
+		 * container networks use. */
+		"http://[::ffff:127.0.0.1]/",
+		"http://[::ffff:10.0.0.5]/",
+		"http://[64:ff9b::a9fe:a9fe]/",
+		"http://[fd00::1]/",
 		/* Not the web at all. */
 		"file:///etc/passwd",
 		"gopher://example.com/",
@@ -2483,6 +2491,213 @@ test_automation_reload_rebuilds(
 	g_assert_cmpuint(venture_automation_get_pod_count(automation), ==, 2);
 
 	venture_automation_stop(automation);
+}
+
+/* --- The assistant's page fetcher ----------------------------------------- */
+
+typedef struct
+{
+	SoupServer	*server;
+	gchar		*base;
+	guint		 public_hits;
+	guint		 private_hits;
+	/* The fetch blocks, so it runs beside the server's main loop. */
+	gchar		*url;
+	VentureAiFetchUrlFunc	  allowed;
+	VentureAiFetchAddressFunc refused;
+	GBytes		*body;
+	SoupMessage	*message;
+	GError		*error;
+	gint		 done;
+} FetchFixture;
+
+static void
+fetch_serve(
+	SoupServer		*server,
+	SoupServerMessage	*message,
+	const char		*path,
+	GHashTable		*query,
+	gpointer		 user_data
+){
+	FetchFixture *f = user_data;
+	const gchar *location = NULL;
+
+	(void)server;
+	(void)query;
+
+	if (0 == g_strcmp0(path, "/private"))
+		f->private_hits++;
+	else
+		f->public_hits++;
+
+	if (0 == g_strcmp0(path, "/to-private"))
+		location = "/private";
+	else if (0 == g_strcmp0(path, "/twice"))
+		location = "/to-private";
+	else if (0 == g_strcmp0(path, "/metadata"))
+		location = "http://169.254.169.254/latest/meta-data/";
+	else if (0 == g_strcmp0(path, "/file"))
+		location = "file:///etc/passwd";
+	else if (0 == g_strcmp0(path, "/loop"))
+		location = "/loop";
+	else if (0 == g_strcmp0(path, "/moved"))
+		location = "page";
+
+	if (NULL != location)
+	{
+		soup_message_headers_append(soup_server_message_get_response_headers(message),
+		                            "Location", location);
+		soup_server_message_set_status(message, 302, NULL);
+		return;
+	}
+
+	soup_server_message_set_response(message, "text/html", SOUP_MEMORY_STATIC, "hello", 5);
+	soup_server_message_set_status(message, 200, NULL);
+}
+
+/* The real rule, except that this test's own loopback server counts as
+ * public, all but /private. */
+static gboolean
+fetch_allow_test_server(
+	const gchar	 *url,
+	GError		**error
+){
+	if (NULL != strstr(url, "/private"))
+	{
+		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_PERMISSION_DENIED, "private");
+		return FALSE;
+	}
+
+	if (g_str_has_prefix(url, "http://127.0.0.1:"))
+		return TRUE;
+
+	return venture_ai_url_is_fetchable(url, error);
+}
+
+/* A name that answered with a public address when it was checked. */
+static gboolean
+fetch_allow_any(
+	const gchar	 *url,
+	GError		**error
+){
+	(void)url;
+	(void)error;
+	return TRUE;
+}
+
+static gboolean
+fetch_refuse_nothing(GInetAddress *address)
+{
+	(void)address;
+	return FALSE;
+}
+
+static gpointer
+fetch_thread(gpointer data)
+{
+	FetchFixture *f = data;
+
+	f->body = venture_ai_fetch_page(f->url, f->allowed, f->refused, NULL, &f->message, &f->error);
+	g_atomic_int_set(&f->done, TRUE);
+	g_main_context_wakeup(NULL);
+	return NULL;
+}
+
+static void
+fetch_run(
+	FetchFixture			*f,
+	const gchar			*path,
+	VentureAiFetchUrlFunc		 allowed,
+	VentureAiFetchAddressFunc	 refused
+){
+	GThread *thread;
+
+	g_clear_pointer(&f->body, g_bytes_unref);
+	g_clear_object(&f->message);
+	g_clear_error(&f->error);
+	g_free(f->url);
+	f->url = g_strconcat(f->base, path, NULL);
+	f->allowed = allowed;
+	f->refused = refused;
+	f->public_hits = 0;
+	f->private_hits = 0;
+	g_atomic_int_set(&f->done, FALSE);
+	thread = g_thread_new("fetch", fetch_thread, f);
+
+	while (!g_atomic_int_get(&f->done))
+		g_main_context_iteration(NULL, TRUE);
+
+	g_thread_join(thread);
+}
+
+/*
+ * Every hop is held to the rules, not only the address the model named. A
+ * public page that redirects to the metadata endpoint, or a name that
+ * resolves to a private address the second time, used to be followed and
+ * its answer handed to the model.
+ */
+static void
+test_ai_fetch_guards_every_hop(void)
+{
+	FetchFixture f;
+	GSList *uris;
+	g_autoptr(GError) error = NULL;
+
+	memset(&f, 0, sizeof(f));
+	f.server = soup_server_new(NULL, NULL);
+	soup_server_add_handler(f.server, NULL, fetch_serve, &f, NULL);
+	g_assert_true(soup_server_listen_local(f.server, 0, SOUP_SERVER_LISTEN_IPV4_ONLY, &error));
+	g_assert_no_error(error);
+	uris = soup_server_get_uris(f.server);
+	f.base = g_strdup_printf("http://127.0.0.1:%d", g_uri_get_port(uris->data));
+	g_slist_free_full(uris, (GDestroyNotify)g_uri_unref);
+
+	/* An ordinary redirect, relative as most are, is still followed. */
+	fetch_run(&f, "/moved", fetch_allow_test_server, fetch_refuse_nothing);
+	g_assert_no_error(f.error);
+	g_assert_nonnull(f.body);
+	g_assert_cmpuint(g_bytes_get_size(f.body), ==, 5);
+	g_assert_cmpuint(soup_message_get_status(f.message), ==, 200);
+	g_assert_cmpuint(f.public_hits, ==, 2);
+
+	fetch_run(&f, "/to-private", fetch_allow_test_server, fetch_refuse_nothing);
+	g_assert_error(f.error, VENTURE_ERROR, VENTURE_ERROR_PERMISSION_DENIED);
+	g_assert_null(f.body);
+	g_assert_cmpuint(f.private_hits, ==, 0);
+
+	fetch_run(&f, "/twice", fetch_allow_test_server, fetch_refuse_nothing);
+	g_assert_error(f.error, VENTURE_ERROR, VENTURE_ERROR_PERMISSION_DENIED);
+	g_assert_cmpuint(f.public_hits, ==, 2);
+	g_assert_cmpuint(f.private_hits, ==, 0);
+
+	fetch_run(&f, "/metadata", fetch_allow_test_server, fetch_refuse_nothing);
+	g_assert_error(f.error, VENTURE_ERROR, VENTURE_ERROR_PERMISSION_DENIED);
+	fetch_run(&f, "/file", fetch_allow_test_server, fetch_refuse_nothing);
+	g_assert_error(f.error, VENTURE_ERROR, VENTURE_ERROR_PERMISSION_DENIED);
+
+	/* A loop ends. */
+	fetch_run(&f, "/loop", fetch_allow_test_server, fetch_refuse_nothing);
+	g_assert_error(f.error, VENTURE_ERROR, VENTURE_ERROR_NETWORK);
+	g_assert_cmpuint(f.public_hits, <, 10);
+
+	/* The URL passed its check, but the connection goes to loopback: no
+	 * request is sent. */
+	fetch_run(&f, "/private", fetch_allow_any, NULL);
+	g_assert_error(f.error, VENTURE_ERROR, VENTURE_ERROR_PERMISSION_DENIED);
+	g_assert_null(f.body);
+	g_assert_cmpuint(f.private_hits, ==, 0);
+
+	/* And with the rules the server uses. */
+	fetch_run(&f, "/private", NULL, NULL);
+	g_assert_error(f.error, VENTURE_ERROR, VENTURE_ERROR_PERMISSION_DENIED);
+	g_assert_cmpuint(f.private_hits, ==, 0);
+
+	g_clear_pointer(&f.body, g_bytes_unref);
+	g_clear_object(&f.message);
+	g_clear_error(&f.error);
+	g_clear_object(&f.server);
+	g_free(f.url);
+	g_free(f.base);
 }
 
 int
@@ -2585,5 +2800,6 @@ main(
 
 #undef ADD
 
+	g_test_add_func("/ai/fetch-guards-every-hop", test_ai_fetch_guards_every_hop);
 	return g_test_run();
 }

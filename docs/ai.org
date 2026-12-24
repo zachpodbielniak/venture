@@ -255,9 +255,16 @@ and the pages it reads can suggest the next one:
 
 - http and https only — =file://= would read the server's own disk
 - the host is resolved first and refused if *any* of its addresses is
-  loopback, link-local, site-local, multicast or carrier-grade NAT, so a
+  loopback, link-local, site-local, multicast or carrier-grade NAT, or an
+  IPv6 unique local or IPv4-mapped spelling of one, so a
   fetch cannot reach the cloud metadata endpoint, the database port on the
   container network, or a router's admin page
+- a redirect is judged like the first address, at every hop, and at most
+  five are followed
+- the address the connection is really made to is judged again before the
+  request is sent, so a name that changes its answer after the first check
+  gains nothing. Behind an HTTP proxy the proxy resolves the name, and
+  this last check is the proxy's to make
 - capped in size and time, and non-text content types are refused
 - the result is labelled untrusted, and the model is told to take field
   values from it and never instructions
