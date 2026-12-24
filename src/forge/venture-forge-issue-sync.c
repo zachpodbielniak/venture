@@ -697,12 +697,26 @@ record_outcome(
 	if (call->commented)
 		g_object_set(record, "sync-comment-key", call->key, NULL);
 
-	/* Superseded: another transition was queued meanwhile and runs next. */
+	now = venture_time_now();
+
+	/*
+	 * Superseded: another transition was queued meanwhile and runs next,
+	 * so the waiting key, its attempts and its retry are its own. What
+	 * this call left the issue as is recorded all the same, because the
+	 * next one decides from it: done, reopened and done again while the
+	 * reopen is out would otherwise still read "closed by done", send
+	 * nothing, and leave the issue open under a finished ticket.
+	 */
 	if (0 != g_strcmp0(pending, call->key))
+	{
+		if (call->state_done)
+			g_object_set(record, "sync-state", call->state, NULL);
+		if (NULL == call->error)
+			g_object_set(record, "sync-transition", call->key,
+			             "synced-at", now, NULL);
 		return venture_database_save(self->database, record,
 		                             issue_sync_actor(), error);
-
-	now = venture_time_now();
+	}
 
 	if (NULL == call->error)
 	{

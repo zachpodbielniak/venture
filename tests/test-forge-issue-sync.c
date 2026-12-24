@@ -746,6 +746,52 @@ test_reopen_reopens(
 }
 
 /*
+ * Done, reopened, and done again while the forge is still answering the
+ * reopen. The issue must end closed, as the ticket is: the reopen that
+ * landed is what the second done has to undo.
+ */
+static void
+test_done_again_during_reopen(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	g_autofree gchar *patch = NULL;
+	g_autofree gchar *sync_state = NULL;
+	g_autofree gchar *pending = NULL;
+	gint64 deadline;
+
+	(void)user_data;
+
+	g_assert_cmpuint(set_status(fixture, fixture->ticket_id, "done"), ==,
+	                 SOUP_STATUS_OK);
+	settle(fixture);
+	g_assert_cmpuint(mock_total(fixture->forge), ==, 2);
+
+	/* The reopen reaches the forge and is held there. */
+	mock_set(fixture->forge, SOUP_STATUS_CREATED, SOUP_STATUS_CREATED, 500);
+	g_assert_cmpuint(set_status(fixture, fixture->ticket_id, "in_progress"), ==,
+	                 SOUP_STATUS_OK);
+	deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+	while (mock_total(fixture->forge) < 3)
+	{
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+		g_main_context_iteration(NULL, FALSE);
+		g_usleep(2000);
+	}
+	g_assert_cmpuint(set_status(fixture, fixture->ticket_id, "done"), ==,
+	                 SOUP_STATUS_OK);
+	settle(fixture);
+
+	g_assert_cmpuint(mock_count(fixture->forge, "PATCH", "/issues/42"), ==, 3);
+	patch = mock_body(fixture->forge, "/issues/42", 2);
+	g_assert_cmpstr(patch, ==, "{\"state\":\"closed\"}");
+	sync_state = link_string(fixture, fixture->link_id, "sync-state");
+	g_assert_cmpstr(sync_state, ==, "closed");
+	pending = link_string(fixture, fixture->link_id, "sync-pending");
+	g_assert_null(pending);
+}
+
+/*
  * Acceptance 3: cancelled closes with the cancel wording; on a repository
  * that leaves cancelled issues open it comments and makes no state call.
  */
@@ -1433,6 +1479,8 @@ main(
 	ADD("/forge-issue-sync/done-comments-once-and-closes",
 	    test_done_comments_once_and_closes);
 	ADD("/forge-issue-sync/reopen-reopens", test_reopen_reopens);
+	ADD("/forge-issue-sync/done-again-during-reopen",
+	    test_done_again_during_reopen);
 	ADD("/forge-issue-sync/cancel-wording-and-leave-open",
 	    test_cancel_wording_and_leave_open);
 	ADD("/forge-issue-sync/retry-does-not-double-comment",
