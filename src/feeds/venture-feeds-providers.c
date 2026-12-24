@@ -148,7 +148,7 @@ feed_path_lookup(
 /*
  * A scalar as text. A JSON number with a fraction is a double by the time
  * json-glib hands it over, so it is spelt back in its shortest exact form
- * (what the producer wrote, for any price of seventeen digits or fewer)
+ * (what the producer wrote, for any price of fifteen digits or fewer)
  * and then parsed as a decimal: no arithmetic ever happens on the double.
  */
 static gchar *
@@ -168,11 +168,7 @@ feed_value_text(JsonNode *node)
 		return g_strdup_printf("%" G_GINT64_FORMAT, json_node_get_int(node));
 
 	if (G_TYPE_DOUBLE == type)
-	{
-		gchar buffer[G_ASCII_DTOSTR_BUF_SIZE];
-
-		return g_strdup(g_ascii_dtostr(buffer, sizeof(buffer), json_node_get_double(node)));
-	}
+		return venture_double_to_decimal(json_node_get_double(node));
 
 	if (G_TYPE_BOOLEAN == type)
 		return g_strdup(json_node_get_boolean(node) ? "true" : "false");

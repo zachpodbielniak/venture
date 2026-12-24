@@ -8,6 +8,7 @@
 #include "venture.h"
 
 #include <string.h>
+#include <math.h>
 #include <openssl/evp.h>
 
 gboolean
@@ -623,4 +624,72 @@ venture_csv_parse(
 			g_string_append_c(field, c);
 	}
 	return g_steal_pointer(&result);
+}
+
+gchar *
+venture_double_to_decimal(gdouble value)
+{
+	g_autoptr(GString) out = NULL;
+	g_autoptr(GString) digits = NULL;
+	gchar buffer[G_ASCII_DTOSTR_BUF_SIZE];
+	const gchar *p;
+	gint precision;
+	gint point;
+
+	if (!isfinite(value))
+		return g_strdup(isnan(value) ? "nan" : (value < 0) ? "-inf" : "inf");
+
+	/* Fifteen digits survive the trip through a double whatever they are,
+	 * and seventeen always name it: the first of the three that reads back
+	 * is the shortest that does, once %g has dropped the zeros. */
+	for (precision = 15; precision <= 17; precision++)
+	{
+		gchar format[8];
+
+		g_snprintf(format, sizeof(format), "%%.%dg", precision);
+		g_ascii_formatd(buffer, sizeof(buffer), format, value);
+
+		if (g_ascii_strtod(buffer, NULL) == value)
+			break;
+	}
+
+	p = strchr(buffer, 'e');
+
+	if (NULL == p)
+		return g_strdup(buffer);
+
+	/* An exponent is no decimal to a parser of prices: the point is moved
+	 * through the digits instead, except where that would be mostly zeros. */
+	point = (gint)g_ascii_strtoll(p + 1, NULL, 10) + 1;
+
+	if ((point > 30) || (point < -29))
+		return g_strdup(buffer);
+
+	digits = g_string_new(NULL);
+
+	for (p = buffer; 'e' != *p; p++)
+	{
+		if (g_ascii_isdigit(*p))
+			g_string_append_c(digits, *p);
+	}
+
+	out = g_string_new((value < 0) ? "-" : "");
+
+	if (point <= 0)
+	{
+		g_string_append(out, "0.");
+		for (; point < 0; point++)
+			g_string_append_c(out, '0');
+		g_string_append(out, digits->str);
+	}
+	else
+	{
+		/* %g writes a positive exponent only when it is at least the
+		 * precision, so every digit is left of the point. */
+		g_string_append(out, digits->str);
+		for (point -= (gint)digits->len; point > 0; point--)
+			g_string_append_c(out, '0');
+	}
+
+	return g_string_free(g_steal_pointer(&out), FALSE);
 }

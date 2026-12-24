@@ -1028,10 +1028,7 @@ aggregate_describe(
 		}
 		else if (G_VALUE_HOLDS_DOUBLE(&value))
 		{
-			gchar buffer[G_ASCII_DTOSTR_BUF_SIZE];
-
-			text = g_strdup(g_ascii_dtostr(buffer, sizeof(buffer),
-			                               g_value_get_double(&value)));
+			text = venture_double_to_decimal(g_value_get_double(&value));
 		}
 		else if (G_VALUE_HOLDS_STRING(&value))
 		{

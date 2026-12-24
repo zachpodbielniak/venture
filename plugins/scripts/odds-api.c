@@ -111,7 +111,7 @@ odds_price(
 	JsonObject	*outcome,
 	gint64		*out_scaled
 ){
-	gchar buffer[G_ASCII_DTOSTR_BUF_SIZE];
+	g_autofree gchar *spelt = NULL;
 	JsonNode *node;
 	const gchar *text;
 
@@ -121,12 +121,9 @@ odds_price(
 		return FALSE;
 
 	if (G_TYPE_DOUBLE == json_node_get_value_type(node))
-		text = g_ascii_dtostr(buffer, sizeof(buffer), json_node_get_double(node));
+		text = spelt = venture_double_to_decimal(json_node_get_double(node));
 	else if (G_TYPE_INT64 == json_node_get_value_type(node))
-	{
-		g_snprintf(buffer, sizeof(buffer), "%" G_GINT64_FORMAT, json_node_get_int(node));
-		text = buffer;
-	}
+		text = spelt = g_strdup_printf("%" G_GINT64_FORMAT, json_node_get_int(node));
 	else if (G_TYPE_STRING == json_node_get_value_type(node))
 		text = json_node_get_string(node);
 	else

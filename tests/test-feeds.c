@@ -979,6 +979,32 @@ test_feeds_exact_conversions(void)
 }
 
 /*
+ * A double is spelt as the decimal it was read from, without an exponent.
+ *
+ * What breaks if this regresses: every reader of JSON numbers that counts
+ * decimal places -- prices, percents, amounts -- refuses most of them.
+ */
+static void
+test_feeds_double_to_decimal(void)
+{
+	static const struct { gdouble value; const gchar *text; } want[] = {
+		{ 19.99, "19.99" }, { 2.3, "2.3" }, { 0.07, "0.07" }, { -4.35, "-4.35" },
+		{ 0.0, "0" }, { 100.0, "100" }, { 0.00001, "0.00001" }, { 1.5e-7, "0.00000015" },
+		{ 1e16, "10000000000000000" }, { 1.25e20, "125000000000000000000" },
+		{ -3e17, "-300000000000000000" }, { 0.1 + 0.2, "0.30000000000000004" }
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(want); i++)
+	{
+		g_autofree gchar *text = venture_double_to_decimal(want[i].value);
+
+		g_assert_cmpstr(text, ==, want[i].text);
+		g_assert_true(g_ascii_strtod(text, NULL) == want[i].value);
+	}
+}
+
+/*
  * PCRE's "$" matches not only at the end of a subject but also just
  * before a single trailing newline, so a validator written as
  * "^...$" with the default compile options accepts "widget\n" as
@@ -3565,6 +3591,77 @@ test_feeds_refused_rows_keep_their_state(
 	g_assert_cmpstr(((VentureSeriesInboundRow *)g_ptr_array_index(rows, 0))->key, ==, "mail-b1");
 }
 
+/* --- What a source gets wrong ------------------------------------------------------ */
+
+/* The current row of @instrument at @venue in a source's store, or NULL. */
+static VentureSeriesRow *
+stored_row(
+	Fixture		*fixture,
+	gint64		 source_id,
+	const gchar	*venue,
+	const gchar	*instrument
+){
+	g_autoptr(VentureSeriesStore) reader = NULL;
+	g_autoptr(GError) error = NULL;
+	VentureSeriesRow *row = NULL;
+
+	reader = venture_feeds_service_open_reader(service_of(fixture), source_id, &error);
+	g_assert_no_error(error);
+	g_assert_true(venture_series_store_get_current(reader, venue, instrument, &row, &error));
+	g_assert_no_error(error);
+
+	return row;
+}
+
+/*
+ * A price sent as a JSON number is the price that was written: 19.99 is
+ * 1999 cents, not a double's seventeen digits with too many places.
+ *
+ * What breaks if this regresses: most prices of an API that sends numbers
+ * are refused, in a run that says OK.
+ */
+static void
+test_feeds_json_number_prices(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	static const struct { const gchar *key; gint64 price; } want[] = {
+		{ "a", 1999 }, { "b", 435 }, { "c", 7 }, { "d", 113 }, { "e", 123456789 },
+		{ "f", 5000 }, { "g", 1234 }
+	};
+	g_autoptr(VentureEntity) run = NULL;
+	g_autofree gchar *settings = NULL;
+	gint64 id;
+	guint i;
+
+	(void)user_data;
+
+	scripted_add(&fixture->http, "/numbers.json", 200,
+		"{\"auctions\":["
+		"{\"id\":1,\"item\":{\"id\":\"a\"},\"buyout\":19.99},"
+		"{\"id\":2,\"item\":{\"id\":\"b\"},\"buyout\":4.35},"
+		"{\"id\":3,\"item\":{\"id\":\"c\"},\"buyout\":0.07},"
+		"{\"id\":4,\"item\":{\"id\":\"d\"},\"buyout\":1.13},"
+		"{\"id\":5,\"item\":{\"id\":\"e\"},\"buyout\":1234567.89},"
+		"{\"id\":6,\"item\":{\"id\":\"f\"},\"buyout\":5e1},"
+		"{\"id\":7,\"item\":{\"id\":\"g\"},\"buyout\":12.340},"
+		"{\"id\":8,\"item\":{\"id\":\"h\"},\"buyout\":19.999}]}");
+	settings = http_settings(fixture, "/numbers.json", "units: [realm]\n");
+	id = create_source(fixture, "Numbers", "http_json", settings, "manual");
+	run = sync_and_wait(fixture, id);
+
+	/* Only the one that really has a place too many. */
+	g_assert_cmpint(run_int(run, "refused"), ==, 1);
+
+	for (i = 0; i < G_N_ELEMENTS(want); i++)
+	{
+		g_autoptr(VentureSeriesRow) row = stored_row(fixture, id, "realm", want[i].key);
+
+		g_assert_nonnull(row);
+		g_assert_cmpint(row->min_price, ==, want[i].price);
+	}
+}
+
 /*
  * A source has at most VENTURE_FEEDS_PUSHES_IN_FLIGHT pushes with the
  * worker whose runs have not come back; the next is refused as a
@@ -4056,6 +4153,7 @@ main(
 
 	g_test_add_func("/feeds/module-is-opt-in", test_feeds_module_is_opt_in);
 	g_test_add_func("/feeds/exact-conversions", test_feeds_exact_conversions);
+	g_test_add_func("/feeds/double-to-decimal", test_feeds_double_to_decimal);
 	g_test_add_func("/feeds/dollar-anchor-rejects-trailing-newline",
 	                test_feeds_dollar_anchor_rejects_trailing_newline);
 	g_test_add_func("/feeds/listing-expiry-in-the-protocol", test_feeds_listing_expiry_in_the_protocol);
@@ -4071,6 +4169,8 @@ main(
 	           test_feeds_account_lines_the_batch_refuses, fixture_tear_down);
 	g_test_add("/feeds/refused-rows-keep-their-state", Fixture, NULL, fixture_set_up,
 	           test_feeds_refused_rows_keep_their_state, fixture_tear_down);
+	g_test_add("/feeds/json-number-prices", Fixture, NULL, fixture_set_up,
+	           test_feeds_json_number_prices, fixture_tear_down);
 	g_test_add("/feeds/pushes-in-flight-are-bounded", Fixture, NULL, fixture_set_up,
 	           test_feeds_pushes_in_flight_are_bounded, fixture_tear_down);
 	g_test_add("/feeds/push-waiters-are-bounded", Fixture, NULL, fixture_set_up,

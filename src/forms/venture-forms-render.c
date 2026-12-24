@@ -438,13 +438,14 @@ forms_render_field(GString *html, const gchar *prefix, const VentureFormsField *
 			g_string_append_printf(html, " autocomplete=\"%s\"", complete);
 		if (VENTURE_FORM_FIELD_NUMBER == kind)
 		{
-			gchar number[G_ASCII_DTOSTR_BUF_SIZE];
+			g_autofree gchar *lowest = venture_double_to_decimal(min);
+			g_autofree gchar *highest = venture_double_to_decimal(max);
 
 			g_string_append(html, " step=\"any\"");
 			if (min != 0 || max != 0)
-				g_string_append_printf(html, " min=\"%s\"", g_ascii_dtostr(number, sizeof number, min));
+				g_string_append_printf(html, " min=\"%s\"", lowest);
 			if (max != 0)
-				g_string_append_printf(html, " max=\"%s\"", g_ascii_dtostr(number, sizeof number, max));
+				g_string_append_printf(html, " max=\"%s\"", highest);
 		}
 		if (!venture_string_is_empty(pattern))
 		{
@@ -1281,11 +1282,7 @@ forms_answer_text(const VentureFormsField *field, JsonNode *node)
 	case G_TYPE_INT64:
 		return g_strdup_printf("%" G_GINT64_FORMAT, json_node_get_int(node));
 	case G_TYPE_DOUBLE:
-		{
-			gchar number[G_ASCII_DTOSTR_BUF_SIZE];
-
-			return g_strdup(g_ascii_dtostr(number, sizeof number, json_node_get_double(node)));
-		}
+		return venture_double_to_decimal(json_node_get_double(node));
 	case G_TYPE_STRING:
 		{
 			const gchar *text = json_node_get_string(node);
