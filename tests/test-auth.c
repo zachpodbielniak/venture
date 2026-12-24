@@ -7851,6 +7851,54 @@ test_auth_related_skips_sensitive_references(
 	g_assert_null(strstr(body, "/e/form_draft/"));
 }
 
+/*
+ * What breaks if this regresses: the list page's bulk route edits and deletes
+ * what every other route refuses to touch -- the audit log first of all.
+ */
+static void
+test_auth_bulk_refuses_unwritable_types(
+	ServerFixture	*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(VentureEntity) company = NULL;
+	g_autoptr(VentureEntity) entry = NULL;
+	g_autoptr(VentureEntity) after = NULL;
+	g_autoptr(VentureQuery) query = NULL;
+	g_autofree gchar *cookie = NULL;
+	g_autofree gchar *edit = NULL;
+	g_autofree gchar *remove = NULL;
+	g_autofree gchar *summary = NULL;
+
+	(void)user_data;
+
+	company = g_object_new(VENTURE_TYPE_COMPANY, "name", "Audited",
+		"organization-id", venture_context_get_default_organization_id(fixture->context),
+		NULL);
+	g_assert_true(venture_database_save(fixture->database, company, NULL, NULL));
+	server_fixture_create_user(fixture, "bulk-owner", "password",
+	                           VENTURE_USER_ROLE_OWNER, NULL);
+	cookie = server_fixture_login(fixture, "bulk-owner", "password");
+	query = venture_query_new(VENTURE_TYPE_AUDIT_ENTRY);
+	venture_query_set_limit(query, 1);
+	entry = venture_database_find_one(fixture->database, query, NULL);
+	g_assert_nonnull(entry);
+
+	edit = g_strdup_printf("ids=%" G_GINT64_FORMAT "&field=target_label&value=forged",
+	                       venture_entity_get_id(entry));
+	remove = g_strdup_printf("ids=%" G_GINT64_FORMAT "&action=delete",
+	                         venture_entity_get_id(entry));
+	g_assert_cmpuint(server_fixture_request(fixture, "POST",
+		"/e/audit_entry/bulk", cookie, edit, NULL, NULL), ==, 403);
+	g_assert_cmpuint(server_fixture_request(fixture, "POST",
+		"/e/audit_entry/bulk", cookie, remove, NULL, NULL), ==, 403);
+	after = venture_database_get(fixture->database, VENTURE_TYPE_AUDIT_ENTRY,
+	                             venture_entity_get_id(entry), NULL);
+	g_assert_nonnull(after);
+	g_assert_false(venture_entity_is_deleted(after));
+	g_object_get(after, "target-label", &summary, NULL);
+	g_assert_cmpstr(summary, !=, "forged");
+}
+
 static GError *
 orgaccess_export_veto(VentureAccessPolicy *policy, gpointer actor, const gchar *action, VentureEntity *entity, gpointer data)
 {
@@ -10700,6 +10748,7 @@ main(
 	g_test_add("/auth/inbox-routes", ServerFixture, NULL, server_fixture_set_up, test_auth_inbox_routes, server_fixture_tear_down);
 	g_test_add("/auth/ai-messages-routes", ServerFixture, NULL, server_fixture_set_up, test_auth_ai_messages_routes, server_fixture_tear_down);
 	g_test_add("/auth/related-skips-sensitive-references", ServerFixture, NULL, server_fixture_set_up, test_auth_related_skips_sensitive_references, server_fixture_tear_down);
+	g_test_add("/auth/bulk-refuses-unwritable-types", ServerFixture, NULL, server_fixture_set_up, test_auth_bulk_refuses_unwritable_types, server_fixture_tear_down);
 	g_test_add("/auth/settings-routes", ServerFixture, NULL, server_fixture_set_up, test_auth_settings_routes, server_fixture_tear_down);
 	return g_test_run();
 }

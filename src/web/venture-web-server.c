@@ -36531,6 +36531,11 @@ venture_web_ui_bulk(
 	                                  VENTURE_USER_ROLE_EDITOR, &error))
 		return venture_web_error_response(error);
 
+	/* As the API's bulk route asks: an editor may read the audit log, and
+	 * nobody may rewrite it. */
+	if (!venture_web_type_accepts_writes(entity_type, &error))
+		return venture_web_error_response(error);
+
 	type_name = g_hash_table_lookup(params, "type");
 	fallback = g_strdup_printf("/e/%s", type_name);
 	back = venture_web_desk_back(request, fallback);
