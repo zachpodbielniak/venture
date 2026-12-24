@@ -589,6 +589,39 @@ test_shopify_total_mismatch(Fixture *f, gconstpointer data)
 	g_object_unref(transport);
 }
 
+/*
+ * A free order, or one discounted whole, has nothing to invoice: it is left
+ * out, paid or not, and the orders beside it come in.
+ *
+ * What breaks if this regresses: one free sample refuses every import whose
+ * window holds it, with "The amount must be positive" and no order named.
+ */
+static void
+test_shopify_free_order(Fixture *f, gconstpointer data)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureCommerceService) service = NULL;
+	FakeTransport *transport = g_object_new(fake_transport_get_type(), NULL);
+	(void)data;
+	transport->body = g_strdup("{\"orders\":["
+		"{\"id\":1,\"currency\":\"USD\",\"total_price\":\"0.00\","
+		"\"financial_status\":\"paid\",\"customer\":{\"id\":90,\"email\":\"new@example.org\"},"
+		"\"line_items\":[{\"title\":\"Sample\",\"quantity\":1,\"price\":\"0.00\"}]},"
+		"{\"id\":2,\"currency\":\"USD\",\"total_price\":\"25.00\","
+		"\"financial_status\":\"paid\",\"customer\":{\"id\":90,\"email\":\"new@example.org\"},"
+		"\"line_items\":[{\"title\":\"Hat\",\"quantity\":1,\"price\":\"25.00\"}]},"
+		"{\"id\":3,\"currency\":\"USD\",\"total_price\":\"0.00\",\"total_discounts\":\"25.00\","
+		"\"financial_status\":\"paid\",\"customer\":{\"id\":90,\"email\":\"new@example.org\"},"
+		"\"line_items\":[{\"title\":\"Hat\",\"quantity\":1,\"price\":\"25.00\"}]}]}");
+	service = venture_commerce_service_new(f->db, f->org, VENTURE_BANK_FEED_TRANSPORT(transport), &error);
+	g_assert_no_error(error);
+	g_assert_cmpint(venture_commerce_service_import(service, "shopify", NULL, NULL, NULL, &error), ==, 1);
+	g_assert_no_error(error);
+	g_assert_cmpuint(count_type(f, VENTURE_TYPE_INVOICE), ==, 1);
+	g_assert_cmpuint(count_type(f, VENTURE_TYPE_PAYMENT), ==, 1);
+	g_object_unref(transport);
+}
+
 static const gchar *commerce_test_order = "{\"orders\":[{\"id\":9001,\"currency\":\"USD\","
 	"\"financial_status\":\"paid\",\"customer\":{\"id\":55,\"email\":\"shared@example.test\"},"
 	"\"line_items\":[{\"title\":\"Service\",\"quantity\":1,\"price\":\"25.00\"}]}]}";
@@ -1091,6 +1124,7 @@ main(int argc, char **argv)
 	g_test_add_func("/commerce/pagination-window", test_shopify_pages);
 	g_test_add_func("/commerce/unsupported-amounts", test_shopify_unsupported_amounts);
 	g_test_add("/commerce/total-mismatch", Fixture, NULL, setup, test_shopify_total_mismatch, teardown);
+	g_test_add("/commerce/free-order", Fixture, NULL, setup, test_shopify_free_order, teardown);
 	g_test_add("/commerce/scoped-plugin", Fixture, NULL, setup, test_scoped_plugin_import, teardown);
 	g_test_add("/commerce/held/import-route", Fixture, NULL, setup, test_import_route_leaves_reads_free, teardown);
 	return g_test_run();
