@@ -276,6 +276,67 @@ auto_entry(JsonBuilder *builder, VentureEntity *transaction, VentureEntity *cand
 	json_builder_end_object(builder);
 }
 
+/* Matches one bank line, or puts it on the check list, or passes over it. */
+static gboolean
+sweep_line(VentureContext *context, VentureEntity *transaction, gint auto_threshold, gint review_threshold,
+	gboolean dry_run, const VentureActor *automatic, JsonBuilder *applied, JsonBuilder *check, guint *skipped,
+	GError **error)
+{
+	VentureReconciliationRegistry *registry = venture_context_get_reconciliation_registry(context);
+	VentureDatabase *db = venture_context_get_database(context);
+	g_autoptr(GPtrArray) candidates = NULL;
+	g_autoptr(GPtrArray) suggestions = NULL;
+	g_autoptr(VentureEntity) top = NULL;
+	g_autofree gchar *why = NULL;
+	gint confidence = 0, kind = VENTURE_MATCH_NONE, runner_up = -1;
+
+	candidates = collect_candidates(context, transaction, error);
+	if (NULL == candidates)
+		return FALSE;
+	suggestions = venture_reconciliation_registry_suggest_all(registry, db, transaction, candidates, NULL, error);
+	if (NULL == suggestions)
+		return FALSE;
+	if (0 == suggestions->len)
+	{
+		(*skipped)++;
+		return TRUE;
+	}
+	g_object_get(g_ptr_array_index(suggestions, 0), "candidate", &top, "confidence", &confidence,
+		"rationale", &why, "kind", &kind, NULL);
+	if (suggestions->len > 1)
+		g_object_get(g_ptr_array_index(suggestions, 1), "confidence", &runner_up, NULL);
+
+	/* Applied on its own only above the high band, and only when it
+	 * is the one clear answer: a tie with another record is a
+	 * question for a person. */
+	if (auto_threshold > 0 && confidence >= auto_threshold && kind != VENTURE_MATCH_NONE &&
+	    runner_up < confidence)
+	{
+		if (!dry_run)
+		{
+			g_autoptr(JsonObject) args = json_object_new();
+			g_autoptr(VentureEntity) result = NULL;
+			JsonArray *parts = json_array_new();
+			JsonObject *part = json_object_new();
+
+			json_object_set_string_member(part, "type", venture_entity_get_entity_name(top));
+			json_object_set_int_member(part, "id", venture_entity_get_id(top));
+			json_array_add_object_element(parts, part);
+			json_object_set_array_member(args, "parts", parts);
+			result = venture_bank_match_service_execute(venture_database_get_bank_match_service(db), "match",
+				venture_entity_get_id(transaction), args, automatic, error);
+			if (NULL == result)
+				return FALSE;
+		}
+		auto_entry(applied, transaction, top, confidence, why);
+	}
+	else if (confidence >= review_threshold && kind != VENTURE_MATCH_NONE)
+		auto_entry(check, transaction, top, confidence, why);
+	else
+		(*skipped)++;
+	return TRUE;
+}
+
 JsonNode *
 venture_reconciliation_service_auto(VentureReconciliationService *self, gint64 organization_id,
 	gint auto_threshold, gint review_threshold, guint limit, gboolean dry_run, const VentureActor *actor,
@@ -286,15 +347,17 @@ venture_reconciliation_service_auto(VentureReconciliationService *self, gint64 o
 	g_autoptr(GPtrArray) lines = NULL;
 	g_autoptr(JsonBuilder) applied = json_builder_new();
 	g_autoptr(JsonBuilder) check = json_builder_new();
+	g_autoptr(JsonBuilder) failed = json_builder_new();
 	g_autoptr(JsonBuilder) builder = json_builder_new();
 	g_autoptr(JsonNode) applied_node = NULL;
 	g_autoptr(JsonNode) check_node = NULL;
+	g_autoptr(JsonNode) failed_node = NULL;
+	g_autoptr(GError) first = NULL;
 	g_autofree gchar *who = NULL;
-	VentureReconciliationRegistry *registry;
 	VentureDatabase *db;
 	VentureActor automatic;
 	guint i;
-	guint skipped = 0;
+	guint skipped = 0, failures = 0;
 
 	if (context == NULL || !venture_context_module_enabled(context, "reconciliation") ||
 	    !venture_context_module_enabled(context, "banking"))
@@ -311,7 +374,6 @@ venture_reconciliation_service_auto(VentureReconciliationService *self, gint64 o
 		return NULL;
 	}
 	db = venture_context_get_database(context);
-	registry = venture_context_get_reconciliation_registry(context);
 
 	/* A match applied on its own is the automation's, with the person who
 	 * ran the sweep beside it: "nothing is ever recorded as system
@@ -333,70 +395,51 @@ venture_reconciliation_service_auto(VentureReconciliationService *self, gint64 o
 
 	json_builder_begin_array(applied);
 	json_builder_begin_array(check);
+	json_builder_begin_array(failed);
 	for (i = 0; i < lines->len; i++)
 	{
 		VentureEntity *transaction = g_ptr_array_index(lines, i);
-		g_autoptr(GPtrArray) candidates = NULL;
-		g_autoptr(GPtrArray) suggestions = NULL;
-		g_autoptr(VentureEntity) top = NULL;
-		g_autofree gchar *why = NULL;
-		gint confidence = 0, kind = VENTURE_MATCH_NONE, runner_up = -1;
+		g_autoptr(GError) reason = NULL;
 
-		candidates = collect_candidates(context, transaction, error);
-		if (NULL == candidates)
-			return NULL;
-		suggestions = venture_reconciliation_registry_suggest_all(registry, db, transaction, candidates, NULL, error);
-		if (NULL == suggestions)
-			return NULL;
-		if (0 == suggestions->len)
-		{
-			skipped++;
+		if (sweep_line(context, transaction, auto_threshold, review_threshold, dry_run, &automatic,
+			applied, check, &skipped, &reason))
 			continue;
-		}
-		g_object_get(g_ptr_array_index(suggestions, 0), "candidate", &top, "confidence", &confidence,
-			"rationale", &why, "kind", &kind, NULL);
-		if (suggestions->len > 1)
-			g_object_get(g_ptr_array_index(suggestions, 1), "confidence", &runner_up, NULL);
-
-		/* Applied on its own only above the high band, and only when it
-		 * is the one clear answer: a tie with another record is a
-		 * question for a person. */
-		if (auto_threshold > 0 && confidence >= auto_threshold && kind != VENTURE_MATCH_NONE &&
-		    runner_up < confidence)
-		{
-			if (!dry_run)
-			{
-				g_autoptr(JsonObject) args = json_object_new();
-				g_autoptr(VentureEntity) result = NULL;
-				JsonArray *parts = json_array_new();
-				JsonObject *part = json_object_new();
-
-				json_object_set_string_member(part, "type", venture_entity_get_entity_name(top));
-				json_object_set_int_member(part, "id", venture_entity_get_id(top));
-				json_array_add_object_element(parts, part);
-				json_object_set_array_member(args, "parts", parts);
-				result = venture_bank_match_service_execute(venture_database_get_bank_match_service(db), "match",
-					venture_entity_get_id(transaction), args, &automatic, error);
-				if (NULL == result)
-					return NULL;
-			}
-			auto_entry(applied, transaction, top, confidence, why);
-		}
-		else if (confidence >= review_threshold && kind != VENTURE_MATCH_NONE)
-			auto_entry(check, transaction, top, confidence, why);
-		else
-			skipped++;
+		/* A line no matcher can read, or one the bank service refuses,
+		 * does not keep the lines after it from being matched. Each match
+		 * is its own transaction, so nothing of this one was kept. */
+		g_warning("reconciliation sweep: bank transaction %" G_GINT64_FORMAT " was not matched: %s",
+			venture_entity_get_id(transaction), reason->message);
+		json_builder_begin_object(failed);
+		json_builder_set_member_name(failed, "transaction_id");
+		json_builder_add_int_value(failed, venture_entity_get_id(transaction));
+		json_builder_set_member_name(failed, "error");
+		json_builder_add_string_value(failed, reason->message);
+		json_builder_end_object(failed);
+		failures++;
+		if (NULL == first)
+			first = g_steal_pointer(&reason);
 	}
+	/* Every line failing is a sweep that does not work -- the model is
+	 * down, say -- and is answered as the failure it is. */
+	if (failures > 0 && failures == lines->len)
+	{
+		g_propagate_error(error, g_steal_pointer(&first));
+		return NULL;
+	}
+	json_builder_end_array(failed);
 	json_builder_end_array(applied);
 	json_builder_end_array(check);
 	applied_node = json_builder_get_root(applied);
 	check_node = json_builder_get_root(check);
+	failed_node = json_builder_get_root(failed);
 
 	json_builder_begin_object(builder);
 	json_builder_set_member_name(builder, "applied");
 	json_builder_add_value(builder, g_steal_pointer(&applied_node));
 	json_builder_set_member_name(builder, "check");
 	json_builder_add_value(builder, g_steal_pointer(&check_node));
+	json_builder_set_member_name(builder, "failed");
+	json_builder_add_value(builder, g_steal_pointer(&failed_node));
 	json_builder_set_member_name(builder, "skipped");
 	json_builder_add_int_value(builder, skipped);
 	json_builder_set_member_name(builder, "dry_run");

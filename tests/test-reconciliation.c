@@ -381,6 +381,127 @@ test_auto_sweep(void)
 	}
 }
 
+/* A matcher that cannot read a line described "unreadable". */
+typedef struct { GObject parent; } PickyMatcher;
+typedef struct { GObjectClass parent; } PickyMatcherClass;
+GType picky_matcher_get_type(void);
+static void picky_iface(VentureReconciliationMatcherInterface *iface);
+G_DEFINE_TYPE_WITH_CODE(PickyMatcher, picky_matcher, G_TYPE_OBJECT,
+	G_IMPLEMENT_INTERFACE(VENTURE_TYPE_RECONCILIATION_MATCHER, picky_iface))
+enum { PICKY_NAME = 1 };
+static void
+picky_get(GObject *object, guint id, GValue *value, GParamSpec *pspec)
+{
+	(void)object; (void)id; (void)pspec;
+	g_value_set_string(value, "picky");
+}
+static void
+picky_matcher_class_init(PickyMatcherClass *klass)
+{
+	G_OBJECT_CLASS(klass)->get_property = picky_get;
+	g_object_class_override_property(G_OBJECT_CLASS(klass), PICKY_NAME, "name");
+}
+static void picky_matcher_init(PickyMatcher *self) { (void)self; }
+static GPtrArray *
+picky_suggest(VentureReconciliationMatcher *self, VentureDatabase *db, VentureEntity *transaction,
+	GPtrArray *candidates, GCancellable *cancellable, GError **error)
+{
+	g_autofree gchar *description = NULL;
+	(void)self; (void)db; (void)candidates; (void)cancellable;
+	g_object_get(transaction, "description", &description, NULL);
+	if (g_strcmp0(description, "unreadable") == 0)
+	{
+		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_AI, "no sense in it");
+		return NULL;
+	}
+	return g_ptr_array_new_with_free_func(g_object_unref);
+}
+static void picky_iface(VentureReconciliationMatcherInterface *iface) { iface->suggest = picky_suggest; }
+
+/* Refuses the match evidence of the bank line whose id is @data. */
+static gboolean
+refuse_match(VentureDatabase *db, VentureEntity *match, VentureEntity *previous, gpointer data, GError **error)
+{
+	gint64 line = 0;
+	(void)db; (void)previous;
+	g_object_get(match, "transaction-id", &line, NULL);
+	if (line != *(gint64 *)data) return TRUE;
+	g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION, "refused for the test");
+	return FALSE;
+}
+
+/* One line no matcher can read and one whose match is refused: both are
+ * named in the answer, and the line after them is still matched. */
+static void
+test_auto_sweep_continues(void)
+{
+	g_autoptr(VentureDatabase) db = venture_database_new("sqlite://:memory:", NULL);
+	g_autoptr(VentureConfig) config = venture_config_new();
+	g_autoptr(VentureContext) context = venture_context_new(config, db);
+	g_autoptr(VentureEntity) transaction = NULL, candidate = NULL, statement = NULL;
+	g_autoptr(VentureQuery) matches = venture_query_new(VENTURE_TYPE_BANK_MATCH);
+	g_autoptr(JsonObject) args = json_object_new();
+	g_autoptr(JsonNode) result = NULL;
+	g_autoptr(GError) error = NULL;
+	VentureReconciliationService *service = venture_context_get_reconciliation_service(context);
+	JsonObject *answer;
+	JsonArray *failed;
+	gint64 bank = 0, refused;
+	guint i;
+
+	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	bank_records(db, &transaction, &candidate);
+	refused = venture_entity_get_id(transaction);
+	g_object_get(transaction, "bank-account-id", &bank, NULL);
+	json_object_set_string_member(args, "period_start", "2026-09-01");
+	json_object_set_string_member(args, "period_end", "2026-09-30");
+	json_object_set_string_member(args, "opening_balance", "0 USD");
+	json_object_set_string_member(args, "closing_balance", "-70 USD");
+	json_object_set_string_member(args, "format", "csv");
+	json_object_set_string_member(args, "data", "Date,Amount,Memo,Ref,ID\n2026-09-06,-30,unreadable,x,u-1\n2026-09-07,-40,tea,x,t-1\n");
+	statement = venture_bank_match_service_execute(venture_database_get_bank_match_service(db), "import", bank, args, NULL, &error);
+	g_assert_no_error(error);
+	for (i = 0; i < 2; i++)
+	{
+		g_autoptr(VentureMoney) amount = venture_money_new_for_currency(i == 0 ? 3000 : 4000, "USD");
+		g_autoptr(GDateTime) when = g_date_time_new_utc(2026, 9, 6 + (gint)i, 0, 0, 0);
+		g_autoptr(VentureEntity) expense = g_object_new(VENTURE_TYPE_EXPENSE, "organization-id", (gint64)1,
+			"amount", amount, "occurred-at", when, "description", i == 0 ? "unreadable" : "tea", NULL);
+		g_assert_true(venture_database_save(db, expense, NULL, &error));
+	}
+	venture_reconciliation_registry_add(venture_context_get_reconciliation_registry(context),
+		g_object_new(picky_matcher_get_type(), NULL));
+	venture_database_add_save_validator(db, VENTURE_TYPE_BANK_MATCH, refuse_match, &refused, NULL);
+	g_test_expect_message("Venture", G_LOG_LEVEL_WARNING, "*bank transaction 1 was not matched: *refused for the test*");
+	g_test_expect_message("Venture", G_LOG_LEVEL_WARNING, "*bank transaction 2 was not matched: *no sense in it*");
+	result = venture_reconciliation_service_auto(service, 1, 95, 70, 50, FALSE, NULL, &error);
+	g_test_assert_expected_messages();
+	g_assert_no_error(error);
+	answer = json_node_get_object(result);
+	g_assert_cmpuint(json_array_get_length(json_object_get_array_member(answer, "applied")), ==, 1);
+	failed = json_object_get_array_member(answer, "failed");
+	g_assert_cmpuint(json_array_get_length(failed), ==, 2);
+	g_assert_cmpint(json_object_get_int_member(json_array_get_object_element(failed, 0), "transaction_id"), ==, refused);
+	g_assert_nonnull(strstr(json_object_get_string_member(json_array_get_object_element(failed, 0), "error"), "refused for the test"));
+	/* Nothing of the refused match was kept. */
+	g_assert_cmpint(venture_database_count(db, matches, NULL), ==, 1);
+	g_clear_object(&transaction);
+	transaction = venture_database_get(db, VENTURE_TYPE_BANK_TRANSACTION, refused, &error);
+	{
+		g_autofree gchar *state = NULL;
+		g_object_get(transaction, "state", &state, NULL);
+		g_assert_cmpstr(state, ==, "unmatched");
+	}
+	/* With only the failing lines left, the sweep itself is the error. */
+	g_test_expect_message("Venture", G_LOG_LEVEL_WARNING, "*bank transaction 1 was not matched*");
+	g_test_expect_message("Venture", G_LOG_LEVEL_WARNING, "*bank transaction 2 was not matched*");
+	g_clear_pointer(&result, json_node_unref);
+	result = venture_reconciliation_service_auto(service, 1, 95, 70, 50, FALSE, NULL, &error);
+	g_test_assert_expected_messages();
+	g_assert_null(result);
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
+}
+
 /*
  * The sweep measured on invented data (VENTURE #664; docs/reconciliation.org
  * quotes these figures). Twenty-five bank lines: fourteen with one expense
@@ -1029,6 +1150,7 @@ main(int argc, char **argv)
 	g_test_add_func("/reconciliation/deleted-candidate", test_deleted_candidate);
 	g_test_add_func("/reconciliation/decisions", test_decisions_matcher);
 	g_test_add_func("/reconciliation/auto-sweep", test_auto_sweep);
+	g_test_add_func("/reconciliation/auto-sweep-continues", test_auto_sweep_continues);
 	g_test_add_func("/reconciliation/auto-sweep-measured", test_auto_sweep_measured);
 	g_test_add_data_func("/reconciliation/http-staged", GINT_TO_POINTER(1), test_http);
 	g_test_add_data_func("/reconciliation/assistant-stages", GINT_TO_POINTER(VENTURE_AI_POLICY_CONFIRM_WRITES), test_assistant_stages);
