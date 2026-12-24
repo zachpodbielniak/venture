@@ -206,6 +206,65 @@ test_declining_tax(Fixture *f, gconstpointer data)
 	g_assert_cmpint(sum, ==, 120000);
 }
 
+static gint64
+balance_of(Fixture *f, gint64 account_id)
+{
+	g_autoptr(GDateTime) when = g_date_time_new_utc(2027, 1, 1, 0, 0, 0);
+	g_autoptr(GError) error = NULL;
+	VenturePostingService *posting = venture_database_get_posting_service(f->db);
+	g_autoptr(VentureMoney) one = venture_posting_service_account_balance(posting, account_id, f->org, "USD", when, &error);
+	g_autoptr(GHashTable) all = NULL;
+	const VentureMoney *found;
+	g_assert_no_error(error);
+	all = venture_posting_service_account_balances(posting, f->org, "USD", when, &error);
+	g_assert_no_error(error);
+	found = g_hash_table_lookup(all, &account_id);
+	g_assert_cmpint(found != NULL ? found->amount : 0, ==, one->amount);
+	return one->amount;
+}
+
+/* The tax run is a second opinion on the same asset. The statements never
+ * counted it; the account balance and the trial balance did, so the books
+ * disagreed with themselves by the tax depreciation. */
+static void
+test_tax_not_in_balances(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureEntity) entity = asset(f, "BAL");
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonObject) options = json_object_new();
+	g_autoptr(VentureDateRange) period = NULL;
+	g_autoptr(VentureReportResult) trial = NULL;
+	VentureAssetService *service = venture_asset_service_get(f->db);
+	gint64 expense = 0, accumulated = 0;
+	gboolean seen = FALSE;
+	guint i;
+	(void)data;
+	place(f, entity);
+	g_object_get(entity, "depreciation-expense-account-id", &expense,
+		"accumulated-depreciation-account-id", &accumulated, NULL);
+	g_assert_cmpint(venture_asset_service_run_period(service, "2026-01", f->org, FALSE, NULL, &error), ==, 1);
+	g_assert_no_error(error);
+	g_assert_cmpint(venture_asset_service_run_tax_period(service, "2026-01", f->org, FALSE, NULL, &error), ==, 1);
+	g_assert_no_error(error);
+	g_assert_cmpint(balance_of(f, expense), ==, 5000);
+	g_assert_cmpint(balance_of(f, accumulated), ==, -5000);
+	period = venture_context_parse_period(f->context, "2026-01", &error);
+	json_object_set_int_member(options, "organization_id", f->org);
+	trial = venture_report_generate(venture_report_registry_lookup(
+		venture_context_get_report_registry(f->context), "trial_balance"), f->context, period, options, &error);
+	g_assert_no_error(error);
+	for (i = 0; i < venture_report_result_get_row_count(trial); i++)
+	{
+		const GValue *code = venture_report_result_get_cell(trial, i, "code");
+		const GValue *debit = venture_report_result_get_cell(trial, i, "debit");
+		if (g_strcmp0(g_value_get_string(code), "DE") != 0)
+			continue;
+		g_assert_cmpint(((const VentureMoney *)g_value_get_boxed(debit))->amount, ==, 5000);
+		seen = TRUE;
+	}
+	g_assert_true(seen);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -213,5 +272,6 @@ main(int argc, char **argv)
 	g_test_add("/assets/tax-schedule", Fixture, NULL, setup, test_tax_schedule_separate, teardown);
 	g_test_add("/assets/tax-book-flag", Fixture, NULL, setup, test_tax_does_not_post_to_book, teardown);
 	g_test_add("/assets/tax-declining", Fixture, NULL, setup, test_declining_tax, teardown);
+	g_test_add("/assets/tax-not-in-balances", Fixture, NULL, setup, test_tax_not_in_balances, teardown);
 	return g_test_run();
 }

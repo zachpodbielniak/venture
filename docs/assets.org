@@ -68,7 +68,7 @@ Book and tax conventions are independent. =book-convention= and
 =tax-useful-life-months= and =tax-method= build a =tax_depreciation_entry=
 schedule at placement. That schedule does not post to the book GL until
 =assets run-tax-period=, which writes journals with =tax-book= set.
-Statements ignore tax-book journals.
+Statements ignore tax-book journals, and so do account balances and the trial balance: the tax run never changes what the books say.
 
 These tax schedules are not jurisdictional elections. No bonus, section 179
 or MACRS table is inferred.

@@ -737,7 +737,7 @@ by id. It includes deleted drafts so the source trail stays visible.
 organization id, book currency and inclusive as-of timestamp. It returns
 debits minus credits as =VentureMoney= (=vk_ledger_net=: a debit adds, a credit subtracts, in posting order, at the finest exponent the lines carry). It reads only posted evidence:
 drafts, legacy standalone ledger entries, mutable account opening balances,
-sales and expenses are not inputs.
+sales and expenses are not inputs. Neither are the tax book's journals (=tax-book= set, written by =assets run-tax-period=): they depreciate the same asset a second time under another convention, so a balance counts the book's depreciation only, as the statements do. The trial balance, the close's control balances, the books-import and cutover reconciliations and a backup's comparison all follow the same rule.
 
 A reversed original remains posted evidence. Its amount is counted on the
 original date; the reversing journal contributes the opposite amount on its

@@ -1312,10 +1312,15 @@ venture_posting_service_account_balance(VenturePostingService *self, gint64 acco
 		g_autofree gchar *book_currency = NULL;
 		g_autoptr(GPtrArray) rows = NULL;
 		VentureJournalState state;
+		gboolean tax_book = FALSE;
 		guint j;
 
-		g_object_get(journal, "state", &state, "occurred-at", &when, "currency", &book_currency, NULL);
-		if ((state != VENTURE_JOURNAL_POSTED && state != VENTURE_JOURNAL_REVERSED) ||
+		g_object_get(journal, "state", &state, "occurred-at", &when, "currency", &book_currency,
+			"tax-book", &tax_book, NULL);
+		/* Tax depreciation is a second opinion on the same asset: adding it
+		 * to the book's would count the asset's cost twice. Statements leave
+		 * the tax book out, so a balance must too. */
+		if (tax_book || (state != VENTURE_JOURNAL_POSTED && state != VENTURE_JOURNAL_REVERSED) ||
 			NULL == when || g_date_time_compare(when, as_of) > 0 || g_strcmp0(currency, book_currency) != 0)
 			continue;
 		rows = journal_lines(db, venture_entity_get_id(journal), error);
@@ -1366,7 +1371,8 @@ fail:
  * accounts and 1,500 journals ran past five minutes on PostgreSQL. This
  * reads the journals once and their lines in batches, and nets each
  * account exactly as the single-account call does -- same journals (posted
- * or reversed, dated on or before @as_of, in @currency), same book
+ * or reversed, dated on or before @as_of, in @currency, never the tax
+ * book's), same book
  * amounts, in the same order, through the same kernel -- so the two never
  * disagree; test-ledger holds them to equal figures.
  */
@@ -1416,10 +1422,15 @@ venture_posting_service_account_balances(VenturePostingService *self,
 		g_autoptr(GDateTime) when = NULL;
 		g_autofree gchar *book_currency = NULL;
 		VentureJournalState state;
+		gboolean tax_book = FALSE;
 		gint64 id;
 
-		g_object_get(journal, "state", &state, "occurred-at", &when, "currency", &book_currency, NULL);
-		if ((state != VENTURE_JOURNAL_POSTED && state != VENTURE_JOURNAL_REVERSED) ||
+		g_object_get(journal, "state", &state, "occurred-at", &when, "currency", &book_currency,
+			"tax-book", &tax_book, NULL);
+		/* Tax depreciation is a second opinion on the same asset: adding it
+		 * to the book's would count the asset's cost twice. Statements leave
+		 * the tax book out, so a balance must too. */
+		if (tax_book || (state != VENTURE_JOURNAL_POSTED && state != VENTURE_JOURNAL_REVERSED) ||
 			NULL == when || g_date_time_compare(when, as_of) > 0 || g_strcmp0(currency, book_currency) != 0)
 			continue;
 		id = venture_entity_get_id(journal);

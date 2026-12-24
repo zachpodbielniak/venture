@@ -332,8 +332,9 @@ other_books(VentureDatabase *db, gint64 org, const gchar *currency, GDateTime *a
 	for (i = 0; i < journals->len; i++)
 	{
 		g_autofree gchar *code = NULL;
-		g_object_get(g_ptr_array_index(journals, i), "currency", &code, NULL);
-		if (code != NULL && g_strcmp0(code, currency) != 0)
+		gboolean tax_book = FALSE;
+		g_object_get(g_ptr_array_index(journals, i), "currency", &code, "tax-book", &tax_book, NULL);
+		if (!tax_book && code != NULL && g_strcmp0(code, currency) != 0)
 			g_hash_table_add(codes, g_steal_pointer(&code));
 	}
 	if (g_hash_table_size(codes) == 0)

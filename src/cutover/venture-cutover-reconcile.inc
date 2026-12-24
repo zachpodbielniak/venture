@@ -117,8 +117,10 @@ opening_ledger(VentureCutoverService *self, gint64 org, GDateTime *cutoff, GErro
 		VentureJournalState state;
 		gint64 reverses = 0;
 		gint order;
-		g_object_get(journal, "state", &state, "occurred-at", &when, "currency", &currency, "reverses-id", &reverses, NULL);
-		if ((state != VENTURE_JOURNAL_POSTED && state != VENTURE_JOURNAL_REVERSED) || when == NULL)
+		gboolean tax_book = FALSE;
+		g_object_get(journal, "state", &state, "occurred-at", &when, "currency", &currency, "reverses-id", &reverses,
+			"tax-book", &tax_book, NULL);
+		if (tax_book || (state != VENTURE_JOURNAL_POSTED && state != VENTURE_JOURNAL_REVERSED) || when == NULL)
 			continue;
 		order = g_date_time_compare(when, cutoff);
 		if (order > 0)
