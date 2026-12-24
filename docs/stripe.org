@@ -507,8 +507,10 @@ submitted once the earlier invoice is paid (=/stripe/automatic-renewal-collectio
 The per-invoice limit the customer agreed to still applies: a renewal whose
 usage takes it over the limit is refused rather than charged.
 
+An invoice on a [[file:receivables.org][payment plan]] is collected part by part. The check asks for what is still owed of the first unpaid part, once that part is due and not before, and each part has its own three attempts. A part that a receipt entered by hand has covered meanwhile is not asked for again: the amount is read again just before the payment request, and a changed one is refused.
+
 =billing collect= remains an operator-confirmed receipt for an authorized manual
-method. Stored =customer_payment_method= rows do not authorize Stripe charges.
+method. It does not stop automatic collection of the subscription's later invoices. Stored =customer_payment_method= rows do not authorize Stripe charges.
 Subscription state is observable billing state, not an independent entitlement
 engine. No internal entitlement consumer or hosted provisioning is implemented.
 

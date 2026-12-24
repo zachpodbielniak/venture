@@ -57,9 +57,9 @@ VentureStripeCheckout *
 venture_stripe_service_collect_invoice(VentureStripeService *self, gint64 invoice_id,
 	const VentureActor *actor, GError **error)
 {
-	g_autoptr(VentureEntity) invoice = NULL, authorization = NULL;
+	g_autoptr(VentureEntity) invoice = NULL, authorization = NULL, source = NULL;
 	g_autoptr(VentureStripeCheckout) checkout = NULL;
-	g_autoptr(GPtrArray) sources = NULL, authorizations = NULL, attempts = NULL;
+	g_autoptr(GPtrArray) authorizations = NULL, attempts = NULL;
 	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_STRIPE_CHECKOUT);
 	g_autoptr(VentureMoney) expected = NULL, limit = NULL, difference = NULL;
 	g_autoptr(GDateTime) now = venture_time_now(), created = NULL;
@@ -77,17 +77,11 @@ venture_stripe_service_collect_invoice(VentureStripeService *self, gint64 invoic
 	transaction = TRUE;
 	if (!eligible(self, invoice_id, &invoice, NULL, NULL, &expected, error) ||
 		!venture_access_policy_check_write(venture_database_get_access_policy(self->database), invoice, "write", error)) goto fail;
-	sources = find_id(self, VENTURE_TYPE_SUBSCRIPTION_EVENT, "invoice-id", invoice_id, error);
-	if (!sources) goto fail;
-	if (sources->len == 0)
-	{
-		g_clear_pointer(&sources, g_ptr_array_unref);
-		sources = find_id(self, VENTURE_TYPE_SUBSCRIPTION_EVENT, "final-invoice-id", invoice_id, error);
-		if (!sources) goto fail;
-	}
-	if (sources->len != 1) { refuse(error, "Automatic collection requires one immutable billing source event"); goto fail; }
-	source_id = venture_entity_get_id(g_ptr_array_index(sources, 0));
-	subscription_id = stripe_number(g_ptr_array_index(sources, 0), "subscription-id");
+	if (!stripe_billing_source(self, invoice_id, "invoice-id", &source, error)) goto fail;
+	if (!source && !stripe_billing_source(self, invoice_id, "final-invoice-id", &source, error)) goto fail;
+	if (!source) { refuse(error, "Automatic collection requires one immutable billing source event"); goto fail; }
+	source_id = venture_entity_get_id(source);
+	subscription_id = stripe_number(source, "subscription-id");
 	authorizations = find_id(self, VENTURE_TYPE_STRIPE_AUTHORIZATION, "subscription-id", subscription_id, error);
 	if (!authorizations) goto fail;
 	for (i = 0; i < authorizations->len; i++)
@@ -99,10 +93,10 @@ venture_stripe_service_collect_invoice(VentureStripeService *self, gint64 invoic
 	}
 	if (!authorization) { refuse(error, "Subscription requires verified reusable payment authorization"); goto fail; }
 	if (!stripe_authorized_terms_for_collection(self, authorization,
-		stripe_number(g_ptr_array_index(sources, 0), "final-invoice-id") == invoice_id, error)) goto fail;
+		stripe_number(source, "final-invoice-id") == invoice_id, error)) goto fail;
 	if (stripe_number(authorization, "company-id") != stripe_number(invoice, "company-id") ||
-		stripe_number(g_ptr_array_index(sources, 0), "to-plan-price-id") != stripe_number(authorization, "plan-price-id") ||
-		stripe_number(g_ptr_array_index(sources, 0), "to-seats") != stripe_number(authorization, "seats"))
+		stripe_number(source, "to-plan-price-id") != stripe_number(authorization, "plan-price-id") ||
+		stripe_number(source, "to-seats") != stripe_number(authorization, "seats"))
 	{
 		refuse(error, "Billing source does not match the customer's authorized subscription terms"); goto fail;
 	}
@@ -116,7 +110,8 @@ venture_stripe_service_collect_invoice(VentureStripeService *self, gint64 invoic
 		goto fail;
 	}
 	venture_query_set_organization(query, self->organization_id); venture_query_set_limit(query, 0);
-	if (!venture_query_add_filter_int(query, "invoice-id", VENTURE_FILTER_OP_EQ, invoice_id, error)) goto fail;
+	if (!venture_query_add_filter_int(query, "invoice-id", VENTURE_FILTER_OP_EQ, invoice_id, error) ||
+		!venture_query_add_order(query, "id", VENTURE_SORT_ASCENDING, error)) goto fail;
 	attempts = venture_database_find(self->database, query, error);
 	if (!attempts) goto fail;
 	for (i = 0; i < attempts->len; i++)
@@ -127,6 +122,13 @@ venture_stripe_service_collect_invoice(VentureStripeService *self, gint64 invoic
 		g_object_get(prior, "channel", &channel, "expected", &reserved, NULL);
 		if (!g_strcmp0(channel, "automatic") && stripe_number(prior, "authorization-id") == venture_entity_get_id(authorization))
 		{
+			/* A paid attempt is one part of a payment plan collected. The
+			 * next part is a new debt with its own three attempts. */
+			if (stripe_number(prior, "payment-id"))
+			{
+				attempt_number = 1;
+				continue;
+			}
 			attempt_number = MAX(attempt_number, stripe_number(prior, "pay-attempt") + 1);
 			if (!stripe_flag(prior, "active") && !stripe_flag(prior, "retry-allowed"))
 			{
@@ -143,6 +145,9 @@ venture_stripe_service_collect_invoice(VentureStripeService *self, gint64 invoic
 	}
 	if (!checkout)
 	{
+		gboolean due;
+		if (!stripe_part_due(self, invoice_id, now, &due, error)) goto fail;
+		if (!due) { refuse(error, "The next part of this invoice's payment plan is not due yet"); goto fail; }
 		if (attempt_number > 3) { refuse(error, "Automatic collection has exhausted three attempts for this authorization"); goto fail; }
 		checkout = venture_stripe_checkout_new();
 		venture_entity_set_organization_id(VENTURE_ENTITY(checkout), self->organization_id);
@@ -185,7 +190,7 @@ venture_stripe_service_collect_invoice(VentureStripeService *self, gint64 invoic
 		{
 			g_autoptr(StripeRequest) verify = stripe_request_new(STRIPE_INVOICE_RETRIEVE);
 			g_autoptr(StripeResource) verified = NULL;
-			g_autoptr(VentureMoney) balance = NULL;
+			g_autoptr(VentureMoney) balance = NULL, payable = NULL;
 			verify->id = g_strdup(provider_id);
 			verified = venture_stripe_execute(self->client, verify, NULL, error);
 			if (!verified) goto fail;
@@ -197,7 +202,10 @@ venture_stripe_service_collect_invoice(VentureStripeService *self, gint64 invoic
 				goto fail;
 			}
 			balance = venture_settlement_service_invoice_balance(venture_settlement_service_get(self->database), invoice_id, NULL, error);
-			if (!balance || !money_equal(balance, expected))
+			/* Asked again as the reservation asked it: of an invoice paid in
+			 * parts, the part owed and not the whole balance. */
+			payable = balance ? venture_payment_plan_payable_now(self->database, invoice_id, balance) : NULL;
+			if (!payable || !money_equal(payable, expected))
 			{
 				if (!error || !*error) refuse(error, "Invoice balance changed before collection; reconcile the reserved attempt");
 				goto fail;
@@ -206,7 +214,7 @@ venture_stripe_service_collect_invoice(VentureStripeService *self, gint64 invoic
 				g_autoptr(VentureEntity) permission = owned_get(self, VENTURE_TYPE_STRIPE_AUTHORIZATION,
 					venture_entity_get_id(authorization), error);
 				if (!permission || !stripe_flag(permission, "enabled") || !stripe_authorized_terms_for_collection(self, permission,
-					stripe_number(g_ptr_array_index(sources, 0), "final-invoice-id") == invoice_id, error))
+					stripe_number(source, "final-invoice-id") == invoice_id, error))
 				{
 					if (!error || !*error) refuse(error, "Customer authorization was revoked before collection");
 					goto fail;
