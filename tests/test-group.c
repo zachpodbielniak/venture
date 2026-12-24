@@ -221,6 +221,18 @@ test_consolidated_and_fx(Fixture *f, gconstpointer data)
 		g_assert_cmpint(cell_org(income, "4000", child_label, "current"), ==, 10000);
 	}
 	g_assert_cmpint(cell_key(income, "income", "current"), ==, 20000);
+	/* "all" is every entry up to now, not a consolidation of nothing. */
+	{
+		g_autoptr(VentureDateRange) all = venture_context_parse_period(f->context, "all", &error);
+		g_autoptr(VentureReportResult) every = NULL;
+		g_assert_no_error(error);
+		post_in(f, f->parent, "USD", "2026-07-10T00:00:00Z", "1000", "4000", 500);
+		every = venture_group_service_consolidated(venture_group_service_get(f->db),
+			f->parent, "consolidated_income_statement", all, "USD", &error);
+		g_assert_no_error(error);
+		g_assert_nonnull(every);
+		g_assert_cmpint(cell_key(every, "income", "current"), ==, 20500);
+	}
 }
 
 static void

@@ -23,8 +23,7 @@ unposted(VentureContext *context, VentureDateRange *period, JsonObject *options,
 		g_autofree gchar *date = NULL;
 		g_object_get(source, "occurred-at", &when, NULL);
 		if (when == NULL) when = g_date_time_ref(venture_entity_get_created_at(source));
-		if (period != NULL && (g_date_time_compare(when, venture_date_range_get_start(period)) < 0 ||
-			g_date_time_compare(when, venture_date_range_get_end(period)) >= 0)) continue;
+		if (period != NULL && !venture_date_range_contains(period, when)) continue;
 		date = venture_json_format_instant(when);
 		venture_report_result_begin_row(result);
 		venture_report_result_set_text(result, "type", venture_entity_get_entity_name(source));

@@ -61,6 +61,7 @@ savings_report(VentureContext *context, VentureDateRange *period, JsonObject *op
 	currency = venture_json_object_get_string(options, "currency", NULL);
 	if ((currency != NULL && !venture_currency_is_normalised(currency)) ||
 		json_object_has_member(options, "as_of") ||
+		requested_start == NULL || requested_end == NULL ||
 		g_date_time_get_day_of_month(requested_start) != 1 || g_date_time_get_day_of_month(requested_end) != 1 ||
 		(g_date_time_get_year(requested_end) - g_date_time_get_year(requested_start)) * 12 +
 		g_date_time_get_month(requested_end) - g_date_time_get_month(requested_start) != 1)

@@ -510,12 +510,22 @@ venture_budget_service_cash_forecast(VentureBudgetService *self, gint64 organiza
 }
 
 static gchar *
-report_period(VentureDateRange *period)
+report_period(VentureDateRange *period, GError **error)
 {
 	g_autoptr(GDateTime) now = period == NULL ? venture_time_now() : NULL;
 	GDateTime *start = period != NULL ? venture_date_range_get_start(period) : now;
-	g_autoptr(GDateTime) next_year = g_date_time_add_years(start, 1);
-	gboolean annual = period != NULL && g_date_time_get_month(start) == 1 &&
+	g_autoptr(GDateTime) next_year = NULL;
+	gboolean annual;
+
+	/* A budget belongs to a month or a year; "all" names neither. */
+	if (start == NULL || (period != NULL && venture_date_range_get_end(period) == NULL))
+	{
+		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,
+			"Budget reports need a month or a year, for example 2026-07 or 2026");
+		return NULL;
+	}
+	next_year = g_date_time_add_years(start, 1);
+	annual = period != NULL && g_date_time_get_month(start) == 1 &&
 		g_date_time_get_day_of_month(start) == 1 && next_year != NULL &&
 		g_date_time_compare(next_year, venture_date_range_get_end(period)) == 0;
 	/* Labels may say "this_month"; calendar bounds are the reporting contract. */
@@ -525,9 +535,11 @@ report_period(VentureDateRange *period)
 static VentureReportResult *
 report_vs(VentureContext *context, VentureDateRange *period, JsonObject *options, GError **error)
 {
-	g_autofree gchar *label = report_period(period);
+	g_autofree gchar *label = report_period(period, error);
 	gint64 org = options != NULL ? venture_json_object_get_int(options, "organization_id", 0) : 0;
 	const gchar *dimension = options != NULL ? venture_json_object_get_string(options, "dimension", NULL) : NULL;
+	if (label == NULL)
+		return NULL;
 	if (org == 0)
 		org = venture_context_get_default_organization_id(context);
 	return venture_budget_service_vs_actual(venture_budget_service_get(venture_context_get_database(context)),
@@ -537,8 +549,10 @@ report_vs(VentureContext *context, VentureDateRange *period, JsonObject *options
 static VentureReportResult *
 report_forecast(VentureContext *context, VentureDateRange *period, JsonObject *options, GError **error)
 {
-	g_autofree gchar *label = report_period(period);
+	g_autofree gchar *label = report_period(period, error);
 	gint64 org = options != NULL ? venture_json_object_get_int(options, "organization_id", 0) : 0;
+	if (label == NULL)
+		return NULL;
 	if (org == 0)
 		org = venture_context_get_default_organization_id(context);
 	return venture_budget_service_cash_forecast(venture_budget_service_get(venture_context_get_database(context)),
@@ -548,8 +562,10 @@ report_forecast(VentureContext *context, VentureDateRange *period, JsonObject *o
 static VentureReportResult *
 report_envelopes(VentureContext *context, VentureDateRange *period, JsonObject *options, GError **error)
 {
-	g_autofree gchar *label = report_period(period);
+	g_autofree gchar *label = report_period(period, error);
 	gint64 org = options != NULL ? venture_json_object_get_int(options, "organization_id", 0) : 0;
+	if (label == NULL)
+		return NULL;
 	if (org == 0) org = venture_context_get_default_organization_id(context);
 	return venture_budget_service_envelopes(venture_budget_service_get(venture_context_get_database(context)),
 		org, label, error);

@@ -8,7 +8,7 @@ A plan names a period (=YYYY= or =YYYY-MM=), a book currency and an optional
 default dimension. Each line names an account, a period, an amount and an
 optional dimension.
 
-Period strings must match =YYYY= or =YYYY-MM= exactly (years 1 to 9998, months 1 to 12); trailing text and out-of-range dates are refused. Named report periods use their calendar bounds rather than their display label. Reading a period and deciding which lines a requested period sees (a line's own period, else its plan's; a year covers its months) is the =vk_budget= kernel ([[file:kernels.org][Kernels]]).
+Period strings must match =YYYY= or =YYYY-MM= exactly (years 1 to 9998, months 1 to 12); trailing text and out-of-range dates are refused. Named report periods use their calendar bounds rather than their display label. A report asked for =all= is refused: a budget belongs to a month or a year. Reading a period and deciding which lines a requested period sees (a line's own period, else its plan's; a year covers its months) is the =vk_budget= kernel ([[file:kernels.org][Kernels]]).
 
 =VentureBudgetService= compares those lines with posted ledger movement from
 =VentureLedgerBalances=. Expense actuals are period debits less credits;

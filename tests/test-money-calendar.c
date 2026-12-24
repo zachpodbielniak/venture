@@ -797,6 +797,14 @@ test_web_page(ServerFixture *s, gconstpointer unused)
 	g_assert_nonnull(strstr(month, link));
 	g_assert_nonnull(strstr(month, "INV-1"));
 	g_assert_null(strstr(month, "draggable"));
+	/* "all" has no first day to draw a grid from: its events are listed. */
+	{
+		g_autofree gchar *every = NULL;
+		g_assert_cmpuint(request(s, "/money/calendar?period=all&as_of=2026-01-01", &every, NULL), ==, 200);
+		g_assert_nonnull(strstr(every, "cal-agenda"));
+		g_assert_null(strstr(every, "class=\"cal-month\""));
+		g_assert_nonnull(strstr(every, link));
+	}
 	g_assert_cmpuint(request(s, "/money/calendar?view=week&period=2026-01-05..2026-01-11&as_of=2026-01-01", &week, NULL), ==, 200);
 	g_assert_nonnull(strstr(week, "class=\"cal-week\""));
 	g_assert_nonnull(strstr(week, "INV-1"));

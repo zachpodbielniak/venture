@@ -140,15 +140,9 @@ tx_find(VentureDatabase *database, const gchar *type_name, gint64 organization, 
 		return g_ptr_array_new_with_free_func(g_object_unref);
 	query = venture_query_new(type);
 	venture_query_set_organization(query, organization);
-	if (NULL != period)
-	{
-		g_autofree gchar *start = venture_time_to_string(venture_date_range_get_start(period));
-		g_autofree gchar *end = venture_time_to_string(venture_date_range_get_end(period));
-
-		if (!venture_query_add_filter_string(query, date_field, VENTURE_FILTER_OP_GTE, start, error) ||
-		    !venture_query_add_filter_string(query, date_field, VENTURE_FILTER_OP_LT, end, error))
-			return NULL;
-	}
+	/* An open bound ("all" has two) is no filter. */
+	if ((NULL != period) && !venture_query_set_date_range(query, date_field, period, error))
+		return NULL;
 	venture_query_set_limit(query, bound + 1);
 	return venture_database_find(database, query, error);
 }

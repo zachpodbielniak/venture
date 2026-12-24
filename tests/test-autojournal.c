@@ -253,6 +253,14 @@ unposted_test(Fixture *f, gconstpointer data)
 	result = venture_report_generate(report, f->context, NULL, NULL, &error);
 	g_assert_no_error(error); g_assert_nonnull(result);
 	g_assert_cmpuint(venture_report_result_get_row_count(result), ==, 1);
+	/* "all" leaves nothing out; it used to leave everything out. */
+	{
+		g_autoptr(VentureDateRange) all = venture_date_range_new_all_time();
+		g_clear_object(&result);
+		result = venture_report_generate(report, f->context, all, NULL, &error);
+		g_assert_no_error(error);
+		g_assert_cmpuint(venture_report_result_get_row_count(result), ==, 1);
+	}
 }
 static void
 cogs_test(Fixture *f, gconstpointer data)

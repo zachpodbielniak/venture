@@ -61,6 +61,10 @@ money_calendar_page_load(VentureWebServer *self, HtmxRequest *request, MoneyCale
 	page->range = venture_context_parse_period(self->context, page->period, &error);
 	if (page->range == NULL)
 		return venture_web_error_response(error);
+	/* A grid is drawn from its first day to its last; "all" has neither,
+	 * and the agenda lists the same events without them. */
+	if (venture_date_range_get_start(page->range) == NULL || venture_date_range_get_end(page->range) == NULL)
+		page->view = "agenda";
 	page->today = venture_string_is_empty(as_of) ? venture_time_now() : venture_time_from_string(as_of, &error);
 	if (page->today == NULL)
 		return venture_web_error_response(error);

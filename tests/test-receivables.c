@@ -2841,6 +2841,15 @@ test_transactions_report(Fixture *f, gconstpointer data)
 	g_assert_no_error(error);
 	g_assert_cmpuint(venture_report_result_get_row_count(searched), ==, 1);
 
+	/* "all" is no date filter: the rows an open list has. */
+	{
+		g_autoptr(VentureDateRange) range = venture_date_range_new_all_time();
+		g_autoptr(VentureReportResult) every = venture_report_generate(venture_report_registry_lookup(
+			venture_context_get_report_registry(f->context), "transactions"), f->context, range, NULL, &error);
+		g_assert_no_error(error);
+		g_assert_cmpuint(venture_report_result_get_row_count(every), ==, 3);
+	}
+
 	g_assert_null(transactions_run(f, "{\"kind\": \"wire\"}", &error));
 	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT);
 }

@@ -258,10 +258,7 @@ period_matches(const gchar *elim_period, VentureDateRange *period)
 	named = venture_date_range_parse(elim_period, NULL, 1, NULL);
 	if (named == NULL)
 		return FALSE;
-	return g_date_time_compare(venture_date_range_get_start(named),
-		venture_date_range_get_end(period)) < 0 &&
-		g_date_time_compare(venture_date_range_get_start(period),
-		venture_date_range_get_end(named)) < 0;
+	return venture_date_range_overlaps(named, period);
 }
 
 VentureReportResult *
@@ -291,7 +288,9 @@ venture_group_service_consolidated(VentureGroupService *self, gint64 parent_id,
 	orgs = members(self, parent_id, error);
 	if (orgs == NULL)
 		return NULL;
-	when = g_date_time_add(venture_date_range_get_end(period), -1);
+	/* "all" has no end: the books as of now, and at today's rate. */
+	when = venture_date_range_get_end(period) != NULL ?
+		g_date_time_add(venture_date_range_get_end(period), -1) : venture_time_now();
 	books = venture_ledger_balances_new(self->database);
 	result = venture_report_result_new(trial ? "Consolidated trial balance" :
 		(sheet ? "Consolidated balance sheet" : "Consolidated income statement"), period);

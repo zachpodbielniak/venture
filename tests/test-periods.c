@@ -697,6 +697,18 @@ test_snapshots(Fixture *fixture, gconstpointer data)
 		g_autoptr(VentureReportResult) report = run_report(fixture, "snapshot_vs_live", NULL);
 		/* This sale has no product: P&L, ventures and monthly change. */
 		g_assert_cmpuint(venture_report_result_get_row_count(report), >, 0);
+		/* "all" covers every closed period: the same drift. */
+		{
+			g_autoptr(VentureDateRange) range = venture_date_range_new_all_time();
+			g_autoptr(JsonObject) options = json_object_new();
+			g_autoptr(VentureReportResult) all = NULL;
+			json_object_set_int_member(options, "organization_id", fixture->organization_id);
+			all = venture_report_generate(venture_report_registry_lookup(
+				venture_context_get_report_registry(fixture->context), "snapshot_vs_live"),
+				fixture->context, range, options, &error);
+			g_assert_no_error(error);
+			g_assert_cmpuint(venture_report_result_get_row_count(all), ==, venture_report_result_get_row_count(report));
+		}
 	}
 	g_object_set(g_ptr_array_index(snapshots, 0), "report", "forged", NULL);
 	g_assert_false(venture_database_save(fixture->database, g_ptr_array_index(snapshots, 0), NULL, &error));
