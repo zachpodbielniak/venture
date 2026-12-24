@@ -144,7 +144,7 @@ stripe_checkout_retire_stale(VentureStripeService *self, gint64 checkout_id,
 	const gchar *outcome = "expired";
 
 	*kept_out = NULL;
-	stale = venture_database_get(self->database, VENTURE_TYPE_STRIPE_CHECKOUT, checkout_id, error);
+	stale = venture_database_get_existing(self->database, VENTURE_TYPE_STRIPE_CHECKOUT, checkout_id, error);
 	if (!stale) return FALSE;
 	g_object_get(stale, "status", &state, "session-id", &session, "expected", &reserved, NULL);
 	/* Moved on since the caller read it: the next look reads it as it is. */
@@ -172,7 +172,7 @@ stripe_checkout_retire_stale(VentureStripeService *self, gint64 checkout_id,
 	}
 
 	if (!venture_database_begin_serializable(self->database, error)) return FALSE;
-	current = venture_database_get(self->database, VENTURE_TYPE_STRIPE_CHECKOUT, checkout_id, error);
+	current = venture_database_get_existing(self->database, VENTURE_TYPE_STRIPE_CHECKOUT, checkout_id, error);
 	if (!current) goto fail;
 	g_clear_pointer(&state, g_free);
 	g_object_get(current, "status", &state, NULL);

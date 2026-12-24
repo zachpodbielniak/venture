@@ -492,7 +492,7 @@ venture_periods_check_removal(VentureDatabase *database, VentureEntity *entity, 
 		g_autoptr(VentureEntity) previous = NULL;
 		if (venture_entity_is_persisted(entity))
 		{
-			previous = venture_database_get(database, G_OBJECT_TYPE(entity), venture_entity_get_id(entity), error);
+			previous = venture_database_get_existing(database, G_OBJECT_TYPE(entity), venture_entity_get_id(entity), error);
 			if (NULL == previous)
 				return FALSE;
 		}

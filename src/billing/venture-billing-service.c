@@ -204,7 +204,7 @@ new_record(GType type, gint64 org)
 static VentureEntity *
 load(VentureBillingService *self, GType type, gint64 id, gint64 org, GError **error)
 {
-	VentureEntity *e = venture_database_get(self->database, type, id, error);
+	VentureEntity *e = venture_database_get_existing(self->database, type, id, error);
 	if (e == NULL)
 		return NULL;
 	if (venture_entity_get_organization_id(e) != org || venture_entity_is_deleted(e))

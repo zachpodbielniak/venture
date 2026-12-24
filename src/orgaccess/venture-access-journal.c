@@ -136,8 +136,9 @@ venture_orgaccess_post_journal(VentureContext *context, const VentureAuthPrincip
 		return NULL != posted ? venture_serializable_to_json(VENTURE_SERIALIZABLE(posted), FALSE) : NULL;
 	}
 	internal = venture_access_policy_enter(policy, NULL);
-	proposed = venture_database_get(database, VENTURE_TYPE_JOURNAL, id, error);
-	fingerprint = journal_fingerprint(database, journal, error);
+	proposed = venture_database_get_existing(database, VENTURE_TYPE_JOURNAL, id, error);
+	if (NULL != proposed)
+		fingerprint = journal_fingerprint(database, journal, error);
 	g_clear_object(&internal);
 	if (NULL == proposed || NULL == fingerprint)
 		return NULL;

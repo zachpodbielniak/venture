@@ -4560,6 +4560,40 @@ venture_database_get(
 }
 
 VentureEntity *
+venture_database_get_existing(
+	VentureDatabase	 *self,
+	GType		  entity_type,
+	gint64		  id,
+	GError		**error
+){
+	g_autoptr(VentureEntity) prototype = NULL;
+	g_autoptr(GError) local_error = NULL;
+	VentureEntity *entity;
+
+	entity = venture_database_get(self, entity_type, id, &local_error);
+
+	if (NULL != entity)
+		return entity;
+
+	/* A read that failed or was refused says so already; only an absent
+	 * row comes back with nothing to say. */
+	if (NULL != local_error)
+	{
+		g_propagate_error(error, g_steal_pointer(&local_error));
+		return NULL;
+	}
+
+	g_return_val_if_fail(g_type_is_a(entity_type, VENTURE_TYPE_ENTITY), NULL);
+
+	prototype = g_object_new(entity_type, NULL);
+	g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND,
+	            "There is no %s with id %" G_GINT64_FORMAT,
+	            venture_entity_get_entity_name(prototype), id);
+
+	return NULL;
+}
+
+VentureEntity *
 venture_database_get_by_uuid(
 	VentureDatabase	 *self,
 	GType		  entity_type,

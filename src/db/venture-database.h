@@ -317,6 +317,30 @@ venture_database_get(
 );
 
 /**
+ * venture_database_get_existing:
+ * @self: a #VentureDatabase
+ * @entity_type: the record type
+ * @id: the primary key
+ * @error: return location for a #GError
+ *
+ * venture_database_get() for a caller that needs the record: no row is
+ * %VENTURE_ERROR_NOT_FOUND, naming the type and the id, so %NULL always
+ * comes with an error. venture_database_get() itself returns %NULL and sets
+ * nothing for an absent row, which a caller that reads the message of the
+ * error it passed must not be handed.
+ *
+ * Returns: (transfer full) (nullable): the record, soft-deleted or not, or
+ *   %NULL with @error set
+ */
+VentureEntity *
+venture_database_get_existing(
+	VentureDatabase	 *self,
+	GType		  entity_type,
+	gint64		  id,
+	GError		**error
+);
+
+/**
  * venture_database_get_by_uuid:
  * @self: a #VentureDatabase
  * @entity_type: the record type

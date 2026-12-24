@@ -249,7 +249,7 @@ VentureAiPlatformOffer *venture_ai_provider_service_offer(VentureAiProviderServi
 		deny(error, VENTURE_ERROR_CONFLICT, "A platform offer cannot change its paying organization"); goto fail;
 	}
 	if (integer(row, "connection-id") > 0) {
-		old_connection = venture_database_get(self->database, VENTURE_TYPE_INTEGRATION_CONNECTION, integer(row, "connection-id"), error);
+		old_connection = venture_database_get_existing(self->database, VENTURE_TYPE_INTEGRATION_CONNECTION, integer(row, "connection-id"), error);
 		if (!old_connection) goto fail;
 		g_object_get(old_connection, "provider", &provider, NULL);
 	} else { g_autofree gchar *uuid = g_uuid_string_random(); provider = g_strconcat("platform-ai-", uuid, NULL); }

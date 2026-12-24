@@ -2801,7 +2801,7 @@ venture_receivables_check_removal(VentureDatabase *database, VentureEntity *reco
 		return refuse(error, VENTURE_ERROR_VALIDATION, "Settlement history cannot be deleted, restored or purged");
 	if (!VENTURE_IS_INVOICE(record) && !VENTURE_IS_INVOICE_LINE(record))
 		return TRUE;
-	stored = venture_database_get(database, VENTURE_IS_INVOICE(record) ? VENTURE_TYPE_INVOICE : VENTURE_TYPE_INVOICE_LINE,
+	stored = venture_database_get_existing(database, VENTURE_IS_INVOICE(record) ? VENTURE_TYPE_INVOICE : VENTURE_TYPE_INVOICE_LINE,
 		venture_entity_get_id(record), error);
 	if (stored == NULL)
 		return FALSE;
@@ -2973,7 +2973,7 @@ settle_invoice_impl(VentureSettlementService *self,
 	g_autoptr(VentureMoney) balance = NULL;
 	g_autoptr(VenturePayment) payment = NULL;
 
-	invoice = venture_database_get(self->database, VENTURE_TYPE_INVOICE, invoice_id, error);
+	invoice = venture_database_get_existing(self->database, VENTURE_TYPE_INVOICE, invoice_id, error);
 	if (invoice == NULL)
 		return FALSE;
 	balance = venture_settlement_service_invoice_balance(self, invoice_id, NULL, error);
@@ -2993,7 +2993,7 @@ venture_settlement_service_settle_invoice(VentureSettlementService *self,
 {
 	g_autoptr(VentureEntity) subject = NULL;
 	g_autoptr(VentureAccountingOperation) operation = NULL;
-	subject = venture_database_get(self->database, VENTURE_TYPE_INVOICE, invoice_id, error);
+	subject = venture_database_get_existing(self->database, VENTURE_TYPE_INVOICE, invoice_id, error);
 	if (subject == NULL) return FALSE;
 	operation = accounting_operation(self, "receivables.settle_invoice", subject, NULL, operation_date(date, NULL),
 		venture_entity_get_organization_id(subject), actor, error);

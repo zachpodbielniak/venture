@@ -1235,7 +1235,7 @@ recognize_cash_movement(Books *books, VentureDatabase *db, gint64 org,
 		"payment-id", &payment_id, "credit-id", &credit_id, NULL);
 	if (payment_id <= 0 && credit_id > 0)
 	{
-		credit = venture_database_get(db, purchase ? VENTURE_TYPE_VENDOR_CREDIT : VENTURE_TYPE_CUSTOMER_CREDIT,
+		credit = venture_database_get_existing(db, purchase ? VENTURE_TYPE_VENDOR_CREDIT : VENTURE_TYPE_CUSTOMER_CREDIT,
 			credit_id, error);
 		if (credit == NULL)
 			return FALSE;
@@ -1420,7 +1420,7 @@ apply_cash_basis(Books *books, VentureDatabase *db, gint64 org, GError **error)
 			if (entry == NULL)
 				return FALSE;
 			g_object_get(entry, "deferral-id", &deferral_id, NULL);
-			deferral = venture_database_get(db, VENTURE_TYPE_DEFERRAL, deferral_id, error);
+			deferral = venture_database_get_existing(db, VENTURE_TYPE_DEFERRAL, deferral_id, error);
 			if (deferral == NULL)
 				return FALSE;
 			g_object_get(deferral, "source-invoice-id", &invoice_id, NULL);
@@ -1467,7 +1467,7 @@ apply_cash_basis(Books *books, VentureDatabase *db, gint64 org, GError **error)
 			g_object_get(movement, "allocation-id", &allocation_id, NULL);
 			if (allocation_id <= 0)
 				continue;
-			allocation = venture_database_get(db, purchase ? VENTURE_TYPE_BILL_PAYMENT_ALLOCATION :
+			allocation = venture_database_get_existing(db, purchase ? VENTURE_TYPE_BILL_PAYMENT_ALLOCATION :
 				VENTURE_TYPE_PAYMENT_ALLOCATION, allocation_id, error);
 			if (allocation == NULL)
 				return FALSE;

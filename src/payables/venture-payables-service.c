@@ -202,7 +202,7 @@ find_rows(VenturePayablesService *self, GType type, const gchar *field,
 		{
 			g_autoptr(VentureEntity) parent = NULL;
 			GType parent_type = venture_entity_registry_lookup_any(venture_entity_registry_get_default(), reference);
-			parent = venture_database_get(self->database, parent_type, id, error);
+			parent = venture_database_get_existing(self->database, parent_type, id, error);
 			if (parent == NULL)
 				return NULL;
 			venture_query_set_organization(query, venture_entity_get_organization_id(parent));
@@ -1631,7 +1631,7 @@ venture_payables_check_removal(VentureDatabase *database, VentureEntity *record,
 		return refuse(error, VENTURE_ERROR_VALIDATION, "Settlement history cannot be deleted, restored or purged");
 	if (!VENTURE_IS_VENDOR_BILL(record) && !VENTURE_IS_VENDOR_BILL_LINE(record))
 		return TRUE;
-	stored = venture_database_get(database, VENTURE_IS_VENDOR_BILL(record) ? VENTURE_TYPE_VENDOR_BILL : VENTURE_TYPE_VENDOR_BILL_LINE,
+	stored = venture_database_get_existing(database, VENTURE_IS_VENDOR_BILL(record) ? VENTURE_TYPE_VENDOR_BILL : VENTURE_TYPE_VENDOR_BILL_LINE,
 		venture_entity_get_id(record), error);
 	if (stored == NULL)
 		return FALSE;
@@ -1641,7 +1641,7 @@ venture_payables_check_removal(VentureDatabase *database, VentureEntity *record,
 		VentureEntity *bill = stored;
 		if (VENTURE_IS_VENDOR_BILL_LINE(stored))
 		{
-			parent = venture_database_get(database, VENTURE_TYPE_VENDOR_BILL, get_id(stored, "bill-id"), error);
+			parent = venture_database_get_existing(database, VENTURE_TYPE_VENDOR_BILL, get_id(stored, "bill-id"), error);
 			if (parent == NULL)
 				return FALSE;
 			bill = parent;

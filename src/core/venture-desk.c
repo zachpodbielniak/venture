@@ -378,7 +378,7 @@ venture_desk_log_work(
 		return NULL;
 	}
 
-	ticket = venture_database_get(venture_context_get_database(context),
+	ticket = venture_database_get_existing(venture_context_get_database(context),
 	                              VENTURE_TYPE_TICKET, ticket_id, error);
 
 	if (NULL == ticket)

@@ -263,7 +263,7 @@ venture_money_calendar_remind(VentureContext *context, gint64 org, GDateTime *no
 	{
 		VentureMoneyCalendarEvent *e = g_ptr_array_index(events, i);
 		gint64 id = venture_money_calendar_event_get_record_id(e), user, lead;
-		g_autoptr(VentureEntity) s = venture_database_get(db, VENTURE_TYPE_RECURRING_SCHEDULE, id, error);
+		g_autoptr(VentureEntity) s = venture_database_get_existing(db, VENTURE_TYPE_RECURRING_SCHEDULE, id, error);
 		g_autoptr(GDateTime) told = NULL, threshold = NULL;
 		g_autofree gchar *told_day = NULL, *threshold_day = NULL;
 		g_autofree gchar *amount = NULL, *body = NULL;

@@ -134,7 +134,7 @@ guard_record(VentureDatabase *database, VentureEntity *entity, GError **error)
 	{
 		gint64 id;
 		g_object_get(entity, "invoice-id", &id, NULL);
-		invoice = venture_database_get(database, VENTURE_TYPE_INVOICE, id, error);
+		invoice = venture_database_get_existing(database, VENTURE_TYPE_INVOICE, id, error);
 		if (NULL == invoice)
 			return FALSE;
 		entity = invoice;

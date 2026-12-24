@@ -1626,7 +1626,7 @@ venture_ai_tool_factory(
 		g_autoptr(VentureEntity) milestone = NULL;
 		g_autoptr(JsonNode) node = NULL;
 
-		milestone = venture_database_get(
+		milestone = venture_database_get_existing(
 			venture_context_get_database(self->context),
 			VENTURE_TYPE_MILESTONE, id, &local_error);
 
@@ -1646,7 +1646,7 @@ venture_ai_tool_factory(
 	{
 		g_autoptr(JsonNode) node = NULL;
 
-		release = venture_database_get(
+		release = venture_database_get_existing(
 			venture_context_get_database(self->context), VENTURE_TYPE_RELEASE,
 			id, &local_error);
 
@@ -1689,7 +1689,7 @@ venture_ai_tool_factory(
 			                             action,
 			                             rollback ? "environment" : "build");
 
-		subject = venture_database_get(
+		subject = venture_database_get_existing(
 			venture_context_get_database(self->context),
 			rollback ? VENTURE_TYPE_ENVIRONMENT : VENTURE_TYPE_BUILD, id,
 			&local_error);
@@ -2191,7 +2191,7 @@ venture_ai_tool_desk(
 	{
 		g_autoptr(VentureEntity) sprint = NULL;
 
-		sprint = venture_database_get(venture_context_get_database(self->context),
+		sprint = venture_database_get_existing(venture_context_get_database(self->context),
 		                              VENTURE_TYPE_SPRINT, id, &local_error);
 
 		if (NULL == sprint)
@@ -2206,7 +2206,7 @@ venture_ai_tool_desk(
 		g_autoptr(VentureEntity) ticket = NULL;
 		VentureSlaStatus status;
 
-		ticket = venture_database_get(venture_context_get_database(self->context),
+		ticket = venture_database_get_existing(venture_context_get_database(self->context),
 		                              VENTURE_TYPE_TICKET, id, &local_error);
 
 		if (NULL == ticket)
@@ -2231,7 +2231,7 @@ venture_ai_tool_desk(
 	{
 		g_autoptr(VentureEntity) ticket = NULL;
 
-		ticket = venture_database_get(venture_context_get_database(self->context),
+		ticket = venture_database_get_existing(venture_context_get_database(self->context),
 		                              VENTURE_TYPE_TICKET, id, &local_error);
 
 		if (NULL == ticket)
@@ -2329,7 +2329,7 @@ venture_ai_tool_desk(
 			return venture_ai_tool_error("Logged time must be more than zero "
 			                             "hours");
 
-		ticket = venture_database_get(venture_context_get_database(self->context),
+		ticket = venture_database_get_existing(venture_context_get_database(self->context),
 		                              VENTURE_TYPE_TICKET, id, &local_error);
 
 		if (NULL == ticket)
@@ -2365,7 +2365,7 @@ venture_ai_tool_desk(
 		const gchar *name;
 
 		name = venture_json_object_get_string(input, "macro", NULL);
-		ticket = venture_database_get(venture_context_get_database(self->context),
+		ticket = venture_database_get_existing(venture_context_get_database(self->context),
 		                              VENTURE_TYPE_TICKET, id, &local_error);
 
 		if (NULL == ticket)
@@ -2390,7 +2390,7 @@ venture_ai_tool_desk(
 		g_autoptr(VentureEntity) incident = NULL;
 		g_autoptr(VentureEntity) ticket = NULL;
 
-		incident = venture_database_get(
+		incident = venture_database_get_existing(
 			venture_context_get_database(self->context), VENTURE_TYPE_INCIDENT,
 			id, &local_error);
 
