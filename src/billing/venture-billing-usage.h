@@ -47,18 +47,21 @@ gboolean venture_billing_usage_bill(VentureDatabase *database, VentureEntity *su
  * @database: the database
  * @subscription: a subscription about to end
  * @until: when it ends: the cancellation, or the end of its period
+ * @carried: (nullable): a difference still to be charged for a change made
+ *   part-way through the period, or %NULL
  * @actor: (nullable): who is ending it
- * @invoice_id: (out): the final usage invoice, or 0 when none was needed
+ * @invoice_id: (out): the final invoice, or 0 when none was needed
  * @error: (out) (optional): return location for a #GError
  *
  * Bills the usage of the period's last stretch, [period start, @until),
- * beyond the included units, on an invoice of its own. Nothing is billed
- * for a trial, a flat price, or usage within what is included.
+ * beyond the included units, and @carried, which no renewal is left to
+ * bill, on an invoice of its own. No usage is billed for a trial, a flat
+ * price, or usage within what is included.
  *
  * Returns: %TRUE unless the invoice could not be written
  */
 gboolean venture_billing_usage_bill_final(VentureDatabase *database, VentureEntity *subscription,
-	GDateTime *until, const VentureActor *actor, gint64 *invoice_id, GError **error);
+	GDateTime *until, const VentureMoney *carried, const VentureActor *actor, gint64 *invoice_id, GError **error);
 
 /**
  * venture_billing_usage_check_save: (skip)
