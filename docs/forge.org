@@ -307,7 +307,7 @@ A fourth guard belongs to the other direction, below: a close or reopen that mat
 Since VENTURE #271 a linked ticket and its issue keep each other's state, in both directions.
 
 ** Forge to VENTURE
-The webhook above. An issue /closed/ upstream moves its ticket to /Done/ (unless the ticket is already done or cancelled); an issue /reopened/ upstream moves a /Done/ ticket back to /To do/. An edit never moves a ticket. A ticket moved this way is saved with a mark that queues nothing back to the forge -- the issue is already in that state -- and the link records the issue's state (=sync_state=).
+The webhook above. An issue /closed/ upstream moves its ticket to /Done/ (unless the ticket is already done or cancelled); an issue /reopened/ upstream moves a /Done/ ticket back to /To do/. An edit never moves a ticket. The issue's title and body are written to the ticket when it is created and when the issue is /edited/ upstream, and at no other time: every delivery carries the whole issue, and a comment, a close or a label must not undo an edit somebody made on the ticket here. A new comment is recorded on the ticket whether or not anything else about the issue changed; a comment reworded or deleted upstream changes nothing here. A ticket moved this way is saved with a mark that queues nothing back to the forge -- the issue is already in that state -- and the link records the issue's state (=sync_state=).
 
 ** VENTURE to forge
 A ticket with a filed link (=issue_number= not zero) on a repository that sends state upstream, moved by anybody -- the board, a form, the API, an approved change, the AI, a webhook from somewhere else -- tells its issue:

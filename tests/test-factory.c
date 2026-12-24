@@ -724,7 +724,8 @@ test_factory_forge_issue_state_follows_the_forge(
 	g_assert_cmpint(status, ==, VENTURE_TICKET_STATUS_CANCELLED);
 
 	/* Reopened here while the issue stays closed upstream: a comment on
-	 * the closed issue is not a close, and does not move the ticket. */
+	 * the closed issue is not a close, and does not move the ticket. It
+	 * is accepted, as a comment to record. */
 	g_object_set(ticket, "status", VENTURE_TICKET_STATUS_IN_PROGRESS, NULL);
 	g_assert_true(venture_database_save(fixture->database, ticket, NULL,
 	                                    NULL));
@@ -737,7 +738,7 @@ test_factory_forge_issue_state_follows_the_forge(
 		" \"issue\":{\"number\":42,\"title\":\"It crashes\","
 		"            \"body\":\"every time\",\"state\":\"closed\","
 		"            \"html_url\":\"https://git.example.com/zach/venture/issues/42\","
-		"            \"labels\":[]}}"), ==, SOUP_STATUS_NO_CONTENT);
+		"            \"labels\":[]}}"), ==, SOUP_STATUS_ACCEPTED);
 	ticket = issue_ticket(fixture);
 	g_object_get(ticket, "status", &status, NULL);
 	g_assert_cmpint(status, ==, VENTURE_TICKET_STATUS_IN_PROGRESS);
@@ -799,6 +800,95 @@ test_factory_forge_issue_state_follows_the_forge(
 		g_assert_true(found);
 	}
 #undef ISSUE_PAYLOAD
+}
+
+/* An event of @event about issue 42, with @comment when it is one. */
+static guint
+deliver_issue_text(
+	ServerFixture	*fixture,
+	const gchar	*event,
+	const gchar	*delivery,
+	const gchar	*action,
+	const gchar	*title,
+	const gchar	*body,
+	const gchar	*comment
+){
+	g_autofree gchar *said = g_strdup_printf("\"comment\":{\"body\":\"%s\"},",
+	                                         (NULL != comment) ? comment : "");
+	g_autofree gchar *payload = g_strdup_printf(
+		"{\"action\":\"%s\",\"repository\":{\"full_name\":\"zach/venture\"},"
+		"\"sender\":{\"login\":\"zach\"},%s\"issue\":{\"number\":42,"
+		"\"title\":\"%s\",\"body\":\"%s\",\"state\":\"open\","
+		"\"html_url\":\"https://git.example.com/zach/venture/issues/42\","
+		"\"labels\":[]}}", action, (NULL != comment) ? said : "", title, body);
+
+	return server_deliver_webhook(fixture, event, delivery, payload);
+}
+
+static guint
+issue_comments(ServerFixture *fixture)
+{
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_TICKET_COMMENT);
+	g_autoptr(GPtrArray) rows = venture_database_find(fixture->database, query, NULL);
+
+	g_assert_nonnull(rows);
+	return rows->len;
+}
+
+/*
+ * A comment on an issue nothing else happened to is recorded on the
+ * ticket, and brings only itself: every delivery carries the issue's text,
+ * and writing that back undid whatever somebody had edited on the ticket
+ * here. An edit upstream is still taken.
+ */
+static void
+test_factory_forge_comment_is_only_a_comment(
+	ServerFixture	*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(VentureEntity) ticket = NULL;
+	g_autofree gchar *title = NULL;
+	g_autofree gchar *body = NULL;
+
+	(void)user_data;
+
+	g_assert_cmpuint(deliver_issue_text(fixture, "issues", "t-1", "opened",
+		"It crashes", "every time", NULL), ==, SOUP_STATUS_ACCEPTED);
+	g_assert_cmpuint(deliver_issue_text(fixture, "issue_comment", "t-2", "created",
+		"It crashes", "every time", "me too"), ==, SOUP_STATUS_ACCEPTED);
+	g_assert_cmpuint(issue_comments(fixture), ==, 1);
+	/* Delivered again: recorded once. */
+	g_assert_cmpuint(deliver_issue_text(fixture, "issue_comment", "t-2", "created",
+		"It crashes", "every time", "me too"), ==, SOUP_STATUS_NO_CONTENT);
+	g_assert_cmpuint(issue_comments(fixture), ==, 1);
+
+	/* Edited here; the next comment and a label leave the words alone. */
+	ticket = issue_ticket(fixture);
+	g_object_set(ticket, "title", "Crash on start", "description",
+	             "Null config path", NULL);
+	g_assert_true(venture_database_save(fixture->database, ticket, NULL, NULL));
+	g_clear_object(&ticket);
+	g_assert_cmpuint(deliver_issue_text(fixture, "issue_comment", "t-3", "created",
+		"It crashes", "every time", "any news?"), ==, SOUP_STATUS_ACCEPTED);
+	g_assert_cmpuint(issue_comments(fixture), ==, 2);
+	g_assert_cmpuint(deliver_issue_text(fixture, "issues", "t-4", "label_updated",
+		"It crashes", "every time", NULL), ==, SOUP_STATUS_NO_CONTENT);
+	/* Rewording or deleting a comment upstream is not another comment. */
+	g_assert_cmpuint(deliver_issue_text(fixture, "issue_comment", "t-5", "edited",
+		"It crashes", "every time", "any news??"), ==, SOUP_STATUS_NO_CONTENT);
+	g_assert_cmpuint(issue_comments(fixture), ==, 2);
+	ticket = issue_ticket(fixture);
+	g_object_get(ticket, "title", &title, "description", &body, NULL);
+	g_assert_cmpstr(title, ==, "Crash on start");
+	g_assert_cmpstr(body, ==, "Null config path");
+	g_clear_object(&ticket);
+	g_clear_pointer(&title, g_free);
+
+	g_assert_cmpuint(deliver_issue_text(fixture, "issues", "t-6", "edited",
+		"It crashes on start", "every time", NULL), ==, SOUP_STATUS_ACCEPTED);
+	ticket = issue_ticket(fixture);
+	g_object_get(ticket, "title", &title, NULL);
+	g_assert_cmpstr(title, ==, "It crashes on start");
 }
 
 /*
@@ -2721,6 +2811,8 @@ main(
 	    test_factory_forge_release_becomes_a_release);
 	ADD("/factory/http/forge-issue-state-follows-the-forge",
 	    test_factory_forge_issue_state_follows_the_forge);
+	ADD("/factory/http/forge-comment-is-only-a-comment",
+	    test_factory_forge_comment_is_only_a_comment);
 	ADD("/factory/http/ticket-takes-the-repo-venture",
 	    test_factory_ticket_takes_the_repo_venture);
 	ADD("/factory/http/changelog-is-drafted-from-tickets",
