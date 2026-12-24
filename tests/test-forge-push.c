@@ -418,6 +418,42 @@ test_feature_branch_links(Fixture *fixture, gconstpointer data)
 }
 
 /*
+ * The ordinary way work lands: the commit is pushed to a feature branch,
+ * which links it, and the same commit reaches the default branch later,
+ * which closes the ticket. Once only: after a reopen, pushing it again --
+ * redelivered, or to the feature branch -- leaves the ticket open.
+ */
+static void
+test_feature_branch_then_default(Fixture *fixture, gconstpointer data)
+{
+	g_autofree gchar *message = message_for(fixture, "closes", fixture->ticket_id);
+	g_autofree gchar *branch = NULL;
+	g_autoptr(GPtrArray) rows = NULL;
+	gboolean closes = FALSE;
+
+	(void)data;
+	g_assert_cmpuint(deliver_push(fixture, "d-m1", "refs/heads/feat/push", "cab333", message, "zach"), ==, 204);
+	g_assert_cmpint(ticket_status(fixture, fixture->ticket_id), ==, VENTURE_TICKET_STATUS_IN_PROGRESS);
+
+	g_assert_cmpuint(deliver_push(fixture, "d-m2", "refs/heads/main", "cab333", message, "zach"), ==, 204);
+	g_assert_cmpint(ticket_status(fixture, fixture->ticket_id), ==, VENTURE_TICKET_STATUS_DONE);
+	rows = commits_on(fixture, fixture->ticket_id);
+	g_assert_cmpuint(rows->len, ==, 1);
+	g_object_get(g_ptr_array_index(rows, 0), "closes", &closes, "branch", &branch, NULL);
+	g_assert_true(closes);
+	g_assert_cmpstr(branch, ==, "main");
+
+	set_status(fixture, fixture->ticket_id, VENTURE_TICKET_STATUS_IN_PROGRESS);
+	g_assert_cmpuint(deliver_push(fixture, "d-m2", "refs/heads/main", "cab333", message, "zach"), ==, 204);
+	g_assert_cmpuint(deliver_push(fixture, "d-m3", "refs/heads/main", "cab333", message, "zach"), ==, 204);
+	g_assert_cmpuint(deliver_push(fixture, "d-m4", "refs/heads/feat/push", "cab333", message, "zach"), ==, 204);
+	g_assert_cmpint(ticket_status(fixture, fixture->ticket_id), ==, VENTURE_TICKET_STATUS_IN_PROGRESS);
+	g_clear_pointer(&rows, g_ptr_array_unref);
+	rows = commits_on(fixture, fixture->ticket_id);
+	g_assert_cmpuint(rows->len, ==, 1);
+}
+
+/*
  * Acceptance 4: ticket ids are global, so a number that is another
  * organization's ticket must do nothing at all -- neither close it nor say
  * on it that a stranger's commit named it.
@@ -512,6 +548,7 @@ main(int argc, char **argv)
 	CASE("closes-on-default-branch", test_closes_on_default_branch);
 	CASE("reference-only-links", test_reference_only_links);
 	CASE("feature-branch-links", test_feature_branch_links);
+	CASE("feature-branch-then-default", test_feature_branch_then_default);
 	CASE("other-organization", test_other_organization);
 	CASE("not-opted-in", test_not_opted_in);
 	CASE("own-account-ignored", test_own_account_ignored);

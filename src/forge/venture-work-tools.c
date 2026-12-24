@@ -65,6 +65,103 @@ venture_work_tools_canonical(
 	return g_build_filename(real_parent, base, NULL);
 }
 
+/* Whether any component of @path is `.git`, whatever its case: the name of
+ * a repository's storage, or of the file that says where it is. */
+static gboolean
+venture_work_tools_names_git(const gchar *path)
+{
+	g_auto(GStrv) parts = g_strsplit(path, G_DIR_SEPARATOR_S, -1);
+	guint i;
+
+	for (i = 0; NULL != parts[i]; i++)
+		if (0 == g_ascii_strcasecmp(parts[i], ".git"))
+			return TRUE;
+
+	return FALSE;
+}
+
+/* Whether @directory holds @name, or is about to: @adding is the entry the
+ * caller means to create in it, or NULL. */
+static gboolean
+venture_work_tools_holds(
+	const gchar	*directory,
+	const gchar	*name,
+	const gchar	*adding
+){
+	g_autofree gchar *full = NULL;
+
+	if (0 == g_strcmp0(name, adding))
+		return TRUE;
+
+	full = g_build_filename(directory, name, NULL);
+	return g_file_test(full, G_FILE_TEST_EXISTS);
+}
+
+/*
+ * Whether @directory is a git repository's storage under some other name:
+ * a submodule's or a separate git directory, a bare repository (HEAD,
+ * objects and refs, which is git's own test), or a linked worktree's
+ * (HEAD and commondir). @adding counts as present, so that the write which
+ * would complete one is refused and not only the one after it.
+ */
+static gboolean
+venture_work_tools_is_gitdir(
+	const gchar	*directory,
+	const gchar	*adding
+){
+	if (!venture_work_tools_holds(directory, "HEAD", adding))
+		return FALSE;
+
+	return venture_work_tools_holds(directory, "commondir", adding) ||
+	       (venture_work_tools_holds(directory, "objects", adding) &&
+	        venture_work_tools_holds(directory, "refs", adding));
+}
+
+/*
+ * Whether @canonical, inside @real_root, is part of a repository's own
+ * storage. Every directory from the root down to it is asked, the root
+ * included: a workspace pointed at a git directory is not a workspace.
+ */
+static gboolean
+venture_work_tools_in_storage(
+	const gchar	*real_root,
+	const gchar	*canonical
+){
+	g_autofree gchar *current = g_strdup(canonical);
+	g_autofree gchar *child = NULL;
+	gsize root_length = strlen(real_root);
+
+	if (venture_work_tools_names_git(canonical + root_length))
+		return TRUE;
+
+	while (TRUE)
+	{
+		gchar *parent;
+
+		if (g_file_test(current, G_FILE_TEST_IS_DIR) &&
+		    venture_work_tools_is_gitdir(current, child))
+			return TRUE;
+		if (strlen(current) <= root_length)
+			return FALSE;
+
+		g_free(child);
+		child = g_path_get_basename(current);
+		parent = g_path_get_dirname(current);
+		g_free(current);
+		current = parent;
+	}
+}
+
+static void
+venture_work_tools_refuse_storage(
+	const gchar	 *path,
+	GError		**error
+){
+	g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_PERMISSION_DENIED,
+	            "\"%s\" belongs to the repository's own storage, which is not "
+	            "a file to work on", path);
+}
+
 gchar *
 venture_work_tools_resolve(
 	const gchar	 *root,
@@ -88,6 +185,21 @@ venture_work_tools_resolve(
 	{
 		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,
 		                    "No path given");
+		return NULL;
+	}
+
+	/*
+	 * A repository's storage is inside the workspace and still not the
+	 * agent's. Its configuration names programs -- a file-system monitor,
+	 * hooks, content filters, an ssh command -- and git run there runs
+	 * them as whoever runs git: this server after the run, or the
+	 * operator in their own checkout. Asked of the name first, so that a
+	 * storage which is not there yet is refused as well, and not merely
+	 * not found.
+	 */
+	if (venture_work_tools_names_git(path))
+	{
+		venture_work_tools_refuse_storage(path, error);
 		return NULL;
 	}
 
@@ -129,6 +241,14 @@ venture_work_tools_resolve(
 	{
 		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_PERMISSION_DENIED,
 		            "\"%s\" is outside the workspace", path);
+		return NULL;
+	}
+
+	/* The same path as it resolves: a link by another name, or storage
+	 * that is not called .git. */
+	if (venture_work_tools_in_storage(real_root, canonical))
+	{
+		venture_work_tools_refuse_storage(path, error);
 		return NULL;
 	}
 
@@ -333,6 +453,10 @@ venture_work_tools_walk(
 	if (results->len >= VENTURE_WORK_TOOLS_MAX_HITS)
 		return;
 
+	/* Storage under another name, refused to read as well. */
+	if (venture_work_tools_is_gitdir(directory, NULL))
+		return;
+
 	dir = g_dir_open(directory, 0, NULL);
 
 	if (NULL == dir)
@@ -342,7 +466,7 @@ venture_work_tools_walk(
 	{
 		g_autofree gchar *full = NULL;
 
-		if ((0 == g_strcmp0(name, ".git")) ||
+		if ((0 == g_ascii_strcasecmp(name, ".git")) ||
 		    (0 == g_strcmp0(name, "node_modules")))
 			continue;
 

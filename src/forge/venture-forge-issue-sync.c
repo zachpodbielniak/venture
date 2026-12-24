@@ -75,6 +75,7 @@
 #include "core/venture-fiber-private.h"
 #include "db/venture-database-context-private.h"
 #include "forge/venture-forge-issue-sync-private.h"
+#include "forge/venture-forge-git-private.h"
 
 #include <string.h>
 
@@ -265,7 +266,8 @@ commits_naming(
 	g_autofree gchar *out = NULL;
 	g_autoptr(GError) error = NULL;
 	gint status = 0;
-	const gchar *argv[11];
+	g_autoptr(GPtrArray) argv = NULL;
+	g_auto(GStrv) env = NULL;
 
 	if (venture_string_is_empty(workspace) ||
 	    !g_file_test(workspace, G_FILE_TEST_IS_DIR))
@@ -274,19 +276,33 @@ commits_naming(
 	/* "#12" and not "#123": the number ends at a non-digit or the end. */
 	grep = g_strdup_printf("--grep=#%" G_GINT64_FORMAT "([^0-9]|$)", ticket_id);
 	limit = g_strdup_printf("-n%d", ISSUE_SYNC_COMMITS_MAX);
-	argv[0] = "git";
-	argv[1] = "-C";
-	argv[2] = workspace;
-	argv[3] = "log";
-	argv[4] = "--all";
-	argv[5] = "-E";
-	argv[6] = grep;
-	argv[7] = limit;
-	argv[8] = "--format=- %h %s";
-	argv[9] = "--no-color";
-	argv[10] = NULL;
 
-	if (!g_spawn_sync(NULL, (gchar **)argv, NULL,
+	/*
+	 * The checkout is the operator's, but a harness session may have been
+	 * pointed at it, so its configuration is not trusted to name programs
+	 * (see venture-forge-git-private.h). Nothing here shows a diff, so a
+	 * diff driver or a text conversion is never asked for; said anyway.
+	 */
+	argv = g_ptr_array_new();
+	g_ptr_array_add(argv, (gpointer)"git");
+	g_ptr_array_add(argv, (gpointer)"--no-pager");
+	venture_forge_git_append_config(argv);
+	g_ptr_array_add(argv, (gpointer)"-C");
+	g_ptr_array_add(argv, (gpointer)workspace);
+	g_ptr_array_add(argv, (gpointer)"log");
+	g_ptr_array_add(argv, (gpointer)"--all");
+	g_ptr_array_add(argv, (gpointer)"-E");
+	g_ptr_array_add(argv, grep);
+	g_ptr_array_add(argv, limit);
+	g_ptr_array_add(argv, (gpointer)"--format=- %h %s");
+	g_ptr_array_add(argv, (gpointer)"--no-color");
+	g_ptr_array_add(argv, (gpointer)"--no-show-signature");
+	g_ptr_array_add(argv, (gpointer)"--no-ext-diff");
+	g_ptr_array_add(argv, (gpointer)"--no-textconv");
+	g_ptr_array_add(argv, NULL);
+	env = venture_forge_git_environ();
+
+	if (!g_spawn_sync(NULL, (gchar **)argv->pdata, env,
 	                  G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL,
 	                  NULL, NULL, &out, NULL, &status, &error) ||
 	    !g_spawn_check_wait_status(status, NULL) ||
@@ -697,12 +713,26 @@ record_outcome(
 	if (call->commented)
 		g_object_set(record, "sync-comment-key", call->key, NULL);
 
-	/* Superseded: another transition was queued meanwhile and runs next. */
+	now = venture_time_now();
+
+	/*
+	 * Superseded: another transition was queued meanwhile and runs next,
+	 * so the waiting key, its attempts and its retry are its own. What
+	 * this call left the issue as is recorded all the same, because the
+	 * next one decides from it: done, reopened and done again while the
+	 * reopen is out would otherwise still read "closed by done", send
+	 * nothing, and leave the issue open under a finished ticket.
+	 */
 	if (0 != g_strcmp0(pending, call->key))
+	{
+		if (call->state_done)
+			g_object_set(record, "sync-state", call->state, NULL);
+		if (NULL == call->error)
+			g_object_set(record, "sync-transition", call->key,
+			             "synced-at", now, NULL);
 		return venture_database_save(self->database, record,
 		                             issue_sync_actor(), error);
-
-	now = venture_time_now();
+	}
 
 	if (NULL == call->error)
 	{

@@ -27695,6 +27695,8 @@ venture_web_forge_webhook_apply(
 	VentureTicketKind issue_kind = VENTURE_TICKET_KIND_INTERNAL;
 	gboolean enabled = FALSE;
 	gboolean created = FALSE;
+	gboolean edits;
+	gboolean comments;
 	gboolean closes;
 	gboolean reopens;
 	VentureTicketStatus existing_status = VENTURE_TICKET_STATUS_TRIAGE;
@@ -28020,15 +28022,29 @@ venture_web_forge_webhook_apply(
 			reopens = FALSE;
 	}
 
-	if (!created && !reopens && !closes &&
-	    (0 == g_strcmp0(existing_title, event.title)) &&
-	    (0 == g_strcmp0(existing_body, event.body)))
+	/*
+	 * Every delivery carries the issue's whole text, whatever it is about.
+	 * Only an edit upstream is news about that text: a comment, a close or
+	 * a label must not put it back over what somebody wrote on the ticket
+	 * here. And a new comment is news on its own, however little else
+	 * changed; an edited or deleted one is not a second comment.
+	 */
+	edits = (0 == g_strcmp0(event_name, "issues")) &&
+	        (0 == g_strcmp0(event.action, "edited")) &&
+	        ((0 != g_strcmp0(existing_title, event.title)) ||
+	         (0 != g_strcmp0(existing_body, event.body)));
+	comments = (0 == g_strcmp0(event_name, "issue_comment")) &&
+	           (0 == g_strcmp0(event.action, "created")) &&
+	           !venture_string_is_empty(event.comment_body);
+
+	if (!created && !reopens && !closes && !edits && !comments)
 	{
 		venture_forge_event_clear(&event);
 		return venture_web_forge_ack(SOUP_STATUS_NO_CONTENT);
 	}
 
-	g_object_set(ticket, "title", event.title, "description", event.body, NULL);
+	if (created || edits)
+		g_object_set(ticket, "title", event.title, "description", event.body, NULL);
 
 	if (closes)
 	{
@@ -28089,8 +28105,7 @@ venture_web_forge_webhook_apply(
 
 	/* A comment upstream becomes a comment here, attributed to whoever
 	 * left it and visible to whoever raised the ticket. */
-	if ((0 == g_strcmp0(event_name, "issue_comment")) &&
-	    !venture_string_is_empty(event.comment_body))
+	if (comments)
 	{
 		g_autoptr(VentureTicketComment) comment = NULL;
 
@@ -28105,8 +28120,14 @@ venture_web_forge_webhook_apply(
 		             "occurred-at", now,
 		             NULL);
 
-		venture_database_save(venture_context_get_database(self->context),
-		                      VENTURE_ENTITY(comment), &actor, NULL);
+		/* Refused, so the caller rolls back and the forge delivers it
+		 * again, rather than marked applied and lost. */
+		if (!venture_database_save(venture_context_get_database(self->context),
+		                           VENTURE_ENTITY(comment), &actor, &error))
+		{
+			venture_forge_event_clear(&event);
+			return venture_web_forge_ack(SOUP_STATUS_INTERNAL_SERVER_ERROR);
+		}
 	}
 
 	venture_forge_event_clear(&event);

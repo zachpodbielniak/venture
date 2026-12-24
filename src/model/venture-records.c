@@ -3117,16 +3117,16 @@ static const VentureFieldDecl venture_forge_rule_fields[] = {
 	VENTURE_FIELD("labels", "Labels",
 	              "Comma separated; applied to the forge issue",
 	              VENTURE_FIELD_KIND_STRING, VENTURE_COLUMN_FLAG_NONE),
-	VENTURE_FIELD("max-turns", "Turn limit", "0 uses the AI setting",
+	VENTURE_FIELD("max-turns", "Turn limit", "0 uses the setting, which is also the most",
 	              VENTURE_FIELD_KIND_INTEGER, VENTURE_COLUMN_FLAG_NONE),
 	VENTURE_FIELD("timeout-seconds", "Timeout",
-	              "Seconds a run may take; 0 uses the setting",
+	              "Seconds a run may take; 0 uses the setting, which is also the most",
 	              VENTURE_FIELD_KIND_INTEGER, VENTURE_COLUMN_FLAG_NONE),
 	/* The runaway guard. A webhook that fires on every comment, a rule
 	 * that opens a draft pull request each time, and a model that
 	 * comments back is a loop with a monthly invoice attached. */
 	VENTURE_FIELD("max-runs-per-day", "Daily limit",
-	              "Runs this rule may start in a day; 0 is unlimited",
+	              "Runs this rule may start in a day (UTC); 0 is unlimited",
 	              VENTURE_FIELD_KIND_INTEGER, VENTURE_COLUMN_FLAG_NONE),
 	VENTURE_FIELD("require-approval", "Ask before running",
 	              "A run is queued and waits for a person to start it",
