@@ -263,9 +263,52 @@ Nothing here ever merges. A draft pull request is a place to look at the work, w
 | =agent= | yes      | *no*               | nothing beyond a model key   |
 | =cli=   | yes      | yes                | =claude-code=, =opencode= or =grok-build= on the host |
 
-The in-process =agent= runner uses file tools VENTURE wrote, confined to the run's checkout: every path is canonicalised and anything resolving outside is refused. It has *no shell*, and that is the honest cost of running inside the server's own process — ai-glib's built-in tools accept absolute paths unchanged and its =bash= tool is a shell with the server's uid and the server's environment, which is one =env= away from every provider key and the session secret.
+The in-process =agent= runner uses file tools VENTURE wrote, confined to the run's checkout: every path is canonicalised and anything resolving outside is refused, and so is the repository's own storage ([[#runner-git][below]]). It has *no shell*, and that is the honest cost of running inside the server's own process — ai-glib's built-in tools accept absolute paths unchanged and its =bash= tool is a shell with the server's uid and the server's environment, which is one =env= away from every provider key and the session secret.
 
 The =cli= runner spawns a coding CLI in the checkout. It can do both because it is a separate process with its own permission model, and the command it may spawn has to appear in =forge.cli_allowed_commands=. That list is not optional: a rule names its command, a rule is editable by anybody who can edit rules, and without the list that is arbitrary command execution with a longer fuse than the shell tool the assistant is denied.
+
+** What the checkout is trusted with
+:PROPERTIES:
+:CUSTOM_ID: runner-git
+:END:
+
+An agent writes the files in its checkout, and the server then runs git there to commit them. Git's own configuration names programs -- a file-system monitor, hooks, content filters, diff drivers, a signature checker, an ssh command, a credential helper -- so an agent that could write =.git/config= could run anything as the server. Two things stand in the way, each enough by itself for the ways it covers:
+
+- *The file tools refuse a repository's storage*: any path with a =.git= component in any case, however it is spelled or linked to, whether a directory or the file that points at one, at any depth; and a directory that is a repository's storage under another name (a submodule's, a linked worktree's, a bare repository), including the write that would turn a directory into one. =.gitignore=, =.gitattributes= and =.github/= are ordinary files.
+- *The server's git does not read what the checkout says.* A run's repository is kept beside its checkout (=<checkout>.gitdir=), not in it, and every command names it, so a =.git= put into the checkout is not looked at. Hooks, the file-system monitor, signing, helpers and transports other than HTTPS and SSH are switched off on the command line as well, and the system's and the user's git configuration are not read. A =.gitattributes= can name a filter or a diff driver; the driver is a program only if the configuration says so, and that is out of reach. A run that leaves another repository anywhere inside the checkout fails before anything is added, naming it.
+
+The one other place the server runs git is the list of commits in the comment on a finished ticket's issue, read from the repository's *Workspace path*. That checkout is yours, with its own configuration; the command overrides the same settings and asks git for nothing that runs a filter or a driver.
+
+What this does not contain: the files themselves. A build script, a test or a =Makefile= an agent wrote is on the branch it pushes, and in the directory itself when a [[file:harness.org][session]] was opened on a checkout of yours. The server runs none of it; read it before you do, and before your CI does.
+
+** Limits
+:PROPERTIES:
+:CUSTOM_ID: run-limits
+:END:
+
+| Limit | On the rule | In the settings | =0= means |
+|-------+-------------+-----------------+-----------|
+| Turns a run may take | =max_turns= | =forge.run_max_turns= (40) | rule: the setting; setting: 40 |
+| Seconds a run may take | =timeout_seconds= | =forge.run_timeout= (1800) | rule: the setting; setting: 1800 |
+| Seconds one git command may take | -- | =forge.git_timeout= (600) | 600 |
+| Runs started in a day | =max_runs_per_day= | -- | no limit |
+| Runs going at once | -- | =forge.run_concurrency= (1) | 1 |
+
+- A rule can lower a setting and never raise it: =max_turns=60= under a setting of 40 is 40. Raise the setting first.
+- A run's time starts when the agent thread takes it up, and covers the clone, the model and the push. Past it the run is =failed= with a reason that says so, and whatever it was doing is stopped. So does running out of turns; nothing it had written is committed.
+- =max_runs_per_day= counts what the rule *started* since midnight UTC, however it ended -- a loop of failures is still a loop -- from the run records, so a restart does not reset it. The next one is refused with the count.
+- One run per ticket at a time: two would work on one branch, in one place.
+
+** Asking before running
+:PROPERTIES:
+:CUSTOM_ID: run-approval
+:END:
+
+A rule with =require_approval= writes the run down and stops there: =queued=, with no start time. It waits, across restarts, until somebody opens its page (=/e/forge_run/ID=) and presses /Start this run/, which is the =start= [[file:actions.org][action]] on =forge_run=:
+
+- *A person, signed in, with the editor role or above.* An API token is refused, whoever it belongs to: an agent holding one could otherwise start what it had queued. It may be the person who asked for the run.
+- *Everything is asked again*: that the rule is still there and enabled, the budgets, the rule's daily limit, the concurrency. A waiting run counts against neither of the last two. If the forge's credentials were changed since, the run is refused and has to be asked for again, because the record says which credential it was for.
+- One run waits per ticket; asking for a second is refused, naming the first. Cancelling the run ends the wait.
 
 * The webhook
 
@@ -434,7 +477,7 @@ venturectl create forge_rule name="Bugs, anywhere" forge_id=1 \
     prompt="Reproduce the bug first, then fix it. Add the test that would have caught it."
 #+end_src
 
-=max_runs_per_day= is the runaway guard. A webhook that fires on every comment, a rule that opens a draft pull request each time, and a model that comments back is a loop with a monthly invoice attached.
+=max_runs_per_day= is the runaway guard. A webhook that fires on every comment, a rule that opens a draft pull request each time, and a model that comments back is a loop with a monthly invoice attached. The other limits are under [[#run-limits][Limits]].
 
 ** 3. One repository held to a stricter standard
 
@@ -444,10 +487,10 @@ The forge-wide rule above, plus a narrower one on the repository that matters, s
 venturectl create forge_rule name="Bugs in venture itself" repo_id=1 \
     issue_type=bug all_issue_types=false enabled=true \
     runner=cli runner_command=claude outcome=push_branch \
-    require_approval=true max_turns=60
+    require_approval=true max_turns=20
 #+end_src
 
-A bug on repository 1 now resolves to this rule — CLI runner, no pull request, and a person has to start it. A bug anywhere else on the forge still gets rule 2.
+A bug on repository 1 now resolves to this rule — CLI runner, no pull request, half the turns, and a person has to start it ([[#run-approval][how]]). A bug anywhere else on the forge still gets rule 2.
 
 #+begin_src yaml
 forge:
@@ -476,8 +519,10 @@ A coding agent is a separate thing from the chat assistant, on a separate execut
 - *"Coding runs are turned off in settings"* — =forge.runs_enabled= is false, which is the default.
 - *A run fails immediately with a git error* — =git= is missing from the runtime image, or the clone URL is not reachable from the server. Check the clone base: cloning from the API host is the usual mistake, and it fails minutes into a run rather than when you saved the forge.
 - *An SSH clone hangs or is refused* — the server needs a key the forge accepts, and =GIT_TERMINAL_PROMPT= is off so git fails rather than waiting for a passphrase. In a container that means mounting a key and a =known_hosts=. An HTTPS clone base on the approved forge authority uses the bound access token, passed to git through an askpass helper so it never reaches the command line or =.git/config=.
+- *A run says it took longer than its time, or reached its turn limit* — see [[#run-limits][Limits]]. The checkout of a failed run stays under the state directory until the next run on the same ticket replaces it.
+- *A run stays =queued=* — its rule asks before running; start it from the run's page ([[#run-approval][how]]).
 - *A CLI run refuses to start* — the command is not in =forge.cli_allowed_commands=, or the binary is not in the image. See [[file:containers.org][Containers]].
-- *A run says =interrupted=* — the server stopped while it was going. Nothing is resumed automatically, because nobody observed how far it got. Start a new one when you have looked at the branch.
+- *A run says =interrupted=* — the server stopped while it was going. Nothing is resumed automatically, because nobody observed how far it got. Start a new one when you have looked at the branch. This is done when the server starts, for every run of its own that was queued or going, whether or not =forge.runs_enabled= is still on. A run [[*Runs done somewhere else][done somewhere else]] is left as it is -- its agent did not stop -- and so is one waiting for a person to start it. A server never does this to another's runs: only one runs against a database at a time.
 
 * Where things run
 :PROPERTIES:

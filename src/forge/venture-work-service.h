@@ -58,8 +58,10 @@ G_DECLARE_FINAL_TYPE(VentureWorkService, venture_work_service,
  * forge integration works without this.
  *
  * Any run left in flight by a previous process is reconciled here, before
- * the thread starts. Nothing is resumed: nobody observed how those runs
- * ended, so nothing may be concluded from them.
+ * the thread starts and whether or not runs are enabled. Nothing is
+ * resumed: nobody observed how those runs ended, so nothing may be
+ * concluded from them. A run done outside VENTURE and one waiting for a
+ * person to start it are not in flight here and are left as they are.
  *
  * Returns: (transfer full) (nullable): the service, or %NULL
  */
@@ -82,8 +84,13 @@ venture_work_service_new(
  * started when this returns and will not have started when the request that
  * called it has been answered -- that is the point.
  *
+ * When the rule asks before running, the run is only written down: queued,
+ * with no start time, until venture_work_service_start_waiting().
+ *
  * Refuses with %VENTURE_ERROR_CONFLICT when a run for that ticket is already
- * live, and with %VENTURE_ERROR_NOT_FOUND when no rule governs it.
+ * live or waiting, when as many runs as `forge.run_concurrency` allows are,
+ * and when the rule has started its runs for the day; with
+ * %VENTURE_ERROR_NOT_FOUND when no rule governs it.
  *
  * Returns: the run's id, or 0 on error
  */
@@ -96,11 +103,44 @@ venture_work_service_start_for_ticket(
 );
 
 /**
+ * venture_work_service_start_waiting:
+ * @self: a #VentureWorkService
+ * @run_id: a run its rule queued for a person to start
+ * @actor: (nullable): who is starting it, for the record
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Starts a run that was waiting because its rule has `require_approval`.
+ *
+ * The budget, the rule, its daily limit and the concurrency are asked
+ * again, as they are now. That the caller is a person is for the caller to
+ * have established; the `start` action on a run does.
+ *
+ * Returns: %TRUE if the run was handed to the agent thread
+ */
+gboolean
+venture_work_service_start_waiting(
+	VentureWorkService	 *self,
+	gint64			  run_id,
+	const VentureActor	 *actor,
+	GError			**error
+);
+
+/**
+ * venture_work_actions_register:
+ * @database: the database whose actions to add to
+ *
+ * Registers the `start` action on `forge_run`: the button on the run's page
+ * that starts a run waiting for a person.
+ */
+void
+venture_work_actions_register(VentureDatabase *database);
+
+/**
  * venture_work_service_cancel:
  * @self: a #VentureWorkService
  * @run_id: the run to stop
  *
- * Stops a run, queued or in flight. Always allowed and always idempotent: a
+ * Stops a run, waiting, queued or in flight. Always allowed and always idempotent: a
  * caller who wants a run stopped should not have to know how far it got.
  *
  * Returns: %TRUE if a run was found to stop

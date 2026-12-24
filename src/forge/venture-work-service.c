@@ -7,6 +7,8 @@
 
 #include "venture.h"
 #include "core/venture-fiber-private.h"
+#include "db/venture-database-context-private.h"
+#include "forge/venture-forge-git-private.h"
 
 #include <ai-glib.h>
 #include <glib/gstdio.h>
@@ -31,6 +33,9 @@ typedef struct
 	gint64	 ticket_id;
 
 	gchar	*workspace;
+	/* The repository's storage, beside the checkout and not in it: what
+	 * the agent can write is only ever the files. */
+	gchar	*gitdir;
 	gchar	*clone_url;
 	gchar	*base_branch;
 	gchar	*branch;
@@ -109,6 +114,15 @@ struct _VentureWorkService
 	GMutex		 lock;
 	GHashTable	*live;
 
+	/*
+	 * Tickets with a run starting or live, by ticket id. Taken before the
+	 * first read of a start and given back when the run's cleanup is
+	 * done, so it is what the concurrency limit counts: reads and saves
+	 * may let another request in, and two starts that had both looked at
+	 * @live would both pass.
+	 */
+	GHashTable	*tickets;
+
 	guint		 max_concurrent;
 	gboolean	 stopping;
 
@@ -138,6 +152,7 @@ venture_work_job_free(VentureWorkJob *job)
 
 	g_clear_object(&job->credentials);
 	g_free(job->workspace);
+	g_free(job->gitdir);
 	g_free(job->clone_url);
 
 	if (NULL != job->token)
@@ -353,7 +368,202 @@ venture_work_update_new(
 	return update;
 }
 
+/* --- Limits --------------------------------------------------------------- */
+
+/* The documented defaults, for a setting that is zero or less: a limit
+ * that was cleared is not the same as no limit at all, and nothing here
+ * may run forever. */
+#define VENTURE_WORK_RUN_TIMEOUT (1800)
+#define VENTURE_WORK_GIT_TIMEOUT (600)
+#define VENTURE_WORK_MAX_TURNS (40)
+
+/*
+ * One limit: the rule's own if it set one, never above the setting. A
+ * rule can lower a limit; the setting is the operator's ceiling.
+ */
+static gint
+venture_work_limit(
+	gint64	rule,
+	gint64	setting,
+	gint	fallback
+){
+	gint64 ceiling = (setting > 0) ? setting : fallback;
+
+	return (gint)MIN((rule > 0) ? MIN(rule, ceiling) : ceiling, G_MAXINT);
+}
+
+/*
+ * How long a run has. The timer is on the main context and not the agent
+ * thread's, because the agent thread is what a run occupies: a timer there
+ * would wait for the very thing it is meant to stop. Held by both, so it
+ * outlives whichever finishes first.
+ */
+typedef struct
+{
+	GCancellable	*cancellable;
+	GSource		*source;	/* agent thread only */
+	gint		 expired;
+} RunClock;
+
+static void
+run_clock_clear(gpointer data)
+{
+	RunClock *clock = data;
+
+	g_clear_object(&clock->cancellable);
+}
+
+static void
+run_clock_unref(gpointer data)
+{
+	g_atomic_rc_box_release_full(data, run_clock_clear);
+}
+
+static gboolean
+run_clock_expire(gpointer data)
+{
+	RunClock *clock = data;
+
+	/* A run somebody has already stopped was stopped, not timed out. */
+	if (!g_cancellable_is_cancelled(clock->cancellable))
+	{
+		g_atomic_int_set(&clock->expired, 1);
+		g_cancellable_cancel(clock->cancellable);
+	}
+	return G_SOURCE_REMOVE;
+}
+
+static RunClock *
+run_clock_start(
+	GCancellable	*cancellable,
+	gint		 seconds
+){
+	RunClock *clock = g_atomic_rc_box_new0(RunClock);
+
+	clock->cancellable = g_object_ref(cancellable);
+	clock->source = g_timeout_source_new_seconds((guint)seconds);
+	g_source_set_callback(clock->source, run_clock_expire,
+	                      g_atomic_rc_box_acquire(clock), run_clock_unref);
+	g_source_attach(clock->source, NULL);
+	return clock;
+}
+
+/* Stops the timer. Returns whether it had already gone off. */
+static gboolean
+run_clock_stop(RunClock *clock)
+{
+	if (NULL != clock->source)
+	{
+		g_source_destroy(clock->source);
+		g_clear_pointer(&clock->source, g_source_unref);
+	}
+	return 0 != g_atomic_int_get(&clock->expired);
+}
+
 /* --- git, on the agent thread -------------------------------------------- */
+
+/* One wait for a git process, on a context of its own. */
+typedef struct
+{
+	GMainLoop	*loop;
+	GCancellable	*cancellable;	/* stops this wait only */
+	gchar		*output;
+	GError		*error;
+	gboolean	 ok;
+	gboolean	 timed_out;
+} GitWait;
+
+static void
+git_wait_done(
+	GObject		*source,
+	GAsyncResult	*result,
+	gpointer	 data
+){
+	GitWait *wait = data;
+
+	wait->ok = g_subprocess_communicate_utf8_finish(G_SUBPROCESS(source),
+	                                                result, &wait->output,
+	                                                NULL, &wait->error);
+	g_main_loop_quit(wait->loop);
+}
+
+static gboolean
+git_wait_expire(gpointer data)
+{
+	GitWait *wait = data;
+
+	wait->timed_out = TRUE;
+	g_cancellable_cancel(wait->cancellable);
+	return G_SOURCE_REMOVE;
+}
+
+/* The outer cancellable went: from whichever thread cancelled it. */
+static void
+git_wait_cancelled(
+	GCancellable	*outer,
+	gpointer	 data
+){
+	(void)outer;
+	g_cancellable_cancel(data);
+}
+
+/*
+ * Waits for @process and its output, for at most @seconds and until
+ * @cancellable. On a context of its own, so nothing else the agent thread
+ * has queued runs inside the wait.
+ */
+static gboolean
+venture_work_git_wait(
+	GSubprocess	 *process,
+	GCancellable	 *cancellable,
+	const gchar	 *command,
+	gint		  seconds,
+	gchar		**out_output,
+	GError		**error
+){
+	g_autoptr(GMainContext) context = g_main_context_new();
+	g_autoptr(GSource) timer = NULL;
+	GitWait wait = { NULL, NULL, NULL, NULL, FALSE, FALSE };
+	gulong handler;
+
+	g_main_context_push_thread_default(context);
+	wait.loop = g_main_loop_new(context, FALSE);
+	wait.cancellable = g_cancellable_new();
+	timer = g_timeout_source_new_seconds((guint)seconds);
+	g_source_set_callback(timer, git_wait_expire, &wait, NULL);
+	g_source_attach(timer, context);
+
+	g_subprocess_communicate_utf8_async(process, NULL, wait.cancellable,
+	                                    git_wait_done, &wait);
+	handler = g_cancellable_connect(cancellable, G_CALLBACK(git_wait_cancelled),
+	                                g_object_ref(wait.cancellable),
+	                                g_object_unref);
+	g_main_loop_run(wait.loop);
+	g_cancellable_disconnect(cancellable, handler);
+
+	g_source_destroy(timer);
+	g_main_context_pop_thread_default(context);
+	g_main_loop_unref(wait.loop);
+	g_object_unref(wait.cancellable);
+
+	if (wait.ok)
+	{
+		*out_output = wait.output;
+		return TRUE;
+	}
+
+	g_free(wait.output);
+	if (wait.timed_out)
+	{
+		g_clear_error(&wait.error);
+		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_FAILED,
+		            "git %s took longer than %d seconds (forge.git_timeout) "
+		            "and was stopped", command, seconds);
+	}
+	else
+		g_propagate_error(error, wait.error);
+	return FALSE;
+}
 
 /*
  * Runs one git invocation and waits for it, on the agent context.
@@ -378,21 +588,32 @@ venture_work_git(
 	g_autoptr(GSubprocess) process = NULL;
 	g_autoptr(GPtrArray) argv = NULL;
 	g_autofree gchar *output = NULL;
+	g_autofree gchar *git_dir = NULL;
+	g_autofree gchar *work_tree = NULL;
+	g_auto(GStrv) env = NULL;
 	gsize i;
 	gboolean network = !g_strcmp0(args[0], "clone") || !g_strcmp0(args[0], "push");
 	if (!venture_forge_credentials_check(job->credentials, error)) return FALSE;
 
 	argv = g_ptr_array_new();
 	g_ptr_array_add(argv, job->git_path);
-	g_ptr_array_add(argv, (gpointer)"-c"); g_ptr_array_add(argv, (gpointer)"credential.helper=");
-	g_ptr_array_add(argv, (gpointer)"-c"); g_ptr_array_add(argv, (gpointer)"http.followRedirects=false");
-	g_ptr_array_add(argv, (gpointer)"-c"); g_ptr_array_add(argv, (gpointer)"http.sslVerify=true");
-	g_ptr_array_add(argv, (gpointer)"-c"); g_ptr_array_add(argv, (gpointer)"http.extraHeader=");
-	g_ptr_array_add(argv, (gpointer)"-c"); g_ptr_array_add(argv, (gpointer)"submodule.recurse=false");
-	g_ptr_array_add(argv, (gpointer)"-c"); g_ptr_array_add(argv, (gpointer)"core.hooksPath=/dev/null");
-	g_ptr_array_add(argv, (gpointer)"-c"); g_ptr_array_add(argv, (gpointer)"protocol.allow=never");
-	g_ptr_array_add(argv, (gpointer)"-c"); g_ptr_array_add(argv, (gpointer)"protocol.https.allow=always");
-	g_ptr_array_add(argv, (gpointer)"-c"); g_ptr_array_add(argv, (gpointer)"protocol.ssh.allow=always");
+	venture_forge_git_append_config(argv);
+
+	/*
+	 * In the checkout, the repository is named rather than found. The
+	 * agent writes in that directory, so what git would discover there is
+	 * the agent's word; the storage beside it is the one git cloned, with
+	 * the configuration git wrote, and no file tool reaches it. That is
+	 * also what makes a .gitattributes harmless: it can name a filter,
+	 * and only a configuration can say what the filter runs.
+	 */
+	if (NULL != cwd)
+	{
+		git_dir = g_strconcat("--git-dir=", job->gitdir, NULL);
+		work_tree = g_strconcat("--work-tree=", cwd, NULL);
+		g_ptr_array_add(argv, git_dir);
+		g_ptr_array_add(argv, work_tree);
+	}
 
 	for (i = 0; NULL != args[i]; i++)
 		g_ptr_array_add(argv, (gpointer)args[i]);
@@ -403,9 +624,8 @@ venture_work_git(
 	                                     G_SUBPROCESS_FLAGS_STDERR_MERGE);
 
 	g_subprocess_launcher_set_child_setup(launcher, venture_work_git_child_setup, NULL, NULL);
-	g_subprocess_launcher_unsetenv(launcher, "GIT_CONFIG_COUNT");
-	g_subprocess_launcher_unsetenv(launcher, "GIT_CONFIG_PARAMETERS");
-	g_subprocess_launcher_unsetenv(launcher, "VENTURE_FORGE_TOKEN");
+	env = venture_forge_git_environ();
+	g_subprocess_launcher_set_environ(launcher, env);
 	g_subprocess_launcher_setenv(launcher, "GIT_TRACE", "0", TRUE);
 	g_subprocess_launcher_setenv(launcher, "GIT_TRACE_CURL", "0", TRUE);
 	g_subprocess_launcher_setenv(launcher, "GIT_CURL_VERBOSE", "0", TRUE);
@@ -416,12 +636,8 @@ venture_work_git(
 	if (NULL != cwd)
 		g_subprocess_launcher_set_cwd(launcher, cwd);
 
-	/*
-	 * A git that cannot find a credential must fail rather than block
-	 * forever on a terminal read, and the server's own ~/.gitconfig and
-	 * ~/.ssh must not leak into a run.
-	 */
-	g_subprocess_launcher_setenv(launcher, "GIT_TERMINAL_PROMPT", "0", TRUE);
+	/* The server's own ~/.gitconfig must not leak into a run, nor its
+	 * desktop's ssh prompt. */
 	g_subprocess_launcher_setenv(launcher, "SSH_ASKPASS", "/bin/true", TRUE);
 
 	/*
@@ -472,7 +688,7 @@ venture_work_git(
 	if (NULL == process)
 		return FALSE;
 
-	if (!g_subprocess_communicate_utf8(process, NULL, venture_forge_credentials_get_cancellable(job->credentials), &output, NULL, error))
+	if (!venture_work_git_wait(process, venture_forge_credentials_get_cancellable(job->credentials), args[0], job->git_timeout, &output, error))
 	{
 		const gchar *pid = g_subprocess_get_identifier(process);
 		if (pid) (void)kill(-(pid_t)g_ascii_strtoll(pid, NULL, 10), SIGKILL);
@@ -496,86 +712,6 @@ venture_work_git(
 	}
 
 	return TRUE;
-}
-
-/*
- * Prepares the checkout a run works in.
- *
- * A plain clone of the one branch, not a mirror: a run touches one branch
- * and a shallow single-branch clone is the cheapest thing that can still
- * produce a mergeable commit.
- */
-static gboolean
-venture_work_prepare(
-	VentureWorkJob	 *job,
-	GError		**error
-){
-	const gchar *clone_args[8];
-	const gchar *branch_args[4];
-	gsize n = 0;
-
-	if (0 != g_mkdir_with_parents(job->workspace, 0700))
-	{
-		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_FAILED,
-		            "Cannot create the workspace at %s", job->workspace);
-		return FALSE;
-	}
-
-	/*
-	 * The askpass helper, written beside the checkout at 0700.
-	 *
-	 * A file rather than an inline -c option because every alternative
-	 * puts the token somewhere durable: argv, .git/config, or a
-	 * credential store. This one is readable only by this uid and is
-	 * removed with the workspace.
-	 */
-	if (!venture_string_is_empty(job->token))
-	{
-		g_autoptr(GError) local_error = NULL;
-		static const gchar *const helper =
-			"#!/bin/sh\n"
-			"case \"$1\" in\n"
-			"  \"Username for 'https://${VENTURE_FORGE_AUTHORITY}'\"*) printf '%s\\n' oauth2 ;;\n"
-			"  \"Password for 'https://oauth2@${VENTURE_FORGE_AUTHORITY}'\"*) printf '%s\\n' \"$VENTURE_FORGE_TOKEN\" ;;\n"
-			"  *) exit 1 ;;\n"
-			"esac\n";
-
-		g_clear_pointer(&job->askpass, g_free);
-		job->askpass = g_strconcat(job->workspace, ".askpass", NULL);
-
-		if (!g_file_set_contents_full(job->askpass, helper, -1, G_FILE_SET_CONTENTS_CONSISTENT, 0700, &local_error))
-		{
-			g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_FAILED,
-			            "Cannot write the credential helper: %s",
-			            local_error->message);
-			return FALSE;
-		}
-
-	}
-
-	clone_args[n++] = "clone";
-	clone_args[n++] = "--single-branch";
-
-	if (!venture_string_is_empty(job->base_branch))
-	{
-		clone_args[n++] = "--branch";
-		clone_args[n++] = job->base_branch;
-	}
-
-	clone_args[n++] = "--";
-	clone_args[n++] = job->clone_url;
-	clone_args[n++] = job->workspace;
-	clone_args[n] = NULL;
-
-	if (!venture_work_git(job, NULL, clone_args, NULL, error))
-		return FALSE;
-
-	branch_args[0] = "checkout";
-	branch_args[1] = "-b";
-	branch_args[2] = job->branch;
-	branch_args[3] = NULL;
-
-	return venture_work_git(job, job->workspace, branch_args, NULL, error);
 }
 
 /*
@@ -638,6 +774,107 @@ venture_work_remove_tree(
 	g_rmdir(path);
 }
 
+/* A checkout and its repository, which are one thing in two directories. */
+static void
+venture_work_remove_checkout(const VentureWorkJob *job)
+{
+	g_autofree gchar *root = g_path_get_dirname(job->workspace);
+
+	venture_work_remove_tree(job->workspace, root);
+	venture_work_remove_tree(job->gitdir, root);
+}
+
+/*
+ * Prepares the checkout a run works in.
+ *
+ * A plain clone of the one branch, not a mirror: a run touches one branch
+ * and a shallow single-branch clone is the cheapest thing that can still
+ * produce a mergeable commit.
+ *
+ * What an earlier run on the same branch left is cleared first. A failed
+ * run's tree is kept to be looked at until the next one wants the place,
+ * and git will not clone into a directory with anything in it.
+ */
+static gboolean
+venture_work_prepare(
+	VentureWorkJob	 *job,
+	GError		**error
+){
+	const gchar *clone_args[10];
+	const gchar *branch_args[4];
+	g_autofree gchar *separate = NULL;
+	gsize n = 0;
+
+	venture_work_remove_checkout(job);
+
+	if (0 != g_mkdir_with_parents(job->workspace, 0700))
+	{
+		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_FAILED,
+		            "Cannot create the workspace at %s", job->workspace);
+		return FALSE;
+	}
+
+	/*
+	 * The askpass helper, written beside the checkout at 0700.
+	 *
+	 * A file rather than an inline -c option because every alternative
+	 * puts the token somewhere durable: argv, .git/config, or a
+	 * credential store. This one is readable only by this uid and is
+	 * removed with the workspace.
+	 */
+	if (!venture_string_is_empty(job->token))
+	{
+		g_autoptr(GError) local_error = NULL;
+		static const gchar *const helper =
+			"#!/bin/sh\n"
+			"case \"$1\" in\n"
+			"  \"Username for 'https://${VENTURE_FORGE_AUTHORITY}'\"*) printf '%s\\n' oauth2 ;;\n"
+			"  \"Password for 'https://oauth2@${VENTURE_FORGE_AUTHORITY}'\"*) printf '%s\\n' \"$VENTURE_FORGE_TOKEN\" ;;\n"
+			"  *) exit 1 ;;\n"
+			"esac\n";
+
+		g_clear_pointer(&job->askpass, g_free);
+		job->askpass = g_strconcat(job->workspace, ".askpass", NULL);
+
+		if (!g_file_set_contents_full(job->askpass, helper, -1, G_FILE_SET_CONTENTS_CONSISTENT, 0700, &local_error))
+		{
+			g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_FAILED,
+			            "Cannot write the credential helper: %s",
+			            local_error->message);
+			return FALSE;
+		}
+
+	}
+
+	separate = g_strconcat("--separate-git-dir=", job->gitdir, NULL);
+	clone_args[n++] = "clone";
+	clone_args[n++] = "--single-branch";
+	/* No template: hooks and settings the host installs for people. */
+	clone_args[n++] = "--template=";
+	clone_args[n++] = separate;
+
+	if (!venture_string_is_empty(job->base_branch))
+	{
+		clone_args[n++] = "--branch";
+		clone_args[n++] = job->base_branch;
+	}
+
+	clone_args[n++] = "--";
+	clone_args[n++] = job->clone_url;
+	clone_args[n++] = job->workspace;
+	clone_args[n] = NULL;
+
+	if (!venture_work_git(job, NULL, clone_args, NULL, error))
+		return FALSE;
+
+	branch_args[0] = "checkout";
+	branch_args[1] = "-b";
+	branch_args[2] = job->branch;
+	branch_args[3] = NULL;
+
+	return venture_work_git(job, job->workspace, branch_args, NULL, error);
+}
+
 /* --- The run, on the agent thread ---------------------------------------- */
 
 typedef struct
@@ -658,6 +895,169 @@ venture_work_provider(const VentureWorkJob *job, GError **error)
 	return NULL;
 }
 
+/* What a model conversation came to. */
+typedef struct
+{
+	GMainLoop	*loop;
+	gchar		*reply;
+	GError		*error;
+} ExecuteWait;
+
+static void
+venture_work_execute_done(
+	GObject		*source,
+	GAsyncResult	*result,
+	gpointer	 data
+){
+	ExecuteWait *wait = data;
+
+	wait->reply = ai_tool_executor_run_finish(AI_TOOL_EXECUTOR(source), result,
+	                                          &wait->error);
+	g_main_loop_quit(wait->loop);
+}
+
+/*
+ * Runs the conversation to its end, or to @max_turns.
+ *
+ * ai_tool_executor_run() would do, but it takes no limit and applies its
+ * own. The loop is on the agent thread's context, as that call's is, so an
+ * interactive session is still answered while a run is thinking.
+ */
+static gchar *
+venture_work_execute(
+	AiToolExecutor	 *executor,
+	AiProvider	 *provider,
+	const gchar	 *prompt,
+	const gchar	 *system_prompt,
+	gint		  max_turns,
+	GCancellable	 *cancellable,
+	GError		**error
+){
+	ExecuteWait wait = { NULL, NULL, NULL };
+	GList *messages = NULL;
+
+	messages = g_list_append(messages, ai_message_new_user(prompt));
+	wait.loop = g_main_loop_new(g_main_context_get_thread_default(), FALSE);
+	ai_tool_executor_run_async(executor, provider, messages, system_prompt,
+	                           4096, max_turns, cancellable,
+	                           venture_work_execute_done, &wait);
+	g_main_loop_run(wait.loop);
+	g_main_loop_unref(wait.loop);
+	g_list_free_full(messages, g_object_unref);
+
+	if (NULL != wait.error)
+		g_propagate_error(error, wait.error);
+	return wait.reply;
+}
+
+/*
+ * Posts a run's last word.
+ *
+ * The clock is asked here, once, for every way a run can end: whatever step
+ * the time ran out in reported only that it was cancelled. Such an update
+ * carries no credentials, because the time limit cancelled the lease itself
+ * and checking it again would call the run cancelled by somebody.
+ */
+static void
+venture_work_finish(
+	RunData			*data,
+	RunClock		*clock,
+	VentureForgeRunState	 state,
+	const gchar		*summary,
+	const gchar		*failure
+){
+	VentureWorkJob *job = data->job;
+	VentureWorkUpdate *update;
+
+	if (run_clock_stop(clock))
+	{
+		update = venture_work_update_new(job->run_id,
+		                                 VENTURE_FORGE_RUN_STATE_FAILED);
+		update->failure_reason = g_strdup_printf(
+			"The run took longer than %d seconds and was abandoned",
+			job->timeout_seconds);
+	}
+	else
+	{
+		update = venture_work_update_new(job->run_id, state);
+		update->summary = g_strdup(summary);
+		update->failure_reason = g_strdup(failure);
+		update->credentials = g_object_ref(job->credentials);
+	}
+	update->finished = TRUE;
+	venture_work_service_post(data->self, update);
+}
+
+/*
+ * Commits what the agent changed, and pushes it if the rule says so.
+ *
+ * Nothing changing is a result, not a failure: a model that read the code
+ * and concluded there was nothing to do has answered the question.
+ */
+static gboolean
+venture_work_deliver(
+	VentureWorkJob	 *job,
+	const gchar	 *reply,
+	GError		**error
+){
+	static const gchar *const status_args[] = {
+		"status", "--porcelain", "--ignore-submodules=all", NULL
+	};
+	static const gchar *const add_args[] = { "add", "-A", NULL };
+	const gchar *commit_args[5];
+	const gchar *push_args[5];
+	g_autofree gchar *nested = NULL;
+	g_autofree gchar *status = NULL;
+	g_autofree gchar *subject = NULL;
+
+	/*
+	 * A repository inside the checkout was not cloned -- git checks none
+	 * out -- so it was made during the run, and `git add` would enter it
+	 * and use its configuration. The file tools refuse to make one; this
+	 * does not rely on that.
+	 */
+	nested = venture_forge_git_find_nested(job->workspace);
+	if (NULL != nested)
+	{
+		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_PERMISSION_DENIED,
+		            "The run left a git repository inside the checkout (%s), "
+		            "so nothing was committed", nested + strlen(job->workspace));
+		return FALSE;
+	}
+
+	if (!venture_work_git(job, job->workspace, status_args, &status, error))
+		return FALSE;
+	if (venture_string_is_empty(status))
+		return TRUE;
+
+	subject = g_strdup_printf("%.72s", reply);
+	g_strdelimit(subject, "\n\r", ' ');
+
+	if (!venture_work_git(job, job->workspace, add_args, NULL, error))
+		return FALSE;
+
+	commit_args[0] = "commit";
+	commit_args[1] = "--quiet";
+	commit_args[2] = "-m";
+	commit_args[3] = subject;
+	commit_args[4] = NULL;
+
+	if (!venture_work_git(job, job->workspace, commit_args, NULL, error))
+		return FALSE;
+
+	if (VENTURE_FORGE_RUN_OUTCOME_PUSH_BRANCH != job->outcome &&
+	    VENTURE_FORGE_RUN_OUTCOME_DRAFT_PR != job->outcome)
+		return TRUE;
+
+	push_args[0] = "push";
+	push_args[1] = "-u";
+	push_args[2] = "origin";
+	push_args[3] = job->branch;
+	push_args[4] = NULL;
+
+	return venture_work_git(job, job->workspace, push_args, NULL, error);
+}
+
 /*
  * Does the work, on the agent thread.
  *
@@ -675,11 +1075,12 @@ venture_work_run(gpointer user_data)
 	g_autoptr(AiToolExecutor) executor = NULL;
 	g_autoptr(GError) error = NULL;
 	g_autofree gchar *reply = NULL;
-	g_autofree gchar *workspace_root = NULL;
-	VentureWorkUpdate *update;
-	GList *messages = NULL;
+	RunClock *clock;
+	VentureWorkUpdate *branch_update;
 
-	workspace_root = g_path_get_dirname(job->workspace);
+	/* From here, not from when it was queued: waiting for another run to
+	 * finish is not time this one took. */
+	clock = run_clock_start(data->cancellable, job->timeout_seconds);
 
 	venture_work_service_post(self,
 		venture_work_update_new(job->run_id, VENTURE_FORGE_RUN_STATE_RUNNING));
@@ -687,37 +1088,25 @@ venture_work_run(gpointer user_data)
 	/* Prepare. */
 	if (!venture_work_prepare(job, &error))
 	{
-		update = venture_work_update_new(job->run_id,
-		                                 VENTURE_FORGE_RUN_STATE_FAILED);
-		update->failure_reason = g_strdup(error->message);
-		update->finished = TRUE;
-		update->credentials = g_object_ref(job->credentials);
-		venture_work_service_post(self, update);
-		venture_work_remove_tree(job->workspace, workspace_root);
-		return G_SOURCE_REMOVE;
+		venture_work_finish(data, clock, VENTURE_FORGE_RUN_STATE_FAILED, NULL,
+		                    error->message);
+		venture_work_remove_checkout(job);
+		goto out;
 	}
 
-	{
-		VentureWorkUpdate *branch_update;
-
-		branch_update = g_new0(VentureWorkUpdate, 1);
-		branch_update->run_id = job->run_id;
-		branch_update->branch = g_strdup(job->branch);
-		venture_work_service_post(self, branch_update);
-	}
+	branch_update = g_new0(VentureWorkUpdate, 1);
+	branch_update->run_id = job->run_id;
+	branch_update->branch = g_strdup(job->branch);
+	venture_work_service_post(self, branch_update);
 
 	provider = venture_work_provider(job, &error);
 
 	if (NULL == provider)
 	{
-		update = venture_work_update_new(job->run_id,
-		                                 VENTURE_FORGE_RUN_STATE_FAILED);
-		update->failure_reason = g_strdup(error->message);
-		update->finished = TRUE;
-		update->credentials = g_object_ref(job->credentials);
-		venture_work_service_post(self, update);
-		venture_work_remove_tree(job->workspace, workspace_root);
-		return G_SOURCE_REMOVE;
+		venture_work_finish(data, clock, VENTURE_FORGE_RUN_STATE_FAILED, NULL,
+		                    error->message);
+		venture_work_remove_checkout(job);
+		goto out;
 	}
 
 	/*
@@ -734,97 +1123,47 @@ venture_work_run(gpointer user_data)
 	if (VENTURE_FORGE_RUNNER_AGENT == job->runner)
 		venture_work_tools_register(executor, job->workspace);
 
-	messages = g_list_append(messages, ai_message_new_user(job->prompt));
-
-	reply = ai_tool_executor_run(executor, provider, messages,
-	                             job->system_prompt, 4096,
+	reply = venture_work_execute(executor, provider, job->prompt,
+	                             job->system_prompt, job->max_turns,
 	                             data->cancellable, &error);
-
-	g_list_free_full(messages, g_object_unref);
 
 	if (g_cancellable_is_cancelled(data->cancellable))
 	{
-		update = venture_work_update_new(job->run_id,
-		                                 VENTURE_FORGE_RUN_STATE_CANCELLED);
-		update->finished = TRUE;
-		update->credentials = g_object_ref(job->credentials);
-		venture_work_service_post(self, update);
-		venture_work_remove_tree(job->workspace, workspace_root);
-		return G_SOURCE_REMOVE;
+		/* Out of time keeps its tree, as any other failure does. */
+		gboolean expired = 0 != g_atomic_int_get(&clock->expired);
+
+		venture_work_finish(data, clock, VENTURE_FORGE_RUN_STATE_CANCELLED,
+		                    NULL, NULL);
+		if (!expired)
+			venture_work_remove_checkout(job);
+		goto out;
 	}
-
-	if (NULL == reply)
-	{
-		update = venture_work_update_new(job->run_id,
-		                                 VENTURE_FORGE_RUN_STATE_FAILED);
-		update->failure_reason = g_strdup((NULL != error) ? error->message
-		                                                  : "the run failed");
-		update->finished = TRUE;
-		update->credentials = g_object_ref(job->credentials);
-		venture_work_service_post(self, update);
-		return G_SOURCE_REMOVE;
-	}
-
-	/* Commit whatever changed. Nothing changing is a result, not a
-	 * failure: a model that read the code and concluded there was
-	 * nothing to do has answered the question. */
-	{
-		g_autofree gchar *status = NULL;
-		static const gchar *const status_args[] = {
-			"status", "--porcelain", NULL
-		};
-
-		if (!venture_work_git(job, job->workspace, status_args, &status, &error)) goto git_failed;
-		if (!venture_string_is_empty(status))
-		{
-			g_autofree gchar *subject = NULL;
-			const gchar *add_args[] = { "add", "-A", NULL };
-			const gchar *commit_args[6];
-
-			subject = g_strdup_printf("%.72s", reply);
-			g_strdelimit(subject, "\n\r", ' ');
-
-			if (!venture_work_git(job, job->workspace, add_args, NULL, &error)) goto git_failed;
-
-			commit_args[0] = "commit";
-			commit_args[1] = "-m";
-			commit_args[2] = subject;
-			commit_args[3] = NULL;
-
-			if (!venture_work_git(job, job->workspace, commit_args, NULL, &error)) goto git_failed;
-
-			if (VENTURE_FORGE_RUN_OUTCOME_PUSH_BRANCH == job->outcome ||
-			    VENTURE_FORGE_RUN_OUTCOME_DRAFT_PR == job->outcome)
-			{
-				const gchar *push_args[] = {
-					"push", "-u", "origin", job->branch, NULL
-				};
-
-				if (!venture_work_git(job, job->workspace, push_args, NULL, &error)) goto git_failed;
-			}
-		}
-	}
-
-	update = venture_work_update_new(job->run_id,
-	                                 VENTURE_FORGE_RUN_STATE_SUCCEEDED);
-	update->summary = g_strdup(reply);
-	update->finished = TRUE;
-	update->credentials = g_object_ref(job->credentials);
-	venture_work_service_post(self, update);
 
 	/* The tree is kept when the run failed and removed when it did not:
 	 * the usual reason to look at a checkout is that something went
 	 * wrong with it. */
-	venture_work_remove_tree(job->workspace, workspace_root);
+	if (NULL == reply)
+	{
+		venture_work_finish(data, clock, VENTURE_FORGE_RUN_STATE_FAILED, NULL,
+		                    (NULL != error) ? error->message
+		                                    : "the run failed");
+		goto out;
+	}
 
-	return G_SOURCE_REMOVE;
-git_failed:
-	update = venture_work_update_new(job->run_id, VENTURE_FORGE_RUN_STATE_FAILED);
-	update->failure_reason = g_strdup(error ? error->message : "git operation failed");
-	update->finished = TRUE;
-	update->credentials = g_object_ref(job->credentials);
-	venture_work_service_post(self, update);
+	if (!venture_work_deliver(job, reply, &error))
+	{
+		venture_work_finish(data, clock, VENTURE_FORGE_RUN_STATE_FAILED, NULL,
+		                    (NULL != error) ? error->message
+		                                    : "git operation failed");
+		goto out;
+	}
 
+	venture_work_finish(data, clock, VENTURE_FORGE_RUN_STATE_SUCCEEDED, reply,
+	                    NULL);
+	venture_work_remove_checkout(job);
+
+out:
+	run_clock_unref(clock);
 	return G_SOURCE_REMOVE;
 }
 
@@ -832,6 +1171,7 @@ typedef struct
 {
 	VentureWorkService *self;
 	gint64 run_id;
+	gint64 ticket_id;
 } RunCompletion;
 
 static void venture_work_run_completion_free(gpointer user_data)
@@ -847,6 +1187,7 @@ static void venture_work_run_completed_run(gpointer user_data)
 	RunCompletion *completion = user_data;
 	g_mutex_lock(&completion->self->lock);
 	g_hash_table_remove(completion->self->live, GINT_TO_POINTER(completion->run_id));
+	g_hash_table_remove(completion->self->tickets, GINT_TO_POINTER(completion->ticket_id));
 	g_mutex_unlock(&completion->self->lock);
 }
 
@@ -864,6 +1205,7 @@ static gboolean venture_work_run_completed(gpointer user_data)
 
 	moved->self = g_steal_pointer(&completion->self);
 	moved->run_id = completion->run_id;
+	moved->ticket_id = completion->ticket_id;
 	venture_fiber_serial_push(moved->self->apply_serial,
 	                          venture_context_get_database(moved->self->context),
 	                          venture_work_run_completed_run, moved,
@@ -878,6 +1220,7 @@ venture_work_run_free(gpointer user_data)
 	g_autoptr(GSource) source = g_idle_source_new();
 	completion->self = data->self;
 	completion->run_id = data->job->run_id;
+	completion->ticket_id = data->job->ticket_id;
 	g_clear_object(&data->cancellable);
 	venture_work_job_free(data->job);
 	g_free(data);
@@ -907,51 +1250,117 @@ venture_work_service_thread(gpointer user_data)
 /* --- Lifecycle ----------------------------------------------------------- */
 
 /*
- * Reconciles runs left in flight by a previous process.
+ * Whether @run is queued and waiting for a person to start it: a rule that
+ * asks before running recorded it, and nothing has. The start time is what
+ * tells it from a run that was on its way to the agent thread.
+ */
+static gboolean
+venture_work_run_waits(VentureEntity *run)
+{
+	g_autoptr(GDateTime) started = NULL;
+	VentureForgeRunState state = VENTURE_FORGE_RUN_STATE_QUEUED;
+	VentureForgeRunner runner = VENTURE_FORGE_RUNNER_AGENT;
+	gint64 rule_id = 0;
+
+	g_object_get(run, "state", &state, "runner", &runner, "rule-id", &rule_id,
+	             "started-at", &started, NULL);
+
+	return (VENTURE_FORGE_RUN_STATE_QUEUED == state) &&
+	       (VENTURE_FORGE_RUNNER_EXTERNAL != runner) && (0 != rule_id) &&
+	       (NULL == started);
+}
+
+/*
+ * Reconciles what a previous process left in flight.
  *
  * Nothing is resumed. A run whose outcome nobody observed may have pushed a
  * branch, opened a pull request, or done nothing at all, and re-running it
  * could repeat whichever of those it managed. Interrupted is its own state
  * for exactly that reason -- it is not a failure, it is an absence of
  * knowledge, and the operator decides what to do about it.
+ *
+ * Two kinds are left alone. A run done outside VENTURE is going on
+ * somewhere this process stopping did not touch, and its own agent says
+ * when it ends. A run waiting for a person to start it was never in flight.
+ *
+ * Another server sharing the database cannot lose its runs to this: a
+ * server holds the database's process lease (venture_process_lease) before
+ * it gets here, and a second one is refused at startup.
  */
 static void
-venture_work_service_reconcile(VentureWorkService *self)
+venture_work_service_reconcile(VentureContext *context)
 {
-	g_autoptr(VentureQuery) query = NULL;
+	VentureDatabase *database = venture_context_get_database(context);
+	g_autoptr(VentureAccessScope) internal = venture_access_policy_enter(
+		venture_database_get_access_policy(database), NULL);
+	g_autoptr(VentureQuery) runs_query = venture_query_new(VENTURE_TYPE_FORGE_RUN);
+	g_autoptr(VentureQuery) sessions_query = venture_query_new(VENTURE_TYPE_AGENT_SESSION);
+	g_autoptr(GPtrArray) live = g_ptr_array_new();
 	g_autoptr(GPtrArray) runs = NULL;
+	g_autoptr(GPtrArray) sessions = NULL;
+	g_autoptr(GDateTime) now = venture_time_now();
+	VentureActor actor;
 	guint i;
 
-	query = venture_query_new(VENTURE_TYPE_FORGE_RUN);
+	actor.kind = VENTURE_ACTOR_KIND_SYSTEM;
+	actor.name = "startup";
+	actor.prompt = NULL;
+	actor.request_id = NULL;
+	actor.approved_by = NULL;
 
-	if (!venture_query_add_filter_string(query, "state", VENTURE_FILTER_OP_IN,
-	                                     "queued", NULL))
-		return;
+	g_ptr_array_add(live, (gpointer)"queued");
+	g_ptr_array_add(live, (gpointer)"running");
+	if (venture_query_add_filter(runs_query, "state", VENTURE_FILTER_OP_IN,
+	                             live, NULL))
+	{
+		venture_query_set_limit(runs_query, 0);
+		runs = venture_database_find(database, runs_query, NULL);
+	}
 
-	runs = venture_database_find(venture_context_get_database(self->context),
-	                             query, NULL);
-
-	if (NULL == runs)
-		return;
-
-	for (i = 0; i < runs->len; i++)
+	for (i = 0; (NULL != runs) && (i < runs->len); i++)
 	{
 		VentureEntity *run = g_ptr_array_index(runs, i);
-		VentureActor actor;
+		g_autoptr(GError) error = NULL;
+		VentureForgeRunner runner = VENTURE_FORGE_RUNNER_AGENT;
+
+		g_object_get(run, "runner", &runner, NULL);
+		if ((VENTURE_FORGE_RUNNER_EXTERNAL == runner) ||
+		    venture_work_run_waits(run))
+			continue;
 
 		g_object_set(run, "state", VENTURE_FORGE_RUN_STATE_INTERRUPTED,
-		             "failure-reason",
+		             "finished-at", now, "failure-reason",
 		             "The server stopped while this run was in progress",
 		             NULL);
+		if (!venture_database_save(database, run, &actor, &error))
+			g_warning("venture_work_service: cannot reconcile run #%"
+			          G_GINT64_FORMAT ": %s", venture_entity_get_id(run),
+			          error->message);
+	}
 
-		actor.kind = VENTURE_ACTOR_KIND_SYSTEM;
-		actor.name = "startup";
-		actor.prompt = NULL;
-		actor.request_id = NULL;
-		actor.approved_by = NULL;
+	/* And a session whose turn died with the server: it would say
+	 * "working" for ever. Failed takes another turn, as after any other
+	 * turn that did not come back. */
+	if (venture_query_add_filter_string(sessions_query, "state",
+	                                    VENTURE_FILTER_OP_EQ, "working", NULL))
+	{
+		venture_query_set_limit(sessions_query, 0);
+		sessions = venture_database_find(database, sessions_query, NULL);
+	}
 
-		venture_database_save(venture_context_get_database(self->context),
-		                      run, &actor, NULL);
+	for (i = 0; (NULL != sessions) && (i < sessions->len); i++)
+	{
+		VentureEntity *session = g_ptr_array_index(sessions, i);
+		g_autoptr(GError) error = NULL;
+
+		g_object_set(session, "state", VENTURE_AGENT_SESSION_STATE_FAILED,
+		             "failure-reason",
+		             "The server stopped while this turn was in progress",
+		             NULL);
+		if (!venture_database_save(database, session, &actor, &error))
+			g_warning("venture_work_service: cannot reconcile session #%"
+			          G_GINT64_FORMAT ": %s", venture_entity_get_id(session),
+			          error->message);
 	}
 }
 
@@ -975,6 +1384,7 @@ venture_work_service_finalize(GObject *object)
 	g_clear_pointer(&self->agent_context, g_main_context_unref);
 	g_clear_pointer(&self->started, g_async_queue_unref);
 	g_clear_pointer(&self->live, g_hash_table_unref);
+	g_clear_pointer(&self->tickets, g_hash_table_unref);
 	g_clear_pointer(&self->session_live, g_hash_table_unref);
 	g_clear_pointer(&self->apply_serial, venture_fiber_serial_unref);
 	g_mutex_clear(&self->lock);
@@ -1028,6 +1438,7 @@ venture_work_service_init(VentureWorkService *self)
 	g_mutex_init(&self->lock);
 	self->live = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL,
 	                                   g_object_unref);
+	self->tickets = g_hash_table_new(g_direct_hash, g_direct_equal);
 	self->session_live = g_hash_table_new_full(g_direct_hash, g_direct_equal,
 	                                           NULL, g_object_unref);
 	self->max_concurrent = 1;
@@ -1044,6 +1455,17 @@ static void venture_work_modules_changed(VentureModuleRegistry *modules, gpointe
 	g_hash_table_iter_init(&iter, self->live);
 	while (g_hash_table_iter_next(&iter, NULL, &value)) g_cancellable_cancel(value);
 	g_mutex_unlock(&self->lock);
+}
+
+/* Where the database's own actions find the service. Weak: the context
+ * owns it, and an action outlives a service that was turned off. */
+#define VENTURE_WORK_SERVICE_KEY "venture-work-service"
+
+static void
+work_service_ref_free(gpointer data)
+{
+	g_weak_ref_clear(data);
+	g_free(data);
 }
 
 VentureWorkService *
@@ -1068,6 +1490,11 @@ venture_work_service_new(
 		return NULL;
 	}
 
+	/* Before the thread exists, so nothing races with it; and before the
+	 * switch is asked, because turning runs off and restarting is how a
+	 * run that will not stop gets stopped. */
+	venture_work_service_reconcile(context);
+
 	if (!runs_enabled)
 	{
 		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_CONFIG,
@@ -1079,9 +1506,14 @@ venture_work_service_new(
 	self->context = g_object_ref(context);
 	g_signal_connect_object(venture_context_get_modules(context), "changed", G_CALLBACK(venture_work_modules_changed), self, 0);
 	self->max_concurrent = (concurrency > 0) ? (guint)concurrency : 1;
+	{
+		GWeakRef *ref = g_new0(GWeakRef, 1);
 
-	/* Before the thread exists, so nothing races with it. */
-	venture_work_service_reconcile(self);
+		g_weak_ref_init(ref, self);
+		g_object_set_data_full(G_OBJECT(venture_context_get_database(context)),
+		                       VENTURE_WORK_SERVICE_KEY, ref,
+		                       work_service_ref_free);
+	}
 
 	self->agent_context = g_main_context_new();
 	self->agent_loop = g_main_loop_new(self->agent_context, FALSE);
@@ -1115,7 +1547,12 @@ venture_work_service_cancel(
 	VentureWorkService	*self,
 	gint64			 run_id
 ){
+	VentureDatabase *database;
+	g_autoptr(VentureEntity) run = NULL;
+	g_autoptr(GDateTime) now = NULL;
+	g_autoptr(GError) error = NULL;
 	GCancellable *cancellable;
+	VentureActor actor;
 
 	g_return_val_if_fail(VENTURE_IS_WORK_SERVICE(self), FALSE);
 
@@ -1127,60 +1564,324 @@ venture_work_service_cancel(
 
 	g_mutex_unlock(&self->lock);
 
-	return (NULL != cancellable);
+	if (NULL != cancellable)
+		return TRUE;
+
+	/* One that waits for somebody to start it has no thread to stop: the
+	 * record is all there is, and it is told here. */
+	database = venture_context_get_database(self->context);
+	run = venture_database_get(database, VENTURE_TYPE_FORGE_RUN, run_id, NULL);
+	if (NULL == run || !venture_work_run_waits(run))
+		return FALSE;
+
+	actor.kind = VENTURE_ACTOR_KIND_SYSTEM;
+	actor.name = "forge-run";
+	actor.prompt = NULL;
+	actor.request_id = NULL;
+	actor.approved_by = NULL;
+	now = venture_time_now();
+	g_object_set(run, "state", VENTURE_FORGE_RUN_STATE_CANCELLED,
+	             "finished-at", now, NULL);
+	if (!venture_database_save(database, run, &actor, &error))
+	{
+		g_warning("venture_work_service: cannot cancel run #%"
+		          G_GINT64_FORMAT ": %s", run_id, error->message);
+		return FALSE;
+	}
+	return TRUE;
 }
 
-gint64
-venture_work_service_start_for_ticket(
+/*
+ * Takes @ticket_id's place among the runs, if there is one to take.
+ * venture_work_release() gives it back; a run that started gives it back
+ * itself, when it is over.
+ */
+static gboolean
+venture_work_reserve(
 	VentureWorkService	 *self,
 	gint64			  ticket_id,
-	const gchar		 *requested_by,
 	GError			**error
 ){
-	g_autoptr(VentureEntity) ticket = NULL;
-	g_autoptr(VentureEntity) repo = NULL;
-	g_autoptr(VentureForgeRule) rule = NULL;
-	g_autoptr(VentureForgeRun) run = NULL;
+	const gchar *refusal = NULL;
+
+	g_mutex_lock(&self->lock);
+	/* Two runs on one ticket would work on one branch, in one place. */
+	if (g_hash_table_contains(self->tickets, GINT_TO_POINTER(ticket_id)))
+		refusal = "A run for that ticket is already going";
+	else if (g_hash_table_size(self->tickets) >= self->max_concurrent)
+		refusal = "Too many runs are already going";
+	else
+		g_hash_table_add(self->tickets, GINT_TO_POINTER(ticket_id));
+	g_mutex_unlock(&self->lock);
+
+	if (NULL == refusal)
+		return TRUE;
+	g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT, refusal);
+	return FALSE;
+}
+
+static void
+venture_work_release(
+	VentureWorkService	*self,
+	gint64			 ticket_id
+){
+	g_mutex_lock(&self->lock);
+	g_hash_table_remove(self->tickets, GINT_TO_POINTER(ticket_id));
+	g_mutex_unlock(&self->lock);
+}
+
+/*
+ * Whether @rule may start another run today.
+ *
+ * Counted from the records, so a restart forgets nothing, and since
+ * midnight UTC, which is where a daily budget's window starts too. Every
+ * start counts, however it ended: what the limit guards against is a loop,
+ * and a loop of failures is one. A run still waiting for a person has not
+ * started and does not count.
+ */
+static gboolean
+venture_work_rule_allows_today(
+	VentureWorkService	 *self,
+	VentureEntity		 *rule,
+	GError			**error
+){
+	VentureDatabase *database = venture_context_get_database(self->context);
+	/* Every run of the rule, whoever may read them. */
+	g_autoptr(VentureAccessScope) internal = venture_access_policy_enter(
+		venture_database_get_access_policy(database), NULL);
+	g_autoptr(VentureQuery) query = NULL;
 	g_autoptr(GDateTime) now = NULL;
-	g_autofree gchar *title = NULL;
-	g_autofree gchar *description = NULL;
+	g_autoptr(GDateTime) utc = NULL;
+	g_autoptr(GDateTime) midnight = NULL;
+	g_autoptr(GError) local = NULL;
+	g_autofree gchar *since = NULL;
+	gint64 limit = 0;
+	gint64 count;
+
+	g_object_get(rule, "max-runs-per-day", &limit, NULL);
+	if (limit <= 0)
+		return TRUE;
+
+	now = venture_time_now();
+	utc = g_date_time_to_utc(now);
+	midnight = g_date_time_new_utc(g_date_time_get_year(utc),
+	                               g_date_time_get_month(utc),
+	                               g_date_time_get_day_of_month(utc),
+	                               0, 0, 0);
+	since = venture_time_to_string(midnight);
+
+	query = venture_query_new(VENTURE_TYPE_FORGE_RUN);
+	if (!venture_query_add_filter_int(query, "rule-id", VENTURE_FILTER_OP_EQ,
+	                                  venture_entity_get_id(rule), error) ||
+	    !venture_query_add_filter_string(query, "started-at",
+	                                     VENTURE_FILTER_OP_GTE, since, error))
+		return FALSE;
+	venture_query_set_include_deleted(query, TRUE);
+
+	count = venture_database_count(database, query, &local);
+	if (NULL != local)
+	{
+		g_propagate_error(error, g_steal_pointer(&local));
+		return FALSE;
+	}
+	if (count < limit)
+		return TRUE;
+
+	g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT,
+	            "That rule has started %" G_GINT64_FORMAT " of the %"
+	            G_GINT64_FORMAT " runs it may start in a day (UTC)", count,
+	            limit);
+	return FALSE;
+}
+
+/* Refuses a second run waiting on one ticket: starting both would do the
+ * work twice, and a caller that asks in a loop would fill the page. */
+static gboolean
+venture_work_none_waiting(
+	VentureWorkService	 *self,
+	gint64			  ticket_id,
+	GError			**error
+){
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_FORGE_RUN);
+	g_autoptr(GPtrArray) runs = NULL;
+	guint i;
+
+	if (!venture_query_add_filter_int(query, "ticket-id", VENTURE_FILTER_OP_EQ,
+	                                  ticket_id, error) ||
+	    !venture_query_add_filter_string(query, "state", VENTURE_FILTER_OP_EQ,
+	                                     "queued", error))
+		return FALSE;
+	venture_query_set_limit(query, 0);
+	runs = venture_database_find(venture_context_get_database(self->context),
+	                             query, error);
+	if (NULL == runs)
+		return FALSE;
+
+	for (i = 0; i < runs->len; i++)
+	{
+		if (!venture_work_run_waits(g_ptr_array_index(runs, i)))
+			continue;
+		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT,
+		            "Run #%" G_GINT64_FORMAT " on that ticket is already "
+		            "waiting for somebody to start it",
+		            venture_entity_get_id(g_ptr_array_index(runs, i)));
+		return FALSE;
+	}
+	return TRUE;
+}
+
+/*
+ * Everything git needs to check out @repo, for work belonging to
+ * @organization_id: where from, as whom, and with which credential. Reads
+ * records and settings, so it happens on the main thread; the caller says
+ * where the checkout goes and which branch it is on.
+ */
+static VentureWorkJob *
+venture_work_checkout_new(
+	VentureWorkService	 *self,
+	VentureEntity		 *repo,
+	gint64			  organization_id,
+	GError			**error
+){
+	VentureDatabase *database = venture_context_get_database(self->context);
+	g_autoptr(VentureEntity) forge = NULL;
+	g_autoptr(VentureForgeCredentials) credentials = NULL;
 	g_autofree gchar *repo_name = NULL;
-	g_autofree gchar *prefix = NULL;
 	g_autofree gchar *default_branch = NULL;
 	g_autofree gchar *repo_clone_url = NULL;
 	g_autofree gchar *forge_clone_base = NULL;
 	g_autofree gchar *forge_base_url = NULL;
-	g_autofree gchar *resolved_clone = NULL;
-	g_autoptr(VentureForgeCredentials) credentials = NULL;
-	g_autoptr(VentureEntity) forge = NULL;
-	g_autofree gchar *rule_prompt = NULL;
-	g_autofree gchar *state_dir_setting = NULL;
+	g_autofree gchar *clone_url = NULL;
 	VentureWorkJob *job;
-	RunData *data;
-	VentureActor actor;
-	VentureIssueType issue_type = VENTURE_ISSUE_TYPE_TASK;
-	VentureForgeRunner runner = VENTURE_FORGE_RUNNER_AGENT;
-	VentureForgeRunOutcome outcome = VENTURE_FORGE_RUN_OUTCOME_DRAFT_PR;
-	gint64 repo_id = 0;
 	gint64 forge_id = 0;
-	gint64 max_turns = 0;
+	gint64 git_timeout = 0;
 
-	g_return_val_if_fail(VENTURE_IS_WORK_SERVICE(self), 0);
+	g_object_get(repo, "name", &repo_name, "default-branch", &default_branch,
+	             "clone-url", &repo_clone_url, "forge-id", &forge_id, NULL);
 
-	g_mutex_lock(&self->lock);
-
-	if (g_hash_table_size(self->live) >= self->max_concurrent)
+	forge = venture_database_get(database, VENTURE_TYPE_FORGE, forge_id, error);
+	if (NULL == forge)
 	{
-		g_mutex_unlock(&self->lock);
-		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT,
-		                    "Too many runs are already going");
-		return 0;
+		if (NULL != error && NULL == *error)
+			g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND,
+			            "The forge of \"%s\" is not there", repo_name);
+		return NULL;
 	}
 
-	g_mutex_unlock(&self->lock);
+	g_object_get(forge, "clone-base-url", &forge_clone_base,
+	             "base-url", &forge_base_url, NULL);
+	credentials = venture_forge_credentials_acquire(database, forge_id, error);
+	if (NULL == credentials)
+		return NULL;
+	if (organization_id != venture_entity_get_organization_id(repo) ||
+	    organization_id != venture_entity_get_organization_id(forge))
+	{
+		g_set_error_literal(error, VENTURE_ERROR,
+		                    VENTURE_ERROR_PERMISSION_DENIED,
+		                    "Run sources must belong to one organization");
+		return NULL;
+	}
 
-	ticket = venture_database_get(venture_context_get_database(self->context),
-	                              VENTURE_TYPE_TICKET, ticket_id, error);
+	/*
+	 * Where git clones from, which is routinely not where the API lives:
+	 * a Forgejo behind a reverse proxy answers HTTPS on one host and SSH
+	 * on another. Composed from the repository's own URL if it has one,
+	 * then the forge's clone base, then the API base.
+	 */
+	clone_url = venture_forge_clone_url(repo_clone_url, forge_clone_base,
+	                                    forge_base_url, repo_name);
+	if (NULL == clone_url)
+	{
+		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_CONFIG,
+		            "Cannot work out where to clone \"%s\" from; set a "
+		            "clone base on the forge or a clone URL on the "
+		            "repository", repo_name);
+		return NULL;
+	}
+	if (!venture_forge_credentials_check_clone(credentials, clone_url, error))
+		return NULL;
+
+	job = g_new0(VentureWorkJob, 1);
+	job->credentials = g_steal_pointer(&credentials);
+	job->clone_url = g_steal_pointer(&clone_url);
+	job->base_branch = g_steal_pointer(&default_branch);
+	/* Only for an HTTPS clone: over SSH the key agent answers and the
+	 * helper is never called. */
+	if (!g_ascii_strncasecmp(job->clone_url, "https://", 8))
+		job->token = g_strdup(venture_forge_credentials_get_token(job->credentials));
+
+	g_object_get(venture_context_get_config(self->context),
+	             "forge-git-path", &job->git_path,
+	             "forge-git-author-name", &job->git_author_name,
+	             "forge-git-author-email", &job->git_author_email,
+	             "forge-git-timeout", &git_timeout, NULL);
+	job->git_timeout = venture_work_limit(0, git_timeout,
+	                                      VENTURE_WORK_GIT_TIMEOUT);
+	return job;
+}
+
+/* The provider's own settings, resolved for whoever is asking. */
+static void
+venture_work_job_set_provider(
+	VentureWorkService	*self,
+	VentureWorkJob		*job,
+	gint64			 organization_id
+){
+	VentureDatabase *database = venture_context_get_database(self->context);
+	g_autoptr(GError) error = NULL;
+
+	job->configured_provider = venture_ai_provider_service_create_provider(
+		venture_ai_provider_service_get(database), organization_id, "coding",
+		venture_access_policy_get_actor(venture_database_get_access_policy(database)),
+		&error);
+	if (NULL == job->configured_provider)
+		job->provider_failure = g_strdup(error->message);
+	job->provider = g_strdup((NULL != job->configured_provider)
+		? ai_provider_get_name(job->configured_provider) : "unconfigured");
+}
+
+/*
+ * Writes the run down and, unless it is to wait, hands it to the agent
+ * thread. @run is a waiting run being started, or NULL for a new one.
+ *
+ * Every refusal is asked again when a waiting run starts: it may have
+ * waited a week, and the budget, the daily limit and the rule are today's.
+ *
+ * Returns: the run's id, or 0 on error
+ */
+static gint64
+venture_work_begin(
+	VentureWorkService	 *self,
+	gint64			  ticket_id,
+	VentureEntity		 *waiting,
+	const VentureActor	 *actor,
+	GError			**error
+){
+	VentureDatabase *database = venture_context_get_database(self->context);
+	g_autoptr(VentureEntity) ticket = NULL;
+	g_autoptr(VentureEntity) repo = NULL;
+	g_autoptr(VentureEntity) rule = NULL;
+	g_autoptr(VentureEntity) run = NULL;
+	g_autoptr(GDateTime) now = NULL;
+	g_autofree gchar *title = NULL;
+	g_autofree gchar *description = NULL;
+	g_autofree gchar *prefix = NULL;
+	g_autofree gchar *rule_prompt = NULL;
+	VentureWorkJob *job = NULL;
+	RunData *data;
+	VentureIssueType issue_type = VENTURE_ISSUE_TYPE_TASK;
+	gboolean require_approval = FALSE;
+	gboolean saved;
+	gint64 repo_id = 0;
+	gint64 rule_id = 0;
+	gint64 rule_turns = 0;
+	gint64 rule_timeout = 0;
+	gint64 max_turns = 0;
+	gint64 timeout = 0;
+	gint64 run_id;
+
+	ticket = venture_database_get(database, VENTURE_TYPE_TICKET, ticket_id,
+	                              error);
 
 	if (NULL == ticket)
 		return 0;
@@ -1200,125 +1901,149 @@ venture_work_service_start_for_ticket(
 	if (!venture_factory_budget_allows_run(self->context, repo_id, error))
 		return 0;
 
-	rule = venture_forge_rule_resolve(venture_context_get_database(self->context),
-	                                  repo_id, issue_type, NULL);
-
-	if (NULL == rule)
+	if (NULL == waiting)
 	{
-		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND,
-		                    "No rule covers that ticket, so nothing runs");
-		return 0;
+		rule = (VentureEntity *)venture_forge_rule_resolve(database, repo_id,
+		                                                   issue_type, NULL);
+
+		if (NULL == rule)
+		{
+			g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND,
+			                    "No rule covers that ticket, so nothing runs");
+			return 0;
+		}
+	}
+	else
+	{
+		gboolean enabled = FALSE;
+
+		/* The rule that asked, not whichever would answer now: it is
+		 * the one the person is agreeing to. */
+		g_object_get(waiting, "rule-id", &rule_id, NULL);
+		rule = venture_database_get(database, VENTURE_TYPE_FORGE_RULE,
+		                            rule_id, NULL);
+		if (NULL != rule)
+			g_object_get(rule, "enabled", &enabled, NULL);
+		if (NULL == rule || venture_entity_is_deleted(rule) || !enabled)
+		{
+			g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT,
+			                    "The rule that queued this run is gone or "
+			                    "switched off; cancel the run");
+			return 0;
+		}
 	}
 
-	g_object_get(rule, "runner", &runner, "outcome", &outcome,
-	             "max-turns", &max_turns, "prompt", &rule_prompt, NULL);
+	g_object_get(rule, "max-turns", &rule_turns, "timeout-seconds",
+	             &rule_timeout, "require-approval", &require_approval,
+	             "prompt", &rule_prompt, NULL);
 
-	repo = venture_database_get(venture_context_get_database(self->context),
-	                            VENTURE_TYPE_FORGE_REPO, repo_id, error);
+	repo = venture_database_get(database, VENTURE_TYPE_FORGE_REPO, repo_id,
+	                            error);
 
 	if (NULL == repo)
 		return 0;
 
-	g_object_get(repo, "name", &repo_name, "branch-prefix", &prefix,
-	             "default-branch", &default_branch,
-	             "clone-url", &repo_clone_url, "forge-id", &forge_id, NULL);
-
-	forge = venture_database_get(venture_context_get_database(self->context),
-	                             VENTURE_TYPE_FORGE, forge_id, error);
-
-	if (NULL == forge)
+	g_object_get(repo, "branch-prefix", &prefix, NULL);
+	job = venture_work_checkout_new(self, repo,
+	                                venture_entity_get_organization_id(ticket),
+	                                error);
+	if (NULL == job)
 		return 0;
-
-	g_object_get(forge, "clone-base-url", &forge_clone_base,
-	             "base-url", &forge_base_url, NULL);
-	credentials = venture_forge_credentials_acquire(venture_context_get_database(self->context), forge_id, error);
-	if (!credentials) return 0;
-	if (venture_entity_get_organization_id(ticket) != venture_entity_get_organization_id(repo) ||
-		venture_entity_get_organization_id(repo) != venture_entity_get_organization_id(forge))
-	{ g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_PERMISSION_DENIED, "Run sources must belong to one organization"); return 0; }
-	resolved_clone = venture_forge_clone_url(repo_clone_url, forge_clone_base, forge_base_url, repo_name);
-	if (!venture_forge_credentials_check_clone(credentials, resolved_clone, error)) return 0;
-
-	now = g_date_time_new_now_utc();
-
-	run = venture_forge_run_new();
-	venture_entity_set_organization_id(VENTURE_ENTITY(run),
-		venture_entity_get_organization_id(ticket));
-	g_object_set(run,
-	             "connection-id", venture_forge_credentials_get_connection_id(credentials),
-	             "credential-version", venture_forge_credentials_get_connection_version(credentials),
-	             "ticket-id", ticket_id,
-	             "rule-id", venture_entity_get_id(VENTURE_ENTITY(rule)),
-	             "state", VENTURE_FORGE_RUN_STATE_QUEUED,
-	             "runner", runner,
-	             "outcome", outcome,
-	             "started-at", now,
-	             NULL);
-
-	actor.kind = VENTURE_ACTOR_KIND_USER;
-	actor.name = requested_by;
-	actor.prompt = NULL;
-	actor.request_id = NULL;
-	actor.approved_by = NULL;
-
-	if (!venture_database_save(venture_context_get_database(self->context),
-	                           VENTURE_ENTITY(run), &actor, error))
-		return 0;
-
-	job = g_new0(VentureWorkJob, 1);
-	job->credentials = g_steal_pointer(&credentials);
-	job->run_id = venture_entity_get_id(VENTURE_ENTITY(run));
 	job->ticket_id = ticket_id;
-	job->runner = runner;
-	job->outcome = outcome;
-	job->max_turns = (gint)max_turns;
+
+	if (NULL == waiting)
+	{
+		run = VENTURE_ENTITY(venture_forge_run_new());
+		venture_entity_set_organization_id(run,
+			venture_entity_get_organization_id(ticket));
+		g_object_get(rule, "runner", &job->runner, "outcome", &job->outcome,
+		             NULL);
+		g_object_set(run,
+		             "connection-id", venture_forge_credentials_get_connection_id(job->credentials),
+		             "credential-version", venture_forge_credentials_get_connection_version(job->credentials),
+		             "ticket-id", ticket_id,
+		             "rule-id", venture_entity_get_id(rule),
+		             "state", VENTURE_FORGE_RUN_STATE_QUEUED,
+		             "runner", job->runner,
+		             "outcome", job->outcome,
+		             NULL);
+	}
+	else
+	{
+		gint64 connection_id = 0;
+		gint64 credential_version = 0;
+
+		run = g_object_ref(waiting);
+		g_object_get(run, "runner", &job->runner, "outcome", &job->outcome,
+		             "connection-id", &connection_id,
+		             "credential-version", &credential_version, NULL);
+		/* The record says which credential it was queued for, and is
+		 * evidence: it cannot be made to say another. */
+		if (connection_id != venture_forge_credentials_get_connection_id(job->credentials) ||
+		    credential_version != venture_forge_credentials_get_connection_version(job->credentials))
+		{
+			g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT,
+			                    "The forge's credentials changed since this "
+			                    "run was queued; cancel it and run the agent "
+			                    "again");
+			venture_work_job_free(job);
+			return 0;
+		}
+	}
+
+	/* The gate: written down, with no start time, and left there. It takes
+	 * no place among the runs and no share of the day until it starts. */
+	if (NULL == waiting && require_approval)
+	{
+		venture_work_job_free(job);
+		venture_database_turn_take(database);
+		saved = venture_work_none_waiting(self, ticket_id, error) &&
+		        venture_database_save(database, run, actor, error);
+		venture_database_turn_give(database);
+		return saved ? venture_entity_get_id(run) : 0;
+	}
+
+	if (!venture_work_reserve(self, ticket_id, error))
+	{
+		venture_work_job_free(job);
+		return 0;
+	}
+
+	/* Counted and recorded in one turn, so that two starts at once cannot
+	 * both be the last one of the day. */
+	now = venture_time_now();
+	g_object_set(run, "started-at", now, NULL);
+	venture_database_turn_take(database);
+	saved = venture_work_rule_allows_today(self, rule, error) &&
+	        venture_database_save(database, run, actor, error);
+	venture_database_turn_give(database);
+	if (!saved)
+	{
+		venture_work_release(self, ticket_id);
+		venture_work_job_free(job);
+		return 0;
+	}
+
+	run_id = venture_entity_get_id(run);
+	job->run_id = run_id;
 
 	g_object_get(venture_context_get_config(self->context),
-	             "forge-git-path", &job->git_path,
-	             "forge-git-author-name", &job->git_author_name,
-	             "forge-git-author-email", &job->git_author_email,
-	             "state-dir", &state_dir_setting,
-	             NULL);
+	             "forge-run-timeout", &timeout,
+	             "forge-run-max-turns", &max_turns, NULL);
+	job->timeout_seconds = venture_work_limit(rule_timeout, timeout,
+	                                          VENTURE_WORK_RUN_TIMEOUT);
+	job->max_turns = venture_work_limit(rule_turns, max_turns,
+	                                    VENTURE_WORK_MAX_TURNS);
 
 	job->branch = venture_forge_branch_name(NULL, prefix, issue_type,
 	                                        ticket_id, 0, title);
-	job->base_branch = g_strdup(default_branch);
-
-	/*
-	 * Where git clones from, which is routinely not where the API lives:
-	 * a Forgejo behind a reverse proxy answers HTTPS on one host and SSH
-	 * on another. Composed from the repository's own URL if it has one,
-	 * then the forge's clone base, then the API base.
-	 */
-	job->clone_url = g_steal_pointer(&resolved_clone);
-
-	if (NULL == job->clone_url)
-	{
-		venture_work_job_free(job);
-		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_CONFIG,
-		            "Cannot work out where to clone \"%s\" from; set a "
-		            "clone base on the forge or a clone URL on the "
-		            "repository", repo_name);
-		return 0;
-	}
-
-	/* Only for an HTTPS clone: over SSH the key agent answers and the
-	 * helper is never called. */
-	if (!g_ascii_strncasecmp(job->clone_url, "https://", 8))
-		job->token = g_strdup(venture_forge_credentials_get_token(job->credentials));
 	job->workspace = g_build_filename(
 		venture_config_get_state_dir(venture_context_get_config(self->context)),
 		"forge", "work", job->branch, NULL);
+	job->gitdir = g_strconcat(job->workspace, ".gitdir", NULL);
 
-	{
-		g_autoptr(GError) provider_error = NULL;
-		VentureDatabase *database = venture_context_get_database(self->context);
-		job->configured_provider = venture_ai_provider_service_create_provider(venture_ai_provider_service_get(database),
-			venture_entity_get_organization_id(ticket), "coding",
-			venture_access_policy_get_actor(venture_database_get_access_policy(database)), &provider_error);
-		if (!job->configured_provider) job->provider_failure = g_strdup(provider_error->message);
-	}
-	job->provider = g_strdup(job->configured_provider ? ai_provider_get_name(job->configured_provider) : "unconfigured");
+	venture_work_job_set_provider(self, job,
+	                              venture_entity_get_organization_id(ticket));
 	job->model = NULL;
 	job->system_prompt = g_strdup(
 		"You are working in a git checkout. Make the smallest change that "
@@ -1336,7 +2061,7 @@ venture_work_service_start_for_ticket(
 	data->cancellable = g_object_ref(venture_forge_credentials_get_cancellable(job->credentials));
 
 	g_mutex_lock(&self->lock);
-	g_hash_table_insert(self->live, GINT_TO_POINTER(job->run_id),
+	g_hash_table_insert(self->live, GINT_TO_POINTER(run_id),
 	                    g_object_ref(data->cancellable));
 	g_mutex_unlock(&self->lock);
 
@@ -1344,9 +2069,170 @@ venture_work_service_start_for_ticket(
 	g_main_context_invoke_full(self->agent_context, G_PRIORITY_DEFAULT,
 	                           venture_work_run, data, venture_work_run_free);
 
-	return job->run_id;
+	return run_id;
 }
 
+gint64
+venture_work_service_start_for_ticket(
+	VentureWorkService	 *self,
+	gint64			  ticket_id,
+	const gchar		 *requested_by,
+	GError			**error
+){
+	VentureActor actor;
+
+	g_return_val_if_fail(VENTURE_IS_WORK_SERVICE(self), 0);
+
+	actor.kind = VENTURE_ACTOR_KIND_USER;
+	actor.name = requested_by;
+	actor.prompt = NULL;
+	actor.request_id = NULL;
+	actor.approved_by = NULL;
+
+	return venture_work_begin(self, ticket_id, NULL, &actor, error);
+}
+
+gboolean
+venture_work_service_start_waiting(
+	VentureWorkService	 *self,
+	gint64			  run_id,
+	const VentureActor	 *actor,
+	GError			**error
+){
+	g_autoptr(VentureEntity) run = NULL;
+	gint64 ticket_id = 0;
+
+	g_return_val_if_fail(VENTURE_IS_WORK_SERVICE(self), FALSE);
+
+	run = venture_database_get(venture_context_get_database(self->context),
+	                           VENTURE_TYPE_FORGE_RUN, run_id, error);
+	if (NULL == run)
+	{
+		if (NULL != error && NULL == *error)
+			g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND,
+			            "No run #%" G_GINT64_FORMAT, run_id);
+		return FALSE;
+	}
+	if (!venture_work_run_waits(run))
+	{
+		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT,
+		                    "That run is not waiting to be started");
+		return FALSE;
+	}
+
+	g_object_get(run, "ticket-id", &ticket_id, NULL);
+	return 0 != venture_work_begin(self, ticket_id, run, actor, error);
+}
+
+/* --- "Start this run", on the run's page --------------------------------- */
+
+/* The service working for @database, if coding runs are on. */
+static VentureWorkService *
+work_service_of(VentureDatabase *database)
+{
+	GWeakRef *ref = g_object_get_data(G_OBJECT(database),
+	                                  VENTURE_WORK_SERVICE_KEY);
+
+	return (NULL != ref) ? g_weak_ref_get(ref) : NULL;
+}
+
+/*
+ * Who may press it, and when. The rule asked for a person, so a person it
+ * is: a token is a program's, whoever made it, and an agent holding one
+ * could otherwise start what it had queued. Whether that person may touch
+ * the run at all is asked by the registry, as for every action.
+ */
+static gboolean
+work_start_allowed(
+	VentureAction		 *action,
+	VentureEntity		 *entity,
+	const VentureActor	 *actor,
+	GError			**error
+){
+	VentureDatabase *database = venture_action_get_data(action);
+	const VentureAuthPrincipal *principal = venture_access_policy_get_actor(
+		venture_database_get_access_policy(database));
+	g_autoptr(VentureWorkService) service = NULL;
+
+	if (!venture_work_run_waits(entity))
+	{
+		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT,
+		                    "That run is not waiting to be started");
+		return FALSE;
+	}
+	if (NULL == actor || VENTURE_ACTOR_KIND_USER != actor->kind ||
+	    (NULL != principal && (0 != principal->token_id ||
+	                           VENTURE_USER_ROLE_SERVICE == principal->role)))
+	{
+		g_set_error_literal(error, VENTURE_ERROR,
+		                    VENTURE_ERROR_PERMISSION_DENIED,
+		                    "This rule asks before running: a person has to "
+		                    "start the run, signed in to VENTURE");
+		return FALSE;
+	}
+	service = work_service_of(database);
+	if (NULL == service)
+	{
+		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_CONFIG,
+		                    "Coding runs are turned off in settings");
+		return FALSE;
+	}
+	return TRUE;
+}
+
+static VentureEntity *
+work_start_invoke(
+	VentureAction		 *action,
+	VentureEntity		 *entity,
+	GHashTable		 *params,
+	const VentureActor	 *actor,
+	GError			**error
+){
+	VentureDatabase *database = venture_action_get_data(action);
+	g_autoptr(VentureWorkService) service = work_service_of(database);
+
+	(void)params;
+
+	if (NULL == service)
+	{
+		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_CONFIG,
+		                    "Coding runs are turned off in settings");
+		return NULL;
+	}
+	if (!venture_work_service_start_waiting(service,
+	                                        venture_entity_get_id(entity),
+	                                        actor, error))
+		return NULL;
+	return venture_database_get(database, VENTURE_TYPE_FORGE_RUN,
+	                            venture_entity_get_id(entity), error);
+}
+
+void
+venture_work_actions_register(VentureDatabase *database)
+{
+	g_autoptr(GPtrArray) parameters = g_ptr_array_new_with_free_func(
+		(GDestroyNotify)venture_field_spec_free);
+	g_autoptr(VentureAction) action = NULL;
+	g_autoptr(GError) error = NULL;
+
+	/*
+	 * Not stageable: that would put a second approval in front of this
+	 * one, and offer the assistant a tool for it. Its own transaction,
+	 * because the run must be committed before the thread is told.
+	 */
+	action = g_object_new(VENTURE_TYPE_ACTION,
+		"data-class", VENTURE_DATA_CLASS_PLATFORM,
+		"type-name", "forge_run", "name", "start",
+		"label", "Start this run",
+		"description", "Start a run its rule queued for a person to approve; "
+		               "refused to API tokens",
+		"parameters", parameters, "stageable", FALSE,
+		"service-transaction", TRUE, "roles", VENTURE_USER_ROLE_EDITOR, NULL);
+	if (!venture_action_registry_register(
+		venture_database_get_action_registry(database), action,
+		work_start_allowed, work_start_invoke, database, NULL, &error))
+		g_error("Coding run action registration: %s", error->message);
+}
 
 /* ==========================================================================
  * Harness sessions

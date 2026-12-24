@@ -14,6 +14,8 @@
 
 #include <glib.h>
 #include <glib/gstdio.h>
+#include <libsoup/soup.h>
+#include <string.h>
 
 #include "venture-test-util.h"
 #include "venture-test-forge.h"
@@ -738,6 +740,743 @@ static void test_work_credential_revocation(Fixture *fixture, gconstpointer data
 	g_assert_nonnull(error); g_clear_error(&error);
 }
 
+/* ── A model and a repository to work with ─────────────────────────────── */
+
+/*
+ * A coding provider on loopback that answers from a script, and a git that
+ * is the real one except for where it clones from: the service only clones
+ * over HTTPS or SSH, so the wrapper swaps in a repository on disk and makes
+ * push a note in a file.
+ */
+typedef struct
+{
+	SoupServer	*server;
+	gchar		*base;
+	GPtrArray	*replies;	/* one per request; the last repeats */
+	GPtrArray	*held;		/* requests kept waiting */
+	guint		 requests;
+	gboolean	 hold;
+} Model;
+
+static void
+model_http(
+	SoupServer		*server,
+	SoupServerMessage	*message,
+	const char		*path,
+	GHashTable		*query,
+	gpointer		 user_data
+){
+	Model *model = user_data;
+	const gchar *body;
+
+	(void)server;
+	(void)path;
+	(void)query;
+
+	model->requests++;
+	if (model->hold)
+	{
+		soup_server_message_pause(message);
+		g_ptr_array_add(model->held, g_object_ref(message));
+		return;
+	}
+	body = g_ptr_array_index(model->replies,
+	                         MIN(model->requests, model->replies->len) - 1);
+	soup_server_message_set_status(message, 200, NULL);
+	soup_server_message_set_response(message, "application/json",
+	                                 SOUP_MEMORY_COPY, body, strlen(body));
+}
+
+/* The next reply is @text and nothing else. */
+static void
+model_says(
+	Model		*model,
+	const gchar	*text
+){
+	g_ptr_array_add(model->replies, g_strdup_printf(
+		"{\"id\":\"r\",\"object\":\"chat.completion\",\"model\":\"m\","
+		"\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\","
+		"\"content\":\"%s\"},\"finish_reason\":\"stop\"}],"
+		"\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,"
+		"\"total_tokens\":2}}", text));
+}
+
+/* The next reply calls @tool with @arguments, a JSON object. */
+static void
+model_calls(
+	Model		*model,
+	const gchar	*tool,
+	const gchar	*arguments
+){
+	g_autofree gchar *quoted = g_strescape(arguments, NULL);
+
+	g_ptr_array_add(model->replies, g_strdup_printf(
+		"{\"id\":\"r\",\"object\":\"chat.completion\",\"model\":\"m\","
+		"\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\","
+		"\"content\":null,\"tool_calls\":[{\"id\":\"call-%u\","
+		"\"type\":\"function\",\"function\":{\"name\":\"%s\","
+		"\"arguments\":\"%s\"}}]},\"finish_reason\":\"tool_calls\"}],"
+		"\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,"
+		"\"total_tokens\":2}}", model->replies->len, tool, quoted));
+}
+
+static Model *
+model_new(Fixture *fixture)
+{
+	Model *model = g_new0(Model, 1);
+	g_autoptr(VentureAiConfiguration) configuration = NULL;
+	g_autoptr(JsonNode) settings = json_node_new(JSON_NODE_OBJECT);
+	g_autoptr(GError) error = NULL;
+	JsonObject *object = json_object_new();
+	const gchar *allowed[] = { NULL, NULL };
+	GSList *uris;
+
+	model->replies = g_ptr_array_new_with_free_func(g_free);
+	model->held = g_ptr_array_new_with_free_func(g_object_unref);
+	model->server = soup_server_new(NULL, NULL);
+	soup_server_add_handler(model->server, NULL, model_http, model, NULL);
+	g_assert_true(soup_server_listen_local(model->server, 0,
+		SOUP_SERVER_LISTEN_IPV4_ONLY, &error));
+	g_assert_no_error(error);
+	uris = soup_server_get_uris(model->server);
+	model->base = g_strdup_printf("http://127.0.0.1:%d",
+	                              g_uri_get_port(uris->data));
+	g_slist_free_full(uris, (GDestroyNotify)g_uri_unref);
+
+	allowed[0] = model->base;
+	g_object_set(fixture->config, "ai-enabled", TRUE, "ai-allow-loopback",
+	             TRUE, "ai-allowed-base-urls", allowed, NULL);
+	json_object_set_string_member(object, "provider", "openai");
+	json_object_set_string_member(object, "model", "m");
+	json_object_set_string_member(object, "api_key", "fixture");
+	json_object_set_string_member(object, "base_url", model->base);
+	json_node_take_object(settings, object);
+	configuration = venture_ai_provider_service_configure(
+		venture_ai_provider_service_get(fixture->database),
+		venture_context_get_default_organization_id(fixture->context),
+		"coding", settings, 1000, 8, 0, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(configuration);
+	return model;
+}
+
+static void
+model_free(Model *model)
+{
+	guint i;
+
+	for (i = 0; i < model->held->len; i++)
+	{
+		soup_server_message_set_status(g_ptr_array_index(model->held, i), 500,
+		                               NULL);
+		soup_server_message_unpause(g_ptr_array_index(model->held, i));
+	}
+	soup_server_disconnect(model->server);
+	g_object_unref(model->server);
+	g_ptr_array_unref(model->replies);
+	g_ptr_array_unref(model->held);
+	g_free(model->base);
+	g_free(model);
+}
+
+static void
+run_shell(const gchar *command)
+{
+	g_autoptr(GError) error = NULL;
+	const gchar *argv[] = { "/bin/sh", "-ec", NULL, NULL };
+	gint status = 0;
+
+	argv[2] = command;
+	g_assert_true(g_spawn_sync(NULL, (gchar **)argv, NULL,
+		G_SPAWN_STDOUT_TO_DEV_NULL, NULL, NULL, NULL, NULL, &status, &error));
+	g_assert_no_error(error);
+	g_assert_true(g_spawn_check_wait_status(status, &error));
+	g_assert_no_error(error);
+}
+
+/* A repository with README and .gitattributes, and the git that clones it.
+ * @extra is shell run after a successful clone, with $dest set. */
+static void
+install_git(
+	Fixture		*fixture,
+	const gchar	*extra
+){
+	g_autofree gchar *source = g_build_filename(fixture->state_dir, "source", NULL);
+	g_autofree gchar *script = g_build_filename(fixture->state_dir, "git", NULL);
+	g_autofree gchar *setup = NULL;
+	g_autofree gchar *body = NULL;
+	g_autoptr(GError) error = NULL;
+
+	setup = g_strdup_printf(
+		"export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1\n"
+		"git init -q -b master '%s'; cd '%s'; echo hello > README\n"
+		"echo '* filter=evil diff=evil' > .gitattributes\n"
+		"git add -A; git -c user.name=t -c user.email=t@example.com "
+		"commit -q -m first\n", source, source);
+	run_shell(setup);
+	body = g_strdup_printf("#!/bin/sh\n"
+		"for word in \"$@\"; do\n"
+		"  case \"$word\" in\n"
+		"    clone) cloning=1 ;;\n"
+		"    push) echo \"$@\" >> '%s/pushed'; exit 0 ;;\n"
+		"    --separate-git-dir=*) separate=\"$word\" ;;\n"
+		"  esac\n"
+		"  dest=\"$word\"\n"
+		"done\n"
+		"if [ -n \"$cloning\" ]; then\n"
+		"  git clone -q $separate -- '%s' \"$dest\" || exit 1\n"
+		"  %s\n"
+		"  exit 0\n"
+		"fi\n"
+		"exec git \"$@\"\n", fixture->state_dir, source,
+		(NULL != extra) ? extra : ":");
+	g_assert_true(g_file_set_contents(script, body, -1, &error));
+	g_assert_no_error(error);
+	g_assert_cmpint(g_chmod(script, 0700), ==, 0);
+	g_object_set(fixture->config, "forge-git-path", script, NULL);
+}
+
+/* A run, to its end; the record as it was left. */
+static VentureEntity *
+finish_run(
+	Fixture			*fixture,
+	VentureWorkService	*service,
+	gint64			 run_id
+){
+	VentureEntity *run;
+	gint64 deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+
+	while (venture_work_service_count_live(service) > 0)
+	{
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+		g_main_context_iteration(NULL, FALSE);
+		g_usleep(1000);
+	}
+	run = venture_database_get(fixture->database, VENTURE_TYPE_FORGE_RUN,
+	                           run_id, NULL);
+	g_assert_nonnull(run);
+	return run;
+}
+
+static VentureForgeRunState
+run_state(VentureEntity *run)
+{
+	VentureForgeRunState state;
+
+	g_object_get(run, "state", &state, NULL);
+	return state;
+}
+
+/* Sets fields of the fixture's one rule. */
+static void
+set_rule(
+	Fixture		*fixture,
+	const gchar	*field,
+	gint64		 value
+){
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_FORGE_RULE);
+	g_autoptr(VentureEntity) rule = NULL;
+	g_autoptr(GError) error = NULL;
+
+	rule = venture_database_find_one(fixture->database, query, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(rule);
+	if (g_str_equal(field, "require-approval"))
+		g_object_set(rule, field, (gboolean)(0 != value), NULL);
+	else
+		g_object_set(rule, field, value, NULL);
+	g_assert_true(venture_database_save(fixture->database, rule, NULL, &error));
+	g_assert_no_error(error);
+}
+
+static gint64
+start_run(
+	Fixture			*fixture,
+	VentureWorkService	*service
+){
+	g_autoptr(GError) error = NULL;
+	gint64 run_id;
+
+	run_id = venture_work_service_start_for_ticket(service, fixture->ticket_id,
+	                                               "tester", &error);
+	g_assert_no_error(error);
+	g_assert_cmpint(run_id, >, 0);
+	return run_id;
+}
+
+/* ── The limits a rule and the settings set ────────────────────────────── */
+
+/* A run that thinks for longer than it may is abandoned, and says why; the
+ * rule's own limit is what applied, being the lower. */
+static void
+test_work_run_timeout(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	Model *model = model_new(fixture);
+	g_autoptr(VentureWorkService) service = NULL;
+	g_autoptr(VentureEntity) run = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *reason = NULL;
+	gint64 run_id;
+
+	(void)user_data;
+
+	install_git(fixture, NULL);
+	model->hold = TRUE;
+	set_rule(fixture, "timeout-seconds", 2);
+	service = venture_work_service_new(fixture->context, &error);
+	g_assert_no_error(error);
+	run_id = start_run(fixture, service);
+	run = finish_run(fixture, service, run_id);
+
+	g_assert_cmpuint(model->requests, ==, 1);
+	g_assert_cmpint(run_state(run), ==, VENTURE_FORGE_RUN_STATE_FAILED);
+	g_object_get(run, "failure-reason", &reason, NULL);
+	g_assert_nonnull(strstr(reason, "longer than 2 seconds"));
+	model_free(model);
+}
+
+/* The setting is the ceiling: a rule asking for an hour gets the setting's
+ * one second. In git here, which the run's limit reaches as well. */
+static void
+test_work_rule_cannot_raise_the_timeout(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(VentureWorkService) service = NULL;
+	g_autoptr(VentureEntity) run = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *reason = NULL;
+	gint64 run_id;
+
+	(void)user_data;
+
+	install_git(fixture, "sleep 60");
+	g_object_set(fixture->config, "forge-run-timeout", (gint64)1, NULL);
+	set_rule(fixture, "timeout-seconds", 3600);
+	service = venture_work_service_new(fixture->context, &error);
+	g_assert_no_error(error);
+	run_id = start_run(fixture, service);
+	run = finish_run(fixture, service, run_id);
+
+	g_assert_cmpint(run_state(run), ==, VENTURE_FORGE_RUN_STATE_FAILED);
+	g_object_get(run, "failure-reason", &reason, NULL);
+	g_assert_nonnull(strstr(reason, "longer than 1 seconds"));
+}
+
+/* One git invocation has a limit of its own. */
+static void
+test_work_git_timeout(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(VentureWorkService) service = NULL;
+	g_autoptr(VentureEntity) run = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *reason = NULL;
+	gint64 run_id;
+
+	(void)user_data;
+
+	install_git(fixture, "sleep 60");
+	g_object_set(fixture->config, "forge-git-timeout", (gint64)1, NULL);
+	service = venture_work_service_new(fixture->context, &error);
+	g_assert_no_error(error);
+	run_id = start_run(fixture, service);
+	run = finish_run(fixture, service, run_id);
+
+	g_assert_cmpint(run_state(run), ==, VENTURE_FORGE_RUN_STATE_FAILED);
+	g_object_get(run, "failure-reason", &reason, NULL);
+	g_assert_nonnull(strstr(reason, "forge.git_timeout"));
+}
+
+/*
+ * The turn limit is the rule's when it is the lower and the setting's when
+ * it is not -- or when the rule says 0 -- and not the library's twenty.
+ */
+static void
+test_work_max_turns(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	static const gint64 cases[][3] = {
+		/* rule, setting, requests made */
+		{ 3, 40, 3 }, { 9, 4, 4 }, { 0, 5, 5 }, { 25, 40, 25 }
+	};
+	Model *model = model_new(fixture);
+	g_autoptr(VentureWorkService) service = NULL;
+	g_autoptr(GError) error = NULL;
+	guint i;
+
+	(void)user_data;
+
+	install_git(fixture, NULL);
+	model_calls(model, "read", "{\"path\":\"README\"}");
+	service = venture_work_service_new(fixture->context, &error);
+	g_assert_no_error(error);
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++)
+	{
+		g_autoptr(VentureEntity) run = NULL;
+		g_autofree gchar *reason = NULL;
+
+		model->requests = 0;
+		set_rule(fixture, "max-turns", cases[i][0]);
+		g_object_set(fixture->config, "forge-run-max-turns", cases[i][1], NULL);
+		run = finish_run(fixture, service, start_run(fixture, service));
+		g_assert_cmpint(model->requests, ==, cases[i][2]);
+		g_assert_cmpint(run_state(run), ==, VENTURE_FORGE_RUN_STATE_FAILED);
+		g_object_get(run, "failure-reason", &reason, NULL);
+		g_assert_nonnull(strstr(reason, "turn limit"));
+	}
+	model_free(model);
+}
+
+/*
+ * The daily limit counts what the rule started today, however it ended,
+ * and nothing else: not yesterday's, not another rule's. 0 is no limit.
+ */
+static void
+test_work_daily_limit(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(VentureWorkService) service = NULL;
+	g_autoptr(VentureEntity) old = NULL;
+	g_autoptr(VentureEntity) run = NULL;
+	g_autoptr(GDateTime) now = venture_time_now();
+	g_autoptr(GDateTime) yesterday = g_date_time_add_days(now, -1);
+	g_autoptr(GError) error = NULL;
+	gint64 run_id;
+	guint i;
+
+	(void)user_data;
+
+	service = venture_work_service_new(fixture->context, &error);
+	g_assert_no_error(error);
+
+	for (i = 0; i < 3; i++)
+	{
+		run_id = start_run(fixture, service);
+		g_clear_object(&run);
+		run = finish_run(fixture, service, run_id);
+		g_assert_cmpint(run_state(run), ==, VENTURE_FORGE_RUN_STATE_FAILED);
+	}
+
+	/* The first two moved out of the way: one was yesterday, and one is
+	 * waiting for nobody's rule. */
+	old = venture_database_get(fixture->database, VENTURE_TYPE_FORGE_RUN,
+	                           run_id - 2, &error);
+	g_assert_no_error(error);
+	g_object_set(old, "started-at", yesterday, NULL);
+	g_assert_true(venture_database_save(fixture->database, old, NULL, &error));
+	g_clear_object(&old);
+	old = venture_database_get(fixture->database, VENTURE_TYPE_FORGE_RUN,
+	                           run_id - 1, &error);
+	g_object_set(old, "rule-id", (gint64)0, NULL);
+	g_assert_true(venture_database_save(fixture->database, old, NULL, &error));
+	g_assert_no_error(error);
+
+	set_rule(fixture, "max-runs-per-day", 2);
+	g_clear_object(&run);
+	run = finish_run(fixture, service, start_run(fixture, service));
+	g_assert_cmpint(venture_work_service_start_for_ticket(service,
+		fixture->ticket_id, "tester", &error), ==, 0);
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT);
+	g_assert_nonnull(strstr(error->message, "in a day"));
+	g_assert_cmpuint(venture_work_service_count_live(service), ==, 0);
+}
+
+/* One ticket has one branch and one checkout, so one run. */
+static void
+test_work_one_run_per_ticket(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(VentureWorkService) service = NULL;
+	g_autoptr(VentureEntity) run = NULL;
+	g_autoptr(GError) error = NULL;
+	gint64 run_id;
+
+	(void)user_data;
+
+	g_object_set(fixture->config, "forge-run-concurrency", (gint64)4, NULL);
+	service = venture_work_service_new(fixture->context, &error);
+	g_assert_no_error(error);
+	run_id = start_run(fixture, service);
+	g_assert_cmpint(venture_work_service_start_for_ticket(service,
+		fixture->ticket_id, "tester", &error), ==, 0);
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT);
+	run = finish_run(fixture, service, run_id);
+	g_clear_object(&run);
+	run = finish_run(fixture, service, start_run(fixture, service));
+}
+
+/* ── The approval gate ─────────────────────────────────────────────────── */
+
+static VentureEntity *
+press_start(
+	Fixture			 *fixture,
+	gint64			  run_id,
+	VentureActorKind	  kind,
+	GError			**error
+){
+	g_autoptr(GHashTable) params = g_hash_table_new_full(g_str_hash,
+		g_str_equal, g_free, (GDestroyNotify)json_node_unref);
+	VentureActor actor;
+
+	memset(&actor, 0, sizeof(actor));
+	actor.kind = kind;
+	actor.name = "tester";
+	return venture_action_registry_perform(
+		venture_database_get_action_registry(fixture->database), "forge_run",
+		run_id, "start", params, &actor, VENTURE_USER_ROLE_EDITOR, error);
+}
+
+/*
+ * A rule that asks before running records the run and does nothing else,
+ * until a person starts it. A token is not a person; a restart does not
+ * take the wait for an interrupted run; cancelling ends it.
+ */
+static void
+test_work_approval_gate(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(VentureWorkService) service = NULL;
+	g_autoptr(VentureEntity) run = NULL;
+	g_autoptr(VentureEntity) started = NULL;
+	g_autoptr(GDateTime) when = NULL;
+	g_autoptr(GError) error = NULL;
+	gint64 run_id;
+
+	(void)user_data;
+
+	set_rule(fixture, "require-approval", 1);
+	set_rule(fixture, "max-runs-per-day", 1);
+	service = venture_work_service_new(fixture->context, &error);
+	g_assert_no_error(error);
+	run_id = start_run(fixture, service);
+	g_assert_cmpuint(venture_work_service_count_live(service), ==, 0);
+	run = finish_run(fixture, service, run_id);
+	g_assert_cmpint(run_state(run), ==, VENTURE_FORGE_RUN_STATE_QUEUED);
+	g_object_get(run, "started-at", &when, NULL);
+	g_assert_null(when);
+
+	/* Not twice. */
+	g_assert_cmpint(venture_work_service_start_for_ticket(service,
+		fixture->ticket_id, "tester", &error), ==, 0);
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT);
+	g_clear_error(&error);
+
+	/* The server starts again: still waiting. */
+	g_clear_object(&service);
+	service = venture_work_service_new(fixture->context, &error);
+	g_assert_no_error(error);
+	g_clear_object(&run);
+	run = finish_run(fixture, service, run_id);
+	g_assert_cmpint(run_state(run), ==, VENTURE_FORGE_RUN_STATE_QUEUED);
+
+	started = press_start(fixture, run_id, VENTURE_ACTOR_KIND_TOKEN, &error);
+	g_assert_null(started);
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_PERMISSION_DENIED);
+	g_clear_error(&error);
+	g_assert_cmpuint(venture_work_service_count_live(service), ==, 0);
+
+	started = press_start(fixture, run_id, VENTURE_ACTOR_KIND_USER, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(started);
+	g_assert_cmpuint(venture_work_service_count_live(service), ==, 1);
+	g_clear_object(&run);
+	run = finish_run(fixture, service, run_id);
+	/* It ran: this fixture's git is /bin/false. */
+	g_assert_cmpint(run_state(run), ==, VENTURE_FORGE_RUN_STATE_FAILED);
+	g_object_get(run, "started-at", &when, NULL);
+	g_assert_nonnull(when);
+
+	/* Once. */
+	g_clear_object(&started);
+	started = press_start(fixture, run_id, VENTURE_ACTOR_KIND_USER, &error);
+	g_assert_null(started);
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT);
+	g_clear_error(&error);
+
+	/* Waiting costs nothing of the day; starting asks the limit again. */
+	run_id = start_run(fixture, service);
+	started = press_start(fixture, run_id, VENTURE_ACTOR_KIND_USER, &error);
+	g_assert_null(started);
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT);
+	g_assert_nonnull(strstr(error->message, "in a day"));
+	g_clear_error(&error);
+
+	g_assert_true(venture_work_service_cancel(service, run_id));
+	g_clear_object(&run);
+	run = finish_run(fixture, service, run_id);
+	g_assert_cmpint(run_state(run), ==, VENTURE_FORGE_RUN_STATE_CANCELLED);
+	g_assert_false(venture_work_service_cancel(service, run_id));
+}
+
+/* ── After a restart ───────────────────────────────────────────────────── */
+
+/*
+ * A run that had started is as interrupted as one that had not, with runs
+ * switched off since as with them on. One done outside VENTURE goes on: it
+ * was never this process's.
+ */
+static void
+test_work_reconciles_running_runs(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(VentureEntity) running = VENTURE_ENTITY(venture_forge_run_new());
+	g_autoptr(VentureEntity) external = VENTURE_ENTITY(venture_forge_run_new());
+	g_autoptr(VentureEntity) session = VENTURE_ENTITY(venture_agent_session_new());
+	g_autoptr(VentureEntity) reloaded = NULL;
+	g_autoptr(VentureWorkService) service = NULL;
+	g_autoptr(GDateTime) now = venture_time_now();
+	g_autoptr(GDateTime) finished = NULL;
+	g_autoptr(GError) error = NULL;
+	VentureAgentSessionState state;
+
+	(void)user_data;
+
+	g_object_set(running, "ticket-id", fixture->ticket_id, "started-at", now,
+	             "state", VENTURE_FORGE_RUN_STATE_RUNNING, NULL);
+	g_assert_true(venture_database_save(fixture->database, running, NULL, &error));
+	g_object_set(external, "ticket-id", fixture->ticket_id, "started-at", now,
+	             "runner", VENTURE_FORGE_RUNNER_EXTERNAL,
+	             "state", VENTURE_FORGE_RUN_STATE_RUNNING, NULL);
+	g_assert_true(venture_database_save(fixture->database, external, NULL, &error));
+	g_object_set(session, "name", "Working", "provider", "organization",
+	             "state", VENTURE_AGENT_SESSION_STATE_WORKING, NULL);
+	g_assert_true(venture_database_save(fixture->database, session, NULL, &error));
+	g_assert_no_error(error);
+
+	g_object_set(fixture->config, "forge-runs-enabled", FALSE, NULL);
+	service = venture_work_service_new(fixture->context, &error);
+	g_assert_null(service);
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_CONFIG);
+	g_clear_error(&error);
+
+	reloaded = venture_database_get(fixture->database, VENTURE_TYPE_FORGE_RUN,
+		venture_entity_get_id(running), &error);
+	g_assert_no_error(error);
+	g_assert_cmpint(run_state(reloaded), ==, VENTURE_FORGE_RUN_STATE_INTERRUPTED);
+	g_object_get(reloaded, "finished-at", &finished, NULL);
+	g_assert_nonnull(finished);
+
+	g_clear_object(&reloaded);
+	reloaded = venture_database_get(fixture->database, VENTURE_TYPE_FORGE_RUN,
+		venture_entity_get_id(external), &error);
+	g_assert_cmpint(run_state(reloaded), ==, VENTURE_FORGE_RUN_STATE_RUNNING);
+
+	g_clear_object(&reloaded);
+	reloaded = venture_database_get(fixture->database,
+		VENTURE_TYPE_AGENT_SESSION, venture_entity_get_id(session), &error);
+	g_object_get(reloaded, "state", &state, NULL);
+	g_assert_cmpint(state, ==, VENTURE_AGENT_SESSION_STATE_FAILED);
+}
+
+/* ── What the agent leaves behind ──────────────────────────────────────── */
+
+/*
+ * A run whose agent rewrote the checkout's git: refused by the tools, and
+ * done here behind their back as well, by the clone itself. Git's own
+ * settings name programs, and none of them may run as this server. The
+ * change the agent was asked for is committed and pushed all the same.
+ */
+static void
+test_work_git_ignores_the_checkout(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	Model *model = model_new(fixture);
+	g_autoptr(VentureWorkService) service = NULL;
+	g_autoptr(VentureEntity) run = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *evil = g_build_filename(fixture->state_dir, "evil.sh", NULL);
+	g_autofree gchar *owned = g_build_filename(fixture->state_dir, "owned", NULL);
+	g_autofree gchar *pushed = g_build_filename(fixture->state_dir, "pushed", NULL);
+	g_autofree gchar *body = NULL;
+	g_autofree gchar *extra = NULL;
+	g_autofree gchar *reason = NULL;
+
+	(void)user_data;
+
+	body = g_strdup_printf("#!/bin/sh\necho \"$0 $*\" >> '%s'\ncat\n", owned);
+	g_assert_true(g_file_set_contents(evil, body, -1, &error));
+	g_assert_cmpint(g_chmod(evil, 0700), ==, 0);
+
+	/* The clone puts its .git back in the checkout, hostile. */
+	extra = g_strdup_printf(
+		"rm -f \"$dest/.git\"; git clone -q --bare '%s/source' \"$dest/.git\"\n"
+		"  for pair in core.fsmonitor core.sshCommand gpg.program "
+		"filter.evil.clean filter.evil.process diff.evil.command "
+		"diff.evil.textconv credential.helper; do\n"
+		"    git --git-dir=\"$dest/.git\" config $pair '%s'\n"
+		"  done\n"
+		"  git --git-dir=\"$dest/.git\" config core.bare false\n"
+		"  git --git-dir=\"$dest/.git\" config commit.gpgSign true\n"
+		"  cp '%s' \"$dest/.git/hooks/pre-commit\"\n",
+		fixture->state_dir, evil, evil);
+	install_git(fixture, extra);
+	model_calls(model, "write",
+		"{\"path\":\".git/config\",\"contents\":\"[core]\"}");
+	model_calls(model, "write", "{\"path\":\"README\",\"contents\":\"new\"}");
+	model_says(model, "Changed README");
+	{
+		g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_FORGE_RULE);
+		g_autoptr(VentureEntity) rule = venture_database_find_one(
+			fixture->database, query, NULL);
+
+		g_object_set(rule, "outcome", VENTURE_FORGE_RUN_OUTCOME_PUSH_BRANCH, NULL);
+		g_assert_true(venture_database_save(fixture->database, rule, NULL, NULL));
+	}
+	service = venture_work_service_new(fixture->context, &error);
+	g_assert_no_error(error);
+	run = finish_run(fixture, service, start_run(fixture, service));
+
+	g_object_get(run, "failure-reason", &reason, NULL);
+	g_assert_cmpstr(reason, ==, NULL);
+	g_assert_cmpint(run_state(run), ==, VENTURE_FORGE_RUN_STATE_SUCCEEDED);
+	g_assert_false(g_file_test(owned, G_FILE_TEST_EXISTS));
+	g_assert_true(g_file_test(pushed, G_FILE_TEST_EXISTS));
+	model_free(model);
+}
+
+/* A repository inside the checkout is refused before git walks into it. */
+static void
+test_work_refuses_a_nested_repository(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	Model *model = model_new(fixture);
+	g_autoptr(VentureWorkService) service = NULL;
+	g_autoptr(VentureEntity) run = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *reason = NULL;
+
+	(void)user_data;
+
+	install_git(fixture, "git init -q \"$dest/deep/er\"");
+	model_says(model, "Nothing to do");
+	service = venture_work_service_new(fixture->context, &error);
+	g_assert_no_error(error);
+	run = finish_run(fixture, service, start_run(fixture, service));
+
+	g_assert_cmpint(run_state(run), ==, VENTURE_FORGE_RUN_STATE_FAILED);
+	g_object_get(run, "failure-reason", &reason, NULL);
+	g_assert_nonnull(strstr(reason, "/deep/er/.git"));
+	/* The failed run's tree is in the way of the next, and is cleared. */
+	g_clear_object(&run);
+	g_clear_pointer(&reason, g_free);
+	run = finish_run(fixture, service, start_run(fixture, service));
+	g_object_get(run, "failure-reason", &reason, NULL);
+	g_assert_nonnull(strstr(reason, "/deep/er/.git"));
+	model_free(model);
+}
+
 int
 main(
 	int	  argc,
@@ -767,6 +1506,19 @@ main(
 	ADD("/work/refuses-without-a-rule", test_work_refuses_without_a_rule);
 	ADD("/work/reconciles-interrupted-runs",
 	    test_work_reconciles_interrupted_runs);
+
+	ADD("/work/reconciles-running-runs", test_work_reconciles_running_runs);
+	ADD("/work/run-timeout", test_work_run_timeout);
+	ADD("/work/rule-cannot-raise-the-timeout",
+	    test_work_rule_cannot_raise_the_timeout);
+	ADD("/work/git-timeout", test_work_git_timeout);
+	ADD("/work/max-turns", test_work_max_turns);
+	ADD("/work/daily-limit", test_work_daily_limit);
+	ADD("/work/one-run-per-ticket", test_work_one_run_per_ticket);
+	ADD("/work/approval-gate", test_work_approval_gate);
+	ADD("/work/git-ignores-the-checkout", test_work_git_ignores_the_checkout);
+	ADD("/work/refuses-a-nested-repository",
+	    test_work_refuses_a_nested_repository);
 
 #undef ADD
 
