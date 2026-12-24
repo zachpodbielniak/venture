@@ -4220,6 +4220,7 @@ database_save_unwrapped(VentureDatabase *self, VentureEntity *entity,
 
 	/* Validation happens before anything is written, never after: a
 	 * half-written invalid record is worse than a rejected one. */
+	venture_custom_fields_derive_key(entity);
 	if (!venture_entity_validate(entity, error))
 		return FALSE;
 	if (!venture_custom_fields_validate(self, entity, error))

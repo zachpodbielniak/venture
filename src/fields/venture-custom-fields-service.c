@@ -617,6 +617,31 @@ adopt_deleted(VentureDatabase *database, VentureEntity *record, const gchar *key
 	return TRUE;
 }
 
+void
+venture_custom_fields_derive_key(VentureEntity *record)
+{
+	g_autofree gchar *record_type = NULL;
+	g_autofree gchar *name = NULL;
+	g_autofree gchar *key = NULL;
+	if (record == NULL || (!VENTURE_IS_ACCOUNTING_CUSTOM_FIELD(record) && !VENTURE_IS_ACCOUNTING_LAYOUT(record)))
+		return;
+	/* A missing part is left for validation to name: "Record type is
+	 * required" helps where a key of half the parts would not. */
+	g_object_get(record, "record-type", &record_type, NULL);
+	if (venture_string_is_empty(record_type))
+		return;
+	if (VENTURE_IS_ACCOUNTING_LAYOUT(record))
+	{
+		g_object_set(record, "layout-key", record_type, NULL);
+		return;
+	}
+	g_object_get(record, "name", &name, NULL);
+	if (venture_string_is_empty(name))
+		return;
+	key = field_key(record_type, name);
+	g_object_set(record, "field-key", key, NULL);
+}
+
 gboolean
 venture_custom_fields_validate(VentureDatabase *database, VentureEntity *record, GError **error)
 {

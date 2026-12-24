@@ -1230,7 +1230,7 @@ the tickets and worklogs at the moment of asking.
   columns, with tickets that name no product under =(no product)=.
 
 A ticket's product is a custom field called =product= on the ticket (the
-=custom_fields= module; =venturectl fields define ticket product string=),
+=custom_fields= module; =venturectl fields define record_type=ticket name=product kind=string=),
 or a =product_id= field when the ticket type has one. The core ticket has
 neither, so without the custom field the product breakdown is one row and
 a note saying how to add it.

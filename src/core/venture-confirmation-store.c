@@ -652,6 +652,8 @@ venture_confirmation_store_stage_full(
 
 	/* Validate before staging, so nobody is ever asked to approve
 	 * something that would fail anyway. */
+	venture_custom_fields_derive_key(staged);
+
 	if ((VENTURE_AUDIT_ACTION_DELETE != action) &&
 	    !venture_entity_validate(staged, error))
 		return NULL;

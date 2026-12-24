@@ -373,6 +373,41 @@ test_legacy_secret_redaction(void)
 }
 
 /*
+ * What `venturectl fields define` and `fields layout` send: the names, and
+ * not the key made of them, which is the server's to work out. A required
+ * column, it was asked for before it was derived, and the documented
+ * command was refused with "Field key: is required".
+ */
+static void
+test_generic_create_derives_the_key(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureEntity) field = VENTURE_ENTITY(venture_accounting_custom_field_new());
+	g_autoptr(VentureEntity) layout = VENTURE_ENTITY(venture_accounting_layout_new());
+	g_autoptr(VentureEntity) nameless = VENTURE_ENTITY(venture_accounting_custom_field_new());
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *field_key = NULL;
+	g_autofree gchar *layout_key = NULL;
+	VentureActor actor;
+	(void)data;
+	actor_init(&actor);
+	g_object_set(field, "record-type", "company", "name", "shelf", "kind", "string", "organization-id", f->org, NULL);
+	g_assert_true(venture_database_save(f->db, field, &actor, &error));
+	g_assert_no_error(error);
+	g_object_get(field, "field-key", &field_key, NULL);
+	g_assert_cmpstr(field_key, ==, "company:shelf");
+	g_object_set(layout, "record-type", "company", "field-order", "[\"shelf\"]", "organization-id", f->org, NULL);
+	g_assert_true(venture_database_save(f->db, layout, &actor, &error));
+	g_assert_no_error(error);
+	g_object_get(layout, "layout-key", &layout_key, NULL);
+	g_assert_cmpstr(layout_key, ==, "company");
+	/* What is really missing is still what the refusal names. */
+	g_object_set(nameless, "record-type", "company", "kind", "string", "organization-id", f->org, NULL);
+	g_assert_false(venture_database_save(f->db, nameless, &actor, &error));
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
+	g_assert_nonnull(strstr(error->message, "Name"));
+}
+
+/*
  * What breaks if this regresses: a deleted definition or layout keeps its
  * key, so the field can never be defined again -- not from the settings page,
  * and not through the generic create the CLI and REST use.
@@ -454,6 +489,7 @@ main(int argc, char **argv)
 	g_test_add("/custom-fields/reserved-names", Fixture, NULL, setup, test_reserved_names, teardown);
 	g_test_add("/custom-fields/clear-overflow", Fixture, NULL, setup, test_clear_and_overflow, teardown);
 	g_test_add("/custom-fields/optional-clear-direct", Fixture, NULL, setup, test_optional_clear_and_direct_write, teardown);
+	g_test_add("/custom-fields/generic-create-derives-the-key", Fixture, NULL, setup, test_generic_create_derives_the_key, teardown);
 	g_test_add("/custom-fields/define-after-delete", Fixture, NULL, setup, test_define_after_delete, teardown);
 	g_test_add_func("/custom-fields/legacy-secret-redaction", test_legacy_secret_redaction);
 	return g_test_run();
