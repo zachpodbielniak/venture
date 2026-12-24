@@ -734,7 +734,16 @@ check_rows_not_later(GPtrArray *records, GDateTime *date, GTimeZone *zone, GErro
 	for (i = 0; i < records->len; i++)
 	{
 		g_autoptr(GDateTime) event_date = NULL;
+		g_autofree gchar *kind = NULL;
 
+		/* The order kept is that of the money and of the invoice's state,
+		 * which a later statement has already shown. Sending the invoice
+		 * again changes neither: a cheque that came on Monday may be
+		 * entered after Tuesday's email. */
+		if (VENTURE_IS_INVOICE_EVENT(g_ptr_array_index(records, i)))
+			g_object_get(g_ptr_array_index(records, i), "kind", &kind, NULL);
+		if (g_strcmp0(kind, "mail_queued") == 0)
+			continue;
 		g_object_get(g_ptr_array_index(records, i), "date", &event_date, NULL);
 		if (event_date != NULL && venture_time_precedes(date, event_date, zone))
 			return refuse(error, VENTURE_ERROR_VALIDATION, "A settlement cannot precede a later event on the same invoice");

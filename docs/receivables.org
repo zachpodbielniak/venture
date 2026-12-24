@@ -123,7 +123,9 @@ Customers and organizations must match. Issued invoice fields and lines,
 receipts, allocations, credits, refunds and events cannot be rewritten or
 deleted to change history. Dates cannot precede their source; invoice
 events must be entered in chronological order, so a later refund cannot
-fund an allocation in an earlier statement.
+fund an allocation in an earlier statement. Emailing the invoice is noted
+as an event too, but moves no money: a payment received before the email
+may still be entered after it.
 
 ** Changing an accepted quote
 

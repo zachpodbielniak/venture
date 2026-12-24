@@ -2161,6 +2161,28 @@ test_foreign_partial_leaves_balance(Fixture *f, gconstpointer data)
 	}
 }
 
+/* A payment that came before the invoice was emailed again is entered on its
+ * own date; one that would precede other money on the invoice still is not. */
+static void
+test_payment_before_mail(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureEntity) invoice = invoice_new(f, "MAILED", "2026-01-10", "100 USD");
+	g_autoptr(VentureEntity) payment = NULL;
+	g_autoptr(VentureEntity) earlier = NULL;
+	g_autoptr(GError) error = NULL;
+
+	(void)data;
+	g_assert_true(venture_settlement_service_record_mail(venture_settlement_service_get(f->database),
+		VENTURE_INVOICE(invoice), NULL, &error));
+	g_assert_no_error(error);
+	payment = payment_new(f, venture_entity_get_id(invoice), "40 USD", "2026-01-20");
+	save(f, payment);
+	assert_status(f, invoice, "partially_paid");
+	earlier = payment_new(f, venture_entity_get_id(invoice), "10 USD", "2026-01-15");
+	g_assert_false(venture_database_save(f->database, earlier, NULL, &error));
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
+}
+
 static void
 test_deferred_mixed_terms(Fixture *f, gconstpointer data)
 {
@@ -2864,6 +2886,7 @@ main(int argc, char **argv)
 	ADD("tax-correction-skips-void", test_tax_correction_skips_void);
 	ADD("tax-code-liability", test_tax_code_liability);
 	ADD("foreign-currency-fx", test_foreign_currency_fx);
+	ADD("payment-before-mail", test_payment_before_mail);
 	ADD("foreign-partial", test_foreign_partial_leaves_balance);
 	ADD("deferred-mixed-terms", test_deferred_mixed_terms);
 	ADD("write-off-remaining", test_write_off_remaining);
