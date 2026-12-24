@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "portal/venture-portal-private.h"
 #include "db/venture-database-context-private.h"
 #include <sys/random.h>
 #include <errno.h>
@@ -135,12 +136,39 @@ secret(GError **error)
 }
 
 VentureEntity *
+venture_portal_invited_company(VentureDatabase *database, gint64 organization_id, gint64 company_id, GError **error)
+{
+	g_autoptr(VentureEntity) company = NULL;
+	g_autoptr(GError) failure = NULL;
+	if (company_id > 0)
+		company = venture_database_get(database, VENTURE_TYPE_COMPANY, company_id, &failure);
+	if (failure != NULL)
+	{
+		g_propagate_error(error, g_steal_pointer(&failure));
+		return NULL;
+	}
+	/* Another organization's company and no company read the same. */
+	if (company == NULL || venture_entity_is_deleted(company) ||
+		venture_entity_get_organization_id(company) != organization_id)
+	{
+		refuse(error, "an invitation needs a company in this organization");
+		return NULL;
+	}
+	return g_steal_pointer(&company);
+}
+
+VentureEntity *
 venture_portal_service_invite(VenturePortalService *self, gint64 organization_id, gint64 company_id,
 	const gchar *email, const VentureActor *actor, GError **error)
 {
 	g_autoptr(VentureCustomerPortalAccess) access = NULL;
+	g_autoptr(VentureEntity) company = NULL;
 	g_autofree gchar *token = NULL;
 	g_return_val_if_fail(VENTURE_IS_PORTAL_SERVICE(self), NULL);
+	/* Company zero is every invoice and subscription with no company. */
+	company = venture_portal_invited_company(self->database, organization_id, company_id, error);
+	if (company == NULL)
+		return NULL;
 	token = secret(error);
 	if (token == NULL)
 		return NULL;
@@ -277,6 +305,7 @@ venture_portal_service_lookup(VenturePortalService *self, const gchar *token, GE
 {
 	g_autoptr(VentureQuery) query = NULL;
 	g_autoptr(VentureEntity) access = NULL;
+	gint64 company = 0;
 	gboolean revoked;
 	g_return_val_if_fail(VENTURE_IS_PORTAL_SERVICE(self), NULL);
 	/* A bearer URL must stop working when its owning module is disabled. */
@@ -295,8 +324,10 @@ venture_portal_service_lookup(VenturePortalService *self, const gchar *token, GE
 		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND, "Not found");
 		return NULL;
 	}
-	g_object_get(access, "revoked", &revoked, NULL);
-	if (revoked)
+	g_object_get(access, "revoked", &revoked, "company-id", &company, NULL);
+	/* An invitation once accepted no company at all; such a link names
+	 * nobody and opens nothing. */
+	if (revoked || company <= 0)
 	{
 		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND, "Not found");
 		return NULL;
@@ -304,17 +335,48 @@ venture_portal_service_lookup(VenturePortalService *self, const gchar *token, GE
 	return g_steal_pointer(&access);
 }
 
+gboolean
+venture_portal_invoice_visible(VentureDatabase *database, VentureEntity *invoice)
+{
+	g_autoptr(VentureQuery) query = NULL;
+	g_autoptr(VentureEntity) issued = NULL;
+	gint status = VENTURE_INVOICE_STATUS_DRAFT;
+	if (venture_entity_is_deleted(invoice))
+		return FALSE;
+	g_object_get(invoice, "status", &status, NULL);
+	if (status != VENTURE_INVOICE_STATUS_VOID)
+		return status != VENTURE_INVOICE_STATUS_DRAFT;
+	query = venture_query_new(VENTURE_TYPE_INVOICE_EVENT);
+	venture_query_set_organization(query, venture_entity_get_organization_id(invoice));
+	venture_query_add_filter_int(query, "invoice-id", VENTURE_FILTER_OP_EQ, venture_entity_get_id(invoice), NULL);
+	venture_query_add_filter_string(query, "kind", VENTURE_FILTER_OP_EQ, "issue", NULL);
+	issued = venture_database_find_one(database, query, NULL);
+	return issued != NULL;
+}
+
 GPtrArray *
 venture_portal_service_invoices(VenturePortalService *self, VentureCustomerPortalAccess *access, GError **error)
 {
 	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_INVOICE);
+	g_autoptr(GPtrArray) rows = NULL;
 	gint64 company, org;
+	guint i;
 	g_object_get(access, "company-id", &company, NULL);
 	org = venture_entity_get_organization_id(VENTURE_ENTITY(access));
 	venture_query_set_organization(query, org);
 	venture_query_set_limit(query, 0);
 	venture_query_add_filter_int(query, "company-id", VENTURE_FILTER_OP_EQ, company, NULL);
-	return venture_database_find(self->database, query, error);
+	rows = venture_database_find(self->database, query, error);
+	if (rows == NULL)
+		return NULL;
+	for (i = 0; i < rows->len; )
+	{
+		if (venture_portal_invoice_visible(self->database, g_ptr_array_index(rows, i)))
+			i++;
+		else
+			g_ptr_array_remove_index(rows, i);
+	}
+	return g_steal_pointer(&rows);
 }
 
 static gboolean

@@ -639,6 +639,113 @@ test_equipment_plan_customer(Fixture *f, gconstpointer data)
 	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
 }
 
+/* The job's customer contact, property and estimate were checked again at
+ * every save, so deleting one, or switching estimates off, left the job
+ * stuck where it was: "On my way" answered that the contact was not in this
+ * business. */
+static void
+test_references_gone(Fixture *f, gconstpointer data)
+{
+	gint64 quote_id = draft_quote(f);
+	g_autoptr(VentureEntity) quote = venture_database_get(f->db, VENTURE_TYPE_QUOTE, quote_id, NULL);
+	g_autoptr(VentureEntity) contact = g_object_new(VENTURE_TYPE_CONTACT, "organization-id", f->org,
+		"name", "Example Tenant", "company-id", f->company, NULL);
+	g_autoptr(VentureEntity) property = g_object_new(VENTURE_TYPE_PROPERTY, "organization-id", f->org,
+		"name", "Home", "company-id", f->company, "address", "12 Example Street", NULL);
+	g_autoptr(VentureEntity) plan = NULL, stored = NULL, fresh = NULL;
+	g_autoptr(VentureEntity) job = new_job(f, "No hot water", f->company);
+	g_autoptr(VentureEntity) again = new_job(f, "Second visit", f->company);
+	g_autoptr(GError) error = NULL;
+	gint64 id;
+	(void)data;
+	save(f, contact);
+	save(f, property);
+	plan = g_object_new(VENTURE_TYPE_MAINTENANCE_PLAN, "organization-id", f->org, "name", "Annual service",
+		"company-id", f->company, "property-id", venture_entity_get_id(property), NULL);
+	save(f, plan);
+	g_object_set(job, "contact-id", venture_entity_get_id(contact), "property-id", venture_entity_get_id(property),
+		"quote-id", quote_id, NULL);
+	save(f, job);
+	id = venture_entity_get_id(job);
+	g_assert_true(venture_database_delete(f->db, contact, NULL, &error));
+	g_assert_no_error(error);
+	g_assert_true(venture_database_delete(f->db, property, NULL, &error));
+	g_assert_no_error(error);
+	g_assert_cmpuint(press(f, id, "on_the_way", NULL, NULL) / 100, ==, 3);
+	g_assert_true(venture_database_delete(f->db, quote, NULL, &error));
+	g_assert_no_error(error);
+	g_assert_cmpuint(press(f, id, "arrive", NULL, NULL) / 100, ==, 3);
+	venture_config_set_module_enabled(f->config, "quotes", FALSE);
+	g_assert_cmpuint(press(f, id, "complete", NULL, NULL) / 100, ==, 3);
+	venture_config_set_module_enabled(f->config, "quotes", TRUE);
+	g_assert_cmpint(job_status(f, id), ==, VENTURE_JOB_DONE);
+	/* The plan at that property can still be ended. */
+	g_object_set(plan, "every-months", (gint64)6, NULL);
+	save(f, plan);
+	/* Naming a deleted record is still refused, on a new job and an old. */
+	g_object_set(again, "contact-id", venture_entity_get_id(contact), NULL);
+	g_assert_false(try_save(f, again, &error));
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
+	g_clear_error(&error);
+	g_object_set(again, "contact-id", (gint64)0, NULL);
+	save(f, again);
+	g_object_set(again, "property-id", venture_entity_get_id(property), NULL);
+	g_assert_false(try_save(f, again, &error));
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
+	g_clear_error(&error);
+	/* And a job moved to another customer has all of them judged again. */
+	stored = venture_database_get(f->db, VENTURE_TYPE_JOB, id, NULL);
+	g_object_set(stored, "company-id", other_customer(f), NULL);
+	g_assert_false(try_save(f, stored, &error));
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
+	fresh = venture_database_get(f->db, VENTURE_TYPE_JOB, id, NULL);
+	g_assert_nonnull(fresh);
+}
+
+/* A next visit is a calendar date. West of UTC the list named the day
+ * before it, and called an invoice due today overdue. */
+static void
+test_visit_dates(Fixture *f, gconstpointer data)
+{
+	GTimeZone *zone = venture_context_get_timezone(f->context);
+	g_autoptr(GDateTime) today = venture_time_today(zone);
+	g_autoptr(GDateTime) last = g_date_time_add_days(today, 30);
+	g_autoptr(GDateTime) beyond = g_date_time_add_days(today, 31);
+	g_autoptr(VentureEntity) due = NULL, later = NULL;
+	g_autofree gchar *shown = g_date_time_format(last, "<strong>%-d %B %Y</strong>");
+	g_autofree gchar *page = NULL, *home = NULL, *form = compose_form(f, FALSE), *late_home = NULL;
+	g_autoptr(GPtrArray) invoices = NULL;
+	g_autofree gchar *day = venture_time_to_string(today), *sql = NULL, *sql_late = NULL;
+	g_autoptr(GDateTime) yesterday = g_date_time_add_days(today, -1);
+	g_autofree gchar *before = venture_time_to_string(yesterday);
+	g_autoptr(GError) error = NULL;
+	(void)data;
+	due = g_object_new(VENTURE_TYPE_MAINTENANCE_PLAN, "organization-id", f->org, "name", "Annual service",
+		"company-id", f->company, "next-visit", last, NULL);
+	save(f, due);
+	later = g_object_new(VENTURE_TYPE_MAINTENANCE_PLAN, "organization-id", f->org, "name", "Not yet due",
+		"company-id", f->company, "next-visit", beyond, NULL);
+	save(f, later);
+	g_assert_cmpuint(request(f, "GET", "/jobs/visits", NULL, NULL, &page), ==, 200);
+	g_assert_nonnull(strstr(page, "Annual service"));
+	g_assert_nonnull(strstr(page, shown));
+	g_assert_null(strstr(page, "Not yet due"));
+
+	g_assert_cmpuint(request(f, "POST", "/invoices/compose", form, NULL, NULL) / 100, ==, 3);
+	invoices = rows(f, VENTURE_TYPE_INVOICE);
+	g_assert_cmpuint(invoices->len, ==, 1);
+	sql = g_strdup_printf("UPDATE invoices SET status = 'sent', due_at = '%s'", day);
+	g_assert_true(venture_database_execute(f->db, sql, NULL, &error));
+	g_assert_no_error(error);
+	g_assert_cmpuint(request(f, "GET", "/", NULL, NULL, &home), ==, 200);
+	g_assert_nonnull(strstr(home, "Overdue invoices</a> <span class=\"count\">0</span>"));
+	sql_late = g_strdup_printf("UPDATE invoices SET due_at = '%s'", before);
+	g_assert_true(venture_database_execute(f->db, sql_late, NULL, &error));
+	g_assert_no_error(error);
+	g_assert_cmpuint(request(f, "GET", "/", NULL, NULL, &late_home), ==, 200);
+	g_assert_nonnull(strstr(late_home, "Overdue invoices</a> <span class=\"count\">1</span>"));
+}
+
 int
 main(int argc, char *argv[])
 {
@@ -655,6 +762,8 @@ main(int argc, char *argv[])
 	g_test_add("/jobs/invoice-rollback", Fixture, NULL, setup, test_invoice_rollback, teardown);
 	g_test_add("/jobs/equipment-plan-customer", Fixture, NULL, setup, test_equipment_plan_customer, teardown);
 	g_test_add("/jobs/invoice-approval-atomic", Fixture, NULL, setup, test_invoice_approval_atomic, teardown);
+	g_test_add("/jobs/references-gone", Fixture, NULL, setup, test_references_gone, teardown);
+	g_test_add("/jobs/visit-dates", Fixture, NULL, setup, test_visit_dates, teardown);
 	g_test_add("/jobs/link-issued-invoice", Fixture, NULL, setup, test_link_issued_invoice, teardown);
 	return g_test_run();
 }

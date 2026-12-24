@@ -172,6 +172,10 @@ test_invite_isolate_revoke(Fixture *f, gconstpointer data)
 	g_assert_null(venture_portal_service_lookup_supplier(venture_portal_service_get(f->db),
 		"deadbeef", &error));
 	g_clear_error(&error);
+	/* A supplier who is not there is refused in words, not by silence. */
+	g_assert_null(venture_portal_service_invite_supplier(venture_portal_service_get(f->db), f->org, 0, "a@b.c", &actor, &error));
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
+	g_clear_error(&error);
 	forged = venture_supplier_portal_access_new();
 	venture_entity_set_organization_id(VENTURE_ENTITY(forged), f->org);
 	g_object_set(forged, "company-id", f->vendor, "token",

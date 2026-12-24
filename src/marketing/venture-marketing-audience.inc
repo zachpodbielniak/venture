@@ -31,7 +31,8 @@ static gboolean compose(VentureMarketingService *self, VentureEntity *send, Vent
 {
 	g_autoptr(VentureMailTemplate) template = NULL;
 	g_autoptr(VentureMailMessage) rendered = NULL;
-	g_autofree gchar *escaped_url = g_markup_escape_text(url, -1);
+	g_autofree gchar *escaped_url = g_markup_escape_text(url, -1), *tracking_base = NULL;
+	g_autoptr(GPtrArray) urls = g_ptr_array_new_with_free_func(g_free);
 	gint64 org = venture_entity_get_organization_id(send);
 	template = g_object_new(VENTURE_TYPE_MAIL_TEMPLATE, "organization-id", org, "subject", subject_template,
 		"text-body", text_template, "html-body", html_template, NULL);
@@ -42,10 +43,12 @@ static gboolean compose(VentureMarketingService *self, VentureEntity *send, Vent
 	out->html = string(VENTURE_ENTITY(rendered), "html-body");
 	if (!bounded(out->subject, 998) || strpbrk(out->subject, "\r\n") || (out->text && strlen(out->text) > 65536) || (out->html && strlen(out->html) > 65536))
 		return refuse(error, "Rendered content exceeds message limits");
+	if (tracking_token) tracking_base = g_strconcat(base, "/marketing", NULL);
 	out->private_text = g_strdup_printf("%s\n\nUnsubscribe from this organization's marketing: %s", out->text ? out->text : "", url);
-	if (out->html && *out->html) out->private_html = g_strdup(out->html);
+	if (out->html && *out->html) out->private_html = tracking_token ?
+		venture_sequence_tracking_links(out->html, tracking_base, tracking_token, urls) : g_strdup(out->html);
 	else {
-		g_autofree gchar *escaped = g_markup_escape_text(out->text ? out->text : "", -1);
+		g_autofree gchar *escaped = venture_sequence_text_to_html(out->text, FALSE, tracking_base, tracking_token, urls);
 		out->private_html = g_strdup_printf("<pre>%s</pre>", escaped);
 	}
 	if (number(send, "survey-form-id") > 0)
@@ -60,21 +63,19 @@ static gboolean compose(VentureMarketingService *self, VentureEntity *send, Vent
 		joined = g_strdup_printf("%s\n\nYour personal form: %s", out->private_text, personal);
 		g_free(out->private_text); out->private_text = g_steal_pointer(&joined);
 		escaped = g_markup_escape_text(personal, -1);
+		if (tracking_token) { g_free(escaped); escaped = venture_sequence_tracking_link(personal, tracking_base, tracking_token, urls); }
 		joined = g_strdup_printf("%s<p><a href=\"%s\">Your personal form</a></p>", out->private_html, escaped);
 		g_free(out->private_html); out->private_html = g_steal_pointer(&joined);
 	}
 	if (tracking_token) {
-		g_autofree gchar *tracking_base = g_strconcat(base, "/marketing", NULL), *wrapped = NULL;
-		g_autoptr(GPtrArray) urls = g_ptr_array_new_with_free_func(g_free);
 		g_autoptr(JsonBuilder) builder = json_builder_new();
 		g_autoptr(JsonNode) node = NULL;
 		guint i;
-		wrapped = venture_sequence_tracking_wrap(out->private_html, tracking_base, tracking_token, urls);
 		if (urls->len > 1000) return refuse(error, "A tracked message may contain at most 1000 destinations");
 		json_builder_begin_array(builder);
 		for (i = 0; i < urls->len; i++) json_builder_add_string_value(builder, g_ptr_array_index(urls, i));
 		json_builder_end_array(builder); node = json_builder_get_root(builder); out->links = json_to_string(node, FALSE);
-		g_free(out->private_html); out->private_html = g_steal_pointer(&wrapped);
+		venture_sequence_tracking_append_pixel(&out->private_html, tracking_base, tracking_token);
 	}
 	{
 		g_autofree gchar *with_footer = g_strdup_printf("%s<p><a href=\"%s\">Unsubscribe from this organization's marketing</a></p>", out->private_html, escaped_url);

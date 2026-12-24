@@ -1331,6 +1331,76 @@ static void test_booking_holds_and_capabilities(Fixture *f, gconstpointer data)
 	g_assert_no_error(error); g_assert_nonnull(current);
 }
 
+/* One event with no length -- a reminder on the phone -- was refused as a
+ * meeting whose end does not follow its start, and that ended every pass
+ * there: nothing after it synced, in either direction. */
+static void test_zero_length(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureEntity) a = account(f, "VENTURE_CALDAV_SECRET");
+	g_autoptr(VentureEntity) m = meeting(f, "ben", "Push me", "2026-09-21T14:00:00Z", NULL), moment = NULL, after = NULL;
+	g_autofree gchar *zero = remote_ics("a-zero@phone", "Take the pill", "20260922T130000Z", "20260922T130000Z", "20260917T090000Z", NULL);
+	g_autofree gchar *normal = remote_ics("b-normal@phone", "Dentist", "20260923T130000Z", "20260923T140000Z", "20260917T090000Z", NULL);
+	g_autoptr(GDateTime) starts = NULL, ends = NULL;
+	(void)data;
+	venture_fake_caldav_client_set_remote(f->caldav, "/calendars/ben/default/a-zero.ics", zero);
+	venture_fake_caldav_client_set_remote(f->caldav, "/calendars/ben/default/b-normal.ics", normal);
+	g_assert_cmpint(run_sync(f, a), ==, 3);
+	moment = activity_by_subject(f, "Take the pill");
+	g_assert_nonnull(moment);
+	g_object_get(moment, "starts-at", &starts, "ends-at", &ends, NULL);
+	g_assert_nonnull(starts);
+	g_assert_null(ends);
+	after = activity_by_subject(f, "Dentist");
+	g_assert_nonnull(after);
+	g_assert_cmpint(run_sync(f, a), ==, 0);
+}
+
+static gboolean refuse_subject(VentureDatabase *database, VentureEntity *row, VentureEntity *previous, gpointer data, GError **error)
+{
+	g_autofree gchar *subject = NULL;
+	(void)database; (void)previous; (void)data;
+	g_object_get(row, "subject", &subject, NULL);
+	if (g_strcmp0(subject, "Refused")) return TRUE;
+	venture_set_error_validation(error, "subject", "%s", "This activity is refused");
+	return FALSE;
+}
+/* Whatever is wrong with one event, the others sync, and the account and
+ * the sweep's report say which one did not. */
+static void test_bad_event(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureEntity) a = account(f, "VENTURE_CALDAV_SECRET"), after = NULL, noted = NULL;
+	g_autoptr(VentureEntity) m = meeting(f, "ben", "Push me", "2026-09-21T14:00:00Z", NULL);
+	g_autofree gchar *bad = remote_ics("a-bad@phone", "Refused", "20260922T130000Z", "20260922T140000Z", "20260917T090000Z", NULL);
+	g_autofree gchar *normal = remote_ics("b-normal@phone", "Dentist", "20260923T130000Z", "20260923T140000Z", "20260917T090000Z", NULL);
+	g_autofree gchar *fixed = remote_ics("a-bad@phone", "Accepted", "20260922T130000Z", "20260922T140000Z", "20260917T100000Z", NULL);
+	g_autofree gchar *why = NULL, *cleared = NULL;
+	g_autoptr(JsonNode) report = NULL;
+	g_autoptr(GError) error = NULL;
+	JsonArray *errors;
+	(void)data;
+	venture_database_add_save_validator(f->db, VENTURE_TYPE_ACTIVITY, refuse_subject, NULL, NULL);
+	venture_fake_caldav_client_set_remote(f->caldav, "/calendars/ben/default/a-bad.ics", bad);
+	venture_fake_caldav_client_set_remote(f->caldav, "/calendars/ben/default/b-normal.ics", normal);
+	report = venture_calendar_sync_service_sweep(f->service, f->org, 100, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_cmpint(venture_json_object_get_int(json_node_get_object(report), "changes", 0), ==, 2);
+	errors = json_object_get_array_member(json_node_get_object(report), "errors");
+	g_assert_cmpuint(json_array_get_length(errors), ==, 1);
+	g_assert_nonnull(strstr(venture_json_object_get_string(json_array_get_object_element(errors, 0), "error", ""), "a-bad.ics"));
+	after = activity_by_subject(f, "Dentist");
+	g_assert_nonnull(after);
+	g_assert_cmpint(venture_fake_caldav_client_get_puts(f->caldav), ==, 1);
+	noted = venture_database_get(f->db, VENTURE_TYPE_CALENDAR_ACCOUNT, venture_entity_get_id(a), NULL);
+	g_object_get(noted, "last-error", &why, NULL);
+	g_assert_nonnull(strstr(why, "1 calendar item could not be synced"));
+	g_assert_nonnull(strstr(why, "This activity is refused"));
+	/* Corrected on the phone, it syncs and the account is clean again. */
+	venture_fake_caldav_client_set_remote(f->caldav, "/calendars/ben/default/a-bad.ics", fixed);
+	g_assert_cmpint(run_sync(f, noted), ==, 1);
+	g_object_get(noted, "last-error", &cleared, NULL);
+	g_assert_null(cleared);
+}
+
 /* Rule 5: the organization sweep, and its report of a failing account. */
 static void test_sweep(Fixture *f, gconstpointer data)
 {
@@ -1555,6 +1625,8 @@ int main(int argc, char **argv)
 	g_test_add("/calendar/booking-job-without-reservation", Fixture, NULL, setup, test_booking_job_without_reservation, teardown);
 	g_test_add("/calendar/booking-books-and-refuses-double", Fixture, NULL, setup, test_booking_books_and_refuses_double, teardown);
 	g_test_add("/calendar/sweep", Fixture, NULL, setup, test_sweep, teardown);
+	g_test_add("/calendar/zero-length", Fixture, NULL, setup, test_zero_length, teardown);
+	g_test_add("/calendar/bad-event", Fixture, NULL, setup, test_bad_event, teardown);
 	g_test_add("/calendar/migration", Fixture, NULL, setup, test_migration, teardown);
 	g_test_add_func("/calendar/migrate-disabled", test_migrate_disabled);
 	g_test_add("/calendar/booking-bound-ignores-tasks", Fixture, NULL, setup, test_booking_bound_ignores_tasks, teardown);

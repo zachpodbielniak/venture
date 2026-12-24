@@ -29,6 +29,18 @@ G_BEGIN_DECLS
  */
 #define VENTURE_AI_MESSAGES_AUTO_WINDOW_SECONDS (12 * 3600)
 /**
+ * VENTURE_AI_MESSAGES_AUTO_MAX_AGE_SECONDS:
+ * No rule answers a message written longer ago than this, however late it
+ * reached Venture.
+ */
+#define VENTURE_AI_MESSAGES_AUTO_MAX_AGE_SECONDS (6 * 3600)
+/**
+ * VENTURE_AI_MESSAGES_AUTO_CLOCK_SKEW_SECONDS:
+ * How far ahead of the clock a message's own time may be and still be
+ * believed.
+ */
+#define VENTURE_AI_MESSAGES_AUTO_CLOCK_SKEW_SECONDS 3600
+/**
  * VENTURE_AI_MESSAGES_APPROVED_AUTO:
  * The approved-by of a message a rule sent on its own.
  */
@@ -126,17 +138,28 @@ gboolean venture_ai_messages_remove(VentureAiMessages *self, VentureEntity *row,
  * @self: the service
  * @record: a message a channel just recorded (a text, an email, a chat
  *   message or a call)
- * @now: the clock
+ * @now: (nullable): the present moment; %NULL for the clock
  * @error: (out) (optional): storage failure
  *
  * What the observer does once the message is committed: summarise a
  * call, read the message, route the conversation and let the rules
- * answer. Runs at most once per message.
+ * answer. Runs at most once per message. A rule answers only a message
+ * written within %VENTURE_AI_MESSAGES_AUTO_MAX_AGE_SECONDS of @now and,
+ * for mail, after its mailbox was connected.
  *
  * Returns: (transfer container) (element-type VentureEntity) (nullable):
  *   the AI messages made, possibly none
  */
 GPtrArray *venture_ai_messages_inbound(VentureAiMessages *self, VentureEntity *record, GDateTime *now, GError **error);
+/**
+ * venture_ai_messages_set_clock:
+ * @self: the service
+ * @now: (nullable): the present moment, or %NULL to read the clock again
+ *
+ * For tests: what the observer takes as now, so a message with a fixed
+ * date can be new or old.
+ */
+void venture_ai_messages_set_clock(VentureAiMessages *self, GDateTime *now);
 /**
  * venture_ai_messages_draft_reply:
  * @self: the service

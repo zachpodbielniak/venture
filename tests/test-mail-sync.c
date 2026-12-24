@@ -1822,6 +1822,79 @@ static void test_capture_attachments(Fixture *f, gconstpointer data)
  * headers, boundaries, base64 -- was stored as the document's searchable
  * text. A missing Message-ID put every such message in thread "" and
  * would have made them all copies of one another. */
+/* A message without a Date is as old as the newest hop that dated it. It
+ * used to be filed as arriving now, so old mail looked new to everything
+ * that asks how old a message is. */
+static void test_undated_mail(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureEntity) a = account(f, "VENTURE_IMAP_SECRET");
+	g_autoptr(GPtrArray) inbound = NULL;
+	g_autoptr(GDateTime) received = NULL, expected = g_date_time_new_utc(2026, 9, 14, 10, 0, 5);
+	g_autoptr(GError) error = NULL;
+	(void)data;
+	venture_fake_imap_client_add_message(f->imap, "INBOX", 1,
+		"Received: from relay.example.test by mx.venture.test; Mon, 14 Sep 2026 10:00:05 +0000\r\n"
+		"Received: from desk.example.test by relay.example.test; Mon, 14 Sep 2026 10:00:01 +0000\r\n"
+		"From: Ada <ada@example.test>\r\nTo: ops@venture.test\r\nSubject: No date\r\n"
+		"Message-ID: <undated@example.test>\r\nContent-Type: text/plain\r\n\r\nHello.\r\n");
+	g_assert_cmpint(venture_mail_sync_service_sync(f->service, a, NULL, &error), ==, 1);
+	g_assert_no_error(error);
+	inbound = rows(f, VENTURE_TYPE_MAIL_INBOUND);
+	g_object_get(g_ptr_array_index(inbound, 0), "received-at", &received, NULL);
+	g_assert_true(g_date_time_equal(received, expected));
+}
+
+/* A reply to a ticket somebody deleted was filed on the deleted ticket,
+ * where nobody would ever see it. */
+static void test_support_reply_to_deleted(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureEntity) a = account(f, "VENTURE_IMAP_SECRET");
+	g_autoptr(GPtrArray) tickets = NULL, live = NULL;
+	g_autofree gchar *tagged = NULL;
+	g_autoptr(GError) error = NULL;
+	gint64 old_id, new_id;
+	(void)data;
+	g_object_set(a, "creates-tickets", TRUE, NULL);
+	save(f, a);
+	venture_fake_imap_client_add_message(f->imap, "INBOX", 1,
+		"From: Ada <ada@example.test>\r\nTo: ops@venture.test\r\nSubject: Broken widget\r\n"
+		"Date: Mon, 14 Sep 2026 10:00:00 +0000\r\nMessage-ID: <gone-one@example.test>\r\n"
+		"Content-Type: text/plain\r\n\r\nPlease repair it.\r\n");
+	g_assert_cmpint(venture_mail_sync_service_sync(f->service, a, NULL, &error), ==, 1);
+	g_assert_no_error(error);
+	tickets = rows(f, VENTURE_TYPE_TICKET);
+	g_assert_cmpuint(tickets->len, ==, 1);
+	old_id = venture_entity_get_id(g_ptr_array_index(tickets, 0));
+	g_assert_true(venture_database_delete(f->db, g_ptr_array_index(tickets, 0), NULL, &error));
+	g_assert_no_error(error);
+	venture_fake_imap_client_add_message(f->imap, "INBOX", 2,
+		"From: Ada <ada@example.test>\r\nTo: ops@venture.test\r\nSubject: Re: Broken widget\r\n"
+		"Date: Mon, 14 Sep 2026 11:00:00 +0000\r\nMessage-ID: <gone-two@example.test>\r\n"
+		"In-Reply-To: <gone-one@example.test>\r\nContent-Type: text/plain\r\n\r\nIt is still broken.\r\n");
+	g_assert_cmpint(venture_mail_sync_service_sync(f->service, a, NULL, &error), ==, 1);
+	g_assert_no_error(error);
+	live = rows(f, VENTURE_TYPE_TICKET);
+	g_assert_cmpuint(live->len, ==, 1);
+	new_id = venture_entity_get_id(g_ptr_array_index(live, 0));
+	g_assert_cmpint(new_id, !=, old_id);
+	/* The rest of the thread, tagged with the deleted ticket's number and
+	 * answering both messages, joins the live one. */
+	tagged = g_strdup_printf("From: Ada <ada@example.test>\r\nTo: ops@venture.test\r\nSubject: Re: [#%" G_GINT64_FORMAT "] Broken widget\r\n"
+		"Date: Mon, 14 Sep 2026 12:00:00 +0000\r\nMessage-ID: <gone-three@example.test>\r\n"
+		"In-Reply-To: <gone-one@example.test>\r\nReferences: <gone-one@example.test> <gone-two@example.test>\r\n"
+		"Content-Type: text/plain\r\n\r\nAnyone?\r\n", old_id);
+	venture_fake_imap_client_add_message(f->imap, "INBOX", 3, tagged);
+	g_assert_cmpint(venture_mail_sync_service_sync(f->service, a, NULL, &error), ==, 1);
+	g_assert_no_error(error);
+	g_assert_cmpint(count_type(f, "ticket"), ==, 1);
+	{
+		g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_TICKET_COMMENT);
+		venture_query_add_filter_int(query, "ticket-id", VENTURE_FILTER_OP_EQ, new_id, NULL);
+		g_assert_cmpint(venture_database_count(f->db, query, &error), ==, 2);
+		g_assert_no_error(error);
+	}
+}
+
 static void test_raw_text_and_missing_message_id(Fixture *f, gconstpointer data)
 {
 	g_autoptr(VentureEntity) a = account(f, "VENTURE_IMAP_SECRET");
@@ -2236,6 +2309,8 @@ int main(int argc, char **argv)
 	g_test_add("/mail-sync/auth-backoff", Fixture, NULL, setup, test_auth_backoff, teardown);
 	g_test_add("/mail-sync/html-only", Fixture, NULL, setup, test_html_only, teardown);
 	g_test_add("/mail-sync/capture-attachments", Fixture, NULL, setup, test_capture_attachments, teardown);
+	g_test_add("/mail-sync/undated-mail", Fixture, NULL, setup, test_undated_mail, teardown);
+	g_test_add("/mail-sync/support-reply-to-deleted", Fixture, NULL, setup, test_support_reply_to_deleted, teardown);
 	g_test_add("/mail-sync/raw-text-and-missing-message-id", Fixture, NULL, setup, test_raw_text_and_missing_message_id, teardown);
 	g_test_add("/mail-sync/ignore-rules", Fixture, NULL, setup, test_ignore_rules, teardown);
 	g_test_add("/mail-sync/hostile-message-bounds", Fixture, NULL, setup, test_hostile_message_bounds, teardown);

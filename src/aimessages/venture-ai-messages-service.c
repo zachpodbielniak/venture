@@ -42,6 +42,7 @@ struct _VentureAiMessages {
 	gboolean installed;
 	gboolean flushing;
 	GArray *pending;	/* Pending */
+	GDateTime *clock;	/* a test's present moment; NULL reads the real one */
 };
 
 G_DEFINE_FINAL_TYPE(VentureAiMessages, venture_ai_messages, G_TYPE_OBJECT)
@@ -54,6 +55,7 @@ finalize(GObject *object)
 		g_object_remove_weak_pointer(G_OBJECT(self->database), (gpointer *)&self->database);
 	g_weak_ref_clear(&self->context);
 	g_array_unref(self->pending);
+	g_clear_pointer(&self->clock, g_date_time_unref);
 	G_OBJECT_CLASS(venture_ai_messages_parent_class)->finalize(object);
 }
 
@@ -1196,13 +1198,70 @@ auto_reply(VentureAiMessages *self, VentureEntity *rule, VentureEntity *record, 
 	return TRUE;
 }
 
+/* When the mailbox that filed @record was connected, or NULL when no
+ * mailbox did. One message files an interaction on every contact it names
+ * while its mail_inbound row points at only the first, so the row is found
+ * by the date the two share. Two mailboxes holding a message of the same
+ * second give the later connection: a missed auto-reply is a message
+ * waiting in the inbox, an unwanted one is in the customer's. */
+static GDateTime *
+mailbox_connected_at(VentureAiMessages *self, VentureEntity *record, GDateTime *at)
+{
+	g_autoptr(VentureQuery) query = NULL;
+	g_autoptr(GPtrArray) rows = NULL;
+	g_autofree gchar *when = NULL;
+	GDateTime *connected = NULL;
+	guint i;
+	if (!VENTURE_IS_INTERACTION(record) || at == NULL ||
+		venture_entity_registry_lookup(venture_entity_registry_get_default(), "mail_inbound") == G_TYPE_INVALID)
+		return NULL;
+	query = venture_query_new(VENTURE_TYPE_MAIL_INBOUND);
+	venture_query_set_organization(query, venture_entity_get_organization_id(record));
+	when = venture_time_to_string(at);
+	venture_query_add_filter_string(query, "received-at", VENTURE_FILTER_OP_EQ, when, NULL);
+	venture_query_set_limit(query, 50);
+	rows = venture_database_find(self->database, query, NULL);
+	for (i = 0; rows != NULL && i < rows->len; i++)
+	{
+		gint64 account_id = number(g_ptr_array_index(rows, i), "account-id");
+		g_autoptr(VentureEntity) account = account_id > 0 ?
+			venture_database_get(self->database, VENTURE_TYPE_MAIL_ACCOUNT, account_id, NULL) : NULL;
+		GDateTime *created = account != NULL ? venture_entity_get_created_at(account) : NULL;
+		if (created == NULL || (connected != NULL && g_date_time_compare(created, connected) <= 0))
+			continue;
+		g_clear_pointer(&connected, g_date_time_unref);
+		connected = g_date_time_ref(created);
+	}
+	return connected;
+}
+
+/* Whether a rule may still answer a message written at @at. A record is
+ * new to Venture long after the person wrote it whenever a mailbox with
+ * history is connected, a folder is renumbered, a sync was down or a call
+ * is logged by hand, and "we are closed now" sent to last year's mail goes
+ * to a customer who cannot make sense of it. A time well ahead of the
+ * clock says nothing about the message's age, so it is not trusted. */
+static gboolean
+fresh(VentureAiMessages *self, VentureEntity *record, GDateTime *at, GDateTime *now)
+{
+	g_autoptr(GDateTime) connected = NULL;
+	GTimeSpan age;
+	if (at == NULL)
+		return TRUE;
+	age = g_date_time_difference(now, at) / G_TIME_SPAN_SECOND;
+	if (age > VENTURE_AI_MESSAGES_AUTO_MAX_AGE_SECONDS || age < -VENTURE_AI_MESSAGES_AUTO_CLOCK_SKEW_SECONDS)
+		return FALSE;
+	connected = mailbox_connected_at(self, record, at);
+	return connected == NULL || g_date_time_compare(at, connected) >= 0;
+}
+
 GPtrArray *
 venture_ai_messages_inbound(VentureAiMessages *self, VentureEntity *record, GDateTime *now, GError **error)
 {
 	g_autoptr(GPtrArray) made = g_ptr_array_new_with_free_func(g_object_unref);
 	g_autoptr(GPtrArray) sources = NULL;
 	g_autoptr(VentureEntity) contact = NULL, conversation = NULL, org = NULL, rule = NULL;
-	g_autoptr(GDateTime) at = NULL, clock = NULL;
+	g_autoptr(GDateTime) at = NULL, clock = NULL, present = NULL;
 	g_autoptr(Reading) reading = NULL;
 	g_autofree gchar *words = NULL, *routed = NULL;
 	const VentureInboxSource *source = NULL;
@@ -1232,8 +1291,11 @@ venture_ai_messages_inbound(VentureAiMessages *self, VentureEntity *record, GDat
 	conversation = venture_inbox_service_conversation(venture_inbox_service_get(self->database), contact, FALSE, NULL);
 	conversation_id = conversation != NULL ? venture_entity_get_id(conversation) : 0;
 	org = organization(self, org_id);
-	/* Judged at the moment the message arrived. */
-	clock = now != NULL ? g_date_time_ref(now) : at != NULL ? g_date_time_ref(at) : venture_time_now();
+	/* Two clocks. Whether they wrote after hours is judged at the moment
+	 * the message was written; everything done about it -- the send, its
+	 * quiet hours, the once-per-window check -- happens now. */
+	present = now != NULL ? g_date_time_ref(now) : self->clock != NULL ? g_date_time_ref(self->clock) : venture_time_now();
+	clock = g_date_time_ref(at != NULL ? at : present);
 	channel = source->channel;
 	words = message_words(record);
 	if (call)
@@ -1242,7 +1304,7 @@ venture_ai_messages_inbound(VentureAiMessages *self, VentureEntity *record, GDat
 		missed = inbound && outcome == VENTURE_CALL_OUTCOME_MISSED;
 		voicemail = inbound && outcome == VENTURE_CALL_OUTCOME_VOICEMAIL;
 		if (drafting && (outcome == VENTURE_CALL_OUTCOME_REACHED || outcome == VENTURE_CALL_OUTCOME_VOICEMAIL) &&
-			!summarise(self, record, contact, conversation_id, words, clock, made, error))
+			!summarise(self, record, contact, conversation_id, words, present, made, error))
 			return NULL;
 		if (!voicemail && !missed)
 			return g_steal_pointer(&made);
@@ -1260,19 +1322,22 @@ venture_ai_messages_inbound(VentureAiMessages *self, VentureEntity *record, GDat
 	if (reading != NULL)
 		routed = route(self, conversation, contact, reading->intent, channel);
 	/* The owner's rules first: a missed call, or a message outside the
-	 * business hours. */
-	if (missed)
-		rule = matching_rule(self, org_id, VENTURE_AI_MESSAGE_TRIGGER_MISSED_CALL, contact, clock);
+	 * business hours -- unless it is old, when no rule answers. */
+	if (!fresh(self, record, at, present))
+		g_debug("AI messages: %s %" G_GINT64_FORMAT " is too old for an auto-reply rule",
+			venture_entity_get_entity_name(record), venture_entity_get_id(record));
+	else if (missed)
+		rule = matching_rule(self, org_id, VENTURE_AI_MESSAGE_TRIGGER_MISSED_CALL, contact, present);
 	else
 	{
 		g_autofree gchar *hours = org != NULL ? string(org, "business-hours") : NULL;
 		g_autoptr(GTimeZone) zone = organization_zone(org);
 		gboolean open = TRUE;
 		if (!venture_string_is_empty(hours) && venture_ai_messages_business_hours_open(hours, zone, clock, &open, NULL) && !open)
-			rule = matching_rule(self, org_id, VENTURE_AI_MESSAGE_TRIGGER_AFTER_HOURS, contact, clock);
+			rule = matching_rule(self, org_id, VENTURE_AI_MESSAGE_TRIGGER_AFTER_HOURS, contact, present);
 	}
 	if (rule != NULL && !auto_reply(self, rule, record, contact, conversation_id, channel, missed, drafting, reading, routed,
-		clock, made, &answered, error))
+		present, made, &answered, error))
 		return NULL;
 	/* Otherwise the reading's own draft, for approval. */
 	if (!answered && reading != NULL)
@@ -1291,7 +1356,7 @@ venture_ai_messages_inbound(VentureAiMessages *self, VentureEntity *record, GDat
 		attribute(draft, reading->provider, reading->model);
 		if (reading->reply == NULL)
 		{
-			g_object_set(draft, "state", VENTURE_AI_MESSAGE_STATE_REFUSED, "decided-at", clock, NULL);
+			g_object_set(draft, "state", VENTURE_AI_MESSAGE_STATE_REFUSED, "decided-at", present, NULL);
 			append_reason(draft, "No draft: every sentence named a price, offer or date the message does not give.");
 		}
 		if (routed != NULL)
@@ -1521,6 +1586,15 @@ venture_ai_messages_for_contact(VentureAiMessages *self, VentureEntity *contact,
 	venture_query_add_order(query, "id", VENTURE_SORT_DESCENDING, NULL);
 	venture_query_set_limit(query, 200);
 	return venture_database_find(self->database, query, error);
+}
+
+void
+venture_ai_messages_set_clock(VentureAiMessages *self, GDateTime *now)
+{
+	g_return_if_fail(VENTURE_IS_AI_MESSAGES(self));
+	g_clear_pointer(&self->clock, g_date_time_unref);
+	if (now != NULL)
+		self->clock = g_date_time_ref(now);
 }
 
 /* --- The observer --------------------------------------------------------------------------- */

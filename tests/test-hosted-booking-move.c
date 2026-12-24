@@ -238,6 +238,49 @@ static void test_moves_and_keeps_length(Fixture *f, gconstpointer unused)
 	g_assert_cmpint(letters(f, NULL), ==, queued);
 }
 
+/* A booking made at an hour, moved after the page went to half hours: the
+ * half hour offered was free, the next one was not, and the hour went over
+ * the other customer's booking. */
+static void test_long_booking_conflict(Fixture *f, gconstpointer unused)
+{
+	g_autoptr(VentureEntity) booked = NULL, second = NULL, fresh = NULL;
+	g_autofree gchar *start = NULL, *path = NULL, *taken = NULL, *before = NULL, *clear = NULL;
+	g_autofree gchar *onto = NULL, *elsewhere = NULL;
+	g_autoptr(GDateTime) original = NULL, when = NULL, early = NULL, starts = NULL;
+	g_autoptr(JsonNode) a = NULL, b = NULL;
+	guint i;
+	(void)unused;
+	g_object_set(f->page, "duration-minutes", (gint64)60, NULL);
+	save(f, f->page);
+	start = slot(f, 2);
+	booked = book(f, start, "first@example.test");
+	path = move_path(venture_entity_get_id(booked));
+	original = venture_time_from_string(start, NULL);
+	g_object_set(f->page, "duration-minutes", (gint64)30, NULL);
+	save(f, f->page);
+	for (i = 0; taken == NULL; i++) {
+		g_autofree gchar *candidate = slot(f, i);
+		g_autoptr(GDateTime) at = venture_time_from_string(candidate, NULL);
+		if (g_date_time_difference(at, original) >= 3 * G_TIME_SPAN_HOUR) taken = g_steal_pointer(&candidate);
+	}
+	second = book(f, taken, "second@example.test");
+	when = venture_time_from_string(taken, NULL);
+	early = g_date_time_add_minutes(when, -30);
+	before = venture_time_to_string(early);
+	onto = move_body(f->business, before);
+	a = post(f, path, onto, TRUE, 409);
+	fresh = venture_database_get(f->db, VENTURE_TYPE_ACTIVITY, venture_entity_get_id(booked), NULL);
+	g_object_get(fresh, "starts-at", &starts, NULL);
+	g_assert_true(g_date_time_equal(starts, original));
+	/* Where the whole hour is free it still moves. */
+	{
+		g_autoptr(GDateTime) free_at = g_date_time_add_minutes(when, -60);
+		clear = venture_time_to_string(free_at);
+	}
+	elsewhere = move_body(f->business, clear);
+	b = post(f, path, elsewhere, TRUE, 200);
+}
+
 /* The move answers with the booking as the signed hook body carries it, at
  * its new time: the caller writes the letter and cannot read the booking. */
 static void test_answers_booking_details(Fixture *f, gconstpointer unused)
@@ -369,6 +412,7 @@ int main(int argc, char **argv)
 	g_test_add("/hosted-booking-move/customer-reschedule-mails", Fixture, NULL, setup, test_customer_reschedule_mails, teardown);
 	g_test_add("/hosted-booking-move/wrong-organization", Fixture, NULL, setup, test_wrong_organization, teardown);
 	g_test_add("/hosted-booking-move/conflict", Fixture, NULL, setup, test_conflict, teardown);
+	g_test_add("/hosted-booking-move/long-booking-conflict", Fixture, NULL, setup, test_long_booking_conflict, teardown);
 	g_test_add("/hosted-booking-move/invalid", Fixture, NULL, setup, test_invalid, teardown);
 	return g_test_run();
 }

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "portal/venture-portal-private.h"
 #include "db/venture-database-context-private.h"
 #include <sys/random.h>
 #include <errno.h>
@@ -78,14 +79,9 @@ venture_portal_service_invite_supplier(VenturePortalService *self, gint64 organi
 	database = service_database(self);
 	if (database == NULL)
 		return NULL;
-	company = venture_database_get(database, VENTURE_TYPE_COMPANY, company_id, error);
+	company = venture_portal_invited_company(database, organization_id, company_id, error);
 	if (company == NULL)
 		return NULL;
-	if (venture_entity_get_organization_id(company) != organization_id)
-	{
-		refuse(error, "supplier is not in this organization");
-		return NULL;
-	}
 	if (!venture_company_is_supplier(company))
 	{
 		refuse(error, "portal invitations are limited to supplier companies");

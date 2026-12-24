@@ -522,6 +522,8 @@ lists a conversation. A message without a Message-ID gets
 =<first 32 hex of its SHA-256>@venture.invalid=, stable across folders and
 reruns.
 
+A message without a =Date= is dated by its newest =Received= header, and only without one by the time it was read, so old mail is not taken for new.
+
 The same Message-ID already filed -- under a second Gmail label, in another
 account on the same thread, in a watched Sent folder after the outbox logged
 the send -- is not filed again: the new UID gets its own row pointing at the
@@ -979,7 +981,8 @@ to the ticket. Ordinary ticket routing and service-level rules apply.
 A reply joins the ticket through a =[#ticket-number]= subject reference or
 an =In-Reply-To=/=References= Message-ID from mail already filed there. The
 message must arrive through the same support account and from the same
-requester. Replies to a completed ticket reopen it. The message's UID and
+requester. Replies to a completed ticket reopen it; a reply to a deleted
+ticket opens a new one. The message's UID and
 Message-ID deduplication prevent a repeated sync or a copy in another
 folder from adding another comment. Automatic mail, mailing lists and the
 account's own sent mail do not create tickets.

@@ -1,4 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
+#include "portal/venture-portal-private.h"
 
 /* A subscription's state as its customer would say it. */
 static const gchar *
@@ -128,19 +129,21 @@ venture_portal_append_subscriptions(VentureWebServer *self, GString *html, Ventu
 			g_autoptr(VentureMoney) balance = NULL;
 			g_autofree gchar *number = NULL, *owed = NULL;
 			gint64 invoice_id = 0;
+			gint invoice_status = 0;
 			g_object_get(g_ptr_array_index(events, j), "invoice-id", &invoice_id, NULL);
 			if (invoice_id == 0)
 				g_object_get(g_ptr_array_index(events, j), "final-invoice-id", &invoice_id, NULL);
 			if (invoice_id == 0)
 				continue;
 			invoice = venture_database_get(database, VENTURE_TYPE_INVOICE, invoice_id, NULL);
-			if (invoice == NULL)
+			if (invoice == NULL || !venture_portal_invoice_visible(database, invoice))
 				continue;
 			if (shown++ == 0)
 				g_string_append(html, "<table><thead><tr><th>Invoice</th><th>Still owed</th></tr></thead><tbody>");
-			g_object_get(invoice, "number", &number, NULL);
-			balance = venture_settlement_service_invoice_balance(venture_settlement_service_get(database), invoice_id, NULL, NULL);
-			owed = balance != NULL ? venture_money_to_display_string(balance, TRUE) : g_strdup("");
+			g_object_get(invoice, "number", &number, "status", &invoice_status, NULL);
+			if (invoice_status != VENTURE_INVOICE_STATUS_VOID)
+				balance = venture_settlement_service_invoice_balance(venture_settlement_service_get(database), invoice_id, NULL, NULL);
+			owed = invoice_status == VENTURE_INVOICE_STATUS_VOID ? g_strdup("Void") : balance != NULL ? venture_money_to_display_string(balance, TRUE) : g_strdup("");
 			g_string_append(html, "<tr><td>");
 			venture_html_escape_append(html, number != NULL ? number : "");
 			g_string_append(html, "</td><td>");
@@ -307,6 +310,8 @@ venture_portal_web(HtmxRequest *request, GHashTable *params, gpointer user_data)
 		g_object_get(invoice, "number", &number, "status", &status, NULL);
 		g_string_append(html, "<tr><td>");
 		venture_html_escape_append(html, number);
+		if (status == VENTURE_INVOICE_STATUS_VOID)
+			g_string_append(html, " (void)");
 		g_string_append(html, "</td><td>");
 		if (status == VENTURE_INVOICE_STATUS_SENT || status == VENTURE_INVOICE_STATUS_PARTIALLY_PAID)
 			g_string_append_printf(html, "<form method=\"post\"><input type=\"hidden\" name=\"invoice_id\" value=\"%" G_GINT64_FORMAT "\">"
