@@ -320,6 +320,16 @@ static const VentureFieldDecl venture_inventory_txn_fields[] = {
 	VENTURE_FIELD_REF("sale-id", "Sale",
 	                  "The sale that consumed this stock", "sale",
 	                  VENTURE_COLUMN_FLAG_NONE),
+	/* What a void has to give back is found by these two: the invoice that
+	 * took the stock, and the engine movement that says out of which lots
+	 * and at what cost. The inventory service writes both. */
+	VENTURE_FIELD_REF("invoice-id", "Invoice",
+	                  "The invoice that consumed this stock, or whose void returned it",
+	                  "invoice",
+	                  VENTURE_COLUMN_FLAG_TECHNICAL | VENTURE_COLUMN_FLAG_INDEXED),
+	VENTURE_FIELD("stock-movement-id", "Engine movement",
+	              "The stock engine's movement this row mirrors",
+	              VENTURE_FIELD_KIND_INTEGER, VENTURE_COLUMN_FLAG_TECHNICAL),
 	VENTURE_FIELD_TEXT("notes", "Notes", NULL)
 };
 
@@ -3536,7 +3546,11 @@ static const VentureFieldDecl venture_invoice_line_fields[] = {
 	VENTURE_FIELD_REF("income-account-id", "Income account",
 		"Credit this account instead of the default income account", "account", VENTURE_COLUMN_FLAG_NONE),
 	VENTURE_FIELD_REF("discount-account-id", "Discount account",
-		"Credit income before discount and debit the discount to this account", "account", VENTURE_COLUMN_FLAG_NONE)
+		"Credit income before discount and debit the discount to this account", "account", VENTURE_COLUMN_FLAG_NONE),
+	/* A void gives the billed units back to the order line it names. Only
+	 * the sales order service writes it. */
+	VENTURE_FIELD_REF("sales-order-line-id", "Sales order line", "The order line this line bills",
+		"sales_order_line", VENTURE_COLUMN_FLAG_TECHNICAL | VENTURE_COLUMN_FLAG_INDEXED)
 };
 
 VENTURE_DEFINE_ENTITY(VentureInvoiceLine, venture_invoice_line,

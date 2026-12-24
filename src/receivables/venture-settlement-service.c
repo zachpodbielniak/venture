@@ -1700,6 +1700,27 @@ late_fees_standing(VentureSettlementService *self, VentureEntity *invoice, gbool
 	return TRUE;
 }
 
+/*
+ * The one place where a void gives back what its invoice consumed. Every
+ * void reaches it through perform_transition(), inside the void's own
+ * transaction, whoever asked: a person, a quote's revision, an import's
+ * rollback. What an invoice took by writing somewhere else is returned
+ * here. What it took by being named on an allocation -- a progress slice,
+ * a project's time and costs -- needs no write: those readers skip an
+ * allocation whose invoice is void
+ * (venture_settlement_service_invoice_is_void()), which also frees what
+ * voids before this rule had left taken.
+ */
+static gboolean
+release_dependents(VentureSettlementService *self, VentureEntity *invoice, GDateTime *date,
+	const VentureActor *actor, GError **error)
+{
+	return venture_inventory_service_return_invoice(venture_inventory_service_get(self->database),
+			invoice, date, actor, error) &&
+		venture_sales_order_service_release_invoice(venture_sales_order_service_get(self->database),
+			invoice, actor, error);
+}
+
 static gboolean
 perform_transition(VentureSettlementService *self, VentureEntity *invoice,
 	const gchar *state, GDateTime *date, const OpeningPosting *opening,
@@ -1928,6 +1949,9 @@ perform_transition(VentureSettlementService *self, VentureEntity *invoice,
 				if (remaining == NULL)
 					return FALSE;
 			}
+			/* The stock leaves on the invoice's own date, not on whatever
+			 * date the draft carried, or the clock's when it had none. */
+			g_object_set(invoice, "issued-at", date, NULL);
 			if (!post_split(self, VENTURE_ENTITY(event), date, total,
 				remaining != NULL ? remaining : (income != NULL ? income : net), tax, FALSE, deferred,
 				income_legs, actor, error) ||
@@ -1965,6 +1989,10 @@ perform_transition(VentureSettlementService *self, VentureEntity *invoice,
 				return FALSE;
 		}
 	}
+	/* A migrated invoice took nothing here, so its rollback gives nothing
+	 * back. */
+	if (phase == VENTURE_INVOICE_STATUS_VOID && opening == NULL && !release_dependents(self, invoice, date, actor, error))
+		return FALSE;
 	g_object_set(invoice, "status", phase, "workflow-state", state, "paid-at", NULL, NULL);
 	if (first_issue)
 		g_object_set(invoice, "issued-at", date, NULL);
@@ -1981,6 +2009,34 @@ perform_transition(VentureSettlementService *self, VentureEntity *invoice,
 		g_object_set(invoice, "number", renamed, NULL);
 	}
 	return write_record(self, invoice, actor, error);
+}
+
+gboolean
+venture_settlement_service_invoice_is_void(VentureSettlementService *self, gint64 invoice_id,
+	gboolean *is_void, GError **error)
+{
+	g_autoptr(VentureEntity) invoice = NULL;
+	g_autoptr(GError) cause = NULL;
+	VentureInvoiceStatus status;
+
+	g_return_val_if_fail(VENTURE_IS_SETTLEMENT_SERVICE(self), FALSE);
+	g_return_val_if_fail(is_void != NULL, FALSE);
+	*is_void = FALSE;
+	if (invoice_id <= 0)
+		return TRUE;
+	invoice = venture_database_get(self->database, VENTURE_TYPE_INVOICE, invoice_id, &cause);
+	if (cause != NULL)
+	{
+		g_propagate_error(error, g_steal_pointer(&cause));
+		return FALSE;
+	}
+	/* An invoice that cannot be found is not known to be void: what it was
+	 * allocated stays taken rather than being billed twice. */
+	if (invoice == NULL)
+		return TRUE;
+	g_object_get(invoice, "status", &status, NULL);
+	*is_void = status == VENTURE_INVOICE_STATUS_VOID;
+	return TRUE;
 }
 
 gboolean

@@ -67,6 +67,22 @@ gboolean venture_sales_order_service_invoice(VentureSalesOrderService *self, gin
 gboolean venture_sales_order_service_invoice_fulfilled(VentureSalesOrderService *self, gint64 sales_order_id,
 	GDateTime *date, const VentureActor *actor, GError **error);
 /**
+ * venture_sales_order_service_release_invoice:
+ * @self: the sales order service
+ * @invoice: the invoice being voided
+ * @actor: (nullable): audit actor; NULL for internal service work
+ * @error: (out) (optional): return location for an error
+ *
+ * Takes the units @invoice billed off its sales order lines, so they can be
+ * invoiced again, and derives the order's status anew. What was shipped
+ * stays shipped: a void does not bring goods back from the customer. Called
+ * once, by the void itself.
+ *
+ * Returns: TRUE on success, FALSE on failure
+ */
+gboolean venture_sales_order_service_release_invoice(VentureSalesOrderService *self, VentureEntity *invoice,
+	const VentureActor *actor, GError **error);
+/**
  * venture_sales_order_service_cancel:
  * @self: the service or registry instance
  * @sales_order_id: sales order id

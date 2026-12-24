@@ -129,6 +129,17 @@ fund an allocation in an earlier statement.
 
 An accepted quote that has to change goes back to the customer to accept again (VENTURE #661). =quote revise ID= on an accepted quote voids the invoice its acceptance issued and makes a new draft revision (=-R1=, =-R2=...) to edit, send and have accepted; the original is superseded. It is refused once money has been paid on that invoice -- correct that with a credit note -- and for a quote that started a subscription (change the subscription).
 
+** What a void gives back
+
+Voiding an invoice reverses its journal and, in the same transaction, releases everything the invoice consumed. There is one place for it, =release_dependents()= in =venture-settlement-service.c=, called for every void, whether a person asked for it, a quote was revised or an import was rolled back. An invoice carried in by a cutover took nothing here, so rolling it back gives nothing back.
+
+- *Stock.* The units go back to the shelf at exactly what they cost, dated by the void, and the cost of goods sold journals are reversed ([[file:inventory.org][Stock an invoice's void returns]]). Goods a sales order shipped stay shipped.
+- *Sales orders.* The units the invoice billed come off the order lines' =invoiced-qty=, and the order can be invoiced again ([[file:sales-orders.org][Sales orders]]).
+- *Progress billing.* The slice no longer counts against the contract ([[file:progress.org][Progress billing]]).
+- *Projects.* The time, costs and deliveries the invoice billed are unbilled work again ([[file:projects.org][Projects]]).
+
+The void's date must be in an open period: a reversal is never dated into a closed one, and the whole void is refused. A credit note is not a void. It reduces what is owed and returns none of this; goods that come back with one are a stock count or a restore.
+
 ** Every transaction in one list
 
 =GET /api/v1/reports/transactions?period=this_year= -- the page at =/reports/transactions=, under /Money/ in the sidebar as /Transactions/; =venturectl report transactions this_year=; CSV with =format=csv= -- lists every money movement of the organization in the period, newest first (VENTURE #662):

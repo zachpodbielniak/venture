@@ -288,6 +288,79 @@ test_reservations_and_cancellation(Fixture *f, gconstpointer unused)
 	g_assert_no_error(error);
 }
 
+static void
+quantities(Fixture *f, gint64 line_id, gint64 *invoiced, gint64 *fulfilled)
+{
+	g_autoptr(VentureEntity) line = venture_database_get(f->db, type("sales_order_line"), line_id, NULL);
+	g_object_get(line, "invoiced-qty", invoiced, "fulfilled-qty", fulfilled, NULL);
+}
+
+static void
+void_invoice(Fixture *f, gint64 invoice_id)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GDateTime) date = venture_time_from_string("2026-05-04", NULL);
+	g_autoptr(VentureEntity) invoice = venture_database_get(f->db, VENTURE_TYPE_INVOICE, invoice_id, NULL);
+	g_assert_true(venture_settlement_service_transition(venture_settlement_service_get(f->db),
+		VENTURE_INVOICE(invoice), "void", date, NULL, &error));
+	g_assert_no_error(error);
+}
+
+/* Voiding one of an order's two invoices frees what that one billed, and
+ * leaves what was shipped shipped. With @data, the invoices are from before
+ * their lines named an order line. */
+static void
+test_void_frees_units(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureEntity) order = record(f, "sales_order");
+	g_autoptr(VentureEntity) stored = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GDateTime) date = venture_time_from_string("2026-05-02", NULL);
+	gint64 line_id, order_id, first = 0, second = 0, invoiced, fulfilled;
+	stock(f, 10);
+	g_object_set(order, "number", "SO-V", "company-id", f->customer, "currency", "USD", "status", "draft", NULL);
+	field(order, "ordered-at", "2026-05-02");
+	save(f, order);
+	order_id = venture_entity_get_id(order);
+	line_id = so_line(f, order, 6, FALSE);
+	g_assert_true(venture_sales_order_service_allocate(venture_sales_order_service_get(f->db), order_id, date, NULL, &error));
+	g_assert_true(venture_sales_order_service_ship_line(venture_sales_order_service_get(f->db), line_id, 4, date, NULL, &error));
+	g_assert_true(venture_sales_order_service_invoice_fulfilled(venture_sales_order_service_get(f->db), order_id, date, NULL, &error));
+	g_assert_no_error(error);
+	stored = venture_database_get(f->db, type("sales_order"), order_id, NULL);
+	g_object_get(stored, "invoice-id", &first, NULL);
+	g_assert_true(venture_sales_order_service_ship_line(venture_sales_order_service_get(f->db), line_id, 2, date, NULL, &error));
+	g_assert_true(venture_sales_order_service_invoice_fulfilled(venture_sales_order_service_get(f->db), order_id, date, NULL, &error));
+	g_assert_no_error(error);
+	g_clear_object(&stored);
+	stored = venture_database_get(f->db, type("sales_order"), order_id, NULL);
+	g_object_get(stored, "invoice-id", &second, NULL);
+	g_assert_cmpint(second, !=, first);
+	if (data != NULL)
+	{
+		g_assert_true(venture_database_execute(f->db, "UPDATE invoice_lines SET sales_order_line_id = 0", NULL, &error));
+		g_assert_no_error(error);
+		void_invoice(f, second);
+		quantities(f, line_id, &invoiced, &fulfilled);
+		g_assert_cmpint(invoiced, ==, 4);
+		g_assert_cmpint(fulfilled, ==, 6);
+	}
+	else
+	{
+		/* The order names the second; the first is found by its lines. */
+		void_invoice(f, first);
+		quantities(f, line_id, &invoiced, &fulfilled);
+		g_assert_cmpint(invoiced, ==, 2);
+		g_assert_cmpint(fulfilled, ==, 6);
+	}
+	g_assert_true(venture_sales_order_service_invoice_fulfilled(venture_sales_order_service_get(f->db), order_id, date, NULL, &error));
+	g_assert_no_error(error);
+	quantities(f, line_id, &invoiced, &fulfilled);
+	g_assert_cmpint(invoiced, ==, 6);
+	/* The goods are with the customer: no void put them back on the shelf. */
+	g_assert_cmpint(venture_inventory_service_on_hand(venture_inventory_service_get(f->db), f->item, NULL, NULL), ==, 4);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -298,5 +371,7 @@ main(int argc, char **argv)
 	g_test_add("/sales-orders/unfulfilled", Fixture, NULL, setup, test_cannot_invoice_unfulfilled, teardown);
 	g_test_add("/sales-orders/derived-insert", Fixture, NULL, setup, test_derived_insert, teardown);
 	g_test_add("/sales-orders/reservations-cancellation", Fixture, NULL, setup, test_reservations_and_cancellation, teardown);
+	g_test_add("/sales-orders/void-frees-units", Fixture, NULL, setup, test_void_frees_units, teardown);
+	g_test_add("/sales-orders/void-frees-units-older", Fixture, GINT_TO_POINTER(1), setup, test_void_frees_units, teardown);
 	return g_test_run();
 }
