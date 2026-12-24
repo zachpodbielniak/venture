@@ -58,9 +58,13 @@ venture_time_as_instant(GDateTime *when);
  * Parses a timestamp. Accepted forms, in the order they are tried:
  *
  *   - ISO 8601 with an offset or a Z suffix
- *   - "YYYY-MM-DD HH:MM:SS" and "YYYY-MM-DD HH:MM", assumed UTC
+ *   - "YYYY-MM-DD HH:MM[:SS]" or with a "T" between, in UTC unless a Z or
+ *     an offset ("+02", "-0500", "+05:30") follows
  *   - "YYYY-MM-DD", becoming midnight UTC on that day
- *   - "YYYY/MM/DD" and "MM/DD/YYYY", which is what a spreadsheet exports
+ *   - "YYYY/MM/DD" and "MM/DD/YYYY", which is what a spreadsheet exports,
+ *     with or without a time. The month comes first only where the text can
+ *     be read no other way: "03/14/2026" is 14 March, and "03/04/2026",
+ *     which is 3 April to half its readers, is refused
  *   - a bare integer, interpreted as seconds since the epoch, or as
  *     milliseconds if it is large enough that seconds would place it
  *     beyond the year 5000
@@ -73,7 +77,11 @@ venture_time_as_instant(GDateTime *when);
  * ("2026-11-28T00:00:00.000Z", "...+00:00", an epoch, "now") is returned
  * tagged as one; see venture_time_as_instant().
  *
+ * All of the text must be understood. A day not in the calendar
+ * ("2026-02-30"), or anything left over after the time, is refused.
+ *
  * Returns: (transfer full) (nullable): the parsed instant in UTC, or %NULL
+ *   with @error set
  */
 GDateTime *
 venture_time_from_string(

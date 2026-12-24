@@ -8,7 +8,6 @@
 #include "venture.h"
 
 #include <errno.h>
-#include <stdio.h>
 #include <string.h>
 
 /*
@@ -125,6 +124,216 @@ venture_time_as_instant(GDateTime *when)
 	return venture_time_take_instant(g_date_time_ref(when));
 }
 
+/*
+ * Reads @min to @max ASCII digits at @at into @out and moves past them.
+ * A longer run of digits is refused rather than split: "03/04/2026" must
+ * never be read as the year 3 with a day of 20.
+ */
+static gboolean
+venture_time_scan_number(
+	const gchar	**at,
+	gint		  min,
+	gint		  max,
+	gint		 *out
+){
+	gint count = 0;
+	gint value = 0;
+
+	while (g_ascii_isdigit((*at)[count]))
+	{
+		if (count == max)
+			return FALSE;
+
+		value = (value * 10) + ((*at)[count] - '0');
+		count++;
+	}
+
+	if (count < min)
+		return FALSE;
+
+	*at += count;
+	*out = value;
+
+	return TRUE;
+}
+
+/*
+ * What follows the date: a time of day, HH:MM with optional seconds and
+ * fraction, then an optional zone -- Z, or an offset as +HH, +HHMM or
+ * +HH:MM. No zone means UTC. All of the text has to be read: a trailing
+ * offset or "PM" that is skipped is a time several hours from the one
+ * written. @seconds receives the time of day and @offset the zone, both
+ * in seconds.
+ */
+static gboolean
+venture_time_scan_time(
+	const gchar	*at,
+	gdouble		*seconds,
+	gint		*offset
+){
+	gint hour;
+	gint minute;
+	gint second = 0;
+	gdouble fraction = 0.0;
+
+	*offset = 0;
+
+	if (!venture_time_scan_number(&at, 1, 2, &hour) || (':' != *at++) ||
+	    !venture_time_scan_number(&at, 2, 2, &minute))
+		return FALSE;
+
+	if (':' == *at)
+	{
+		at++;
+
+		if (!venture_time_scan_number(&at, 2, 2, &second))
+			return FALSE;
+
+		if (('.' == *at) || (',' == *at))
+		{
+			gdouble place = 0.1;
+
+			at++;
+
+			if (!g_ascii_isdigit(*at))
+				return FALSE;
+
+			for (; g_ascii_isdigit(*at); at++)
+			{
+				fraction += place * (gdouble)(*at - '0');
+				place /= 10.0;
+			}
+		}
+	}
+
+	if ((hour > 23) || (minute > 59) || (second > 59))
+		return FALSE;
+
+	while (' ' == *at)
+		at++;
+
+	if (('Z' == *at) || ('z' == *at))
+		at++;
+	else if (('+' == *at) || ('-' == *at))
+	{
+		gint sign = ('-' == *at) ? -1 : 1;
+		gint zone_hour;
+		gint zone_minute = 0;
+
+		at++;
+
+		if (!g_ascii_isdigit(at[0]) || !g_ascii_isdigit(at[1]))
+			return FALSE;
+
+		zone_hour = ((at[0] - '0') * 10) + (at[1] - '0');
+		at += 2;
+
+		if (':' == *at)
+		{
+			at++;
+
+			if (!venture_time_scan_number(&at, 2, 2, &zone_minute))
+				return FALSE;
+		}
+		else if (('\0' != *at) &&
+		         !venture_time_scan_number(&at, 2, 2, &zone_minute))
+			return FALSE;
+
+		if ((zone_hour > 23) || (zone_minute > 59))
+			return FALSE;
+
+		*offset = sign * ((zone_hour * 3600) + (zone_minute * 60));
+	}
+
+	*seconds = (gdouble)((hour * 3600) + (minute * 60) + second) + fraction;
+
+	return '\0' == *at;
+}
+
+/*
+ * "YYYY-MM-DD", "YYYY/MM/DD" or "MM/DD/YYYY", alone or followed by a time
+ * of day. Returns NULL for anything else, and for a day that is not in the
+ * calendar. @ambiguous is set when the slashes leave open which number is
+ * the month.
+ */
+static GDateTime *
+venture_time_scan_date(
+	const gchar	*text,
+	gboolean	*ambiguous
+){
+	g_autoptr(GTimeZone) utc = NULL;
+	g_autoptr(GDateTime) midnight = NULL;
+	const gchar *at = text;
+	gdouble seconds;
+	gint offset;
+	gint year;
+	gint month;
+	gint day;
+
+	if (venture_time_scan_number(&at, 4, 4, &year))
+	{
+		gchar separator = *at;
+
+		if (('-' != separator) && ('/' != separator))
+			return NULL;
+
+		at++;
+
+		if (!venture_time_scan_number(&at, 1, 2, &month) || (separator != *at++) ||
+		    !venture_time_scan_number(&at, 1, 2, &day))
+			return NULL;
+	}
+	else
+	{
+		at = text;
+
+		if (!venture_time_scan_number(&at, 1, 2, &month) || ('/' != *at++) ||
+		    !venture_time_scan_number(&at, 1, 2, &day) || ('/' != *at++) ||
+		    !venture_time_scan_number(&at, 4, 4, &year))
+			return NULL;
+
+		/* Half the world writes the day first. Where both readings are
+		 * days, neither is safe to choose for somebody else's file. */
+		if ((month >= 1) && (month <= 12) && (day >= 1) && (day <= 12) &&
+		    (month != day))
+		{
+			*ambiguous = TRUE;
+			return NULL;
+		}
+	}
+
+	utc = g_time_zone_new_utc();
+	midnight = g_date_time_new(utc, year, month, day, 0, 0, 0.0);
+
+	/* Not a day in the calendar: 30 February, month 13. */
+	if (NULL == midnight)
+		return NULL;
+
+	/* A bare calendar day becomes midnight UTC. An expense dated
+	 * "2026-03-14" happened on that day; pinning it to midnight keeps it
+	 * inside the month it belongs to. */
+	if ('\0' == *at)
+		return g_steal_pointer(&midnight);
+
+	if (('T' == *at) || ('t' == *at))
+		at++;
+	else if (' ' == *at)
+	{
+		while (' ' == *at)
+			at++;
+	}
+	else
+		return NULL;
+
+	if (!venture_time_scan_time(at, &seconds, &offset))
+		return NULL;
+
+	/* A time of day was written, so this is an instant even at 00:00. */
+	return venture_time_take_instant(g_date_time_add(midnight,
+		(GTimeSpan)((seconds * G_TIME_SPAN_SECOND) + 0.5) -
+		((GTimeSpan)offset * G_TIME_SPAN_SECOND)));
+}
+
 GDateTime *
 venture_time_from_string(
 	const gchar	 *text,
@@ -132,12 +341,8 @@ venture_time_from_string(
 ){
 	g_autofree gchar *trimmed = NULL;
 	g_autoptr(GTimeZone) utc = NULL;
-	gint year;
-	gint month;
-	gint day;
-	gint hour;
-	gint minute;
-	gint second;
+	g_autoptr(GDateTime) parsed = NULL;
+	gboolean ambiguous = FALSE;
 
 	g_return_val_if_fail(NULL != text, NULL);
 
@@ -170,22 +375,19 @@ venture_time_from_string(
 	}
 
 	/* A full ISO 8601 timestamp: let GLib do it, since it handles offsets,
-	 * fractional seconds and the Z suffix correctly. */
+	 * fractional seconds, week dates and the Z suffix correctly. */
 	if ((NULL != strchr(trimmed, 'T')) ||
 	    (NULL != strchr(trimmed, 'Z')) ||
 	    (NULL != strchr(trimmed, '+')))
-	{
-		g_autoptr(GDateTime) parsed = NULL;
-
 		parsed = g_date_time_new_from_iso8601(trimmed, utc);
 
-		if (NULL != parsed)
-		{
-			g_autoptr(GDateTime) in_utc = g_date_time_to_utc(parsed);
-			g_autofree gchar *calendar = NULL;
+	if (NULL != parsed)
+	{
+		g_autoptr(GDateTime) in_utc = g_date_time_to_utc(parsed);
 
-			if (NULL == in_utc)
-				return NULL;
+		if (NULL != in_utc)
+		{
+			g_autofree gchar *calendar = NULL;
 
 			/* VENTURE's own spelling of a calendar date stays one;
 			 * every other spelling of a time of day is an instant.
@@ -199,54 +401,14 @@ venture_time_from_string(
 		}
 	}
 
-	/* "YYYY-MM-DD HH:MM:SS" and "YYYY-MM-DD HH:MM", assumed UTC: a time of
-	 * day was written, so this is an instant even at 00:00. */
-	if (6 == sscanf(trimmed, "%4d-%2d-%2d %2d:%2d:%2d",
-	                &year, &month, &day, &hour, &minute, &second))
+	/* The spellings GLib does not take: a date alone, a space before the
+	 * time, a time without seconds (what an HTML datetime box submits),
+	 * and slashes. */
 	{
-		return venture_time_take_instant(g_date_time_new(utc, year, month, day,
-		                                                 hour, minute, (gdouble)second));
-	}
+		g_autoptr(GDateTime) when = venture_time_scan_date(trimmed, &ambiguous);
 
-	if (5 == sscanf(trimmed, "%4d-%2d-%2d %2d:%2d",
-	                &year, &month, &day, &hour, &minute))
-	{
-		return venture_time_take_instant(g_date_time_new(utc, year, month, day,
-		                                                 hour, minute, 0.0));
-	}
-
-	/* "YYYY-MM-DDTHH:MM", what an HTML datetime box submits, assumed UTC.
-	 * GLib's ISO 8601 parser wants the seconds, and without this the
-	 * date-only reading below matched its first ten characters and
-	 * dropped the time of day. */
-	{
-		gint consumed = 0;
-
-		if ((5 == sscanf(trimmed, "%4d-%2d-%2dT%2d:%2d%n",
-		                 &year, &month, &day, &hour, &minute, &consumed)) &&
-		    ('\0' == trimmed[consumed]))
-		{
-			return venture_time_take_instant(g_date_time_new(utc, year, month, day,
-			                                                 hour, minute, 0.0));
-		}
-	}
-
-	/* A bare calendar day becomes midnight UTC. An expense dated
-	 * "2026-03-14" happened on that day; pinning it to midnight keeps it
-	 * inside the month it belongs to. */
-	if (3 == sscanf(trimmed, "%4d-%2d-%2d", &year, &month, &day))
-		return g_date_time_new(utc, year, month, day, 0, 0, 0.0);
-
-	if (3 == sscanf(trimmed, "%4d/%2d/%2d", &year, &month, &day))
-		return g_date_time_new(utc, year, month, day, 0, 0, 0.0);
-
-	/* US-style MM/DD/YYYY, which is what a spreadsheet exports and what
-	 * most marketplace reports use. Recognised by the four-digit year in
-	 * the trailing position, so it cannot be confused with the above. */
-	if (3 == sscanf(trimmed, "%2d/%2d/%4d", &month, &day, &year))
-	{
-		if ((month >= 1) && (month <= 12) && (day >= 1) && (day <= 31))
-			return g_date_time_new(utc, year, month, day, 0, 0, 0.0);
+		if (NULL != when)
+			return g_steal_pointer(&when);
 	}
 
 	/* A bare integer is an epoch timestamp in seconds or milliseconds. */
@@ -260,18 +422,29 @@ venture_time_from_string(
 		if ((0 == errno) && (NULL != end) && ('\0' == *end) &&
 		    (trimmed != end))
 		{
-			/* An epoch number is always an instant. */
-			if (epoch > VENTURE_TIME_MILLISECOND_THRESHOLD)
-				return venture_time_take_instant(g_date_time_new_from_unix_utc(epoch / 1000));
+			g_autoptr(GDateTime) when = NULL;
 
-			return venture_time_take_instant(g_date_time_new_from_unix_utc(epoch));
+			when = g_date_time_new_from_unix_utc(
+				(epoch > VENTURE_TIME_MILLISECOND_THRESHOLD) ? epoch / 1000 : epoch);
+
+			/* An epoch number is always an instant. One outside the
+			 * calendar GLib keeps falls through to the refusal. */
+			if (NULL != when)
+				return venture_time_take_instant(g_steal_pointer(&when));
 		}
 	}
 
-	g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,
-	            "\"%s\" is not a timestamp I recognise. Use an ISO 8601 "
-	            "timestamp, YYYY-MM-DD, or one of: now, today, yesterday, "
-	            "tomorrow", text);
+	/* Every caller may read error->message on NULL, so no path above
+	 * returns NULL on its own. */
+	if (ambiguous)
+		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,
+		            "\"%s\" could be month first or day first. Write the "
+		            "date as YYYY-MM-DD", text);
+	else
+		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,
+		            "\"%s\" is not a timestamp I recognise. Use an ISO 8601 "
+		            "timestamp, YYYY-MM-DD, or one of: now, today, yesterday, "
+		            "tomorrow", text);
 
 	return NULL;
 }

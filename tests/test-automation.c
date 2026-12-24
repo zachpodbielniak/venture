@@ -354,6 +354,20 @@ test_automation_dunning_sweep(
 	g_assert_true(g_variant_lookup(result, "count", "x", &count));
 	g_assert_cmpint(count, ==, 0);
 
+	/* A day that is not in the calendar is a refusal with a reason. It was
+	 * a NULL without an error, and the handler read its message. */
+	malformed[0] = "2026-02-30";
+	malformed[1] = org_text;
+	malformed[2] = "10";
+	malformed[3] = NULL;
+	g_test_expect_message("Venture", G_LOG_LEVEL_WARNING,
+	                      "*dunning_sweep*2026-02-30*not a timestamp*");
+	g_assert_false(venture_automation_invoke(automation, "dunning_sweep",
+	                                         malformed, NULL, &error));
+	g_test_assert_expected_messages();
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_AUTOMATION);
+	g_clear_error(&error);
+
 	/* A limit outside 1..1000 is refused, not clamped into something else. */
 	malformed[0] = "";
 	malformed[1] = org_text;

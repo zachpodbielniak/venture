@@ -591,7 +591,8 @@ venture_money_to_display_string(
  * Parses a monetary amount. The parser is deliberately forgiving because
  * this text arrives from CSV imports, web forms, the CLI and AI tool calls:
  * a leading or trailing code, a currency symbol, thousands separators,
- * parentheses for negation and a leading sign are all accepted. A leading or
+ * parentheses for negation and a sign before or after the number are all
+ * accepted ("100.00-" is minus a hundred). A leading or
  * trailing word is read as a code when it is three letters (the ISO shape)
  * or names a registered currency, so "100.00 CR" is still refused rather
  * than read as a hundred of something.
@@ -671,6 +672,9 @@ venture_money_to_json(const VentureMoney *self);
  * venture_money_to_json(), a bare string in the form
  * venture_money_from_string() understands, and a bare integer interpreted as
  * minor units of @default_currency.
+ *
+ * The object's "amount" counts minor units, so it must be a JSON integer:
+ * a decimal there, as a string or a number, is an error and never rounded.
  *
  * Returns: (transfer full) (nullable): the parsed amount, or %NULL on error
  */

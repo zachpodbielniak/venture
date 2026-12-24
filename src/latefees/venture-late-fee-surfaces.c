@@ -219,7 +219,7 @@ pause_allowed(VentureAction *action, VentureEntity *entity, const VentureActor *
 static VentureEntity *
 reread(VentureLateFeeService *self, VentureEntity *entity, GError **error)
 {
-	return venture_database_get(venture_late_fee_service_get_database(self), G_OBJECT_TYPE(entity), venture_entity_get_id(entity), error);
+	return venture_database_get_existing(venture_late_fee_service_get_database(self), G_OBJECT_TYPE(entity), venture_entity_get_id(entity), error);
 }
 
 static VentureEntity *

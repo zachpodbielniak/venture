@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
 #include "db/venture-database-context-private.h"
+#include "backup/venture-backup-private.h"
 #include <string.h>
 
 struct _VentureBackupService
@@ -355,15 +356,14 @@ restore_preflight(JsonObject *root, GError **error)
 	return TRUE;
 }
 
-gboolean
-venture_backup_service_restore(VentureBackupService *self, gint64 organization_id, const gchar *payload,
-	const VentureActor *actor, GError **error)
+static gboolean
+restore_pack(VentureBackupService *self, gint64 organization_id, const gchar *payload,
+	VentureDatabase *identities, GPtrArray *missing, const VentureActor *actor, GError **error)
 {
 	g_autoptr(JsonParser) parser = json_parser_new();
 	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_JOURNAL);
 	JsonObject *root;
 	gint64 existing;
-	g_return_val_if_fail(VENTURE_IS_BACKUP_SERVICE(self), FALSE);
 	if (payload == NULL || payload[0] != '{')
 		return refuse(error, "restore requires a JSON accounting pack");
 	venture_query_set_organization(query, organization_id);
@@ -380,7 +380,7 @@ venture_backup_service_restore(VentureBackupService *self, gint64 organization_i
 	if (json_object_has_member(root, "version") &&
 		json_node_get_value_type(json_object_get_member(root, "version")) == G_TYPE_INT64 &&
 		json_object_get_int_member(root, "version") == 4)
-		return snapshot_restore(self, organization_id, root, actor, error);
+		return snapshot_restore(self, organization_id, root, identities, missing, actor, error);
 	if (!restore_preflight(root, error))
 		return FALSE;
 	if (!venture_database_begin(self->database, error))
@@ -398,6 +398,24 @@ venture_backup_service_restore(VentureBackupService *self, gint64 organization_i
 		return FALSE;
 	}
 	return venture_database_commit(self->database, error);
+}
+
+gboolean
+venture_backup_service_restore(VentureBackupService *self, gint64 organization_id, const gchar *payload,
+	const VentureActor *actor, GError **error)
+{
+	g_return_val_if_fail(VENTURE_IS_BACKUP_SERVICE(self), FALSE);
+	return restore_pack(self, organization_id, payload, NULL, NULL, actor, error);
+}
+
+gboolean
+venture_backup_service_restore_for_verification(VentureBackupService *self, gint64 organization_id,
+	const gchar *payload, VentureDatabase *live, GPtrArray *missing, GError **error)
+{
+	g_return_val_if_fail(VENTURE_IS_BACKUP_SERVICE(self), FALSE);
+	g_return_val_if_fail(VENTURE_IS_DATABASE(live), FALSE);
+	g_return_val_if_fail(missing != NULL, FALSE);
+	return restore_pack(self, organization_id, payload, live, missing, NULL, error);
 }
 
 static gboolean

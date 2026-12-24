@@ -1619,6 +1619,8 @@ venture_money_from_string(
 	gboolean negative;
 	gboolean seen_point;
 	gboolean have_currency;
+	gboolean parenthesis;
+	gboolean ended;
 	gint64 amount;
 	gsize length;
 	gsize fraction_digits;
@@ -1638,8 +1640,26 @@ venture_money_from_string(
 		return NULL;
 	}
 
+	/* A typographic minus or en dash is what a spreadsheet or a web page
+	 * puts before a negative. Skipped as decoration below, it would make
+	 * the amount positive. */
+	{
+		g_auto(GStrv) parts = NULL;
+		g_autofree gchar *minus = NULL;
+
+		parts = g_strsplit(working, "\xe2\x88\x92", -1);
+		minus = g_strjoinv("-", parts);
+		g_clear_pointer(&parts, g_strfreev);
+		parts = g_strsplit(minus, "\xe2\x80\x93", -1);
+		g_free(working);
+		working = g_strjoinv("-", parts);
+		length = strlen(working);
+	}
+
 	negative = FALSE;
 	have_currency = FALSE;
+	parenthesis = FALSE;
+	ended = FALSE;
 	currency[0] = '\0';
 
 	/* Accounting notation wraps negatives in parentheses: (12.34). Strip
@@ -1733,8 +1753,46 @@ venture_money_from_string(
 		if (('+' == c) && (0 == digits->len))
 			continue;
 
+		/* Some ledgers and mainframe exports write the sign last:
+		 * "100.00-" is minus a hundred. It ends the number, so a sign
+		 * between digits ("100-200") is a range and not an amount. */
+		if (('-' == c) || ('+' == c))
+		{
+			if (ended || (negative && ('-' == c)))
+				return venture_money_refuse_ambiguous(error, text,
+					"it has more than one sign");
+
+			ended = TRUE;
+			negative = negative || ('-' == c);
+			continue;
+		}
+
+		/* Parentheses that a symbol or a currency code kept from being
+		 * the outermost characters: "$(12.34)", "(12.34) USD". */
+		if (('(' == c) || (')' == c))
+		{
+			if (negative || ended || (parenthesis != (')' == c)) ||
+			    ((0 == digits->len) != ('(' == c)))
+				return venture_money_refuse_ambiguous(error, text,
+					"its parentheses do not enclose one amount");
+
+			parenthesis = ('(' == c);
+
+			if (')' == c)
+			{
+				ended = TRUE;
+				negative = TRUE;
+			}
+
+			continue;
+		}
+
 		if (g_ascii_isdigit(c))
 		{
+			if (ended)
+				return venture_money_refuse_ambiguous(error, text,
+					"digits follow the end of the number");
+
 			g_string_append_c(digits, c);
 
 			if (seen_point)
@@ -1797,6 +1855,10 @@ venture_money_from_string(
 		 * punctuation. Skip it rather than failing: this text comes
 		 * from spreadsheets and marketplace exports. */
 	}
+
+	if (parenthesis)
+		return venture_money_refuse_ambiguous(error, text,
+			"its parentheses do not enclose one amount");
 
 	if (!seen_point && (group >= 0) && (3 != group))
 		return venture_money_refuse_ambiguous(error, text,
@@ -1948,6 +2010,26 @@ venture_money_to_json(const VentureMoney *self)
 	return json_builder_get_root(builder);
 }
 
+/* Reads @object's @member when it is a JSON integer; FALSE for anything else. */
+static gboolean
+venture_money_json_whole(
+	JsonObject	*object,
+	const gchar	*member,
+	gint64		*out
+){
+	JsonNode *node;
+
+	node = json_object_get_member(object, member);
+
+	if (!JSON_NODE_HOLDS_VALUE(node) ||
+	    (G_TYPE_INT64 != json_node_get_value_type(node)))
+		return FALSE;
+
+	*out = json_node_get_int(node);
+
+	return TRUE;
+}
+
 VentureMoney *
 venture_money_from_json(
 	JsonNode	 *node,
@@ -1994,11 +2076,38 @@ venture_money_from_json(
 		return NULL;
 	}
 
-	amount = json_object_get_int_member(object, "amount");
+	/* The object form counts minor units, so its members are whole
+	 * numbers. json-glib reads "12.50" as 0 and 12.5 as 12, either of
+	 * which would be saved as an amount nobody wrote. Whether a decimal
+	 * here means dollars or cents is the sender's to say. */
+	if (!venture_money_json_whole(object, "amount", &amount))
+	{
+		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_SERIALIZATION,
+		                    "The \"amount\" of a monetary object is a whole number of "
+		                    "minor units, such as 1250 for 12.50. Write a decimal "
+		                    "amount as a string instead of an object: \"12.50 USD\"");
+		return NULL;
+	}
 
-	currency = json_object_has_member(object, "currency")
-		? json_object_get_string_member(object, "currency")
-		: default_currency;
+	currency = default_currency;
+
+	if (json_object_has_member(object, "currency") &&
+	    !json_object_get_null_member(object, "currency"))
+	{
+		JsonNode *member;
+
+		member = json_object_get_member(object, "currency");
+
+		if (!JSON_NODE_HOLDS_VALUE(member) ||
+		    (G_TYPE_STRING != json_node_get_value_type(member)))
+		{
+			g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_SERIALIZATION,
+			                    "The \"currency\" of a monetary object must be a string");
+			return NULL;
+		}
+
+		currency = json_node_get_string(member);
+	}
 
 	/* Refused here, as input, rather than handed to venture_money_new(),
 	 * for which an unstorable code is a programming error. */
@@ -2012,7 +2121,14 @@ venture_money_from_json(
 
 	if (json_object_has_member(object, "exponent"))
 	{
-		exponent = json_object_get_int_member(object, "exponent");
+		/* Read as 0, a mistyped exponent makes the amount a hundred
+		 * times larger. */
+		if (!venture_money_json_whole(object, "exponent", &exponent))
+		{
+			g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_SERIALIZATION,
+			                    "The \"exponent\" of a monetary object must be a whole number");
+			return NULL;
+		}
 
 		if ((exponent < 0) || (exponent > VENTURE_MONEY_MAX_EXPONENT))
 		{

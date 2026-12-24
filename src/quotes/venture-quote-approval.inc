@@ -145,7 +145,7 @@ venture_quote_service_decide_discount(VentureQuoteService *self, VentureEntity *
 	gboolean ok;
 	q = get(self, VENTURE_TYPE_QUOTE, venture_entity_get_organization_id(request), integer(request, "quote-id"), error);
 	if (q == NULL) return FALSE;
-	org = venture_database_get(self->database, VENTURE_TYPE_ORGANIZATION, venture_entity_get_organization_id(q), error);
+	org = venture_database_get_existing(self->database, VENTURE_TYPE_ORGANIZATION, venture_entity_get_organization_id(q), error);
 	if (org == NULL) return FALSE;
 	g_object_get(org, "quote-discount-approver", &role, NULL);
 	if (principal == NULL || !principal->authenticated || principal->user_id <= 0 ||

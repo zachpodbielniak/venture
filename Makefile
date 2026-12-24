@@ -308,7 +308,7 @@ PUBLIC_HDRS := \
 	$(filter-out %-private.h,$(wildcard src/core/*.h)) \
 	$(filter-out %-private.h,$(wildcard src/db/*.h)) \
 	$(wildcard src/report/*.h) \
-	$(wildcard src/ai/*.h) \
+	$(filter-out src/ai/venture-ai-fetch-private.h,$(wildcard src/ai/*.h)) \
 	$(wildcard src/automation/*.h) \
 	$(wildcard src/plugin/*.h) \
 	$(wildcard src/web/*.h) \
@@ -354,7 +354,7 @@ PUBLIC_HDRS += $(wildcard src/portal/*.h)
 PUBLIC_HDRS += $(wildcard src/fields/*.h)
 PUBLIC_HDRS += $(wildcard src/dunning/*.h)
 PUBLIC_HDRS += $(filter-out %-private.h,$(wildcard src/latefees/*.h))
-PUBLIC_HDRS += $(wildcard src/backup/*.h)
+PUBLIC_HDRS += $(filter-out %-private.h,$(wildcard src/backup/*.h))
 PUBLIC_HDRS += $(wildcard src/budgets/*.h)
 PUBLIC_HDRS += $(wildcard src/equity/*.h)
 PUBLIC_HDRS += $(wildcard src/group/*.h)

@@ -53,7 +53,7 @@ The ledger is where currencies meet, and it does so by one rule: each currency's
 
 ** Parsing reads one number or refuses
 
-=venture_money_from_string()= is tolerant of decoration and strict about meaning. It accepts =12.34=, =$12.34=, =US$12.34=, =12.34 USD=, =USD 12.34=, =1,234,567.89=, =(12.34)= and =-12.34=, and scales a whole amount such as =5= to the currency's precision. A word beside the number is a code when it is three letters or names a registered currency (=150 POINTS=), and a currency with denominations is also read in its coins (=12g 34s 56c=, see [[file:currencies.org][Currencies]]). It refuses anything that could be read as more than one number, with an error that says why:
+=venture_money_from_string()= is tolerant of decoration and strict about meaning. It accepts =12.34=, =$12.34=, =US$12.34=, =12.34 USD=, =USD 12.34=, =1,234,567.89=, =(12.34)=, =(12.34) USD=, =-12.34= and =100.00-= (the sign last, as SAP exports write it; a typographic minus counts too), and scales a whole amount such as =5= to the currency's precision. A word beside the number is a code when it is three letters or names a registered currency (=150 POINTS=), and a currency with denominations is also read in its coins (=12g 34s 56c=, see [[file:currencies.org][Currencies]]). It refuses anything that could be read as more than one number, with an error that says why:
 
 | Input          | Why it is refused                                   |
 |----------------+-----------------------------------------------------|
@@ -62,9 +62,13 @@ The ledger is where currencies meet, and it does so by one rule: each currency's
 | =1.2.3=        | more than one decimal point                         |
 | =1.2,3=        | a comma after the decimal point                     |
 | =100.00 CR=    | letters after the digits change the meaning (CR is not a registered currency) |
+| =100-200=      | a sign between digits, or two signs, is not one number |
+| =(12.34=       | parentheses that do not close                       |
 | =1.2345678=    | more decimals than the type holds (six)             |
 
 Each of the first four was once read without a word: =1,50 EUR= as 150.00, =1.2.3= as 1.23, =100.00 CR= as a positive hundred. An import that posts a hundred times an amount is worse than one that stops at the row, so a locale-formatted file must be converted first (cutover takes an explicit =decimal_separator=).
+
+The JSON object form is stricter still: =amount= and =exponent= must be JSON integers, so ={"amount": "12.50"}= is refused rather than saved as nothing.
 
 ** Overflow is detected
 

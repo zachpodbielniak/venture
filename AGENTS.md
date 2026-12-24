@@ -1807,6 +1807,9 @@ than one that fails.
   `venture_database_save()` now turns a FALSE with no error into
   `VENTURE_ERROR_FAILED` naming the record, plus a `g_warning` -- fatal in
   tests, so the check that did it is found; `/record-view/save-refusal-says-why`.
+  Where the row must exist and the caller reads `error->message`, call
+  `venture_database_get_existing()`: it sets `VENTURE_ERROR_NOT_FOUND`. Reading
+  the message after a plain `get()` crashed the server on a missing ticket.
 - **"Attention of" is a flag, not a check in a handler.**
   `VENTURE_COLUMN_FLAG_SAME_PARENT` on a reference makes the save refuse a
   target under another parent and the form narrow its options; the parent

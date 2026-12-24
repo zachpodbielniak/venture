@@ -121,7 +121,7 @@ manage(VentureIntegrationService *self, gint64 organization_id, GError **error)
 	if (principal && !venture_access_policy_has_organization_role(policy, principal,
 		organization_id, roles, G_N_ELEMENTS(roles)))
 		return refuse(error, VENTURE_ERROR_PERMISSION_DENIED, "Organization integration administration is required");
-	organization = venture_database_get(self->database, VENTURE_TYPE_ORGANIZATION, organization_id, error);
+	organization = venture_database_get_existing(self->database, VENTURE_TYPE_ORGANIZATION, organization_id, error);
 	if (!organization) return FALSE;
 	if (venture_entity_is_deleted(organization))
 		return refuse(error, VENTURE_ERROR_NOT_FOUND, "Organization is unavailable");
@@ -394,7 +394,7 @@ resolve_snapshot(VentureIntegrationService *self, gint64 organization_id,
 	{ refuse(error, VENTURE_ERROR_VALIDATION, "Explicit organization and connection are required"); return NULL; }
 	if (venture_entity_registry_lookup(venture_entity_registry_get_default(), "integration_connection") == G_TYPE_INVALID)
 	{ refuse(error, VENTURE_ERROR_PERMISSION_DENIED, "Integrations module is disabled"); return NULL; }
-	entity = venture_database_get(self->database, VENTURE_TYPE_INTEGRATION_CONNECTION, connection_id, error);
+	entity = venture_database_get_existing(self->database, VENTURE_TYPE_INTEGRATION_CONNECTION, connection_id, error);
 	if (!entity) return NULL;
 	if (venture_entity_get_organization_id(entity) != organization_id || venture_entity_is_deleted(entity))
 	{ refuse(error, VENTURE_ERROR_NOT_FOUND, "Integration connection is unavailable"); return NULL; }

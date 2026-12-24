@@ -419,7 +419,21 @@ test_money_parse_tolerant_forms(void)
 		 * marketplace exports write it, is decoration -- not a coin
 		 * of some denominated currency. */
 		{ "12\xe2\x82\xac",       1200,   "USD" },
-		{ "100$",           10000,  "USD" }
+		{ "100$",           10000,  "USD" },
+		/* The sign written last, as SAP and mainframe exports do, or
+		 * as a typographic minus. Each used to come out positive, so an
+		 * imported refund was booked as income. */
+		{ "100.00-",        -10000, "USD" },
+		{ "1,234.56-",      -123456, "USD" },
+		{ "100.00- EUR",    -10000, "EUR" },
+		{ "USD 100.00-",    -10000, "USD" },
+		{ "$100.00 -",      -10000, "USD" },
+		{ "100.00+",        10000,  "USD" },
+		{ "\xe2\x88\x92" "100.00", -10000, "USD" },
+		/* Parentheses inside a code or a symbol. */
+		{ "(12.34) USD",    -1234,  "USD" },
+		{ "EUR (12.34)",    -1234,  "EUR" },
+		{ "$(12.34)",       -1234,  "USD" }
 	};
 	gsize i;
 
@@ -462,7 +476,10 @@ test_money_parse_refuses_ambiguous_forms(void)
 {
 	static const gchar *const cases[] = {
 		"1.2.3", "1,50", "1,50 EUR", "1.234,56 EUR", "12,34", "1,2345.00",
-		"1234,567", "1.2,3", "100.00 CR", "12abc34", ",100", "1,00,000"
+		"1234,567", "1.2,3", "100.00 CR", "12abc34", ",100", "1,00,000",
+		/* A sign or a parenthesis that does not belong to one number. */
+		"100-200", "2026-03-14", "-100-", "(100-)", "100--", "1+2",
+		"(12.34", "12.34)", "(12)34", "100.00-5"
 	};
 	gsize i;
 
@@ -1207,6 +1224,54 @@ test_money_fx_precision(void)
 	}
 }
 
+/*
+ * The object form counts whole minor units. "12.50" there used to be saved
+ * as 0.00 and 12.5 as 0.12; a mistyped exponent made 12.50 into 1250.00.
+ */
+static void
+test_money_json_refuses_decimal_members(void)
+{
+	static const gchar *const refused[] = {
+		"{\"amount\":\"12.50\"}", "{\"amount\":12.5}", "{\"amount\":12.0}",
+		"{\"amount\":\"1250\",\"currency\":\"USD\"}", "{\"amount\":null}",
+		"{\"amount\":true}", "{\"amount\":[1250]}", "{\"amount\":{}}",
+		"{\"amount\":1250,\"exponent\":\"2\"}", "{\"amount\":1250,\"exponent\":2.5}",
+		"{\"amount\":1250,\"exponent\":null}", "{\"amount\":1250,\"currency\":7}",
+		"12.5", "true"
+	};
+	gsize i;
+
+	for (i = 0; i < G_N_ELEMENTS(refused); i++)
+	{
+		g_autoptr(JsonNode) node = NULL;
+		g_autoptr(VentureMoney) money = NULL;
+		g_autoptr(GError) error = NULL;
+
+		node = json_from_string(refused[i], NULL);
+		g_assert_nonnull(node);
+		money = venture_money_from_json(node, "USD", &error);
+
+		if (NULL != money)
+			g_error("%s was read as %" G_GINT64_FORMAT, refused[i],
+			        venture_money_get_amount(money));
+
+		g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_SERIALIZATION);
+	}
+
+	/* Integers keep their meaning, and a null currency is the default. */
+	{
+		g_autoptr(JsonNode) node = NULL;
+		g_autoptr(VentureMoney) money = NULL;
+		g_autoptr(GError) error = NULL;
+
+		node = json_from_string("{\"amount\":1250,\"currency\":null}", NULL);
+		money = venture_money_from_json(node, "EUR", &error);
+		g_assert_no_error(error);
+		g_assert_cmpint(venture_money_get_amount(money), ==, 1250);
+		g_assert_cmpstr(venture_money_get_currency(money), ==, "EUR");
+	}
+}
+
 int
 main(
 	int	  argc,
@@ -1277,5 +1342,6 @@ main(
 	g_test_add_func("/currency/denominations-ambiguous", test_currency_denominations_ambiguous);
 	g_test_add_func("/currency/denominations-validation", test_currency_denominations_validation);
 	g_test_add_func("/currency/denominations-json", test_currency_denominations_json);
+	g_test_add_func("/money/json-refuses-decimal-members", test_money_json_refuses_decimal_members);
 	return g_test_run();
 }

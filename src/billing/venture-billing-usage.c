@@ -35,7 +35,7 @@ load(VentureDatabase *database, GType type, gint64 id, gint64 org, GError **erro
 		refuse(error, VENTURE_ERROR_NOT_FOUND, "record is absent from this organization");
 		return NULL;
 	}
-	e = venture_database_get(database, type, id, error);
+	e = venture_database_get_existing(database, type, id, error);
 	if (e == NULL)
 		return NULL;
 	if (venture_entity_get_organization_id(e) != org || venture_entity_is_deleted(e))

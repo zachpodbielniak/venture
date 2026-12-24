@@ -909,6 +909,110 @@ test_surfaces_module_off(ServerFixture *s, gconstpointer data)
 	venture_config_set_module_enabled(s->base.config, "backup", TRUE);
 }
 
+/* An expense claim names the user being reimbursed. Users are outside an
+ * accounting archive, which records them by UUID, so this is an external
+ * reference. */
+static VentureEntity *
+seed_claim(Fixture *f)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureEntity) user = g_object_new(VENTURE_TYPE_USER, "username", "traveller",
+		"role", VENTURE_USER_ROLE_EDITOR, "active", TRUE, NULL);
+	g_autoptr(VentureEntity) claim = NULL;
+	g_assert_true(venture_database_save(f->db, user, NULL, &error));
+	g_assert_no_error(error);
+	claim = g_object_new(VENTURE_TYPE_EXPENSE_CLAIM, "organization-id", f->org, "number", "CL-1",
+		"employee-id", venture_entity_get_id(user), "currency", "USD", "status", "draft", NULL);
+	g_assert_true(venture_entity_set_field_from_string(claim, "claim-date", "2026-08-12", &error));
+	g_assert_no_error(error);
+	g_assert_true(venture_database_save(f->db, claim, NULL, &error));
+	g_assert_no_error(error);
+	return g_steal_pointer(&user);
+}
+
+static void
+forget(Fixture *f, const gchar *sql)
+{
+	g_autoptr(GError) error = NULL;
+	g_assert_true(venture_database_execute(f->db, sql, NULL, &error));
+	g_assert_no_error(error);
+}
+
+/* Books that name a user verify: the scratch database holds no users, so
+ * the archive's identities are looked up in the live one. Every such backup
+ * used to fail verification without an error, and the sweep that read its
+ * message crashed. */
+static void
+test_verify_external_reference(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureEntity) schedule = NULL, user = NULL, stored = NULL, drill = NULL, other = NULL;
+	g_autoptr(GPtrArray) rows = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	g_autofree gchar *verification = NULL, *contents = NULL, *path = NULL, *after = NULL;
+	VentureEntity *run;
+	JsonArray *mismatches;
+	(void)data;
+	seed_books(f);
+	user = seed_claim(f);
+	schedule = make_schedule(f, "organization", "daily", 2, TRUE);
+	g_assert_cmpint(run_due(f, "2026-09-01T00:30:00Z"), ==, 1);
+	rows = runs(f);
+	run = g_ptr_array_index(rows, 0);
+	path = text(run, "path");
+	g_assert_true(g_file_get_contents(path, &contents, NULL, NULL));
+	g_assert_nonnull(strstr(contents, venture_entity_get_uuid(user)));
+	verification = text(run, "verification");
+	g_assert_cmpstr(verification, ==, "tie");
+	drill = venture_backup_schedule_service_restore_drill(venture_backup_schedule_service_get(f->db),
+		VENTURE_BACKUP_RUN(run), NULL, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(drill);
+	/* Once the user is gone a restore of the file would be refused, and
+	 * that is what the verdict says, naming who is missing. */
+	forget(f, "DELETE FROM users WHERE username = 'traveller'");
+	g_assert_true(venture_backup_schedule_service_verify(venture_backup_schedule_service_get(f->db),
+		VENTURE_BACKUP_RUN(run), NULL, &error));
+	g_assert_no_error(error);
+	stored = venture_database_get(f->db, VENTURE_TYPE_BACKUP_RUN, venture_entity_get_id(run), &error);
+	after = text(stored, "verification");
+	g_assert_cmpstr(after, ==, "mismatch");
+	mismatches = json_object_get_array_member(report_of(stored, &node), "mismatches");
+	g_assert_cmpuint(json_array_get_length(mismatches), ==, 1);
+	g_assert_nonnull(strstr(json_array_get_string_element(mismatches, 0), venture_entity_get_uuid(user)));
+	/* A real restore needs the identity, and its refusal names it. */
+	other = g_object_new(VENTURE_TYPE_ORGANIZATION, "name", "Elsewhere", "legal-name", "Elsewhere", NULL);
+	g_assert_true(venture_database_save(f->db, other, NULL, &error));
+	g_assert_no_error(error);
+	g_assert_false(venture_backup_service_restore(venture_backup_service_get(f->db),
+		venture_entity_get_id(other), contents, NULL, &error));
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
+	g_assert_nonnull(strstr(error->message, venture_entity_get_uuid(user)));
+}
+
+/* Books that name a row that is gone cannot be archived: the run fails and
+ * says which record names what, and the sweep goes on. */
+static void
+test_backup_dangling_reference(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureEntity) schedule = NULL, user = NULL;
+	g_autoptr(GPtrArray) rows = NULL;
+	g_autofree gchar *status = NULL, *message = NULL;
+	(void)data;
+	seed_books(f);
+	user = seed_claim(f);
+	forget(f, "DELETE FROM users WHERE username = 'traveller'");
+	schedule = make_schedule(f, "organization", "daily", 2, TRUE);
+	g_assert_cmpint(run_due(f, "2026-09-01T00:30:00Z"), ==, 1);
+	rows = runs(f);
+	g_assert_cmpuint(rows->len, ==, 1);
+	status = text(g_ptr_array_index(rows, 0), "status");
+	message = text(g_ptr_array_index(rows, 0), "message");
+	g_assert_cmpstr(status, ==, "failed");
+	g_assert_nonnull(strstr(message, "expense_claim #"));
+	g_assert_nonnull(strstr(message, "no longer exists"));
+}
+
 int
 main(int argc, char **argv)
 {
@@ -928,5 +1032,7 @@ main(int argc, char **argv)
 	g_test_add("/backup/surfaces", ServerFixture, NULL, server_setup, test_surfaces, server_teardown);
 	g_test_add("/backup/surfaces-other-organization", ServerFixture, NULL, server_setup, test_surfaces_other_organization_refused, server_teardown);
 	g_test_add("/backup/surfaces/module-off", ServerFixture, NULL, server_setup, test_surfaces_module_off, server_teardown);
+	g_test_add("/backup/verify/external-reference", Fixture, NULL, setup, test_verify_external_reference, teardown);
+	g_test_add("/backup/schedule/dangling-reference", Fixture, NULL, setup, test_backup_dangling_reference, teardown);
 	return g_test_run();
 }
