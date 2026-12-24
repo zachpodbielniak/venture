@@ -193,7 +193,8 @@ approval at all.
 Cards for changes still waiting reappear when the conversation is resumed,
 so a staged change is never stranded by closing the panel. Restaging an
 identical change — models do retry when a tool answers /awaiting_approval/
-rather than /ok/ — updates the existing card instead of adding a second:
+rather than /ok/ — updates the existing card instead of adding a second, and
+so does another change to the same record, which replaces the waiting one whole:
 three cards for one campaign would mean approving all three creates three
 records.
 
