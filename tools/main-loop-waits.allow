@@ -34,6 +34,8 @@ src/db/venture-database.c	venture_database_read	in-memory databases only (memdb 
 # --- Loops of threads that are not the main thread ------------------------
 src/feeds/venture-series-worker.c	worker_thread	the feeds worker thread runs its own context's loop and drains it on the way out; never the main thread
 src/forge/venture-work-service.c	venture_work_service_thread	the forge agent thread runs its own context's loop; never the main thread
+src/forge/venture-work-service.c	venture_work_git_wait	a coding run's or session's git process, waited for on a private context so it can be stopped at forge.git_timeout; only ever on the forge agent thread, never the main thread
+src/forge/venture-work-service.c	venture_work_execute	a coding run's model conversation, bounded by its turn limit and cancellable; on the agent context, on the forge agent thread, never the main thread
 src/feeds/venture-data-source-provider.c	venture_feed_request_http_send	synchronous fetch for providers, on a private context; providers run on the series worker or a GTask fetch thread (func_provider_thread, feed_exec_thread), never the main thread
 src/stripe/venture-stripe-http.inc	http_send	private context; a fiber's Stripe call runs it on a pooled thread (attempt_yielding); only a plain-stack caller (CLI, tests, support scope, open transaction) runs it on the main thread, which then blocks without nesting
 src/plugin/venture-exec.c	venture_exec_run	an exec plugin's program, waited for on its own private context; only ever on a worker thread: feeds run it on a GTask thread (feed_exec_thread), and an automation handler on another (venture_exec_wait_thread), parking its rule's pipe meanwhile (VENTURE ticket #119)
