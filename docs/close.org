@@ -30,6 +30,8 @@ Differences become =close_discrepancy= rows. An unexplained difference
 refuses the run. Explain it, or link =correction_type= and =correction_id=
 to the journal, bill or receipt that fixes it.
 
+An explanation covers the amount it was written for, in its currency. When a check of the same kind later finds a larger difference, that is a new open discrepancy to explain; a smaller one is still covered. The depreciation, deferral and trial-balance checks have no amount to compare (they record one minor unit as a flag), so an explanation of one of those covers the check until the workspace is done.
+
 ** One book per close
 
 A workspace ties out one currency: the one it was opened in, else the

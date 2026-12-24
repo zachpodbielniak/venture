@@ -11,7 +11,7 @@ static const VentureFieldDecl bank_connection_fields[] = {
 		"bank_account", VENTURE_COLUMN_FLAG_NOT_NULL | VENTURE_COLUMN_FLAG_PRIVACY_PARENT),
 	VENTURE_FIELD("connection-key", "Connection key", "Derived organization:provider:account identity",
 		VENTURE_FIELD_KIND_STRING, VENTURE_COLUMN_FLAG_UNIQUE),
-	VENTURE_FIELD("status", "Status", "linked or error",
+	VENTURE_FIELD("status", "Status", "linked, or error: and what the latest sync could not import",
 		VENTURE_FIELD_KIND_STRING, VENTURE_COLUMN_FLAG_NONE),
 	VENTURE_FIELD("last-synced-at", "Last synced", "Service-owned",
 		VENTURE_FIELD_KIND_DATETIME, VENTURE_COLUMN_FLAG_NONE),

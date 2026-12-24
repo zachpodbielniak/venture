@@ -92,10 +92,11 @@ reconciliation:
 
 * Matching automatically
 
-=POST /api/v1/reconciliation/auto= (editor; =venturectl reconcile auto [organization_id=N] [auto=N] [review=N] [limit=N] [dry_run=true]=) runs every matcher over the organization's unmatched bank lines and answers ={applied, check, skipped}=:
+=POST /api/v1/reconciliation/auto= (editor; =venturectl reconcile auto [organization_id=N] [auto=N] [review=N] [limit=N] [dry_run=true]=) runs every matcher over the organization's unmatched bank lines and answers ={applied, check, failed, skipped}=:
 
 - a line with one clear answer at or above =auto= (=reconciliation.auto_apply=, 95) is matched through the banking service at once, recorded as /matched automatically/ with the person who ran the sweep beside it; =unmatch= undoes it like any match;
 - one at or above =review= (70), or a tie between two records, goes on the /check these/ list with its suggested record, one =bank_transaction= =match= away;
+- a line a matcher could not read, or whose match the banking service refused, goes in =failed= as ={transaction_id, error}= and in the log; it stays unmatched and the lines after it are still tried. Only when every line fails, as when the model is down, is the request itself an error;
 - the rest are skipped. =dry_run= decides and writes nothing.
 
 Run it from a schedule after each bank import, as the dunning sweep is.

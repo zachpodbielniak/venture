@@ -678,6 +678,47 @@ backfill_order(Fixture *f, gconstpointer data)
 	g_object_get(g_ptr_array_index(journals, 5), "source-id", &source_id, NULL);
 	g_assert_cmpint(source_id, ==, venture_entity_get_id(VENTURE_ENTITY(late)));
 }
+/* Reversing a document's journal by hand is a decision. Correcting a typo
+ * in the notes used to post the document again, over that decision; the
+ * refund's own journal did the same. A changed amount still posts. */
+static void
+reversed_stays_reversed(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureSale) record = sale(f);
+	g_autoptr(GPtrArray) journals = NULL;
+	g_autoptr(GDateTime) when = g_date_time_new_from_iso8601("2026-01-20T00:00:00Z", NULL);
+	g_autoptr(GError) error = NULL;
+	guint i, before;
+	(void)data;
+	money(record, "refunded", 1000);
+	g_assert_true(venture_database_save(f->db, VENTURE_ENTITY(record), NULL, &error));
+	g_assert_no_error(error);
+	journals = find(f, VENTURE_TYPE_JOURNAL);
+	g_assert_cmpuint(journals->len, ==, 2);
+	for (i = 0; i < journals->len; i++) {
+		g_autoptr(VentureJournal) undone = venture_posting_service_reverse(venture_database_get_posting_service(f->db),
+			venture_entity_get_id(g_ptr_array_index(journals, i)), when, "Entered twice", NULL, &error);
+		g_assert_no_error(error); g_assert_nonnull(undone);
+	}
+	g_assert_cmpint(balance(f, "1000"), ==, 0);
+	g_clear_pointer(&journals, g_ptr_array_unref);
+	journals = find(f, VENTURE_TYPE_JOURNAL); before = journals->len;
+	g_object_set(record, "notes", "Typo corrected", NULL);
+	g_assert_true(venture_database_save(f->db, VENTURE_ENTITY(record), NULL, &error));
+	g_assert_no_error(error);
+	g_clear_pointer(&journals, g_ptr_array_unref);
+	journals = find(f, VENTURE_TYPE_JOURNAL);
+	g_assert_cmpuint(journals->len, ==, before);
+	g_assert_cmpint(balance(f, "4000"), ==, 0);
+	g_assert_cmpint(balance(f, "1000"), ==, 0);
+	/* What the document says changed, so the books follow it again. */
+	money(record, "gross", 12000);
+	money(record, "refunded", 2000);
+	g_assert_true(venture_database_save(f->db, VENTURE_ENTITY(record), NULL, &error));
+	g_assert_no_error(error);
+	g_assert_cmpint(balance(f, "4000"), ==, -12000);
+	g_assert_cmpint(balance(f, "1000"), ==, 10000);
+}
 int main(int argc, char **argv)
 {
 	g_test_init(&argc, &argv, NULL);
@@ -703,5 +744,6 @@ int main(int argc, char **argv)
 	g_test_add("/autojournal/upgrade-disabled-sales", Fixture, NULL, setup, upgrade_disabled, teardown);
 	g_test_add("/autojournal/rules-at-context-start", Fixture, NULL, setup, rules_at_context_start, teardown);
 	g_test_add("/autojournal/backfill-date-order", Fixture, NULL, setup, backfill_order, teardown);
+	g_test_add("/autojournal/reversed-stays-reversed", Fixture, NULL, setup, reversed_stays_reversed, teardown);
 	return g_test_run();
 }

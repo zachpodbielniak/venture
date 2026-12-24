@@ -266,6 +266,88 @@ test_unmatched_bank_blocks(Fixture *f, gconstpointer unused)
 	g_assert_nonnull(strstr(error->message, "bank"));
 }
 
+static VentureEntity *
+import_lines(Fixture *f, VentureEntity *bank, const gchar *data, const gchar *closing)
+{
+	g_autoptr(JsonObject) args = json_object_new();
+	g_autoptr(GError) error = NULL;
+	VentureEntity *imported;
+	json_object_set_string_member(args, "format", "csv");
+	json_object_set_string_member(args, "data", data);
+	json_object_set_string_member(args, "period_start", "2026-01-01");
+	json_object_set_string_member(args, "period_end", "2026-01-31");
+	json_object_set_string_member(args, "opening_balance", "0 USD");
+	json_object_set_string_member(args, "closing_balance", closing);
+	imported = venture_bank_match_service_execute(venture_database_get_bank_match_service(f->db),
+		"import", venture_entity_get_id(bank), args, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(imported);
+	return imported;
+}
+
+/* The one open discrepancy, explained by its author. */
+static void
+explain_open(Fixture *f, gint64 amount, const VentureActor *actor)
+{
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_CLOSE_DISCREPANCY);
+	g_autoptr(GPtrArray) rows = NULL;
+	g_autoptr(VentureMoney) seen = NULL;
+	g_autoptr(GError) error = NULL;
+	venture_query_set_organization(query, f->org);
+	g_assert_true(venture_query_add_filter_string(query, "status", VENTURE_FILTER_OP_EQ, "open", &error));
+	rows = venture_database_find(f->db, query, &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(rows->len, ==, 1);
+	g_object_get(g_ptr_array_index(rows, 0), "amount", &seen, NULL);
+	g_assert_cmpint(venture_money_get_amount(seen), ==, amount);
+	g_assert_true(venture_close_service_explain(venture_close_service_get(f->db),
+		g_ptr_array_index(rows, 0), "Known deposit", NULL, 0, actor, &error));
+	g_assert_no_error(error);
+}
+
+/* Explaining a ten dollar difference used to explain every later one of
+ * the same kind: nine hundred more dollars passed the close unseen. */
+static void
+test_explanation_covers_its_amount(Fixture *f, gconstpointer unused)
+{
+	g_autoptr(GError) error = NULL;
+	VentureActor actor = actor_named("closer");
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_ACCOUNT);
+	g_autoptr(VentureEntity) account = NULL;
+	g_autoptr(VentureEntity) bank = VENTURE_ENTITY(venture_bank_account_new());
+	g_autoptr(VentureEntity) first = NULL;
+	g_autoptr(VentureEntity) second = NULL;
+	g_autoptr(VentureEntity) workspace = NULL;
+	VentureCloseService *service = venture_close_service_get(f->db);
+	(void)unused;
+	venture_query_set_organization(query, f->org);
+	g_assert_true(venture_query_add_filter_string(query, "code", VENTURE_FILTER_OP_EQ, "1000", &error));
+	account = venture_database_find_one(f->db, query, &error);
+	g_assert_nonnull(account);
+	venture_entity_set_organization_id(bank, f->org);
+	g_object_set(bank, "name", "Checking", "currency", "USD", "account-id", venture_entity_get_id(account),
+		"date-column", "date", "amount-column", "amount", "description-column", "memo",
+		"reference-column", "ref", "external-id-column", "id", "date-format", "%Y-%m-%d",
+		"sign-convention", "normal", NULL);
+	save(f, bank);
+	first = import_lines(f, bank, "id,date,amount,memo,ref\n1,2026-01-15,10.00,Rent,r1\n", "10 USD");
+	workspace = venture_close_service_open(service, f->period, "USD", &actor, &error);
+	g_assert_no_error(error);
+	g_assert_false(venture_close_service_run_checks(service, workspace, &actor, &error));
+	g_clear_error(&error);
+	explain_open(f, 1000, &actor);
+	g_assert_true(venture_close_service_run_checks(service, workspace, &actor, &error));
+	g_assert_no_error(error);
+	second = import_lines(f, bank, "id,date,amount,memo,ref\n2,2026-01-16,900.00,Unknown,r2\n", "900 USD");
+	g_assert_false(venture_close_service_run_checks(service, workspace, &actor, &error));
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
+	g_clear_error(&error);
+	/* The grown difference is a discrepancy of its own, explained as such. */
+	explain_open(f, 91000, &actor);
+	g_assert_true(venture_close_service_run_checks(service, workspace, &actor, &error));
+	g_assert_no_error(error);
+}
+
 /*
  * A bank account kept in a currency the ledger holds apart -- a separate
  * book -- with an unmatched line used to refuse the whole USD close
@@ -633,6 +715,8 @@ main(int argc, char **argv)
 	g_test_add("/close/empty-tie-out", Fixture, NULL, setup, test_empty_books_tie_out, teardown);
 	g_test_add("/close/signoff-complete", Fixture, NULL, setup, test_signoff_and_complete, teardown);
 	g_test_add("/close/unmatched-bank", Fixture, NULL, setup, test_unmatched_bank_blocks, teardown);
+	g_test_add("/close/explanation-covers-its-amount", Fixture, NULL, setup,
+		test_explanation_covers_its_amount, teardown);
 	g_test_add("/close/foreign-book-left-out", Fixture, NULL, setup, test_foreign_book_left_out, teardown);
 	g_test_add("/close/generic-signoff", Fixture, NULL, setup, test_generic_signoff_refused, teardown);
 	g_test_add("/close/module-off", Fixture, NULL, setup, test_module_off, teardown);

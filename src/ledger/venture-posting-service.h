@@ -360,6 +360,7 @@ gboolean venture_posting_service_is_date_postable(VenturePostingService *self,
  *
  * Debits are positive, credits negative. Reversed originals remain posted
  * evidence; their reversing journals take effect on their own dates.
+ * Tax-book journals are never counted, as in the statements.
  * Returns: (transfer full) (nullable): exact signed balance
  */
 VentureMoney *venture_posting_service_account_balance(VenturePostingService *self,

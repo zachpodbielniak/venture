@@ -1312,10 +1312,15 @@ venture_posting_service_account_balance(VenturePostingService *self, gint64 acco
 		g_autofree gchar *book_currency = NULL;
 		g_autoptr(GPtrArray) rows = NULL;
 		VentureJournalState state;
+		gboolean tax_book = FALSE;
 		guint j;
 
-		g_object_get(journal, "state", &state, "occurred-at", &when, "currency", &book_currency, NULL);
-		if ((state != VENTURE_JOURNAL_POSTED && state != VENTURE_JOURNAL_REVERSED) ||
+		g_object_get(journal, "state", &state, "occurred-at", &when, "currency", &book_currency,
+			"tax-book", &tax_book, NULL);
+		/* Tax depreciation is a second opinion on the same asset: adding it
+		 * to the book's would count the asset's cost twice. Statements leave
+		 * the tax book out, so a balance must too. */
+		if (tax_book || (state != VENTURE_JOURNAL_POSTED && state != VENTURE_JOURNAL_REVERSED) ||
 			NULL == when || g_date_time_compare(when, as_of) > 0 || g_strcmp0(currency, book_currency) != 0)
 			continue;
 		rows = journal_lines(db, venture_entity_get_id(journal), error);
@@ -1366,7 +1371,8 @@ fail:
  * accounts and 1,500 journals ran past five minutes on PostgreSQL. This
  * reads the journals once and their lines in batches, and nets each
  * account exactly as the single-account call does -- same journals (posted
- * or reversed, dated on or before @as_of, in @currency), same book
+ * or reversed, dated on or before @as_of, in @currency, never the tax
+ * book's), same book
  * amounts, in the same order, through the same kernel -- so the two never
  * disagree; test-ledger holds them to equal figures.
  */
@@ -1416,10 +1422,15 @@ venture_posting_service_account_balances(VenturePostingService *self,
 		g_autoptr(GDateTime) when = NULL;
 		g_autofree gchar *book_currency = NULL;
 		VentureJournalState state;
+		gboolean tax_book = FALSE;
 		gint64 id;
 
-		g_object_get(journal, "state", &state, "occurred-at", &when, "currency", &book_currency, NULL);
-		if ((state != VENTURE_JOURNAL_POSTED && state != VENTURE_JOURNAL_REVERSED) ||
+		g_object_get(journal, "state", &state, "occurred-at", &when, "currency", &book_currency,
+			"tax-book", &tax_book, NULL);
+		/* Tax depreciation is a second opinion on the same asset: adding it
+		 * to the book's would count the asset's cost twice. Statements leave
+		 * the tax book out, so a balance must too. */
+		if (tax_book || (state != VENTURE_JOURNAL_POSTED && state != VENTURE_JOURNAL_REVERSED) ||
 			NULL == when || g_date_time_compare(when, as_of) > 0 || g_strcmp0(currency, book_currency) != 0)
 			continue;
 		id = venture_entity_get_id(journal);
@@ -2315,6 +2326,7 @@ venture_ledger_save_source(VentureDatabase *db, VentureEntity *entity,
 	gboolean postable;
 	gboolean changed;
 	gboolean saved;
+	gboolean undone = FALSE;
 	guint i;
 
 	if (NULL == source)
@@ -2456,12 +2468,17 @@ venture_ledger_save_source(VentureDatabase *db, VentureEntity *entity,
 		g_object_get(old, "state", &state, "rule-name", &old_rule, NULL);
 		if (state == VENTURE_JOURNAL_POSTED && g_strcmp0(old_rule, rule) == 0)
 			g_ptr_array_add(current, g_object_ref(old));
+		else if (state == VENTURE_JOURNAL_REVERSED && g_strcmp0(old_rule, rule) == 0)
+			undone = TRUE;
 	}
 	/* Unchanged and already in the books -- as journals or as holding
 	 * movements -- is left exactly as it is: history is not rewritten by
 	 * a save that only changed the notes, whatever rate or treatment was
-	 * recorded since. A document that left no trace (the ledger was off
-	 * when it was saved) posts now. */
+	 * recorded since. So is one whose journal somebody reversed by hand:
+	 * posting it again would undo that decision without a word, and only
+	 * a change to what the document says asks for new books. A document
+	 * that left no trace (the ledger was off when it was saved) posts
+	 * now. */
 	if (!changed)
 	{
 		gboolean memo_written = FALSE;
@@ -2470,7 +2487,7 @@ venture_ledger_save_source(VentureDatabase *db, VentureEntity *entity,
 			venture_entity_get_organization_id(VENTURE_ENTITY(draft)), name,
 			venture_entity_get_id(copy), rule, &memo_written, error))
 			goto fail;
-		if (current->len > 0 || memo_written)
+		if (current->len > 0 || undone || memo_written)
 			goto commit;
 	}
 	/* Memo lines on a holding become its movements, replacing what an

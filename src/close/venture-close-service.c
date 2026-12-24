@@ -217,8 +217,11 @@ report_outstanding(VentureContext *context, const gchar *name, VentureDateRange 
 	return 0;
 }
 
+/* Whether somebody has accounted for @difference. An explanation speaks for
+ * the amount its author saw: a difference that has grown since holds money
+ * nobody has looked at, so it is not covered. One that has shrunk is. */
 static gboolean
-explained(VentureDatabase *db, gint64 workspace_id, const gchar *kind)
+explained(VentureDatabase *db, gint64 workspace_id, const gchar *kind, const VentureMoney *difference)
 {
 	g_autoptr(GPtrArray) rows = NULL;
 	guint i;
@@ -229,9 +232,16 @@ explained(VentureDatabase *db, gint64 workspace_id, const gchar *kind)
 	{
 		g_autofree gchar *row_kind = NULL;
 		g_autofree gchar *status = NULL;
-		g_object_get(g_ptr_array_index(rows, i), "kind", &row_kind, "status", &status, NULL);
-		if (g_strcmp0(row_kind, kind) == 0 &&
-			(g_strcmp0(status, "explained") == 0 || g_strcmp0(status, "corrected") == 0))
+		g_autoptr(VentureMoney) amount = NULL;
+		gint64 seen, now;
+		g_object_get(g_ptr_array_index(rows, i), "kind", &row_kind, "status", &status, "amount", &amount, NULL);
+		if (g_strcmp0(row_kind, kind) != 0 ||
+			(g_strcmp0(status, "explained") != 0 && g_strcmp0(status, "corrected") != 0) ||
+			amount == NULL || g_strcmp0(venture_money_get_currency(amount), venture_money_get_currency(difference)) != 0)
+			continue;
+		seen = venture_money_get_amount(amount);
+		now = venture_money_get_amount(difference);
+		if (now >= 0 ? seen >= now : seen <= now)
 			return TRUE;
 	}
 	return FALSE;
@@ -261,7 +271,7 @@ record_check(VentureCloseService *self, VentureDatabase *db, VentureEntity *work
 		if (!save_internal(self, db, task, actor, error))
 			return FALSE;
 	}
-	if (dirty && !explained(db, workspace_id, kind))
+	if (dirty && !explained(db, workspace_id, kind, difference))
 	{
 		g_autoptr(VentureEntity) row = VENTURE_ENTITY(venture_close_discrepancy_new());
 		g_object_set(row, "workspace-id", workspace_id, "kind", kind, "status", "open",
@@ -332,8 +342,9 @@ other_books(VentureDatabase *db, gint64 org, const gchar *currency, GDateTime *a
 	for (i = 0; i < journals->len; i++)
 	{
 		g_autofree gchar *code = NULL;
-		g_object_get(g_ptr_array_index(journals, i), "currency", &code, NULL);
-		if (code != NULL && g_strcmp0(code, currency) != 0)
+		gboolean tax_book = FALSE;
+		g_object_get(g_ptr_array_index(journals, i), "currency", &code, "tax-book", &tax_book, NULL);
+		if (!tax_book && code != NULL && g_strcmp0(code, currency) != 0)
 			g_hash_table_add(codes, g_steal_pointer(&code));
 	}
 	if (g_hash_table_size(codes) == 0)
@@ -568,7 +579,7 @@ run_kind(VentureCloseService *self, VentureDatabase *db, VentureContext *context
 	if (!record_check(self, db, workspace, kind, notes, difference, actor, error))
 		return FALSE;
 	if (difference != NULL && !venture_money_is_zero(difference) &&
-		!explained(db, venture_entity_get_id(workspace), kind))
+		!explained(db, venture_entity_get_id(workspace), kind, difference))
 		return refuse(error, VENTURE_ERROR_VALIDATION, notes != NULL ? notes : "Subledger difference");
 	return TRUE;
 }

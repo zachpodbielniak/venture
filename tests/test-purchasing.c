@@ -478,6 +478,154 @@ test_decimal_billed_qty_mismatch(Fixture *f, gconstpointer unused)
 	g_assert_cmpstr(status, ==, "mismatch");
 }
 
+/* A draft bill for @quantity of the order line, or of nothing in
+ * particular when @line_id is 0. */
+static gint64
+draft_bill(Fixture *f, const gchar *number, gint64 line_id, const gchar *quantity, const gchar *price)
+{
+	g_autoptr(VentureEntity) bill = record(f, "vendor_bill");
+	g_autoptr(VentureEntity) line = record(f, "vendor_bill_line");
+	g_object_set(bill, "number", number, "company-id", f->vendor, "currency", "USD", "status", "draft", NULL);
+	field(bill, "bill-date", "2026-03-03");
+	save(f, bill);
+	g_object_set(line, "bill-id", venture_entity_get_id(bill), "description", "Widget",
+		"quantity", quantity, "purchase-order-line-id", line_id, NULL);
+	field(line, "unit-price", price);
+	save(f, line);
+	return venture_entity_get_id(bill);
+}
+
+static gchar *
+match_bill(Fixture *f, gint64 po_id, gint64 bill_id, gboolean exception)
+{
+	g_autoptr(VentureEntity) stored = NULL;
+	g_autoptr(GError) error = NULL;
+	gchar *status = NULL;
+	g_assert_true(venture_purchasing_service_match(venture_purchasing_service_get(f->db),
+		po_id, bill_id, exception, NULL, &error));
+	g_assert_no_error(error);
+	stored = fresh(f, "purchase_order", po_id);
+	g_object_get(stored, "match-status", &status, NULL);
+	return status;
+}
+
+static gboolean
+bill_event(Fixture *f, gint64 bill_id, const gchar *kind, const gchar *state)
+{
+	g_autoptr(VentureEntity) event = record(f, "vendor_bill_event");
+	g_autoptr(GError) error = NULL;
+	gboolean ok;
+	g_object_set(event, "bill-id", bill_id, "vendor-id", f->vendor, "kind", kind, "state", state, NULL);
+	field(event, "date", "2026-03-03");
+	ok = venture_database_save(f->db, event, NULL, &error);
+	g_assert_true(ok == (error == NULL));
+	if (!ok)
+		g_assert_nonnull(strstr(error->message, "match"));
+	return ok;
+}
+
+static gint64
+received_order(Fixture *f, const gchar *number, gint64 *line_id)
+{
+	g_autoptr(VentureEntity) po = purchase_order(f, number, 10);
+	g_autoptr(GDateTime) date = venture_time_from_string("2026-03-02", NULL);
+	g_autoptr(GError) error = NULL;
+	VenturePurchasingService *service = venture_purchasing_service_get(f->db);
+	gint64 po_id = venture_entity_get_id(po);
+	*line_id = first_line_id(f, po_id);
+	g_assert_true(venture_purchasing_service_approve(service, po_id, date, NULL, &error));
+	g_assert_true(venture_purchasing_service_send(service, po_id, date, NULL, &error));
+	g_assert_true(venture_purchasing_service_receive_line(service, *line_id, 10, date, NULL, &error));
+	g_assert_no_error(error);
+	return po_id;
+}
+
+/* The supplier's invoice entered twice: each copy agreed with the ten
+ * received on its own, so both matched and both could be paid. */
+static void
+test_second_bill_counts_first(Fixture *f, gconstpointer unused)
+{
+	gint64 line_id;
+	gint64 po_id = received_order(f, "PO-20", &line_id);
+	gint64 first, second, third;
+	g_autofree gchar *one = NULL, *two = NULL, *again = NULL, *three = NULL;
+	(void)unused;
+	first = draft_bill(f, "B-20", line_id, "10", "4 USD");
+	one = match_bill(f, po_id, first, FALSE);
+	g_assert_cmpstr(one, ==, "matched");
+	g_assert_true(bill_event(f, first, "approve", "approved"));
+	second = draft_bill(f, "B-20 (2)", line_id, "10", "4 USD");
+	/* Not matched at all, it cannot lean on the first bill's match. */
+	g_assert_false(bill_event(f, second, "approve", "approved"));
+	two = match_bill(f, po_id, second, FALSE);
+	g_assert_cmpstr(two, ==, "mismatch");
+	g_assert_false(bill_event(f, second, "approve", "approved"));
+	/* A void bill claims nothing: its replacement matches. */
+	g_assert_true(bill_event(f, first, "void", "void"));
+	again = match_bill(f, po_id, second, FALSE);
+	g_assert_cmpstr(again, ==, "matched");
+	g_assert_true(bill_event(f, second, "approve", "approved"));
+	/* Nor does leaving the goods unnamed find room for a third. */
+	third = draft_bill(f, "B-21", 0, "1", "40 USD");
+	three = match_bill(f, po_id, third, FALSE);
+	g_assert_cmpstr(three, ==, "mismatch");
+}
+
+/* One delivery billed in parts is ordinary, and the parts add up. */
+static void
+test_partial_bills(Fixture *f, gconstpointer unused)
+{
+	gint64 line_id;
+	gint64 po_id = received_order(f, "PO-22", &line_id);
+	gint64 a, b, c, dear;
+	g_autofree gchar *first = NULL, *second = NULL, *third = NULL, *price = NULL;
+	(void)unused;
+	a = draft_bill(f, "B-22a", line_id, "4", "4 USD");
+	first = match_bill(f, po_id, a, FALSE);
+	g_assert_cmpstr(first, ==, "matched");
+	g_assert_true(bill_event(f, a, "approve", "approved"));
+	/* Room left in the order's value does not excuse a wrong price. */
+	dear = draft_bill(f, "B-22x", line_id, "2", "9 USD");
+	price = match_bill(f, po_id, dear, FALSE);
+	g_assert_cmpstr(price, ==, "mismatch");
+	{
+		g_autoptr(VentureEntity) gone = fresh(f, "vendor_bill", dear);
+		g_autoptr(GError) error = NULL;
+		g_assert_true(venture_database_delete(f->db, gone, NULL, &error));
+		g_assert_no_error(error);
+	}
+	b = draft_bill(f, "B-22b", line_id, "6", "4 USD");
+	second = match_bill(f, po_id, b, FALSE);
+	g_assert_cmpstr(second, ==, "matched");
+	g_assert_true(bill_event(f, b, "approve", "approved"));
+	c = draft_bill(f, "B-22c", line_id, "0.5", "4 USD");
+	third = match_bill(f, po_id, c, FALSE);
+	g_assert_cmpstr(third, ==, "mismatch");
+}
+
+/* A match is judged again when the bill is approved: goods sent back
+ * since then are not owed for. */
+static void
+test_match_rechecked_at_approval(Fixture *f, gconstpointer unused)
+{
+	gint64 line_id;
+	gint64 po_id = received_order(f, "PO-23", &line_id);
+	gint64 bill = draft_bill(f, "B-23", line_id, "10", "4 USD");
+	g_autoptr(GDateTime) date = venture_time_from_string("2026-03-03", NULL);
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *status = match_bill(f, po_id, bill, FALSE);
+	g_autofree gchar *excepted = NULL;
+	(void)unused;
+	g_assert_cmpstr(status, ==, "matched");
+	g_assert_true(venture_purchasing_service_return_line(venture_purchasing_service_get(f->db),
+		line_id, 5, date, NULL, &error));
+	g_assert_no_error(error);
+	g_assert_false(bill_event(f, bill, "approve", "approved"));
+	excepted = match_bill(f, po_id, bill, TRUE);
+	g_assert_cmpstr(excepted, ==, "exception");
+	g_assert_true(bill_event(f, bill, "approve", "approved"));
+}
+
 int
 main(int argc, char **argv)
 {
@@ -492,5 +640,8 @@ main(int argc, char **argv)
 	g_test_add("/purchasing/owned-rows", Fixture, NULL, setup, test_owned_rows, teardown);
 	g_test_add("/purchasing/unmatched-bill", Fixture, NULL, setup, test_unmatched_bill_refused, teardown);
 	g_test_add("/purchasing/decimal-qty", Fixture, NULL, setup, test_decimal_billed_qty_mismatch, teardown);
+	g_test_add("/purchasing/second-bill", Fixture, NULL, setup, test_second_bill_counts_first, teardown);
+	g_test_add("/purchasing/partial-bills", Fixture, NULL, setup, test_partial_bills, teardown);
+	g_test_add("/purchasing/approval-rechecks", Fixture, NULL, setup, test_match_rechecked_at_approval, teardown);
 	return g_test_run();
 }

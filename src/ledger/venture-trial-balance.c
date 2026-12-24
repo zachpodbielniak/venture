@@ -76,10 +76,12 @@ trial_balance(VentureContext *context, VentureDateRange *period, JsonObject *opt
 		g_autofree gchar *currency = NULL;
 		g_autoptr(GDateTime) when = NULL;
 		VentureJournalState state;
+		gboolean tax_book = FALSE;
 
 		g_object_get(g_ptr_array_index(journals, i), "currency", &currency,
-			"state", &state, "occurred-at", &when, NULL);
-		if (state == VENTURE_JOURNAL_DRAFT || NULL == when ||
+			"state", &state, "occurred-at", &when, "tax-book", &tax_book, NULL);
+		/* A currency only the tax book uses has no balances to show. */
+		if (tax_book || state == VENTURE_JOURNAL_DRAFT || NULL == when ||
 			g_date_time_compare(when, as_of) > 0 || NULL == currency)
 			continue;
 		if (NULL == requested_currency || g_str_equal(requested_currency, currency))
