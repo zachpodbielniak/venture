@@ -206,7 +206,7 @@ venture_ai_type_is_readable(GType entity_type)
 }
 
 /*
- * Whether the model may stage a change to a record type. Everything
+ * Whether the model may touch a record type at all. Everything
  * unreadable, plus the audit log: the trail is the record of what the AI
  * did, so an AI able to write it -- even through an approval -- could
  * launder its own history. The audit system is the only writer. Run records
@@ -226,7 +226,7 @@ venture_ai_type_is_readable(GType entity_type)
  * not this list.
  */
 static gboolean
-venture_ai_type_is_writable(GType entity_type)
+venture_ai_type_may_act_on(GType entity_type)
 {
 	return (VENTURE_TYPE_FEDERATION_REPLICA != entity_type) &&
 	       venture_ai_type_is_readable(entity_type) &&
@@ -247,6 +247,21 @@ venture_ai_type_is_writable(GType entity_type)
 	        * discussion but does not join it.
 	        */
 	       (VENTURE_TYPE_COMMENT != entity_type);
+}
+
+/*
+ * Whether the model may stage a create, an update or a delete of a record
+ * type. Never more than a person may write by hand: approving a card
+ * applies it, so a delivery, an inbound mail or an alert hit staged here
+ * would be written although the pages and the API refuse it. A declared
+ * action asks venture_ai_type_may_act_on() alone -- the service behind it
+ * is the writer those records do have.
+ */
+static gboolean
+venture_ai_type_is_writable(GType entity_type)
+{
+	return venture_ai_type_may_act_on(entity_type) &&
+	       venture_entity_type_accepts_writes(entity_type, NULL);
 }
 
 static gchar *

@@ -51,7 +51,7 @@ venture_ai_tool_action(AiToolUse *tool_use, GCancellable *cancellable, GError **
 					if (!response) return venture_ai_tool_error("%s", local_error->message);
 					return venture_json_to_string(response, FALSE);
 				}
-				if (!venture_ai_type_is_writable(type)) return venture_ai_tool_error("This type is unavailable to the assistant");
+				if (!venture_ai_type_may_act_on(type)) return venture_ai_tool_error("This type is unavailable to the assistant");
 				entity = !id && type_level ? g_object_new(type, NULL) : venture_database_get(db, type, id, &local_error);
 				if (!entity) return venture_ai_tool_error("%s", local_error->message);
 				actor.kind = VENTURE_ACTOR_KIND_AI;
@@ -90,7 +90,7 @@ venture_ai_register_actions(VentureAiService *self)
 	for (i = 0; types[i]; i++)
 	{
 		g_autoptr(GPtrArray) actions = venture_action_registry_list_for_type(registry, types[i]);
-		if (!venture_ai_type_is_writable(venture_entity_registry_lookup(venture_context_get_entity_registry(self->context), types[i]))) continue;
+		if (!venture_ai_type_may_act_on(venture_entity_registry_lookup(venture_context_get_entity_registry(self->context), types[i]))) continue;
 		for (j = 0; j < actions->len; j++)
 		{
 			VentureAction *action = g_ptr_array_index(actions, j);

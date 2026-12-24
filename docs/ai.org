@@ -296,6 +296,8 @@ record of what the AI did; a model able to write it, even through an
 approval, could launder its own history. The same refusal holds for every
 human caller of the generic API: the audit system is the only writer.
 
+The same goes for every record the pages and the API refuse to write by hand -- webhook deliveries, inbound mail, alert hits, data source runs, external ledger days, ledger entries, form versions, calendar links. All of them ask =venture_entity_type_accepts_writes()=, so a type refused in one place cannot be written through a card in another.
+
 Forge records are deliberately *not* on that list. The assistant can read and propose changes to forges, repositories and rules, because helping set the integration up is most of the work of using it — "add my Forgejo, point it at these three repositories, and run on bugs only" is a reasonable thing to ask for.
 
 Three things make that safe rather than reckless:

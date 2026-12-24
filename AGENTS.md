@@ -1532,7 +1532,7 @@ than one that fails.
   There is no retry: a retry that is not idempotent at the far end is
   worse than a gap, and the delivery id is what lets a receiver decide.
 - **`webhook` is owner-only and `webhook_delivery` refuses writes**, via
-  `venture_web_require_for_type()` and `venture_web_type_accepts_writes()`.
+  `venture_web_require_for_type()` and `venture_entity_type_accepts_writes()`.
   The row names the host this install's data is posted to and holds the
   secret; the delivery is evidence. The assistant is given no webhook tool
   at all, exactly as it is given no way to read a forge token.
@@ -1929,7 +1929,7 @@ than one that fails.
   never edit one. Reading and writing are the record's read; a refusal is
   NOT_FOUND. Viewers comment without a proposal -- `role_proposes()`
   excludes comments, and the generic routes refuse the type (writes via
-  `venture_web_type_accepts_writes()`, reads owner-only via
+  `venture_entity_type_accepts_writes()`, reads owner-only via
   `venture_web_require_for_type()`), because an approved comment would be
   posted under the approver's name. A read-only token stays read-only.
 - **A mention is only somebody who may read the record.**

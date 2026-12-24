@@ -1517,6 +1517,61 @@ assert_tool_error(VentureAiService *ai, VentureAuthPrincipal *actor, const gchar
 }
 
 /*
+ * Approving a card applies it, so a record nobody may write by hand must
+ * not reach one. The assistant kept a list of its own that lacked most of
+ * them: a model talked into it could stage mail that never arrived, or a
+ * delivery that never happened, for somebody to approve.
+ */
+static void
+test_ai_stages_nothing_unwritable(void)
+{
+	static const gchar *const types[] = { "audit_entry", "mail_inbound", "webhook_delivery",
+		"data_source_run", "external_posting", "alert_hit", "calendar_event", "form_version", "ledger_entry" };
+	g_autoptr(VentureConfig) config = venture_config_new();
+	g_autoptr(VentureDatabase) db = venture_database_new("sqlite://:memory:", NULL);
+	g_autoptr(VentureContext) context = NULL;
+	g_autoptr(VentureAiService) ai = NULL;
+	g_autoptr(VentureEntity) user = NULL;
+	g_autoptr(GPtrArray) pending = NULL;
+	g_autoptr(GError) error = NULL;
+	VentureAuthPrincipal actor;
+	guint checked = 0;
+	guint i;
+
+	g_object_set(config, "ai-enabled", TRUE, "ai-provider", "ollama", NULL);
+	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_no_error(error);
+	context = venture_context_new(config, db);
+	user = g_object_new(VENTURE_TYPE_USER, "username", "asker", "active", TRUE, "role", VENTURE_USER_ROLE_OWNER, NULL);
+	g_assert_true(venture_database_save(db, user, NULL, &error));
+	g_assert_no_error(error);
+	ai = venture_ai_service_new(context, &error);
+	g_assert_no_error(error);
+	actor.authenticated = TRUE;
+	actor.user_id = venture_entity_get_id(user);
+	actor.token_id = 0;
+	actor.role = VENTURE_USER_ROLE_OWNER;
+	actor.name = (gchar *)"asker";
+
+	for (i = 0; i < G_N_ELEMENTS(types); i++)
+	{
+		g_autofree gchar *create = g_strdup_printf("{\"type\":\"%s\",\"fields\":{}}", types[i]);
+		g_autofree gchar *update = g_strdup_printf("{\"type\":\"%s\",\"id\":1,\"fields\":{}}", types[i]);
+
+		/* A type whose module is off is refused for that; it proves nothing. */
+		if (venture_entity_registry_lookup(venture_entity_registry_get_default(), types[i]) == G_TYPE_INVALID)
+			continue;
+		checked++;
+		assert_tool_error(ai, &actor, "venture_create", create, "not available to the assistant");
+		assert_tool_error(ai, &actor, "venture_update", update, "not available to the assistant");
+		assert_tool_error(ai, &actor, "venture_delete", update, "not available to the assistant");
+	}
+	g_assert_cmpuint(checked, >=, 5);
+	pending = venture_confirmation_store_list_pending(venture_context_get_confirmations(context));
+	g_assert_cmpuint(pending->len, ==, 0);
+}
+
+/*
  * A model names records that do not exist and days that are not in the
  * calendar. venture_database_get() answers the first with NULL and no
  * error, and the date parser used to do the same for the second, so the
@@ -1634,6 +1689,7 @@ main(int argc, char **argv)
 	g_test_add_func("/orgaccess/list-page-past-refused-rows", test_list_page_past_refused_rows);
 	g_test_add_func("/orgaccess/household-account-privacy", test_household_account_privacy);
 	g_test_add_func("/orgaccess/household-privacy-upgrade", test_household_privacy_upgrade);
+	g_test_add_func("/orgaccess/ai-stages-nothing-unwritable", test_ai_stages_nothing_unwritable);
 	g_test_add_func("/orgaccess/ai-missing-record", test_ai_missing_record_is_an_answer);
 	g_test_add_func("/orgaccess/get-existing", test_get_existing);
 	return g_test_run();
