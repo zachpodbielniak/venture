@@ -300,6 +300,67 @@ test_import_reconcile(Fixture *f, gconstpointer data)
 	g_assert_null(strstr(text, "FAIL"));
 }
 
+typedef struct
+{
+	const gchar *from;
+	const gchar *to;
+	const gchar *number;
+	gdouble quantity;
+	gint64 price;
+	guint exponent;
+} PriceCase;
+
+static const PriceCase price_cases[] = {
+	/* A fraction of a cent, whole and with the product to round. */
+	{ "\"UnitPrice\": 150, \"Qty\": 2 }", "\"UnitPrice\": 0.0125, \"Qty\": 24000 }", "INV-101", 24000, 125, 4 },
+	{ "\"UnitPrice\": 150, \"Qty\": 2 }", "\"UnitPrice\": 0.33333, \"Qty\": 900 }", "INV-101", 900, 33333, 5 },
+	/* A quantity finer than VENTURE holds: the Amount is what counts. */
+	{ "\"UnitPrice\": 150, \"Qty\": 2 }", "\"UnitPrice\": 900, \"Qty\": 0.33333 }", "INV-101", 1, 30000, 2 },
+	/* A whole percent off such a price. */
+	{ "\"UnitPrice\": 1000, \"Qty\": 1 }", "\"UnitPrice\": 0.0625, \"Qty\": 16000 }", "INV-102", 16000, 625, 4 },
+};
+
+/*
+ * The unit price arrives as QuickBooks states it, to the fraction of a
+ * cent, and the line comes to QuickBooks' Amount. Breaks if the price is
+ * rounded to cents before it is multiplied: 24000 at 0.0125 was then 240.00
+ * for a line of 300.00 and the difference went to the discount account.
+ */
+static void
+test_unit_prices(Fixture *f, gconstpointer data)
+{
+	const PriceCase *c = data;
+	g_autoptr(JsonObject) manifest = manifest_editing(c->from, c->to);
+	g_autoptr(VentureBooksImport) batch = preview_of(f, manifest);
+	g_autoptr(VentureEntity) invoice = NULL;
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_INVOICE_LINE);
+	g_autoptr(VentureEntity) line = NULL;
+	g_autoptr(VentureMoney) price = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *text = NULL;
+	gdouble quantity = 0;
+	import(f, batch);
+	g_assert_cmpint(balance(f, "Sales"), ==, -135000);
+	g_assert_cmpint(balance(f, "Discount"), ==, 20000);
+	g_assert_cmpint(balance_at(f, account_coded(f, "1100"), "2025-03-31T23:59:59Z"), ==, 38000);
+	invoice = invoice_numbered(f, c->number);
+	g_assert_true(venture_query_add_filter_int(query, "invoice-id", VENTURE_FILTER_OP_EQ, venture_entity_get_id(invoice), NULL));
+	venture_query_add_order(query, "position", VENTURE_SORT_ASCENDING, NULL);
+	line = venture_database_find_one(f->db, query, NULL);
+	g_assert_nonnull(line);
+	g_object_get(line, "quantity", &quantity, "unit-price", &price, NULL);
+	g_assert_cmpfloat(quantity, ==, c->quantity);
+	g_assert_cmpint(price->amount, ==, c->price);
+	g_assert_cmpuint(price->exponent, ==, c->exponent);
+	(void)venture_books_import_service_reconcile(service(f), batch, NULL, &error);
+	text = report(f, batch);
+	g_test_message("%s", text);
+	g_assert_no_error(error);
+	g_assert_nonnull(strstr(text, "Result: reconciled"));
+	g_assert_true(venture_books_import_service_rollback(service(f), batch, NULL, &error));
+	g_assert_no_error(error);
+}
+
 /*
  * A trial balance that disagrees with the history is a failed reconcile,
  * named by account: the check is QuickBooks' own figure, not the
@@ -724,6 +785,10 @@ main(int argc, char **argv)
 	g_test_init(&argc, &argv, NULL);
 	g_test_add("/books-import-qbo/preview", Fixture, NULL, setup, test_preview, teardown);
 	g_test_add("/books-import-qbo/import-reconcile", Fixture, NULL, setup, test_import_reconcile, teardown);
+	g_test_add("/books-import-qbo/unit-price/fraction", Fixture, &price_cases[0], setup, test_unit_prices, teardown);
+	g_test_add("/books-import-qbo/unit-price/rounded", Fixture, &price_cases[1], setup, test_unit_prices, teardown);
+	g_test_add("/books-import-qbo/unit-price/fine-quantity", Fixture, &price_cases[2], setup, test_unit_prices, teardown);
+	g_test_add("/books-import-qbo/unit-price/discounted", Fixture, &price_cases[3], setup, test_unit_prices, teardown);
 	g_test_add("/books-import-qbo/trial-balance-disagrees", Fixture, NULL, setup, test_trial_balance_disagrees, teardown);
 	g_test_add("/books-import-qbo/rollback-and-activate", Fixture, NULL, setup, test_rollback_and_activate, teardown);
 	g_test_add("/books-import-qbo/no-company", Fixture, NULL, setup, test_no_company, teardown);
