@@ -64,7 +64,8 @@ sweep. One pass over a shared business account:
    without UID or DTSTART is skipped. An RRULE is kept on the parsed event
    for display and is neither expanded nor turned into a local
    =recurrence=: a series is the calendar's to expand, and the activity is
-   its first occurrence.
+   its first occurrence. An event with no length, or one ending before it
+   starts, becomes a meeting with a start and no end.
 3. *Removed on the server.* A link whose event is no longer listed cancels
    its activity — a planned one becomes =cancelled=, a done one is left as it
    is — and a note is written to the activity's timeline. Nothing is
@@ -90,6 +91,8 @@ sweep. One pass over a shared business account:
    planner guide ([[file:planner.org][The planner]], "Pushing events to
    CalDAV") has the details.
 6. Records the ctag and the outcome on the account.
+
+One item that cannot be synced does not stop the others. A value refused here, or an event changed or gone since it was listed, is skipped; the account's =last_error= says how many were and why the first one was, and the sweep's =errors= repeats it. It is tried once more at each sync until it is put right. A server that does not answer, a refused credential or a revoked connector still ends the pass.
 
 Each pulled event, cancellation and push is its own transaction, and the
 link row records the activity version and the server etag after it. A rerun
