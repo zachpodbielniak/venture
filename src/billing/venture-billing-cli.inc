@@ -102,6 +102,12 @@ venture_cli_command_billing(VentureCli *cli, gchar **args, const gchar *as_of, g
 		id = args[2];
 		first++;
 	}
+	else if (args[2] != NULL && strchr(args[2], '=') == NULL)
+	{
+		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,
+			"\"%s\" is neither a subscription ID nor name=value", args[2]);
+		return -1;
+	}
 	body = venture_cli_values_from_args(args, first);
 	object = json_node_get_object(body);
 	if (json_object_has_member(object, "plan_price"))

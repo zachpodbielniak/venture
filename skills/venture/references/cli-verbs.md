@@ -77,7 +77,7 @@ take `organization_id=N` to work outside the default organization.
 | `tax-filing prepare\|review\|submit\|acknowledge\|amend`, `contractor-tax prepare\|review\|approve\|export` | returns and 1099-NEC | [payables.md](payables.md) |
 | `journal post ID`, `post backfill [--dry-run]` | posting | [ledger.md](ledger.md) |
 | `close open\|run\|sign\|complete\|reopen\|pack`, `accounting` | close workspace; next actions | [ledger.md](ledger.md) |
-| `asset place\|dispose\|write-off ID`, `assets run-period YYYY-MM [dry_run=true]` | fixed assets | [ledger-operations.md](ledger-operations.md) |
+| `asset place\|dispose\|write-off ID`, `assets run-period YYYY-MM [--dry-run]` | fixed assets | [ledger-operations.md](ledger-operations.md) |
 | `cutover template SECTION`, `cutover csv source= cutoff= currency= SECTION=@FILE` | opening balances | [ledger-operations.md](ledger-operations.md) |
 | `budget vs-actual\|forecast YYYY-MM`, `equity KIND AMOUNT [memo=]`, `group income\|balance\|trial [PERIOD]` | budgets, owner equity, consolidation | [ledger-operations.md](ledger-operations.md) |
 

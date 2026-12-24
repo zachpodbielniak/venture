@@ -176,7 +176,7 @@ Give a base a =source-path= and it can be brought into line with a directory
 on the server:
 
 #+begin_src sh
-venturectl kb sync handbook
+venturectl kb sync 3
 #+end_src
 
 Change is detected by hashing the file's *bytes*, not its extracted text. A
@@ -198,7 +198,7 @@ the file comes back, the article is published again.
 ** Exporting
 
 #+begin_src sh
-venturectl kb export handbook --format tar.gz > handbook.tar.gz
+venturectl kb export 3 --format tar.gz > handbook.tar.gz
 #+end_src
 
 One file per article under =articles/=, named by slug and given the extension

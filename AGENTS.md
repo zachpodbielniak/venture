@@ -721,6 +721,12 @@ threads (`server.read_workers`, 4; 0 keeps everything on the main thread).
 as an argument. A record type added today already works, and no subcommand
 should ever be added per type.
 
+An argument is either in the request or refused, exit 2 and nothing sent.
+What each command takes -- words, `name=value` pairs, its own flags -- is
+its row in `venture_cli_shapes` (`src/cli/venture-cli-arguments.inc`); a
+command without one does not run, and a loop that skips an argument it does
+not know reports success for a change nobody made.
+
 **The agent-facing guide is the skill in `skills/venture/`, invoked as
 `/venture`, and it is maintained with the code.** `SKILL.md` orients (what
 VENTURE is, the first probes, critical rules, where things live, the

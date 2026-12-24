@@ -178,5 +178,5 @@ value under =reward_value= and every other currency's under
 choose a shorter period.
 
 #+begin_src sh
-venturectl report referrals --period this-year
+venturectl report referrals this_year
 #+end_src
