@@ -83,7 +83,7 @@ the flags and the build fails on a missing =glib.h=.
 
 #+begin_src sh
 podman-compose up --build                        # local, SQLite, loopback
-podman-compose -f compose.deploy.yaml up -d      # example: PostgreSQL
+podman-compose --env-file compose.env -f compose.deploy.yaml up -d   # example: PostgreSQL
 #+end_src
 
 The image is =quay.io/zachpodbielniak/venture=, built from
