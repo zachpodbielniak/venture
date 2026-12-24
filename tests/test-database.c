@@ -1406,6 +1406,53 @@ test_database_query_json_rejects_bad_operator(
 	g_assert_nonnull(g_strstr_len(error->message, -1, "between"));
 }
 
+/*
+ * What breaks if this regresses: "values" kept a string's JSON quotes, so
+ * "one of these" over text matched nothing and said so as an empty answer.
+ */
+static void
+test_database_query_json_string_values(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(VentureQuery) query = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	g_autoptr(GPtrArray) results = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureVenture) one = NULL;
+	g_autoptr(VentureVenture) two = NULL;
+	g_autoptr(VentureVenture) three = NULL;
+	g_autofree gchar *text = NULL;
+
+	(void)user_data;
+
+	one = create_venture(fixture, "one");
+	two = create_venture(fixture, "two");
+	three = create_venture(fixture, "three");
+
+	node = venture_json_parse(
+		"{\"filters\": [{\"field\": \"name\", \"op\": \"in\","
+		" \"values\": [\"one\", \"two\"]}]}", &error);
+	g_assert_no_error(error);
+	query = venture_query_new(VENTURE_TYPE_VENTURE);
+	g_assert_true(venture_query_apply_json(query, node, &error));
+	results = venture_database_find(fixture->database, query, NULL);
+	g_assert_cmpuint(results->len, ==, 2);
+
+	/* Numbers in the array are still numbers. */
+	g_clear_pointer(&results, g_ptr_array_unref);
+	g_clear_pointer(&node, json_node_unref);
+	g_clear_object(&query);
+	text = g_strdup_printf("{\"filters\": [{\"field\": \"id\", \"op\": \"in\","
+	                       " \"values\": [%" G_GINT64_FORMAT "]}]}",
+	                       venture_entity_get_id(VENTURE_ENTITY(three)));
+	node = venture_json_parse(text, NULL);
+	query = venture_query_new(VENTURE_TYPE_VENTURE);
+	g_assert_true(venture_query_apply_json(query, node, &error));
+	results = venture_database_find(fixture->database, query, NULL);
+	g_assert_cmpuint(results->len, ==, 1);
+}
+
 /* --- Deletion ------------------------------------------------------------ */
 
 static void
@@ -2797,6 +2844,7 @@ main(
 	    test_database_query_date_range_is_half_open);
 	ADD("/database/query-date-range-counts-fractions",
 	    test_database_query_date_range_counts_fractions);
+	ADD("/database/query-json-string-values", test_database_query_json_string_values);
 	ADD("/database/query-from-json", test_database_query_from_json);
 	ADD("/database/query-json-rejects-bad-operator",
 	    test_database_query_json_rejects_bad_operator);

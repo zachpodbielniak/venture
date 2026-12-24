@@ -1134,6 +1134,22 @@ venture_query_get_limit(VentureQuery *self)
 
 /* --- JSON and query strings ---------------------------------------------- */
 
+/*
+ * One operand out of a JSON filter, as the text a filter carries. A string
+ * is its characters: serialised, it would keep its JSON quotes and compare
+ * equal to nothing ever stored. Everything else is spelled as JSON spells
+ * it, which is what the binder reads back.
+ */
+static gchar *
+venture_query_json_operand(JsonNode *node)
+{
+	if (JSON_NODE_HOLDS_VALUE(node) &&
+	    (G_TYPE_STRING == json_node_get_value_type(node)))
+		return g_strdup(json_node_get_string(node));
+
+	return venture_json_to_string(node, FALSE);
+}
+
 gboolean
 venture_query_apply_json(
 	VentureQuery	 *self,
@@ -1212,29 +1228,14 @@ venture_query_apply_json(
 
 				for (j = 0; j < json_array_get_length(list); j++)
 				{
-					g_ptr_array_add(values,
-						venture_json_to_string(
-							json_array_get_element(list, j),
-							FALSE));
+					g_ptr_array_add(values, venture_query_json_operand(
+						json_array_get_element(list, j)));
 				}
 			}
 			else if (json_object_has_member(filter, "value"))
 			{
-				JsonNode *value_node;
-
-				value_node = json_object_get_member(filter, "value");
-
-				if (JSON_NODE_HOLDS_VALUE(value_node) &&
-				    (G_TYPE_STRING == json_node_get_value_type(value_node)))
-				{
-					g_ptr_array_add(values,
-						g_strdup(json_node_get_string(value_node)));
-				}
-				else
-				{
-					g_ptr_array_add(values,
-						venture_json_to_string(value_node, FALSE));
-				}
+				g_ptr_array_add(values, venture_query_json_operand(
+					json_object_get_member(filter, "value")));
 			}
 
 			if (!venture_query_add_filter(self, field,
