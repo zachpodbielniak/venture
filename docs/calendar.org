@@ -316,7 +316,8 @@ a blank string, still blocks the whole booking window. A planned meeting
 without a named resource also blocks the whole window, and so does a meeting
 whose stored list is empty (=[]=, what a page with no lanes records). Adding
 lanes later does not reopen that time. Cancellation releases the names; rescheduling
-checks availability again and preserves the group size. Automatic selection
+checks availability again, for the length the moved booking will really have,
+and preserves the group size. Automatic selection
 assigns the first free resource at the new time; pick selection keeps the
 chosen resource unless the visitor selects another. The booking service
 applies the same rules to standalone links and form booking questions.
