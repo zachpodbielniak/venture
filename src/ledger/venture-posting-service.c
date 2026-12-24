@@ -2326,6 +2326,7 @@ venture_ledger_save_source(VentureDatabase *db, VentureEntity *entity,
 	gboolean postable;
 	gboolean changed;
 	gboolean saved;
+	gboolean undone = FALSE;
 	guint i;
 
 	if (NULL == source)
@@ -2467,12 +2468,17 @@ venture_ledger_save_source(VentureDatabase *db, VentureEntity *entity,
 		g_object_get(old, "state", &state, "rule-name", &old_rule, NULL);
 		if (state == VENTURE_JOURNAL_POSTED && g_strcmp0(old_rule, rule) == 0)
 			g_ptr_array_add(current, g_object_ref(old));
+		else if (state == VENTURE_JOURNAL_REVERSED && g_strcmp0(old_rule, rule) == 0)
+			undone = TRUE;
 	}
 	/* Unchanged and already in the books -- as journals or as holding
 	 * movements -- is left exactly as it is: history is not rewritten by
 	 * a save that only changed the notes, whatever rate or treatment was
-	 * recorded since. A document that left no trace (the ledger was off
-	 * when it was saved) posts now. */
+	 * recorded since. So is one whose journal somebody reversed by hand:
+	 * posting it again would undo that decision without a word, and only
+	 * a change to what the document says asks for new books. A document
+	 * that left no trace (the ledger was off when it was saved) posts
+	 * now. */
 	if (!changed)
 	{
 		gboolean memo_written = FALSE;
@@ -2481,7 +2487,7 @@ venture_ledger_save_source(VentureDatabase *db, VentureEntity *entity,
 			venture_entity_get_organization_id(VENTURE_ENTITY(draft)), name,
 			venture_entity_get_id(copy), rule, &memo_written, error))
 			goto fail;
-		if (current->len > 0 || memo_written)
+		if (current->len > 0 || undone || memo_written)
 			goto commit;
 	}
 	/* Memo lines on a holding become its movements, replacing what an

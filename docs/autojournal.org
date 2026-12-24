@@ -84,6 +84,8 @@ Nonzero legs stay separate even when two profile fields select the same
 account. Negative amounts reverse the side. A wholly zero document has a
 balanced zero pair so its source version still has journal evidence.
 
+Reversing a sale's journal, its refund's journal or an expense's by hand holds through later edits that change no money: a corrected note does not post it again. A changed amount does, and so does an explicit =post backfill=.
+
 * Refunds have their own date
 
 A $15 refund creates another journal: Dr Refunds $15 / Cr Cash $15. Its

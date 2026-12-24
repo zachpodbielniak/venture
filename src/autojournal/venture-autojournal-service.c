@@ -459,7 +459,7 @@ venture_database_get_autojournal_service(VentureDatabase *db)
 	return self;
 }
 static gboolean
-post_refund(VentureAutojournalService *self, VentureEntity *source, const VentureActor *actor, GError **error)
+post_refund(VentureAutojournalService *self, VentureEntity *source, gboolean unchanged, const VentureActor *actor, GError **error)
 {
 	g_autoptr(VentureDatabase) db = g_weak_ref_get(&self->database);
 	VenturePostingService *posting = venture_database_get_posting_service(db);
@@ -472,6 +472,7 @@ post_refund(VentureAutojournalService *self, VentureEntity *source, const Ventur
 	g_autofree gchar *posting_key = NULL;
 	g_autoptr(GDateTime) when = NULL;
 	VentureEntity *last = NULL;
+	gboolean undone = FALSE;
 	guint i;
 	/* Incomplete operational sales may have neither money nor an organization. */
 	if (refund->amount == 0 && venture_entity_get_organization_id(source) <= 0) return TRUE;
@@ -483,7 +484,11 @@ post_refund(VentureAutojournalService *self, VentureEntity *source, const Ventur
 		VentureJournalState state;
 		g_object_get(journal, "rule-name", &rule, "state", &state, NULL);
 		if (g_strcmp0(rule, "sale_refund") == 0 && state == VENTURE_JOURNAL_POSTED) last = journal;
+		else if (g_strcmp0(rule, "sale_refund") == 0 && state == VENTURE_JOURNAL_REVERSED) undone = TRUE;
 	}
+	/* Somebody reversed the refund's journal by hand and this save does not
+	 * change the refund: posting it again would undo that decision. */
+	if (last == NULL && undone && unchanged) return TRUE;
 	/* Nothing posted and nothing refunded: a memo sale's refund may still
 	 * have moved its holding on an earlier save, and that movement goes. */
 	if (last == NULL && refund->amount == 0)
@@ -546,6 +551,7 @@ venture_autojournal_save_hook(VentureDatabase *db, VentureEntity *entity, const 
 	VentureAutojournalService *self;
 	g_autoptr(VentureEntity) copy = NULL;
 	g_autofree gchar *uuid = NULL;
+	gboolean unchanged = FALSE;
 	*handled = FALSE;
 	if ((!VENTURE_IS_SALE(entity) && !VENTURE_IS_EXPENSE(entity)) || !enabled() ||
 		venture_receivables_is_projection_write(db, entity) ||
@@ -558,8 +564,19 @@ venture_autojournal_save_hook(VentureDatabase *db, VentureEntity *entity, const 
 	g_hash_table_add(self->saving, g_strdup(uuid));
 	copy = g_object_new(G_OBJECT_TYPE(entity), NULL);
 	venture_entity_copy_properties_from(copy, entity, FALSE);
+	if (VENTURE_IS_SALE(copy) && venture_entity_is_persisted(copy)) {
+		g_autoptr(GError) local = NULL;
+		g_autoptr(VentureEntity) before = venture_database_get(db, G_OBJECT_TYPE(copy), venture_entity_get_id(copy), &local);
+		if (local != NULL) { g_propagate_error(error, g_steal_pointer(&local)); goto fail; }
+		if (before != NULL && !venture_entity_is_deleted(before)) {
+			g_autofree gchar *book = book_currency(db, copy);
+			g_autoptr(VentureMoney) was = amount(before, "refunded", book);
+			g_autoptr(VentureMoney) now = amount(copy, "refunded", book);
+			unchanged = venture_money_equal(was, now);
+		}
+	}
 	if (!venture_database_save(db, copy, actor, error) ||
-		(VENTURE_IS_SALE(copy) && !post_refund(self, copy, actor, error))) goto fail;
+		(VENTURE_IS_SALE(copy) && !post_refund(self, copy, unchanged, actor, error))) goto fail;
 	g_hash_table_remove(self->saving, uuid);
 	if (!venture_database_commit(db, error)) return FALSE;
 	venture_entity_copy_properties_from(entity, copy, FALSE);
@@ -687,7 +704,7 @@ venture_autojournal_service_backfill_impl(VentureAutojournalService *self, gint6
 			}
 		}
 		posted = venture_posting_service_post_document(posting, venture_entity_get_entity_name(source), source, actor, error);
-		if (posted == NULL || (VENTURE_IS_SALE(source) && !post_refund(self, source, actor, error))) goto fail;
+		if (posted == NULL || (VENTURE_IS_SALE(source) && !post_refund(self, source, FALSE, actor, error))) goto fail;
 		posted_count++;
 	}
 	json_object_set_int_member(counts, "candidates", sources->len);

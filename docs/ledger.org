@@ -270,7 +270,7 @@ The save boundary (=venture_ledger_wrap_source()= at the database's dispatch) as
 | Previous version          | This version                   | Result                                                               |
 |---------------------------+--------------------------------+----------------------------------------------------------------------|
 | none, or never posted     | not postable, or no lines      | the record saves; nothing is written to the books                    |
-| any                       | postable, same lines as before | nothing posts (a document that left no trace posts now)              |
+| any                       | postable, same lines as before | nothing posts (a document that left no trace posts now; one whose journal was reversed by hand stays reversed) |
 | any                       | postable, lines changed        | every journal posted under the rule reversed, the new plan posted    |
 | posted                    | not postable, or no lines      | every journal posted under the rule reversed, memo movements cleared |
 | postable, =REFUSE_UNPOST= | not postable                   | refused: "A posted source cannot lose its amount"                    |
@@ -436,7 +436,7 @@ cash and sales, and TICKET cost of goods sold against TICKET inventory.
 Only new postings follow the rule. A source re-saved with the same
 accounts, sides, original amounts and date is not re-posted, even if a rate
 was recorded or a treatment changed since: the journal already posted
-stays the evidence. A financial change reverses every journal the document
+stays the evidence. Nor is one whose journal somebody reversed by hand: a corrected note does not undo that decision, and the document posts again only when its accounts, sides, amounts or date change (or when =post backfill= is asked to). A financial change reverses every journal the document
 posted under that rule and posts the plan again, under today's rule. A
 source whose amounts are all in a memo currency posts nothing and leaves
 any earlier journal alone. The autojournal backlog never lists a source
