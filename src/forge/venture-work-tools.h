@@ -57,6 +57,12 @@ G_BEGIN_DECLS
  * file being written for the first time has no path to resolve yet. The
  * parent still has to be inside @root.
  *
+ * A git repository's own storage is refused although it is inside @root:
+ * anything called `.git`, in any case and at any depth, a link to or into
+ * one, and a directory that is one under another name (a submodule's, a
+ * linked worktree's, a bare repository). What is written there is run by
+ * the next git, not merely stored.
+ *
  * Returns: (transfer full) (nullable): the absolute path, or %NULL if it
  *   escapes @root or cannot be resolved
  */

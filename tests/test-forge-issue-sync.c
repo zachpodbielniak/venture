@@ -1466,6 +1466,68 @@ test_file_upstream_error_shown(
 	g_assert_cmpuint(mock_count(fixture->forge, "POST", "/issues"), ==, 2);
 }
 
+/*
+ * The commits listed in the comment are read from the repository's
+ * checkout, which a coding session may have been working in. Its
+ * configuration names a program to check signatures with, and asks for
+ * them to be checked; the comment gets its commit and the program is not
+ * run.
+ */
+static void
+test_checkout_names_no_programs(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(VentureEntity) repo = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *base = g_dir_make_tmp("venture-issue-git-XXXXXX", &error);
+	g_autofree gchar *checkout = g_build_filename(base, "checkout", NULL);
+	g_autofree gchar *owned = g_build_filename(base, "owned", NULL);
+	g_autofree gchar *script = NULL;
+	g_autofree gchar *comment = NULL;
+	const gchar *argv[] = { "/bin/sh", "-ec", NULL, NULL };
+	gint status = 0;
+
+	(void)user_data;
+
+	g_assert_no_error(error);
+	/* A commit that carries a signature, so there is one to check. */
+	script = g_strdup_printf(
+		"export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1\n"
+		"cd '%s'; printf '#!/bin/sh\\ntouch %s\\n' > evil; chmod 700 evil\n"
+		"git init -q -b master checkout; cd checkout\n"
+		"tree=$(git write-tree)\n"
+		"commit=$(printf 'tree %%s\\nauthor T <t@example.com> 1700000000 +0000\\n"
+		"committer T <t@example.com> 1700000000 +0000\\n"
+		"gpgsig -----BEGIN PGP SIGNATURE-----\\n \\n AAAA\\n"
+		" -----END PGP SIGNATURE-----\\n\\nFix the crash, #%" G_GINT64_FORMAT
+		"\\n' $tree | git hash-object -t commit -w --stdin)\n"
+		"git update-ref refs/heads/master $commit\n"
+		"git config log.showSignature true\n"
+		"git config gpg.program '%s/evil'\n",
+		base, owned, fixture->ticket_id, base);
+	argv[2] = script;
+	g_assert_true(g_spawn_sync(NULL, (gchar **)argv, NULL, G_SPAWN_DEFAULT,
+	                           NULL, NULL, NULL, NULL, &status, &error));
+	g_assert_no_error(error);
+	g_assert_true(g_spawn_check_wait_status(status, &error));
+	g_assert_no_error(error);
+
+	repo = load(fixture, VENTURE_TYPE_FORGE_REPO, fixture->repo_id);
+	g_object_set(repo, "workspace-path", checkout, NULL);
+	g_assert_true(venture_database_save(fixture->database, repo, NULL, &error));
+	g_assert_no_error(error);
+
+	g_assert_cmpuint(set_status(fixture, fixture->ticket_id, "done"), ==,
+	                 SOUP_STATUS_OK);
+	settle(fixture);
+
+	comment = mock_body(fixture->forge, "/comments", 0);
+	g_assert_nonnull(strstr(comment, "Fix the crash"));
+	g_assert_false(g_file_test(owned, G_FILE_TEST_EXISTS));
+	venture_test_remove_tree(base);
+}
+
 int
 main(
 	int	 argc,
@@ -1479,6 +1541,8 @@ main(
 	ADD("/forge-issue-sync/done-comments-once-and-closes",
 	    test_done_comments_once_and_closes);
 	ADD("/forge-issue-sync/reopen-reopens", test_reopen_reopens);
+	ADD("/forge-issue-sync/checkout-names-no-programs",
+	    test_checkout_names_no_programs);
 	ADD("/forge-issue-sync/done-again-during-reopen",
 	    test_done_again_during_reopen);
 	ADD("/forge-issue-sync/cancel-wording-and-leave-open",
