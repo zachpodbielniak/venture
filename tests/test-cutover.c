@@ -1576,6 +1576,26 @@ test_strict_money(Fixture *f, gconstpointer data)
 	g_assert_cmpint(balance_in(f, "1000", "EUR", "2026-01-01T00:00:00Z"), ==, 123456);
 }
 
+/* Dates are year first and in the calendar. What breaks if this regresses:
+ * "20251201" dates a receivable in 1970, and "12/01/2025" one in either of
+ * two months. */
+static void
+test_strict_dates(Fixture *f, gconstpointer data)
+{
+	static const gchar *const refused[] = { "20251201", "12/14/2025", "12/01/2025", "today", "2025-02-30" };
+	guint i;
+	(void)data;
+	for (i = 0; i < G_N_ELEMENTS(refused); i++)
+	{
+		g_autoptr(VentureEntity) cutover = NULL;
+		g_autofree gchar *payload = g_strdup_printf("{\"source\":\"generic\",\"cutoff\":\"2026-01-0%u\",\"currency\":\"USD\","
+			"\"open_ar\":[{\"source_id\":\"i%u\",\"customer_name\":\"Acme\",\"number\":\"A%u\","
+			"\"date\":\"%s\",\"amount\":\"5.00\"}]}", i + 1, i, i, refused[i]);
+		cutover = preview_payload(f, payload);
+		assert_row_exception(f, cutover, "open_ar", 0, "is not an ISO date");
+	}
+}
+
 /* Activation re-runs reconcile and closes every period through the cutoff.
  * What breaks if this regresses: a batch reconciled in the morning activates
  * on figures an afternoon payment changed, and December stays open under the
@@ -2448,6 +2468,7 @@ main(int argc, char **argv)
 	g_test_add("/cutover/located-problems", Fixture, NULL, setup, test_preview_collects_located_problems, teardown);
 	g_test_add("/cutover/reimport-after-rollback", Fixture, NULL, setup, test_reimport_after_rollback, teardown);
 	g_test_add("/cutover/strict-money", Fixture, NULL, setup, test_strict_money, teardown);
+	g_test_add("/cutover/strict-dates", Fixture, NULL, setup, test_strict_dates, teardown);
 	g_test_add("/cutover/activation-rechecks", Fixture, NULL, setup, test_activation_rechecks, teardown);
 	g_test_add("/cutover/activation-closes-periods", Fixture, NULL, setup, test_activation_closes_periods, teardown);
 	g_test_add("/cutover/chart-map-parties", Fixture, NULL, setup, test_chart_map_and_parties, teardown);

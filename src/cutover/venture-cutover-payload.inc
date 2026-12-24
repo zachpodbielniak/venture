@@ -452,7 +452,14 @@ field_bool(Plan *plan, Row *row, JsonObject *object, const gchar *name, gboolean
 
 /* ISO dates only. venture_time_from_string() also accepts "now" and
  * "today", which in a migration file would silently date history at the
- * moment somebody pressed Import. */
+ * moment somebody pressed Import, an epoch, which makes "20260314" a day
+ * in 1970, and a spreadsheet's 03/14/2026. */
+static gboolean
+iso_date_shaped(const gchar *text)
+{
+	return text != NULL && strspn(text, "0123456789") == 4 && (text[4] == '-' || text[4] == '/');
+}
+
 static GDateTime *
 field_date(Plan *plan, Row *row, JsonObject *object, const gchar *name, gboolean required)
 {
@@ -460,7 +467,7 @@ field_date(Plan *plan, Row *row, JsonObject *object, const gchar *name, gboolean
 	GDateTime *date;
 	if (text == NULL)
 		return NULL;
-	date = g_ascii_isdigit(text[0]) ? venture_time_from_string(text, NULL) : NULL;
+	date = iso_date_shaped(text) ? venture_time_from_string(text, NULL) : NULL;
 	if (date == NULL)
 		row_error(plan, row, "%s \"%s\" is not an ISO date such as 2025-12-31", name, text);
 	return date;
@@ -1577,7 +1584,7 @@ plan_build(VentureCutoverService *self, gint64 org, JsonObject *payload, GError 
 	}
 	node = member(payload, "cutoff");
 	if (node == NULL || !JSON_NODE_HOLDS_VALUE(node) || json_node_get_value_type(node) != G_TYPE_STRING ||
-		!g_ascii_isdigit(json_node_get_string(node)[0]))
+		!iso_date_shaped(json_node_get_string(node)))
 	{
 		refuse(error, "cutoff must be an ISO date such as 2026-01-01");
 		return NULL;

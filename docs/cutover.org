@@ -157,8 +157,8 @@ two-decimal currency is refused.
 Text fields accept a JSON integer (="number": 1001=); whole-number fields
 accept a string of digits (="useful_life_months": "36"=); booleans accept
 =true=/=false= or the strings =true=, =yes=, =1=, =false=, =no=, =0=.
-Dates are ISO dates or timestamps only -- =now= and =today= are refused,
-because in a migration file they would date history at the moment of import.
+Dates are ISO dates or timestamps only, year first -- =03/14/2026= and a
+bare =20260314= are refused, and so are =now= and =today=, because in a migration file they would date history at the moment of import.
 
 ** chart and account_map
 
