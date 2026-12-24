@@ -118,6 +118,11 @@ series_column_currency(
 
 /* --- The handle's internals, defined in venture-series-store.c ------------ */
 
+/* The latest moment a stored snapshot can honestly claim; past it, a wrong
+ * clock wrote it, and it must not make the true ones after it stale. */
+gint64
+venture_series_store_internal_horizon(void);
+
 /* The handle's connection. */
 sqlite3 *
 venture_series_store_internal_db(VentureSeriesStore *self);

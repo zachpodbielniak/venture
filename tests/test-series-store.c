@@ -621,6 +621,157 @@ test_late_snapshot(
 }
 
 /*
+ * A venue already dated in the future recovers at the next snapshot with an
+ * honest time: that one is not late, what it leaves out is out of stock, and
+ * no gap or sale is worked out backwards from the wrong time.
+ *
+ * What breaks if this regresses: a store that took a wrong timestamp before
+ * the feeds worker corrected them stays frozen until that date.
+ */
+static void
+test_future_snapshot_is_overtaken(
+	Fixture		*fixture,
+	gconstpointer	 data
+){
+	g_autoptr(VentureSeriesRow) row = NULL;
+	g_autoptr(VentureSeriesRow) absent = NULL;
+	g_autoptr(GPtrArray) quotes = NULL;
+	g_autoptr(GError) error = NULL;
+	VentureSeriesSnapshot *snapshot;
+	VentureSeriesCommitResult result;
+	VentureSeriesVenueState state;
+	VentureSeriesQuote quote;
+	gint64 future;
+
+	future = g_get_real_time() / G_USEC_PER_SEC + 1000 * DAY;
+	snapshot = begin(fixture->store, "realm", future, TRUE);
+	add_listing(snapshot, "herb", 1, 200, 3, -1);
+	add_listing(snapshot, "ore", 2, 300, 4, -1);
+	commit(fixture->store, snapshot);
+
+	snapshot = begin(fixture->store, "realm", T0, TRUE);
+	add_listing(snapshot, "herb", 5, 150, 2, -1);
+	result = commit(fixture->store, snapshot);
+	g_assert_false(result.late);
+	g_assert_cmpint(result.sold_estimate, ==, 0);
+
+	row = current_of(fixture->store, "realm", "herb");
+	g_assert_cmpint(row->min_price, ==, 150);
+	g_assert_cmpint(row->taken_at, ==, T0);
+	absent = current_of(fixture->store, "realm", "ore");
+	g_assert_cmpint(absent->quantity, ==, 0);
+	g_assert_true(venture_series_store_get_venue_state(fixture->store, "realm", &state, &error));
+	g_assert_cmpint(state.last_taken_at, ==, T0);
+	g_assert_cmpint(state.gaps, ==, 0);
+
+	/* The latest quote is held to the same clock. */
+	memset(&quote, 0, sizeof(quote));
+	quote.venue_key = "bookie";
+	quote.instrument_key = "home";
+	quote.side = VENTURE_SERIES_QUOTE_BACK;
+	quote.value = 2 * VENTURE_SERIES_ODDS_SCALE;
+	quote.liquidity = VENTURE_SERIES_NONE;
+	quote.taken_at = future;
+	g_assert_true(venture_series_store_add_quotes(fixture->store, &quote, 1, NULL, &error));
+	quote.value = 3 * VENTURE_SERIES_ODDS_SCALE;
+	quote.taken_at = T0;
+	g_assert_true(venture_series_store_add_quotes(fixture->store, &quote, 1, NULL, &error));
+	g_assert_no_error(error);
+	quotes = venture_series_store_list_quotes(fixture->store, "home", NULL, &error);
+	g_assert_cmpuint(quotes->len, ==, 1);
+	g_assert_cmpint(((VentureSeriesQuoteRow *)g_ptr_array_index(quotes, 0))->value, ==,
+	                3 * VENTURE_SERIES_ODDS_SCALE);
+}
+
+/*
+ * An instrument kept by a complete snapshot -- listed in a row nobody could
+ * read -- is neither out of stock nor sold; its neighbours are judged as
+ * ever. With no key the snapshot is not complete at all.
+ */
+static void
+test_kept_instrument_is_not_absent(
+	Fixture		*fixture,
+	gconstpointer	 data
+){
+	g_autoptr(VentureSeriesRow) kept = NULL;
+	g_autoptr(VentureSeriesRow) gone = NULL;
+	g_autoptr(VentureSeriesRow) still = NULL;
+	VentureSeriesSnapshot *snapshot;
+	VentureSeriesCommitResult result;
+
+	snapshot = begin(fixture->store, "realm", T0, TRUE);
+	add_listing(snapshot, "herb", 1, 200, 3, 100000);
+	add_listing(snapshot, "ore", 2, 300, 4, 100000);
+	add_listing(snapshot, "gem", 3, 400, 5, 100000);
+	commit(fixture->store, snapshot);
+
+	snapshot = begin(fixture->store, "realm", T0 + HOUR, TRUE);
+	add_listing(snapshot, "gem", 3, 400, 5, 100000);
+	venture_series_snapshot_keep(snapshot, "herb");
+	venture_series_snapshot_keep(snapshot, "never-seen");
+	result = commit(fixture->store, snapshot);
+
+	/* The ore sold; the herb is not known to have. */
+	g_assert_cmpint(result.sold_estimate, ==, 4);
+	kept = current_of(fixture->store, "realm", "herb");
+	g_assert_cmpint(kept->quantity, ==, 3);
+	g_assert_cmpint(kept->min_price, ==, 200);
+	gone = current_of(fixture->store, "realm", "ore");
+	g_assert_cmpint(gone->quantity, ==, 0);
+
+	snapshot = begin(fixture->store, "realm", T0 + 2 * HOUR, TRUE);
+	add_listing(snapshot, "herb", 9, 210, 1, 100000);
+	venture_series_snapshot_keep(snapshot, NULL);
+	result = commit(fixture->store, snapshot);
+	g_assert_cmpint(result.sold_estimate, ==, 0);
+	still = current_of(fixture->store, "realm", "gem");
+	g_assert_cmpint(still->quantity, ==, 5);
+}
+
+/*
+ * A row whose currency changes drops the region's median and deal price
+ * with the old currency; the next recompute fills them in the new one.
+ *
+ * What breaks if this regresses: a browse page shows 20 USD against a
+ * median of 1900 that was yen, until the half-hour's recompute.
+ */
+static void
+test_currency_change_drops_the_median(
+	Fixture		*fixture,
+	gconstpointer	 data
+){
+	g_autoptr(VentureSeriesRow) before = NULL;
+	g_autoptr(VentureSeriesRow) after = NULL;
+	g_autoptr(VentureSeriesRow) again = NULL;
+	g_autoptr(GError) error = NULL;
+	VentureSeriesSnapshot *snapshot;
+
+	set_venue(fixture->store, "realm", "Realm", "eu");
+	put_price(fixture->store, "realm", "herb", T0, 200, 1);
+	g_assert_true(venture_series_store_recompute_region(fixture->store, NULL, T0 + HOUR,
+	                                                    VENTURE_SERIES_NONE, NULL, NULL, &error));
+	g_assert_no_error(error);
+	before = current_of(fixture->store, "realm", "herb");
+	g_assert_cmpint(before->region_median, ==, 200);
+	g_assert_cmpint(before->deal_price, ==, 200);
+
+	snapshot = venture_series_store_begin_snapshot(fixture->store, "realm", "USD", T0 + 2 * HOUR,
+	                                               T0 + 2 * HOUR, FALSE, &error);
+	g_assert_no_error(error);
+	add_listing(snapshot, "herb", 0, 5, 1, -1);
+	commit(fixture->store, snapshot);
+	after = current_of(fixture->store, "realm", "herb");
+	g_assert_cmpstr(after->currency, ==, "USD");
+	g_assert_cmpint(after->region_median, ==, VENTURE_SERIES_NONE);
+	g_assert_cmpint(after->deal_price, ==, VENTURE_SERIES_NONE);
+
+	g_assert_true(venture_series_store_recompute_region(fixture->store, NULL, T0 + 3 * HOUR,
+	                                                    VENTURE_SERIES_NONE, NULL, NULL, &error));
+	again = current_of(fixture->store, "realm", "herb");
+	g_assert_cmpint(again->region_median, ==, 5);
+}
+
+/*
  * A complete snapshot that leaves an instrument out means it sold out at
  * that venue; an incomplete one says nothing about what it left out.
  */
@@ -3353,6 +3504,9 @@ main(
 	ADD("snapshot-figures", test_snapshot_figures);
 	ADD("idempotent", test_idempotent);
 	ADD("late-snapshot", test_late_snapshot);
+	ADD("future-snapshot-is-overtaken", test_future_snapshot_is_overtaken);
+	ADD("kept-instrument-is-not-absent", test_kept_instrument_is_not_absent);
+	ADD("currency-change-drops-the-median", test_currency_change_drops_the_median);
 	ADD("absent-out-of-stock", test_absent_out_of_stock);
 	ADD("stock-changed-at", test_stock_changed_at);
 	ADD("stats-snapshot", test_stats_snapshot);

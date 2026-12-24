@@ -1237,6 +1237,54 @@ test_bid_only_opt_in(
 }
 
 /*
+ * An auction the plugin cannot price is still up: the realm's complete
+ * snapshot does not mark its item out of stock, while an item with no
+ * auction at all is.
+ *
+ * What breaks if this regresses: one auction in a shape nobody foresaw
+ * empties its item's row and books its stock as sold.
+ */
+static void
+test_unread_auction_is_not_sold(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(VentureEntity) first = NULL;
+	g_autoptr(VentureEntity) second = NULL;
+	g_autoptr(VentureSeriesStore) reader = NULL;
+	g_autoptr(VentureSeriesRow) ore = NULL;
+	g_autoptr(VentureSeriesRow) blade = NULL;
+	gint64 id;
+
+	(void)user_data;
+
+	serve_battle_net(fixture);
+	id = create_source(fixture, "connected_realm_ids: [11]\ninclude_commodities: false\n"
+	                   "item_names_per_fetch: 0\n", client_secret, "manual");
+	first = sync_and_wait(fixture, id);
+	g_assert_cmpint(run_status(first), ==, VENTURE_DATA_SOURCE_RUN_STATUS_OK);
+
+	{
+		VentureTestRoute *route = venture_test_http_route(&fixture->http,
+			"/data/wow/connected-realm/11/auctions", 200,
+			"{\"auctions\":[{\"id\":1001,\"item\":{\"id\":2770},\"quantity\":20}]}");
+
+		route->require_authorization = g_strconcat("Bearer ", access_token, NULL);
+		set_last_modified(route, "Sat, 03 Oct 2026 11:00:00 GMT");
+	}
+
+	second = sync_and_wait(fixture, id);
+	g_assert_cmpint(run_int(second, "refused"), ==, 1);
+	reader = reader_of(fixture, id);
+	ore = current(reader, "11", KEY_ORE);
+	g_assert_nonnull(ore);
+	g_assert_cmpint(ore->quantity, ==, 25);
+	blade = current(reader, "11", KEY_BLADE);
+	g_assert_nonnull(blade);
+	g_assert_cmpint(blade->quantity, ==, 0);
+}
+
+/*
  * The commodity market costs 25 requests of the hourly budget, and
  * Blizzard charges it even when the answer is 304: the budget is spent
  * before the request goes out, never refunded.
@@ -2568,6 +2616,7 @@ main(
 	ADD("realm-discovery-scheduled", test_realm_discovery_scheduled);
 	ADD("realm-switch-keeps-history", test_realm_switch);
 	ADD("bid-only-opt-in", test_bid_only_opt_in);
+	ADD("unread-auction-is-not-sold", test_unread_auction_is_not_sold);
 	ADD("commodities-cost-25-even-on-304", test_commodities_cost);
 	ADD("rate-limited", test_rate_limited);
 	ADD("bad-credentials", test_bad_credentials);

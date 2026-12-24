@@ -1444,6 +1444,25 @@ venture_series_snapshot_add_stats(
 );
 
 /**
+ * venture_series_snapshot_keep:
+ * @snapshot: a snapshot
+ * @instrument_key: (nullable): an instrument the source listed in a row
+ *   that was refused; %NULL when the row does not say which
+ *
+ * Says that a row of the snapshot could not be used, so that a complete
+ * snapshot does not read as the instrument having sold out: what the store
+ * holds of @instrument_key is left as it was (unless another row of the
+ * snapshot restates it), and none of its listings are counted as sold. With
+ * no key the row could have been about anything, and the snapshot is no
+ * longer complete.
+ */
+void
+venture_series_snapshot_keep(
+	VentureSeriesSnapshot	*snapshot,
+	const gchar		*instrument_key
+);
+
+/**
  * venture_series_snapshot_free:
  * @snapshot: (transfer full) (nullable): a snapshot never committed
  *
