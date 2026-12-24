@@ -32,7 +32,11 @@ through ordinary save (and therefore autojournal), journals through
 Each occurrence has a durable =occurrence_key= of =schedule-id:YYYY-MM-DD=.
 Repeating a sweep creates nothing. A closed fiscal period records
 =skipped_closed= and continues. A failed attempt is retained on the occurrence
-and the schedule. Template edits apply only to later occurrences.
+and the schedule (=last_error=), and the next sweep tries it again.
+
+Every occurrence is a transaction of its own, so a schedule that cannot be generated stops neither the other schedules nor its own earlier occurrences. The run still ends as a failure, and its message names each schedule that failed and says how many documents the others made; running it again makes nothing twice. A run that a second person had to approve ([[file:orgaccess.org][accounting approvals]]) is one decision: it happens whole or not at all, and only the failure is kept.
+
+Template edits apply only to later occurrences.
 
 #+begin_src sh
 venturectl create recurring_schedule name=Hosting kind=invoice frequency=monthly \

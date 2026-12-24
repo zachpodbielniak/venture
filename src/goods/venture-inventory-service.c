@@ -562,21 +562,33 @@ sync_layers(VentureInventoryService *self, VentureEntity *item, gint64 engine_it
 	return TRUE;
 }
 
+/* @invoice_id and @movement_id are what a void finds the movement by: the
+ * invoice it served and the engine movement that took it out of its lots. */
 static VentureEntity *
-write_txn(VentureInventoryService *self, VentureEntity *item, gint64 quantity, gint kind,
+write_linked_txn(VentureInventoryService *self, VentureEntity *item, gint64 quantity, gint kind,
 	const VentureMoney *unit_cost, const gchar *notes, GDateTime *date, const gchar *reference,
-	gint64 sale_id, const VentureActor *actor, GError **error)
+	gint64 sale_id, gint64 invoice_id, gint64 movement_id, const VentureActor *actor, GError **error)
 {
 	g_autoptr(VentureInventoryTxn) txn = venture_inventory_txn_new();
 
 	g_object_set(txn, "inventory-item-id", venture_entity_get_id(item), "kind", kind, "quantity", quantity,
-		"unit-cost", unit_cost, "occurred-at", date, "reference", reference, "sale-id", sale_id, NULL);
+		"unit-cost", unit_cost, "occurred-at", date, "reference", reference, "sale-id", sale_id,
+		"invoice-id", invoice_id, "stock-movement-id", movement_id, NULL);
 	if (notes != NULL)
 		g_object_set(txn, "notes", notes, NULL);
 	venture_entity_set_organization_id(VENTURE_ENTITY(txn), venture_entity_get_organization_id(item));
 	if (!save_owned(self, VENTURE_ENTITY(txn), actor, error))
 		return NULL;
 	return VENTURE_ENTITY(g_steal_pointer(&txn));
+}
+
+static VentureEntity *
+write_txn(VentureInventoryService *self, VentureEntity *item, gint64 quantity, gint kind,
+	const VentureMoney *unit_cost, const gchar *notes, GDateTime *date, const gchar *reference,
+	gint64 sale_id, const VentureActor *actor, GError **error)
+{
+	return write_linked_txn(self, item, quantity, kind, unit_cost, notes, date, reference, sale_id, 0, 0,
+		actor, error);
 }
 
 /*
@@ -1211,7 +1223,7 @@ venture_inventory_service_receive_impl(VentureInventoryService *self, gint64 inv
 static VentureEntity *
 take_out(VentureInventoryService *self, VentureEntity *item, gint64 engine_item, gint64 quantity,
 	const gchar *kind, VentureInventoryTxnKind txn_kind, GDateTime *when, const gchar *reference, gint64 sale_id,
-	GPtrArray **out_costs, const VentureActor *actor, GError **error)
+	gint64 invoice_id, GPtrArray **out_costs, const VentureActor *actor, GError **error)
 {
 	g_autoptr(LvMovementRequest) request = lv_movement_request_new(kind);
 	g_autoptr(GHashTable) strict = strict_for(item, engine_item);
@@ -1239,7 +1251,8 @@ take_out(VentureInventoryService *self, VentureEntity *item, gint64 engine_item,
 	if (costs == NULL || !sync_layers(self, item, engine_item, NULL, 0, actor, error) ||
 		!movement_unit(costs, quantity, &unit, &notes, error))
 		return NULL;
-	txn = write_txn(self, item, -quantity, txn_kind, unit, notes, when, reference, sale_id, actor, error);
+	txn = write_linked_txn(self, item, -quantity, txn_kind, unit, notes, when, reference, sale_id, invoice_id,
+		movement->id, actor, error);
 	if (txn != NULL)
 		*out_costs = g_steal_pointer(&costs);
 	return txn;
@@ -1268,7 +1281,8 @@ venture_inventory_service_issue_impl(VentureInventoryService *self, gint64 inven
 	if (engine_item == 0)
 		return fail(self);
 	txn = take_out(self, item, engine_item, quantity, "sale", VENTURE_INVENTORY_TXN_KIND_SALE, when, source_type,
-		g_strcmp0(source_type, "sale") == 0 ? source_id : 0, &costs, actor, error);
+		g_strcmp0(source_type, "sale") == 0 ? source_id : 0,
+		g_strcmp0(source_type, "invoice") == 0 ? source_id : 0, &costs, actor, error);
 	if (txn == NULL)
 		return fail(self);
 	org = venture_entity_get_organization_id(txn);
@@ -1531,8 +1545,8 @@ issue_to_impl(VentureInventoryService *self, gint64 inventory_item_id, gint64 qu
 	if (engine_item == 0)
 		return fail(self);
 	txn = take_out(self, item, engine_item, quantity,
-		kind == VENTURE_INVENTORY_TXN_KIND_WRITE_OFF ? LV_BASE_WRITE_OFF : "sale", kind, when, reference, 0, &costs,
-		actor, error);
+		kind == VENTURE_INVENTORY_TXN_KIND_WRITE_OFF ? LV_BASE_WRITE_OFF : "sale", kind, when, reference, 0, 0,
+		&costs, actor, error);
 	if (txn == NULL)
 		return fail(self);
 	org = venture_entity_get_organization_id(txn);
@@ -1918,6 +1932,11 @@ save_count(VentureInventoryService *self, VentureEntity *record, const VentureAc
 		old_item_id = get_id(stored, "inventory-item-id");
 		old_quantity = get_int(stored, "quantity");
 	}
+	/* A void returns what these two name, so a typed count cannot claim to
+	 * be an invoice's stock. */
+	if (get_id(record, "invoice-id") != (stored != NULL ? get_id(stored, "invoice-id") : 0) ||
+		get_int(record, "stock-movement-id") != (stored != NULL ? get_int(stored, "stock-movement-id") : 0))
+		return refuse(error, "the invoice and engine movement of a stock movement are set by the service");
 	if (old_item_id == item_id && old_quantity == quantity)
 		return save_owned(self, record, actor, error);
 	delta = old_item_id == item_id ? quantity - old_quantity : quantity;
@@ -2085,6 +2104,422 @@ venture_inventory_service_issue_invoice_impl(VentureInventoryService *self, Vent
 	return TRUE;
 }
 
+/* --- What a void gives back ---------------------------------------------- */
+
+/* Later of two times: a reversal cannot precede what it reverses, and a
+ * void dated as a calendar day may stand before that day's movements. */
+static GDateTime *
+not_before(GDateTime *when, GDateTime *earliest)
+{
+	return g_date_time_ref(earliest != NULL && g_date_time_compare(when, earliest) < 0 ? earliest : when);
+}
+
+/* The receipt line whose goods are in engine lot @lot_id, 0 for none: units
+ * that come back can still be returned to the supplier they came from. */
+static gboolean
+lot_receipt_line(VentureInventoryService *self, VentureEntity *item, gint64 engine_item, gint64 lot_id,
+	gint64 *line_id, GError **error)
+{
+	g_autoptr(GPtrArray) rows = NULL;
+	g_autoptr(GPtrArray) layers = NULL;
+	g_autoptr(GError) cause = NULL;
+	guint i, j;
+
+	*line_id = 0;
+	if (lot_id == 0 || !layers_kept())
+		return TRUE;
+	rows = layer_rows(self, venture_entity_get_id(item), error);
+	if (rows == NULL)
+		return FALSE;
+	layers = lv_ledger_list_layers(store_of(self, NULL), engine_item, &cause);
+	if (layers == NULL)
+	{
+		g_propagate_error(error, g_steal_pointer(&cause));
+		return FALSE;
+	}
+	for (i = 0; i < layers->len; i++)
+	{
+		LvLayer *layer = g_ptr_array_index(layers, i);
+
+		if (layer->lot_id != lot_id)
+			continue;
+		for (j = 0; j < rows->len; j++)
+			if (get_int(g_ptr_array_index(rows, j), "stock-layer-id") == layer->id)
+			{
+				*line_id = get_id(g_ptr_array_index(rows, j), "goods-receipt-line-id");
+				return TRUE;
+			}
+	}
+	return TRUE;
+}
+
+/*
+ * Brings @quantity units back into stock at exactly @cost, as a lot of
+ * their own standing where @lot_id stood: the same place, expiry and
+ * purchase date, so first in, first out takes them when it would have (of
+ * lots bought at the same instant the engine takes the older lot first).
+ * The engine never gives units back to a used lot, hence one lot, one
+ * movement and one row for each lot they came out of.
+ */
+static gboolean
+give_back(VentureInventoryService *self, VentureEntity *item, gint64 engine_item, gint64 quantity,
+	LvCosts *cost, gint64 lot_id, const gchar *place, GDateTime *when, gint64 invoice_id,
+	const VentureActor *actor, GError **error)
+{
+	g_autoptr(LvMovementRequest) request = lv_movement_request_new("sale-return");
+	g_autoptr(LvMovement) movement = NULL;
+	g_autoptr(LvLot) from = NULL;
+	g_autoptr(LvLot) made = NULL;
+	g_autoptr(GPtrArray) moves = NULL;
+	g_autoptr(GPtrArray) totals = venture_costs(cost, error);
+	g_autoptr(GHashTable) lots = lots_new();
+	g_autoptr(VentureEntity) txn = NULL;
+	g_autoptr(VentureMoney) unit = NULL;
+	g_autoptr(GError) cause = NULL;
+	g_autofree gchar *notes = NULL;
+	g_autofree gchar *time = venture_stock_engine_time(when);
+	gint64 receipt_line_id = 0;
+
+	if (totals == NULL || !add_currencies(self, totals, error) ||
+		!movement_unit(totals, quantity, &unit, &notes, error) ||
+		!lot_receipt_line(self, item, engine_item, lot_id, &receipt_line_id, error))
+		return FALSE;
+	if (lot_id != 0)
+		from = lv_store_get(store_of(self, NULL), LV_TYPE_LOT, lot_id, NULL);
+	lv_movement_request_set_date(request, time);
+	lv_movement_request_set_reference(request, "invoice void");
+	lv_movement_request_give(request, engine_item, place, (gdouble)quantity, from != NULL ? from->expires : NULL,
+		cost);
+	movement = venture_stock_engine_post(self->database, request, NULL, NULL, error);
+	moves = movement != NULL ? moves_of(self, movement, error) : NULL;
+	if (moves == NULL)
+		return FALSE;
+	if (from != NULL && from->purchased != NULL)
+	{
+		made = lv_store_get(store_of(self, NULL), LV_TYPE_LOT, lot_made(moves, engine_item), &cause);
+		if (made != NULL)
+			g_object_set(made, "purchased", from->purchased, NULL);
+		if (made == NULL || !lv_store_save_lot(store_of(self, NULL), made, &cause))
+		{
+			g_propagate_error(error, g_steal_pointer(&cause));
+			return FALSE;
+		}
+	}
+	txn = write_linked_txn(self, item, quantity, VENTURE_INVENTORY_TXN_KIND_RETURN, unit, notes, when,
+		"invoice void", 0, invoice_id, movement->id, actor, error);
+	if (txn == NULL)
+		return FALSE;
+	lots_add(lots, lot_made(moves, engine_item), venture_entity_get_id(txn));
+	return sync_layers(self, item, engine_item, lots, receipt_line_id, actor, error);
+}
+
+/* An issue journal's inventory side: what an issue from before the engine
+ * cost, whose movement the engine never saw. */
+static gboolean
+journal_costs(VentureInventoryService *self, GPtrArray *journals, GPtrArray *totals, GError **error)
+{
+	guint i, j;
+
+	for (i = 0; i < journals->len; i++)
+	{
+		g_autoptr(GPtrArray) lines = NULL;
+		VentureJournalState state;
+
+		g_object_get(g_ptr_array_index(journals, i), "state", &state, NULL);
+		if (state != VENTURE_JOURNAL_POSTED)
+			continue;
+		lines = find_rows(self, VENTURE_TYPE_JOURNAL_LINE, "journal-id",
+			venture_entity_get_id(g_ptr_array_index(journals, i)), error);
+		if (lines == NULL)
+			return FALSE;
+		for (j = 0; j < lines->len; j++)
+		{
+			g_autoptr(VentureMoney) amount = NULL;
+			VentureLedgerSide side;
+
+			g_object_get(g_ptr_array_index(lines, j), "side", &side, "amount", &amount, NULL);
+			if (side == VENTURE_LEDGER_SIDE_CREDIT && amount != NULL &&
+				!venture_money_totals_add(totals, amount, error))
+				return FALSE;
+		}
+	}
+	return TRUE;
+}
+
+/*
+ * The engine movement that @txn mirrors, 0 when there is none. A row written
+ * before rows kept it is paired with the movement of the same item, time and
+ * quantity; of several alike, the last row has the last movement, because
+ * rows older than the engine have none.
+ */
+static gboolean
+movement_of(VentureInventoryService *self, VentureEntity *txn, gint64 engine_item, gint64 *movement_id,
+	GError **error)
+{
+	g_autoptr(GPtrArray) txns = NULL;
+	g_autoptr(GPtrArray) movements = NULL;
+	g_autoptr(GArray) alike = g_array_new(FALSE, FALSE, sizeof(gint64));
+	g_autoptr(GHashTable) known = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, NULL);
+	g_autoptr(GDateTime) when = NULL;
+	g_autoptr(GError) cause = NULL;
+	guint i, j, later = 0;
+
+	*movement_id = get_int(txn, "stock-movement-id");
+	if (*movement_id != 0)
+		return TRUE;
+	g_object_get(txn, "occurred-at", &when, NULL);
+	if (when == NULL)
+		return TRUE;
+	txns = find_rows(self, VENTURE_TYPE_INVENTORY_TXN, "inventory-item-id", get_id(txn, "inventory-item-id"), error);
+	if (txns == NULL)
+		return FALSE;
+	for (i = 0; i < txns->len; i++)
+	{
+		VentureEntity *other = g_ptr_array_index(txns, i);
+		g_autoptr(GDateTime) then = NULL;
+		g_autofree gchar *reference = NULL;
+		gint64 linked = get_int(other, "stock-movement-id");
+
+		if (linked != 0)
+		{
+			g_hash_table_add(known, g_memdup2(&linked, sizeof linked));
+			continue;
+		}
+		g_object_get(other, "occurred-at", &then, "reference", &reference, NULL);
+		if (venture_entity_get_id(other) > venture_entity_get_id(txn) && then != NULL &&
+			g_strcmp0(reference, "invoice") == 0 && g_date_time_equal(then, when) &&
+			get_int(other, "quantity") == get_int(txn, "quantity"))
+			later++;
+	}
+	movements = lv_ledger_list_movements(store_of(self, NULL), engine_item, &cause);
+	if (movements == NULL)
+	{
+		g_propagate_error(error, g_steal_pointer(&cause));
+		return FALSE;
+	}
+	for (i = 0; i < movements->len; i++)
+	{
+		LvMovement *movement = g_ptr_array_index(movements, i);
+		g_autoptr(GPtrArray) moves = NULL;
+		g_autoptr(GDateTime) then = movement->date != NULL ? g_date_time_new_from_iso8601(movement->date, NULL) : NULL;
+		gdouble quantity = 0;
+
+		if (g_strcmp0(movement->reference, "invoice") != 0 || then == NULL || !g_date_time_equal(then, when) ||
+			g_hash_table_contains(known, &movement->id))
+			continue;
+		moves = moves_of(self, movement, error);
+		if (moves == NULL)
+			return FALSE;
+		for (j = 0; j < moves->len; j++)
+			quantity += ((LvMove *)g_ptr_array_index(moves, j))->quantity;
+		if (quantity == (gdouble)get_int(txn, "quantity"))
+			g_array_append_val(alike, movement->id);
+	}
+	if (alike->len > later)
+		*movement_id = g_array_index(alike, gint64, alike->len - 1 - later);
+	return TRUE;
+}
+
+/* Puts one issue of an invoice back: its lots, and its cost out of cost of
+ * goods sold by reversing the journals the issue posted. */
+static gboolean
+return_issue(VentureInventoryService *self, VentureEntity *txn, gint64 invoice_id, GDateTime *date,
+	const VentureActor *actor, GError **error)
+{
+	VenturePostingService *posting = venture_database_get_posting_service(self->database);
+	g_autoptr(VentureEntity) item = get_item(self, get_id(txn, "inventory-item-id"), error);
+	g_autoptr(GPtrArray) journals = NULL;
+	g_autoptr(GPtrArray) moves = NULL;
+	g_autoptr(GDateTime) issued = NULL;
+	g_autoptr(GDateTime) when = NULL;
+	gint64 engine_item, movement_id = 0;
+	guint i;
+
+	engine_item = item != NULL ? engine_item_for(self, item, error) : 0;
+	if (engine_item == 0 || !movement_of(self, txn, engine_item, &movement_id, error))
+		return FALSE;
+	g_object_get(txn, "occurred-at", &issued, NULL);
+	when = not_before(date, issued);
+	journals = venture_posting_service_find_source(posting, "inventory_txn", venture_entity_get_id(txn),
+		venture_entity_get_organization_id(txn), error);
+	if (journals == NULL)
+		return FALSE;
+	if (movement_id != 0)
+	{
+		g_autoptr(GError) cause = NULL;
+
+		moves = lv_ledger_list_moves(store_of(self, NULL), movement_id, engine_item, &cause);
+		if (moves == NULL)
+		{
+			g_propagate_error(error, g_steal_pointer(&cause));
+			return FALSE;
+		}
+		for (i = 0; i < moves->len; i++)
+		{
+			LvMove *move = g_ptr_array_index(moves, i);
+			g_autoptr(LvCosts) cost = NULL;
+
+			if (move->quantity >= 0)
+				continue;
+			cost = lv_costs_new_from_json(move->costs);
+			if (!give_back(self, item, engine_item, (gint64)-move->quantity, cost, move->lot_id, move->location,
+				when, invoice_id, actor, error))
+				return FALSE;
+		}
+	}
+	else
+	{
+		g_autoptr(GPtrArray) totals = venture_money_totals_new();
+		g_autoptr(LvCosts) cost = NULL;
+
+		if (!journal_costs(self, journals, totals, error))
+			return FALSE;
+		if (totals->len == 0)
+		{
+			g_autoptr(VentureMoney) unit = NULL;
+			g_autoptr(VentureMoney) total = NULL;
+
+			g_object_get(txn, "unit-cost", &unit, NULL);
+			total = unit != NULL ? venture_money_multiply_int(unit, -get_int(txn, "quantity"), error) : NULL;
+			if (unit != NULL && (total == NULL || !venture_money_totals_add(totals, total, error)))
+				return FALSE;
+		}
+		cost = engine_costs(totals);
+		if (!give_back(self, item, engine_item, -get_int(txn, "quantity"), cost, 0, NULL, when, invoice_id,
+			actor, error))
+			return FALSE;
+	}
+	for (i = 0; i < journals->len; i++)
+	{
+		g_autoptr(VentureJournal) reversal = NULL;
+		g_autoptr(GDateTime) posted = NULL;
+		g_autoptr(GDateTime) on = NULL;
+		VentureJournalState state;
+		gint64 reverses_id = 0;
+
+		g_object_get(g_ptr_array_index(journals, i), "state", &state, "reverses-id", &reverses_id,
+			"occurred-at", &posted, NULL);
+		if (state != VENTURE_JOURNAL_POSTED || reverses_id != 0)
+			continue;
+		on = not_before(when, posted);
+		reversal = venture_posting_service_reverse(posting, venture_entity_get_id(g_ptr_array_index(journals, i)),
+			on, "Inventory returned by an invoice void", actor, error);
+		if (reversal == NULL)
+			return FALSE;
+	}
+	return TRUE;
+}
+
+/*
+ * The issues of an invoice from before movements named their invoice. An
+ * invoice's stock leaves in the transaction that writes its issue event, so
+ * its rows were made after that event and before the next invoice's.
+ * They get the invoice's id here, and so are found, and counted once.
+ */
+static GPtrArray *
+adopt_issues(VentureInventoryService *self, VentureEntity *invoice, const VentureActor *actor, GError **error)
+{
+	g_autoptr(VentureQuery) query = NULL;
+	g_autoptr(VentureEntity) event = NULL;
+	g_autoptr(VentureEntity) next = NULL;
+	g_autoptr(GPtrArray) lines = NULL;
+	g_autoptr(GPtrArray) txns = NULL;
+	g_autoptr(GPtrArray) found = g_ptr_array_new_with_free_func(g_object_unref);
+	g_autoptr(GError) cause = NULL;
+	GDateTime *from;
+	GDateTime *until;
+	gboolean stocked = FALSE;
+	guint i;
+
+	/* An invoice that names no stocked product took nothing. */
+	lines = find_rows(self, VENTURE_TYPE_INVOICE_LINE, "invoice-id", venture_entity_get_id(invoice), error);
+	if (lines == NULL)
+		return NULL;
+	for (i = 0; i < lines->len && !stocked; i++)
+		stocked = venture_inventory_product_is_stocked(self->database,
+			get_id(g_ptr_array_index(lines, i), "product-id"));
+	if (!stocked)
+		return g_steal_pointer(&found);
+	query = venture_query_new(VENTURE_TYPE_INVOICE_EVENT);
+	if (!venture_query_add_filter_string(query, "kind", VENTURE_FILTER_OP_EQ, "issue", error) ||
+		!venture_query_add_filter_int(query, "invoice-id", VENTURE_FILTER_OP_EQ, venture_entity_get_id(invoice), error))
+		return NULL;
+	event = venture_database_find_one(self->database, query, &cause);
+	if (event != NULL)
+	{
+		g_clear_object(&query);
+		query = venture_query_new(VENTURE_TYPE_INVOICE_EVENT);
+		if (!venture_query_add_filter_string(query, "kind", VENTURE_FILTER_OP_EQ, "issue", error) ||
+			!venture_query_add_filter_int(query, "id", VENTURE_FILTER_OP_GT, venture_entity_get_id(event), error))
+			return NULL;
+		venture_query_add_order(query, "id", VENTURE_SORT_ASCENDING, NULL);
+		next = venture_database_find_one(self->database, query, &cause);
+	}
+	if (cause != NULL)
+	{
+		g_propagate_error(error, g_steal_pointer(&cause));
+		return NULL;
+	}
+	if (event == NULL)
+		return g_steal_pointer(&found);
+	from = venture_entity_get_created_at(event);
+	until = next != NULL ? venture_entity_get_created_at(next) : NULL;
+	g_clear_object(&query);
+	query = venture_query_new(VENTURE_TYPE_INVENTORY_TXN);
+	venture_query_set_limit(query, 0);
+	venture_query_set_organization(query, venture_entity_get_organization_id(invoice));
+	if (!venture_query_add_filter_string(query, "reference", VENTURE_FILTER_OP_EQ, "invoice", error))
+		return NULL;
+	venture_query_add_order(query, "id", VENTURE_SORT_ASCENDING, NULL);
+	txns = venture_database_find(self->database, query, error);
+	if (txns == NULL)
+		return NULL;
+	for (i = 0; i < txns->len; i++)
+	{
+		VentureEntity *txn = g_ptr_array_index(txns, i);
+		GDateTime *made = venture_entity_get_created_at(txn);
+		gint kind = 0;
+
+		g_object_get(txn, "kind", &kind, NULL);
+		if (get_id(txn, "invoice-id") != 0 || kind != VENTURE_INVENTORY_TXN_KIND_SALE ||
+			get_int(txn, "quantity") >= 0 || made == NULL || g_date_time_compare(made, from) < 0 ||
+			(until != NULL && g_date_time_compare(made, until) >= 0))
+			continue;
+		g_object_set(txn, "invoice-id", venture_entity_get_id(invoice), NULL);
+		if (!save_owned(self, txn, actor, error))
+			return NULL;
+		g_ptr_array_add(found, g_object_ref(txn));
+	}
+	return g_steal_pointer(&found);
+}
+
+static gboolean
+venture_inventory_service_return_invoice_impl(VentureInventoryService *self, VentureEntity *invoice,
+	GDateTime *date, const VentureActor *actor, GError **error)
+{
+	g_autoptr(GPtrArray) txns = NULL;
+	guint i;
+
+	if (!venture_database_begin(self->database, error))
+		return FALSE;
+	txns = find_rows(self, VENTURE_TYPE_INVENTORY_TXN, "invoice-id", venture_entity_get_id(invoice), error);
+	if (txns != NULL && txns->len == 0)
+	{
+		g_clear_pointer(&txns, g_ptr_array_unref);
+		txns = adopt_issues(self, invoice, actor, error);
+	}
+	if (txns == NULL)
+		return fail(self);
+	/* A row that brought stock in is an earlier return: it is done. */
+	for (i = 0; i < txns->len; i++)
+		if (get_int(g_ptr_array_index(txns, i), "quantity") > 0)
+			return venture_database_commit(self->database, error);
+	for (i = 0; i < txns->len; i++)
+		if (!return_issue(self, g_ptr_array_index(txns, i), venture_entity_get_id(invoice), date, actor, error))
+			return fail(self);
+	return venture_database_commit(self->database, error);
+}
+
 static gboolean
 line_parent_is_draft(VentureDatabase *database, VentureEntity *line,
 	GType parent_type, const gchar *parent_field, GError **error)
@@ -2124,6 +2559,25 @@ venture_goods_check_write(VentureDatabase *database, VentureEntity *record, gboo
 	if (record == NULL || database == NULL)
 		return TRUE;
 	name = venture_entity_get_entity_name(record);
+	/* A void takes the billed units off the order line an invoice line
+	 * names, so only the sales order service may name one. */
+	if (VENTURE_IS_INVOICE_LINE(record) && !removal &&
+		venture_database_permit_get(database, VENTURE_DB_PERMIT_SALES_ORDER_WRITING) != record)
+	{
+		g_autoptr(VentureEntity) stored = NULL;
+		if (venture_entity_is_persisted(record))
+		{
+			g_autoptr(GError) cause = NULL;
+			stored = venture_database_get(database, G_OBJECT_TYPE(record), venture_entity_get_id(record), &cause);
+			if (cause != NULL)
+			{
+				g_propagate_error(error, g_steal_pointer(&cause));
+				return FALSE;
+			}
+		}
+		if (get_id(record, "sales-order-line-id") != (stored != NULL ? get_id(stored, "sales-order-line-id") : 0))
+			return refuse(error, "an invoice line's sales order line is set by VentureSalesOrderService");
+	}
 	if (!owned_name(name) && g_strcmp0(name, "inventory_txn") != 0)
 		return TRUE;
 	inventory = venture_inventory_service_get(database);
@@ -2803,4 +3257,32 @@ venture_inventory_service_issue_invoice(VentureInventoryService *self, VentureEn
 	if (!venture_accounting_operation_finish(operation, error))
 		return FALSE;
 	return result;
+}
+
+/* Bind consent before this operation creates derived rows or enters nested
+ * transactions. All generated financial effects share this root proposal. */
+gboolean
+venture_inventory_service_return_invoice(VentureInventoryService *self, VentureEntity *invoice,
+	GDateTime *date, const VentureActor *actor, GError **error)
+{
+	g_autoptr(VentureAccountingOperation) operation = NULL;
+	g_autofree gchar *date_text = NULL;
+	GVariantBuilder arguments;
+
+	g_return_val_if_fail(VENTURE_IS_INVENTORY_SERVICE(self), FALSE);
+	g_return_val_if_fail(VENTURE_IS_INVOICE(invoice), FALSE);
+	g_return_val_if_fail(date != NULL, FALSE);
+	if (self->database == NULL)
+		return refuse(error, "the database is unavailable");
+	/* Without the inventory types no invoice took stock. */
+	if (venture_entity_registry_lookup(venture_entity_registry_get_default(), "inventory_txn") == G_TYPE_INVALID)
+		return TRUE;
+	date_text = g_date_time_format_iso8601(date);
+	g_variant_builder_init(&arguments, G_VARIANT_TYPE_VARDICT);
+	g_variant_builder_add(&arguments, "{sv}", "date", g_variant_new_string(date_text));
+	operation = venture_accounting_operation_begin(self->database, "inventory-return-invoice", invoice, NULL,
+		g_variant_builder_end(&arguments), venture_entity_get_organization_id(invoice), actor, error);
+	return operation != NULL &&
+		venture_inventory_service_return_invoice_impl(self, invoice, date, actor, error) &&
+		venture_accounting_operation_finish(operation, error);
 }

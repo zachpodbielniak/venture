@@ -56,6 +56,22 @@ gboolean venture_settlement_service_apply_payment(VentureSettlementService *self
 	VenturePayment *payment, GPtrArray *allocations, const VentureActor *actor, GError **error);
 
 /**
+ * venture_settlement_service_invoice_is_void:
+ * @self: the service
+ * @invoice_id: an invoice, or 0 for none
+ * @is_void: (out): whether it is void
+ * @error: (out) (optional): the error
+ *
+ * What every reader of an allocation -- a progress slice, a project's billed
+ * time and costs -- asks before counting it: a void invoice bills nothing,
+ * so what it was allocated is free to bill again. An invoice that does not
+ * exist is not void, so its allocation still counts.
+ * Returns: FALSE only when the invoice could not be read
+ */
+gboolean venture_settlement_service_invoice_is_void(VentureSettlementService *self,
+	gint64 invoice_id, gboolean *is_void, GError **error);
+
+/**
  * venture_settlement_service_transition:
  * @self: the service
  * @invoice: a persisted invoice, with its expected version

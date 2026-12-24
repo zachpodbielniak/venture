@@ -1819,6 +1819,119 @@ test_cancel_credit(Fixture *f, gconstpointer data)
 	g_assert_cmpint(count(f, "customer_credit"), ==, 1);
 }
 
+/* A subscription with a third seat from January 17: $14.48 carried to the
+ * next invoice, or with one seat, the same credited. */
+static gint64
+start_changed(Fixture *f, gint64 seats)
+{
+	g_autoptr(VentureEntity) a = NULL;
+	gint64 id = start(f);
+
+	a = request(f, "change-seats", id, "2026-01-17");
+	g_object_set(a, "seats", seats, NULL);
+	save(f, a);
+	return id;
+}
+
+/*
+ * A difference carried to a renewal that will not come is settled when the
+ * subscription ends: a charge on a final invoice, a credit as a credit note.
+ * If this regresses, a customer who adds a seat and leaves at the period's
+ * end never pays for it, and one who dropped a seat is never credited.
+ */
+static void
+test_carried_at_end(Fixture *f, gconstpointer data)
+{
+	static const struct { const gchar *cancel; gboolean scheduled; gint64 seats; gint64 owed; gint64 credited; } cases[] = {
+		{ "2026-01-20", TRUE, 3, 1448, 0 },
+		{ "2026-01-20", TRUE, 1, 0, 1448 },
+		/* Cancelled at once on the last day: one day of three seats back,
+		 * 290, and 1,448 owed for the seat. */
+		{ "2026-01-31", FALSE, 3, 1448 - 290, 0 },
+		/* Cancelled after the period ended: nothing unused to give back. */
+		{ "2026-02-02", FALSE, 3, 1448, 0 },
+		{ "2026-02-02", FALSE, 1, 0, 1448 },
+	};
+	guint i;
+
+	(void)data;
+	for (i = 0; i < G_N_ELEMENTS(cases); i++)
+	{
+		g_autoptr(VentureEntity) cancel = NULL;
+		g_autoptr(VentureEntity) ended = NULL;
+		g_autoptr(VentureEntity) s = NULL;
+		g_autoptr(VentureEntity) event = NULL;
+		g_autoptr(VentureMoney) pending = NULL;
+		gint64 credits = count(f, "customer_credit"), invoices = count(f, "invoice");
+		gint64 id = start_changed(f, cases[i].seats);
+		gint64 final;
+
+		cancel = request(f, "cancel", id, cases[i].cancel);
+		g_object_set(cancel, "at-period-end", cases[i].scheduled, NULL);
+		save(f, cancel);
+		if (cases[i].scheduled)
+		{
+			ended = request(f, "renew", id, "2026-02-01");
+			save(f, ended);
+		}
+		status_is(f, id, "cancelled");
+		event = last_of(f, "subscription_event");
+		final = integer(event, "final-invoice-id");
+		g_assert_cmpint(count(f, "invoice"), ==, invoices + 1 + (cases[i].owed != 0));
+		if (cases[i].owed != 0)
+		{
+			g_autoptr(VentureMoney) balance = venture_settlement_service_invoice_balance(
+				venture_settlement_service_get(f->db), final, NULL, NULL);
+			g_assert_cmpint(venture_money_get_amount(balance), ==, cases[i].owed);
+		}
+		else
+			g_assert_cmpint(final, ==, 0);
+		g_assert_cmpint(count(f, "customer_credit"), ==, credits + (cases[i].credited != 0));
+		if (cases[i].credited != 0)
+		{
+			g_autoptr(VentureEntity) credit = last_of(f, "customer_credit");
+			g_assert_cmpint(money_field(credit, "amount"), ==, cases[i].credited);
+		}
+		s = subscription(f, id);
+		g_object_get(s, "pending-adjustment", &pending, NULL);
+		g_assert_true(pending == NULL || venture_money_is_zero(pending));
+	}
+}
+
+/* A free period given to a subscription that then ends has no period to
+ * pay for, and is not paid out; it does pay a charge it stands beside. */
+static void
+test_gift_at_end(Fixture *f, gconstpointer data)
+{
+	guint i;
+
+	(void)data;
+	for (i = 0; i < 2; i++)
+	{
+		g_autoptr(VentureEntity) s = NULL;
+		g_autoptr(VentureEntity) cancel = NULL;
+		g_autoptr(VentureEntity) ended = NULL;
+		g_autoptr(VentureMoney) given = NULL;
+		g_autoptr(GError) error = NULL;
+		gint64 id = i == 0 ? start(f) : start_changed(f, 3);
+		gint64 invoices = count(f, "invoice");
+
+		s = subscription(f, id);
+		given = venture_billing_service_grant_free_period(venture_billing_service_get(f->db),
+			VENTURE_CUSTOMER_SUBSCRIPTION(s), NULL, &error);
+		g_assert_no_error(error);
+		g_assert_nonnull(given);
+		cancel = request(f, "cancel", id, "2026-01-20");
+		g_object_set(cancel, "at-period-end", TRUE, NULL);
+		save(f, cancel);
+		ended = request(f, "renew", id, "2026-02-01");
+		save(f, ended);
+		status_is(f, id, "cancelled");
+		g_assert_cmpint(count(f, "customer_credit"), ==, 0);
+		g_assert_cmpint(count(f, "invoice"), ==, invoices);
+	}
+}
+
 /*
  * A price's tax rate reaches the invoice line, so settlement taxes it
  * exactly -- 10% on $60 is $66 owed -- and an exempt customer stays
@@ -2371,6 +2484,8 @@ main(int argc, char **argv)
 	g_test_add("/billing/uniqueness", Fixture, NULL, setup, test_uniqueness, teardown);
 	g_test_add("/billing/collect-and-recover", Fixture, NULL, setup, test_collect_and_recover, teardown);
 	g_test_add_func("/billing/upgrade-disabled-restart", test_upgrade_disabled_restart);
+	g_test_add("/billing/carried-at-end", Fixture, NULL, setup, test_carried_at_end, teardown);
+	g_test_add("/billing/gift-at-end", Fixture, NULL, setup, test_gift_at_end, teardown);
 	g_test_add("/billing/cancel-credit", Fixture, NULL, setup, test_cancel_credit, teardown);
 	g_test_add("/billing/price-tax", Fixture, NULL, setup, test_price_tax, teardown);
 	g_test_add("/billing/mrr-discount", Fixture, NULL, setup, test_mrr_discount, teardown);

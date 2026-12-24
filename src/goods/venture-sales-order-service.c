@@ -294,6 +294,39 @@ fail:
 	return FALSE;
 }
 
+/*
+ * Names, on each line of @invoice, the order line it bills. The document
+ * service wrote one invoice line per billed line, in the same order; an
+ * order may be billed by several invoices, so its own invoice-id could not
+ * say which of them billed what.
+ */
+static gboolean
+link_lines(VentureSalesOrderService *self, VentureEntity *invoice, GPtrArray *billed,
+	const VentureActor *actor, GError **error)
+{
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_INVOICE_LINE);
+	g_autoptr(GPtrArray) lines = NULL;
+	guint i;
+	venture_query_set_limit(query, 0);
+	if (!venture_query_add_filter_int(query, "invoice-id", VENTURE_FILTER_OP_EQ, venture_entity_get_id(invoice), error) ||
+		!venture_query_add_order(query, "position", VENTURE_SORT_ASCENDING, error) ||
+		!venture_query_add_order(query, "id", VENTURE_SORT_ASCENDING, error))
+		return FALSE;
+	lines = venture_database_find(self->database, query, error);
+	if (lines == NULL)
+		return FALSE;
+	if (lines->len != billed->len)
+		return refuse(error, "the invoice does not have one line per billed order line");
+	for (i = 0; i < lines->len; i++)
+	{
+		g_object_set(g_ptr_array_index(lines, i), "sales-order-line-id",
+			venture_entity_get_id(g_ptr_array_index(billed, i)), NULL);
+		if (!save_owned(self, g_ptr_array_index(lines, i), actor, error))
+			return FALSE;
+	}
+	return TRUE;
+}
+
 static gboolean
 invoice_qty(VentureSalesOrderService *self, gint64 sales_order_id, gboolean fulfilled_only,
 	GDateTime *date, const VentureActor *actor, GError **error)
@@ -304,6 +337,7 @@ invoice_qty(VentureSalesOrderService *self, gint64 sales_order_id, gboolean fulf
 	g_autoptr(JsonNode) spec = NULL;
 	g_autoptr(VentureEntity) invoice = NULL;
 	g_autoptr(GDateTime) when = NULL;
+	g_autoptr(GPtrArray) billed = g_ptr_array_new();
 	gboolean any = FALSE;
 	guint i;
 	order = venture_database_get(self->database, VENTURE_TYPE_SALES_ORDER, sales_order_id, error);
@@ -356,6 +390,7 @@ invoice_qty(VentureSalesOrderService *self, gint64 sales_order_id, gboolean fulf
 		}
 		json_builder_end_object(builder);
 		g_object_set(line, "invoiced-qty", invoiced + remaining, NULL);
+		g_ptr_array_add(billed, line);
 	}
 	json_builder_end_array(builder);
 	json_builder_set_member_name(builder, "send");
@@ -381,7 +416,7 @@ invoice_qty(VentureSalesOrderService *self, gint64 sales_order_id, gboolean fulf
 		return FALSE;
 	invoice = venture_document_service_compose_invoice(venture_document_service_get(self->database),
 		venture_entity_get_organization_id(order), json_node_get_object(spec), actor, error);
-	if (invoice == NULL)
+	if (invoice == NULL || !link_lines(self, invoice, billed, actor, error))
 		goto fail;
 	for (i = 0; i < lines->len; i++)
 	{
@@ -400,6 +435,162 @@ invoice_qty(VentureSalesOrderService *self, gint64 sales_order_id, gboolean fulf
 fail:
 	venture_database_rollback(self->database);
 	return FALSE;
+}
+
+/* The order line that invoice line @line billed, for an invoice from before
+ * lines named it: the one with the same product, wording and price that
+ * still counts at least as many units. @taken holds the lines used so far. */
+static VentureEntity *
+guess_line(GPtrArray *order_lines, GHashTable *taken, VentureEntity *line, gint64 quantity)
+{
+	g_autofree gchar *text = NULL;
+	g_autoptr(VentureMoney) price = NULL;
+	guint i;
+	g_object_get(line, "description", &text, "unit-price", &price, NULL);
+	for (i = 0; i < order_lines->len; i++)
+	{
+		VentureEntity *candidate = g_ptr_array_index(order_lines, i);
+		g_autofree gchar *wording = NULL;
+		g_autoptr(VentureMoney) unit = NULL;
+		g_object_get(candidate, "description", &wording, "unit-price", &unit, NULL);
+		if (g_hash_table_contains(taken, candidate) ||
+			get_id(candidate, "product-id") != get_id(line, "product-id") ||
+			g_strcmp0(wording != NULL ? wording : "Item", text) != 0 ||
+			price == NULL || unit == NULL || !venture_money_equal(price, unit) ||
+			get_int(candidate, "invoiced-qty") < quantity)
+			continue;
+		return candidate;
+	}
+	return NULL;
+}
+
+/* Takes @quantity billed units off @line. */
+static gboolean
+unbill_line(VentureSalesOrderService *self, VentureEntity *line, gint64 quantity,
+	const VentureActor *actor, GError **error)
+{
+	g_object_set(line, "invoiced-qty", MAX((gint64)0, get_int(line, "invoiced-qty") - quantity), NULL);
+	return save_owned(self, line, actor, error);
+}
+
+static gint64
+line_units(VentureEntity *line)
+{
+	gdouble quantity = 0;
+	g_object_get(line, "quantity", &quantity, NULL);
+	/* Order quantities are whole units; the invoice line holds the same
+	 * number in the shape every invoice line has. */
+	return (gint64)(quantity + 0.5);
+}
+
+/* The status and the invoice link of an order after some of it is unbilled. */
+static gboolean
+release_order(VentureSalesOrderService *self, VentureEntity *order, gint64 invoice_id,
+	const VentureActor *actor, GError **error)
+{
+	if (get_id(order, "invoice-id") == invoice_id)
+		g_object_set(order, "invoice-id", (gint64)0, NULL);
+	return refresh_status(self, order, actor, error);
+}
+
+static gboolean
+release_invoice(VentureSalesOrderService *self, VentureEntity *invoice, const VentureActor *actor, GError **error)
+{
+	g_autoptr(GPtrArray) lines = find_rows(self, VENTURE_TYPE_INVOICE_LINE, "invoice-id",
+		venture_entity_get_id(invoice), error);
+	g_autoptr(GPtrArray) orders = NULL;
+	g_autoptr(GHashTable) released = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, NULL);
+	GHashTableIter iter;
+	gpointer key;
+	guint i, j;
+	if (lines == NULL)
+		return FALSE;
+	for (i = 0; i < lines->len; i++)
+	{
+		VentureEntity *line = g_ptr_array_index(lines, i);
+		g_autoptr(VentureEntity) order_line = NULL;
+		gint64 order_id, line_id = get_id(line, "sales-order-line-id");
+		if (line_id == 0 || venture_entity_is_deleted(line))
+			continue;
+		order_line = venture_database_get(self->database, VENTURE_TYPE_SALES_ORDER_LINE, line_id, error);
+		if (order_line == NULL)
+			return error == NULL || *error != NULL ? FALSE :
+				refuse(error, "the sales order line the invoice billed does not exist");
+		if (venture_entity_get_organization_id(order_line) != venture_entity_get_organization_id(invoice))
+			return refuse(error, "the invoice billed another organization's sales order");
+		if (!unbill_line(self, order_line, line_units(line), actor, error))
+			return FALSE;
+		order_id = get_id(order_line, "sales-order-id");
+		g_hash_table_add(released, g_memdup2(&order_id, sizeof order_id));
+	}
+	g_hash_table_iter_init(&iter, released);
+	while (g_hash_table_iter_next(&iter, &key, NULL))
+	{
+		g_autoptr(VentureEntity) order = venture_database_get(self->database, VENTURE_TYPE_SALES_ORDER,
+			*(gint64 *)key, error);
+		if (order == NULL)
+			return error == NULL || *error != NULL ? FALSE : refuse(error, "the billed sales order does not exist");
+		if (!release_order(self, order, venture_entity_get_id(invoice), actor, error))
+			return FALSE;
+	}
+	if (g_hash_table_size(released) > 0)
+		return TRUE;
+	/* An invoice from before the lines were named: its order still points at
+	 * it when it was the order's last one. */
+	orders = find_rows(self, VENTURE_TYPE_SALES_ORDER, "invoice-id", venture_entity_get_id(invoice), error);
+	if (orders == NULL)
+		return FALSE;
+	for (i = 0; i < orders->len; i++)
+	{
+		VentureEntity *order = g_ptr_array_index(orders, i);
+		g_autoptr(GPtrArray) order_lines = NULL;
+		g_autoptr(GHashTable) taken = g_hash_table_new(NULL, NULL);
+		if (venture_entity_get_organization_id(order) != venture_entity_get_organization_id(invoice))
+			continue;
+		order_lines = find_rows(self, VENTURE_TYPE_SALES_ORDER_LINE, "sales-order-id",
+			venture_entity_get_id(order), error);
+		if (order_lines == NULL)
+			return FALSE;
+		for (j = 0; j < lines->len; j++)
+		{
+			VentureEntity *line = g_ptr_array_index(lines, j);
+			gint64 units = line_units(line);
+			VentureEntity *order_line = venture_entity_is_deleted(line) ? NULL :
+				guess_line(order_lines, taken, line, units);
+			if (order_line == NULL)
+				continue;
+			g_hash_table_add(taken, order_line);
+			if (!unbill_line(self, order_line, units, actor, error))
+				return FALSE;
+		}
+		/* An imported order whose lines the invoice does not repeat keeps
+		 * its counters: nothing here says what to take off. */
+		if (g_hash_table_size(taken) > 0 &&
+			!release_order(self, order, venture_entity_get_id(invoice), actor, error))
+			return FALSE;
+	}
+	return TRUE;
+}
+
+gboolean
+venture_sales_order_service_release_invoice(VentureSalesOrderService *self, VentureEntity *invoice,
+	const VentureActor *actor, GError **error)
+{
+	g_return_val_if_fail(VENTURE_IS_SALES_ORDER_SERVICE(self), FALSE);
+	g_return_val_if_fail(VENTURE_IS_INVOICE(invoice), FALSE);
+	if (self->database == NULL)
+		return refuse(error, "the database is unavailable");
+	/* Without the goods types there are no orders to release. */
+	if (venture_entity_registry_lookup(venture_entity_registry_get_default(), "sales_order") == G_TYPE_INVALID)
+		return TRUE;
+	if (!venture_database_begin(self->database, error))
+		return FALSE;
+	if (!release_invoice(self, invoice, actor, error))
+	{
+		venture_database_rollback(self->database);
+		return FALSE;
+	}
+	return venture_database_commit(self->database, error);
 }
 
 static gboolean

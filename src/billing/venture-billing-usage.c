@@ -209,6 +209,7 @@ venture_billing_usage_bill(VentureDatabase *database, VentureEntity *sub,
 
 gboolean
 venture_billing_usage_bill_final(VentureDatabase *database, VentureEntity *sub, GDateTime *until,
+	const VentureMoney *carried,
 	const VentureActor *actor, gint64 *invoice_id, GError **error)
 {
 	g_autoptr(GDateTime) start = NULL, end = NULL, trial_end = NULL;
@@ -217,6 +218,8 @@ venture_billing_usage_bill_final(VentureDatabase *database, VentureEntity *sub, 
 	gint64 org = venture_entity_get_organization_id(sub);
 	gint state = 0;
 	gboolean added = FALSE;
+	gboolean charge = carried != NULL && venture_money_get_amount(carried) > 0;
+	gboolean usage = TRUE;
 
 	*invoice_id = 0;
 	g_object_get(sub, "current-period-start", &start, "current-period-end", &end, "trial-end", &trial_end,
@@ -224,17 +227,25 @@ venture_billing_usage_bill_final(VentureDatabase *database, VentureEntity *sub, 
 	/* A trial is not charged, and an ended subscription has billed. */
 	if (start == NULL || state == 0 || state >= 4 || g_date_time_compare(until, start) <= 0 ||
 		(trial_end != NULL && g_date_time_compare(trial_end, start) > 0))
+		usage = FALSE;
+	if (!usage && !charge)
 		return TRUE;
-	if (end != NULL && g_date_time_compare(until, end) > 0)
+	if (usage && end != NULL && g_date_time_compare(until, end) > 0)
 		until = end;
 	price = usage_price(database, sub, org, error);
 	if (price == NULL)
 		return FALSE;
 	if (!venture_plan_price_is_metered(VENTURE_PLAN_PRICE(price)))
+		usage = FALSE;
+	if (usage)
+	{
+		gint64 used = venture_billing_usage_total(database, org, venture_entity_get_id(sub), start, until, error);
+		if (used < 0)
+			return FALSE;
+		usage = used > number(price, "included-units");
+	}
+	if (!usage && !charge)
 		return TRUE;
-	if (venture_billing_usage_total(database, org, venture_entity_get_id(sub), start, until, error) -
-		number(price, "included-units") <= 0)
-		return error == NULL || *error == NULL;
 	if (!venture_period_guard_is_postable(VENTURE_PERIOD_GUARD(venture_database_get_period_guard(database)),
 		database, org, until, error))
 		return FALSE;
@@ -242,16 +253,29 @@ venture_billing_usage_bill_final(VentureDatabase *database, VentureEntity *sub, 
 	if (plan == NULL)
 		return FALSE;
 	day = g_date_time_format(until, "%F");
-	/* One final usage invoice per subscription: the number says whose and when. */
-	number_text = g_strdup_printf("USAGE-%s-%s", venture_entity_get_uuid(sub), day);
+	/* One final invoice per subscription: the number says whose and when. */
+	number_text = g_strdup_printf("%s-%s-%s", usage ? "USAGE" : "FINAL", venture_entity_get_uuid(sub), day);
 	invoice = g_object_new(VENTURE_TYPE_INVOICE, NULL);
 	venture_entity_set_organization_id(invoice, org);
 	g_object_set(invoice, "number", number_text, "company-id", number(sub, "company-id"),
 		"contact-id", number(sub, "contact-id"), "venture-id", number(plan, "venture-id"),
 		"issued-at", until, "due-at", until, NULL);
 	if (!venture_database_save(database, invoice, actor, error) ||
-		!usage_line(database, sub, price, invoice, start, until, actor, &added, error))
+		(usage && !usage_line(database, sub, price, invoice, start, until, actor, &added, error)))
 		return FALSE;
+	if (charge)
+	{
+		g_autoptr(VentureEntity) line = g_object_new(VENTURE_TYPE_INVOICE_LINE, NULL);
+		venture_entity_set_organization_id(line, org);
+		/* Taxed as the period it belongs to, as on a renewal's line. */
+		g_object_set(line, "invoice-id", venture_entity_get_id(invoice),
+			"description", "Change made part-way through the last period", "quantity", 1.0,
+			"unit-price", carried, "product-id", number(price, "product-id"),
+			"tax-code-id", number(price, "tax-code-id"), NULL);
+		if (!venture_database_save(database, line, actor, error))
+			return FALSE;
+		added = TRUE;
+	}
 	if (!added)
 		return venture_database_delete(database, invoice, actor, error);
 	if (!venture_settlement_service_transition(venture_settlement_service_get(database),

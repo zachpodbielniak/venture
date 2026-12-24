@@ -1577,6 +1577,8 @@ main(int argc, char **argv)
 	g_test_add("/stripe/automatic-sweep-fiber-revoked", Fixture, "fiber-sweep-revoked", set_up, test_automatic_authorization, tear_down);
 	g_test_add("/stripe/automatic-sweep-fiber-waits", Fixture, "fiber-sweep-waits", set_up, test_automatic_authorization, tear_down);
 	g_test_add("/stripe/automatic-renewal-collection", Fixture, "renewal-collection", set_up, test_automatic_authorization, tear_down);
+	g_test_add("/stripe/automatic-payment-plan", Fixture, "payment-plan", set_up, test_automatic_authorization, tear_down);
+	g_test_add("/stripe/automatic-manual-collect", Fixture, "manual-collect", set_up, test_automatic_authorization, tear_down);
 	g_test_add("/stripe/final-usage-collection", Fixture, "final-usage-collection", set_up, test_automatic_authorization, tear_down);
 	g_test_add("/stripe/automatic-expiry-collision", Fixture, "expiry-collision", set_up, test_automatic_authorization, tear_down);
 	g_test_add("/stripe/automatic-retry", Fixture, "retry", set_up, test_automatic_authorization, tear_down);

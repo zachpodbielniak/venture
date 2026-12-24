@@ -588,8 +588,10 @@ generate_one(VentureRecurringService *self, VentureEntity *schedule, GDateTime *
 	}
 	else
 		ok = generate_invoice(self, schedule, object, at, auto_post, &document_id, actor, error);
+	/* The failure is written by record_failure(), once the transaction that
+	 * holds the half-made document is gone: a note in it would go too. */
 	if (!ok)
-		return write_occurrence(self, schedule, key, 2, NULL, 0, error && *error ? (*error)->message : "failed", at, actor, error) && FALSE;
+		return FALSE;
 	if (!write_occurrence(self, schedule, key, 0, type_name, document_id, NULL, at, actor, error))
 		return FALSE;
 	(*created)++;
@@ -626,9 +628,111 @@ implicit_due(GDateTime *at, GDateTime *as_of, GDateTime *today)
 	return !(venture_time_is_calendar_date(at) && g_date_time_compare(at, today) > 0);
 }
 
+static gboolean
+schedule_posts(VentureEntity *schedule)
+{
+	return choice(schedule, "kind") == 2 || flag(schedule, "auto-post");
+}
+
+/* Opens the transaction of one occurrence, with its accounting operation
+ * when the schedule posts. A database transaction has no inner level that can
+ * be rolled back alone, so an occurrence that may fail needs one of its own. */
+static gboolean
+step_begin(VentureRecurringService *self, VentureEntity *schedule, const VentureActor *actor,
+	VentureAccountingOperation **operation, GError **error)
+{
+	if (schedule_posts(schedule))
+	{
+		*operation = venture_accounting_operation_begin(self->database, "recurring.run.occurrence", schedule,
+			NULL, NULL, venture_entity_get_organization_id(schedule), actor, error);
+		if (*operation == NULL)
+			return FALSE;
+	}
+	return venture_database_begin(self->database, error);
+}
+
+/* Closes what step_begin() opened: commits when @ok, else rolls back. */
+static gboolean
+step_end(VentureRecurringService *self, gboolean ok, VentureAccountingOperation **operation, GError **error)
+{
+	if (ok)
+		ok = venture_database_commit(self->database, error) &&
+			(*operation == NULL || venture_accounting_operation_finish(*operation, error));
+	else
+		venture_database_rollback(self->database);
+	g_clear_pointer(operation, venture_accounting_operation_free);
+	return ok;
+}
+
+/*
+ * Keeps a failed attempt on the occurrence and the schedule, in a
+ * transaction of its own. The cycle does not move on, so the next sweep
+ * tries the same occurrence again. @key is NULL when the schedule failed
+ * before any date was reached. @recorded is FALSE when another sweep has
+ * made the occurrence meanwhile: then nothing is wrong and nothing is
+ * written.
+ */
+static gboolean
+record_failure(VentureRecurringService *self, gint64 schedule_id, const gchar *key, GDateTime *at,
+	const gchar *message, const VentureActor *actor, gboolean *recorded, GError **error)
+{
+	g_autoptr(VentureEntity) schedule = NULL;
+	g_autoptr(VentureEntity) existing = NULL;
+	g_autoptr(GError) cause = NULL;
+	*recorded = FALSE;
+	if (!venture_database_begin(self->database, error))
+		return FALSE;
+	/* Read again: the copy the attempt worked on has moved on. */
+	schedule = venture_database_get(self->database, VENTURE_TYPE_RECURRING_SCHEDULE, schedule_id, &cause);
+	if (schedule != NULL && key != NULL)
+		existing = find_occurrence(self, venture_entity_get_organization_id(schedule), key, &cause);
+	if (cause != NULL)
+	{
+		g_propagate_error(error, g_steal_pointer(&cause));
+		goto fail;
+	}
+	if (schedule == NULL || (existing != NULL && choice(existing, "status") != 2))
+		return venture_database_commit(self->database, error);
+	if (key != NULL && !write_occurrence(self, schedule, key, 2, NULL, 0, message, at, actor, error))
+		goto fail;
+	g_object_set(schedule, "last-error", message, NULL);
+	if (!save_owned(self, schedule, actor, error))
+		goto fail;
+	*recorded = TRUE;
+	return venture_database_commit(self->database, error);
+fail:
+	venture_database_rollback(self->database);
+	return FALSE;
+}
+
+/* What went wrong with one schedule, kept until it can be written down. */
+typedef struct
+{
+	gint64 schedule_id;
+	gchar *key;
+	GDateTime *at;
+	GError *error;
+} ScheduleFailure;
+
+static void
+schedule_failure_clear(ScheduleFailure *failure)
+{
+	g_clear_pointer(&failure->key, g_free);
+	g_clear_pointer(&failure->at, g_date_time_unref);
+	g_clear_error(&failure->error);
+}
+G_DEFINE_AUTO_CLEANUP_CLEAR_FUNC(ScheduleFailure, schedule_failure_clear)
+
+/*
+ * Makes the occurrences of one schedule that are due. With @own each has a
+ * transaction to itself and those made before a failure stay; without it
+ * they join the caller's. A failure of the schedule is put in @failure and
+ * the number made so far returned; -1 with @error is a failure of the sweep.
+ */
 static gint
 run_schedule(VentureRecurringService *self, VentureEntity *schedule, GDateTime *as_of,
-	GTimeZone *zone, gboolean dry_run, const VentureActor *actor, GError **error)
+	GTimeZone *zone, gboolean dry_run, gboolean own, const VentureActor *actor, ScheduleFailure *failure,
+	GError **error)
 {
 	g_autoptr(GDateTime) start = NULL;
 	g_autoptr(GDateTime) end = NULL;
@@ -639,6 +743,7 @@ run_schedule(VentureRecurringService *self, VentureEntity *schedule, GDateTime *
 	gint created = 0;
 	gint frequency;
 	guint n;
+	failure->schedule_id = venture_entity_get_id(schedule);
 	if (flag(schedule, "paused") || flag(schedule, "projection-only"))
 		return 0;
 	if (zone != NULL)
@@ -647,7 +752,10 @@ run_schedule(VentureRecurringService *self, VentureEntity *schedule, GDateTime *
 	start = schedule_start(schedule);
 	frequency = choice(schedule, "frequency");
 	if (start == NULL)
-		return refuse(error, "A schedule needs a start date") ? -1 : -1;
+	{
+		refuse(&failure->error, "A schedule needs a start date");
+		return 0;
+	}
 	own_zone = schedule_zone(schedule);
 	local_as_of = venture_time_on_calendar(as_of, own_zone);
 	if (end != NULL)
@@ -662,6 +770,11 @@ run_schedule(VentureRecurringService *self, VentureEntity *schedule, GDateTime *
 		g_autofree gchar *stamp = NULL;
 		g_autofree gchar *key = NULL;
 		g_autoptr(VentureEntity) existing = NULL;
+		g_autoptr(VentureAccountingOperation) operation = NULL;
+		g_autoptr(GError) cause = NULL;
+		gboolean transaction = own && !dry_run;
+		gint made = 0;
+		gboolean ok;
 		if (at == NULL)
 			break;
 		/* An implicit sweep is judged the way settlement will judge the
@@ -672,27 +785,27 @@ run_schedule(VentureRecurringService *self, VentureEntity *schedule, GDateTime *
 			break;
 		stamp = day_text(at);
 		key = g_strdup_printf("%" G_GINT64_FORMAT ":%s", venture_entity_get_id(schedule), stamp);
-		existing = find_occurrence(self, venture_entity_get_organization_id(schedule), key, error);
-		if (error && *error)
+		if (transaction && !step_begin(self, schedule, actor, &operation, error))
 			return -1;
-		if (existing != NULL && choice(existing, "status") == 0)
+		existing = find_occurrence(self, venture_entity_get_organization_id(schedule), key, &cause);
+		ok = cause == NULL;
+		/* Generated or skipped already: only the cycle moves on. */
+		if (ok && (existing == NULL || choice(existing, "status") == 2))
+			ok = generate_one(self, schedule, at, key, dry_run, &made, actor, &cause);
+		if (ok && !dry_run)
+			ok = advance(self, schedule, index, at, NULL, actor, &cause);
+		if (transaction)
+			ok = step_end(self, ok, &operation, cause == NULL ? &cause : NULL);
+		if (!ok)
 		{
-			if (!dry_run && !advance(self, schedule, index, at, NULL, actor, error))
-				return -1;
-			index++;
-			continue;
+			failure->key = g_steal_pointer(&key);
+			failure->at = g_date_time_ref(at);
+			failure->error = g_steal_pointer(&cause);
+			if (failure->error == NULL)
+				refuse(&failure->error, "The occurrence could not be generated");
+			return created;
 		}
-		if (existing != NULL && choice(existing, "status") == 1)
-		{
-			if (!dry_run && !advance(self, schedule, index, at, NULL, actor, error))
-				return -1;
-			index++;
-			continue;
-		}
-		if (!generate_one(self, schedule, at, key, dry_run, &created, actor, error))
-			return -1;
-		if (!dry_run && !advance(self, schedule, index, at, NULL, actor, error))
-			return -1;
+		created += made;
 		index++;
 	}
 	return created;
@@ -778,7 +891,10 @@ venture_recurring_service_run(VentureRecurringService *self, gint64 organization
 	g_autoptr(GDateTime) clock = NULL;
 	g_autoptr(GTimeZone) zone = NULL;
 	gboolean can_post = FALSE;
+	gboolean own;
 	gint total = 0;
+	guint failed = 0;
+	g_autoptr(GString) failures = g_string_new(NULL);
 	guint i;
 	g_return_val_if_fail(VENTURE_IS_RECURRING_SERVICE(self), -1);
 	if (self->busy)
@@ -818,9 +934,11 @@ venture_recurring_service_run(VentureRecurringService *self, gint64 organization
 					venture_entity_get_id(schedule), day);
 			}
 		}
-		if (!flag(schedule, "paused") && !flag(schedule, "projection-only") && (choice(schedule, "kind") == 2 || flag(schedule, "auto-post")))
+		if (!flag(schedule, "paused") && !flag(schedule, "projection-only") && (schedule_posts(schedule)))
 			can_post = TRUE;
 	}
+	/* Inside a caller's transaction every occurrence shares its fate. */
+	own = !dry_run && !venture_database_has_transaction(self->database);
 	if (!dry_run && can_post)
 	{
 		operation = venture_accounting_operation_begin(self->database, "recurring.run", NULL, NULL,
@@ -832,26 +950,74 @@ venture_recurring_service_run(VentureRecurringService *self, gint64 organization
 		g_clear_pointer(&rows, g_ptr_array_unref);
 		rows = venture_database_find(self->database, query, error);
 		if (rows == NULL) return -1;
+		/* A second person approved this whole run, so it happens whole or
+		 * not at all. Without such a rule nothing binds the schedules to
+		 * each other, and each occurrence is let go on its own. */
+		if (venture_accounting_operation_is_approved(self->database))
+			own = FALSE;
+		else if (own)
+		{
+			if (!venture_accounting_operation_finish(operation, error))
+				return -1;
+			g_clear_pointer(&operation, venture_accounting_operation_free);
+		}
 	}
 	self->busy = TRUE;
-	if (!dry_run && !venture_database_begin(self->database, error))
+	if (!dry_run && !own && !venture_database_begin(self->database, error))
 	{
 		self->busy = FALSE;
 		return -1;
 	}
 	for (i = 0; i < rows->len; i++)
 	{
-		gint n = run_schedule(self, g_ptr_array_index(rows, i), clock, zone, dry_run, actor, error);
-		if (n < 0)
+		g_auto(ScheduleFailure) failure = { 0 };
+		gboolean recorded = FALSE;
+		gint n = run_schedule(self, g_ptr_array_index(rows, i), clock, zone, dry_run, own, actor, &failure, error);
+		if (n >= 0 && failure.error == NULL)
 		{
-			if (!dry_run)
-				venture_database_rollback(self->database);
-			self->busy = FALSE;
-			return -1;
+			total += n;
+			continue;
 		}
-		total += n;
+		if (n >= 0 && own)
+		{
+			g_autoptr(GError) unwritten = NULL;
+			total += n;
+			if (!record_failure(self, failure.schedule_id, failure.key, failure.at, failure.error->message,
+				actor, &recorded, &unwritten))
+			{
+				/* The database itself is in trouble: no use going on. */
+				g_warning("Recurring schedule %" G_GINT64_FORMAT " failed (%s), and that could not be recorded: %s",
+					failure.schedule_id, failure.error->message, unwritten != NULL ? unwritten->message : "unknown");
+				g_propagate_error(error, g_steal_pointer(&failure.error));
+				self->busy = FALSE;
+				return -1;
+			}
+			if (recorded)
+			{
+				failed++;
+				g_string_append_printf(failures, "%sschedule %" G_GINT64_FORMAT ": %s", failures->len > 0 ? "; " : "",
+					failure.schedule_id, failure.error->message);
+			}
+			continue;
+		}
+		if (!dry_run)
+		{
+			venture_database_rollback(self->database);
+			g_clear_pointer(&operation, venture_accounting_operation_free);
+			/* The run is undone, but not why, unless a caller's transaction
+			 * is still to end. */
+			if (failure.error != NULL && !venture_database_has_transaction(self->database) &&
+				!record_failure(self, failure.schedule_id, failure.key, failure.at, failure.error->message,
+					actor, &recorded, NULL))
+				g_warning("The failure of recurring schedule %" G_GINT64_FORMAT " could not be recorded",
+					failure.schedule_id);
+		}
+		if (failure.error != NULL)
+			g_propagate_error(error, g_steal_pointer(&failure.error));
+		self->busy = FALSE;
+		return -1;
 	}
-	if (!dry_run && !venture_database_commit(self->database, error))
+	if (!dry_run && !own && !venture_database_commit(self->database, error))
 	{
 		self->busy = FALSE;
 		return -1;
@@ -859,6 +1025,13 @@ venture_recurring_service_run(VentureRecurringService *self, gint64 organization
 	self->busy = FALSE;
 	if (operation != NULL && !venture_accounting_operation_finish(operation, error))
 		return -1;
+	if (failed > 0)
+	{
+		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION,
+			"%u recurring schedule%s failed and will be tried again; the others ran, with %d document%s: %s",
+			failed, failed == 1 ? "" : "s", total, total == 1 ? "" : "s", failures->str);
+		return -1;
+	}
 	return total;
 }
 

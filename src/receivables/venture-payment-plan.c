@@ -61,6 +61,26 @@ plan_balance(VentureDatabase *database, gint64 invoice_id, GError **error)
 		invoice_id, NULL, error);
 }
 
+/*
+ * What is owed on the invoice itself: its balance less the late fees that
+ * stand. A fee is no part's. A plan is split from this figure and measured
+ * against it: were the fee in one and not in the other, a plan made after a
+ * fee would show its first part paid by as much as the fee.
+ */
+static VentureMoney *
+plan_owed(VentureDatabase *database, gint64 invoice_id, GError **error)
+{
+	g_autoptr(VentureMoney) balance = plan_balance(database, invoice_id, error);
+	g_autoptr(VentureMoney) fees = NULL;
+
+	if (NULL == balance)
+		return NULL;
+	fees = venture_settlement_service_invoice_late_fees(venture_settlement_service_get(database), invoice_id, error);
+	if (NULL == fees)
+		return NULL;
+	return venture_money_new(MAX(balance->amount - fees->amount, 0), balance->currency, balance->exponent);
+}
+
 /* The plan's parts, live ones only, in order. */
 static GPtrArray *
 plan_rows(VentureDatabase *database, gint64 invoice_id, GError **error)
@@ -133,7 +153,7 @@ venture_payment_plan_create(VentureDatabase *database, VentureEntity *invoice, g
 {
 	g_autoptr(GPtrArray) existing = NULL;
 	g_autoptr(GPtrArray) made = NULL;
-	g_autoptr(VentureMoney) balance = NULL;
+	g_autoptr(VentureMoney) owed = NULL;
 	g_autoptr(GDateTime) start = NULL;
 	gint64 invoice_id = venture_entity_get_id(invoice);
 	gint64 share;
@@ -158,19 +178,19 @@ venture_payment_plan_create(VentureDatabase *database, VentureEntity *invoice, g
 		plan_refuse(error, "This invoice already has a payment plan; delete its parts to make another");
 		return NULL;
 	}
-	balance = plan_balance(database, invoice_id, error);
-	if (NULL == balance)
+	owed = plan_owed(database, invoice_id, error);
+	if (NULL == owed)
 		return NULL;
-	if (balance->amount < parts)
+	if (owed->amount < parts)
 	{
 		plan_refuse(error, "There is nothing left to pay in parts on this invoice");
 		return NULL;
 	}
 
 	/* Equal parts; the last takes what the division leaves, so the plan
-	 * adds up to the balance to the minor unit. */
-	share = balance->amount / parts;
-	left = balance->amount - (share * parts);
+	 * adds up to what is owed to the minor unit. */
+	share = owed->amount / parts;
+	left = owed->amount - (share * parts);
 	if (NULL != first_due)
 		start = g_date_time_ref(first_due);
 	else
@@ -187,7 +207,7 @@ venture_payment_plan_create(VentureDatabase *database, VentureEntity *invoice, g
 	{
 		g_autoptr(VentureEntity) part = VENTURE_ENTITY(venture_invoice_installment_new());
 		g_autoptr(VentureMoney) amount = venture_money_new(share + ((i == parts - 1) ? left : 0),
-			balance->currency, balance->exponent);
+			owed->currency, owed->exponent);
 		g_autoptr(GDateTime) due = g_date_time_add_days(start, (gint)(i * every_days));
 
 		venture_entity_set_organization_id(part, venture_entity_get_organization_id(invoice));
@@ -211,8 +231,7 @@ venture_payment_plan_parts(VentureDatabase *database, gint64 invoice_id, GError 
 {
 	g_autoptr(GPtrArray) rows = NULL;
 	g_autoptr(GPtrArray) parts = NULL;
-	g_autoptr(VentureMoney) balance = NULL;
-	g_autoptr(VentureMoney) fees = NULL;
+	g_autoptr(VentureMoney) owed = NULL;
 	gint64 total = 0;
 	gint64 covered;
 	guint i;
@@ -223,11 +242,8 @@ venture_payment_plan_parts(VentureDatabase *database, gint64 invoice_id, GError 
 	parts = g_ptr_array_new_with_free_func((GDestroyNotify)venture_payment_plan_part_free);
 	if (0 == rows->len)
 		return g_steal_pointer(&parts);
-	balance = plan_balance(database, invoice_id, error);
-	if (NULL == balance)
-		return NULL;
-	fees = venture_settlement_service_invoice_late_fees(venture_settlement_service_get(database), invoice_id, error);
-	if (NULL == fees)
+	owed = plan_owed(database, invoice_id, error);
+	if (NULL == owed)
 		return NULL;
 	for (i = 0; i < rows->len; i++)
 	{
@@ -243,7 +259,7 @@ venture_payment_plan_parts(VentureDatabase *database, gint64 invoice_id, GError 
 	 * It covers the parts in order. A late fee raises the balance but is no
 	 * part's: counting it would reopen a part already paid, and charge that
 	 * part late again. */
-	covered = CLAMP(total - MAX(balance->amount - fees->amount, 0), 0, total);
+	covered = CLAMP(total - owed->amount, 0, total);
 	for (i = 0; i < rows->len; i++)
 	{
 		VenturePaymentPlanPart *part = g_new0(VenturePaymentPlanPart, 1);
@@ -257,8 +273,8 @@ venture_payment_plan_parts(VentureDatabase *database, gint64 invoice_id, GError 
 		asked = (NULL != part->amount) ? part->amount->amount : 0;
 		paid = MIN(covered, asked);
 		covered -= paid;
-		part->paid = venture_money_new(paid, balance->currency, balance->exponent);
-		part->remaining = venture_money_new(asked - paid, balance->currency, balance->exponent);
+		part->paid = venture_money_new(paid, owed->currency, owed->exponent);
+		part->remaining = venture_money_new(asked - paid, owed->currency, owed->exponent);
 		g_ptr_array_add(parts, part);
 	}
 	return g_steal_pointer(&parts);

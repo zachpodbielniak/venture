@@ -107,6 +107,7 @@ add_kinds(LvRegistry *registry, GError **error)
 		{ "opening", "Opening stock", LV_BASE_RECEIVE },
 		{ "sale", "Sale", LV_BASE_ISSUE },
 		{ "return", "Return to supplier", LV_BASE_ISSUE },
+		{ "sale-return", "Returned by a void", LV_BASE_RECEIVE },
 		{ "adjustment", "Count", LV_BASE_ADJUST },
 		{ "production", "Production", LV_BASE_PRODUCE },
 		{ "item-transfer", "Transfer between items", LV_BASE_PRODUCE },

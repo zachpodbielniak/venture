@@ -201,7 +201,7 @@ deliberate =refund=.
 
 =venture_billing_service_cancel_credit()= answers the same figure without
 writing anything, which is what the subscription page's button shows.
-Cancelling at renewal credits nothing and starts no further base period.
+Cancelling at renewal credits nothing for the period being served and starts no further base period. A part-period difference still carried when the subscription ends is settled then, because no renewal will: a charge (seats or a dearer plan taken during the period) goes on the final invoice, beside any last usage, and a credit is issued as a credit note. What a gift -- a referral's free month, a free period -- left there may reduce such a charge but is not paid out.
 Final metered usage is still billed when the subscription ends.
 
 * Renewal and dunning sweeps

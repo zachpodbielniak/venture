@@ -833,6 +833,11 @@ typedef struct
 	gint64 jurisdiction;
 	gint64 invoice;
 	gint64 days_left;
+	/* What the customer owes instead, when the difference carried from an
+	 * earlier change is more than the days given back; else NULL. */
+	VentureMoney *owed;
+	/* The carried difference is counted in @net or @owed. */
+	gboolean settled;
 } UnusedCredit;
 
 static void
@@ -840,6 +845,7 @@ unused_credit_clear(UnusedCredit *credit)
 {
 	g_clear_pointer(&credit->net, venture_money_free);
 	g_clear_pointer(&credit->tax, venture_money_free);
+	g_clear_pointer(&credit->owed, venture_money_free);
 }
 G_DEFINE_AUTO_CLEANUP_CLEAR_FUNC(UnusedCredit, unused_credit_clear)
 
@@ -984,8 +990,13 @@ unused_credit(VentureBillingService *self, VentureEntity *sub, VentureEntity *pr
 	net = pending != NULL ? venture_money_add(unused, pending, error) : venture_money_copy(unused);
 	if (net == NULL)
 		return FALSE;
+	out->settled = TRUE;
 	if (venture_money_get_amount(net) >= 0)
+	{
+		if (venture_money_get_amount(net) > 0)
+			out->owed = venture_money_copy(net);
 		return TRUE;
+	}
 	g_clear_pointer(&out->net, venture_money_free);
 	out->net = venture_money_negate(net);
 	out->invoice = invoice;
@@ -1006,14 +1017,18 @@ issue_unused_credit(VentureBillingService *self, VentureEntity *sub, const Unuse
 	gint64 org = venture_entity_get_organization_id(sub);
 	g_autoptr(VentureEntity) note = new_record(VENTURE_TYPE_CUSTOMER_CREDIT, org);
 	g_autoptr(VentureMoney) balance = NULL;
-	g_autofree gchar *reference = g_strdup_printf("Cancelled with %" G_GINT64_FORMAT " days of the period unused",
-		credit->days_left);
+	g_autofree gchar *reference = credit->days_left > 0 ?
+		g_strdup_printf("Cancelled with %" G_GINT64_FORMAT " days of the period unused", credit->days_left) :
+		g_strdup("Subscription proration");
 	g_object_set(note, "customer-id", number(sub, "company-id"), "kind", "credit_note", "date", at,
 		"amount", gross, "reference", reference, NULL);
 	if (credit->tax != NULL && !venture_money_is_zero(credit->tax))
 		g_object_set(note, "tax-amount", credit->tax, "tax-jurisdiction-id", credit->jurisdiction, NULL);
 	if (!venture_database_save(self->database, note, actor, error))
 		return FALSE;
+	/* A period nobody invoiced leaves nothing to apply it to. */
+	if (credit->invoice == 0)
+		return TRUE;
 	balance = venture_settlement_service_invoice_balance(venture_settlement_service_get(self->database),
 		credit->invoice, NULL, error);
 	if (balance == NULL)
@@ -1037,11 +1052,104 @@ unused_gross(const UnusedCredit *credit, GError **error)
 	return venture_money_add(credit->net, credit->tax, error);
 }
 
+/*
+ * The part of the carried difference that is owed when a subscription ends
+ * with no renewal to settle it: what the changes since the last invoice
+ * came to, from their own events. A free period waiting in the same sum is
+ * a gift on the next period, and there is none: it may pay for a charge,
+ * but it is never paid out. NULL without an error when nothing is owed.
+ */
+static gboolean
+carried_owed(VentureBillingService *self, VentureEntity *sub, VentureMoney **owed, GError **error)
+{
+	g_autoptr(VentureQuery) q = venture_query_new(VENTURE_TYPE_SUBSCRIPTION_EVENT);
+	g_autoptr(GPtrArray) events = NULL;
+	g_autoptr(VentureMoney) pending = NULL, sum = NULL;
+	guint i;
+	*owed = NULL;
+	g_object_get(sub, "pending-adjustment", &pending, NULL);
+	if (pending == NULL || venture_money_is_zero(pending))
+		return TRUE;
+	venture_query_set_organization(q, venture_entity_get_organization_id(sub));
+	venture_query_set_limit(q, 0);
+	if (!venture_query_add_filter_int(q, "subscription-id", VENTURE_FILTER_OP_EQ, venture_entity_get_id(sub), error) ||
+		!venture_query_add_order(q, "id", VENTURE_SORT_DESCENDING, error))
+		return FALSE;
+	events = venture_database_find(self->database, q, error);
+	if (events == NULL)
+		return FALSE;
+	sum = venture_money_new_zero(venture_money_get_currency(pending));
+	for (i = 0; i < events->len; i++)
+	{
+		VentureEntity *event = g_ptr_array_index(events, i);
+		g_autoptr(VentureMoney) part = NULL;
+		VentureMoney *next;
+		gint kind = choice(event, "kind");
+		/* The invoice of a start or a renewal settled what came before. */
+		if (kind == 0 || kind == 1)
+			break;
+		/* Upgrades, downgrades and seat changes carry a difference. */
+		if (kind < 2 || kind > 4)
+			continue;
+		g_object_get(event, "proration-amount", &part, NULL);
+		if (part == NULL)
+			continue;
+		next = venture_money_add(sum, part, error);
+		if (next == NULL)
+			return FALSE;
+		g_clear_pointer(&sum, venture_money_free);
+		sum = next;
+	}
+	if (venture_money_get_amount(sum) > 0 && venture_money_compare(pending, sum) < 0)
+	{
+		g_clear_pointer(&sum, venture_money_free);
+		if (venture_money_get_amount(pending) > 0)
+			sum = venture_money_copy(pending);
+	}
+	if (sum != NULL && !venture_money_is_zero(sum))
+		*owed = g_steal_pointer(&sum);
+	return TRUE;
+}
+
+/* Gives back a negative carried difference as a credit note with its tax,
+ * as the next renewal would have. */
+static gboolean
+credit_carried(VentureBillingService *self, VentureEntity *sub, const VentureMoney *carried, GDateTime *at,
+	const VentureActor *actor, GError **error)
+{
+	g_auto(UnusedCredit) credit = { NULL };
+	g_autoptr(VentureMoney) gross = NULL;
+	g_autoptr(GDateTime) billed_start = NULL;
+	gint64 billed = 0;
+	credit.net = venture_money_negate(carried);
+	if (!billed_periods(self, sub, &billed, &credit.invoice, &billed_start, error) ||
+		(credit.invoice != 0 && !period_tax_share(self, credit.invoice, venture_entity_get_organization_id(sub),
+			credit.net, &credit.tax, &credit.jurisdiction, error)))
+		return FALSE;
+	gross = unused_gross(&credit, error);
+	return gross != NULL && issue_unused_credit(self, sub, &credit, gross, at, actor, error);
+}
+
+/* Ends @sub's account of itself at @at: the last usage and a carried charge
+ * on a final invoice, a carried credit as a credit note. */
+static gboolean
+settle_ending(VentureBillingService *self, VentureEntity *sub, const VentureMoney *carried, GDateTime *at,
+	const VentureActor *actor, gint64 *final_invoice, GError **error)
+{
+	if (!venture_billing_usage_bill_final(self->database, sub, at, carried, actor, final_invoice, error))
+		return FALSE;
+	if (carried != NULL && venture_money_get_amount(carried) < 0 &&
+		!credit_carried(self, sub, carried, at, actor, error))
+		return FALSE;
+	g_object_set(sub, "pending-adjustment", NULL, NULL);
+	return TRUE;
+}
+
 VentureMoney *
 venture_billing_service_cancel_credit(VentureBillingService *self, VentureCustomerSubscription *subscription,
 	GDateTime *at, gint64 *days_left, GError **error)
 {
-	g_auto(UnusedCredit) credit = { NULL, NULL, 0, 0, 0 };
+	g_auto(UnusedCredit) credit = { NULL };
 	g_autoptr(VentureEntity) price = NULL;
 	VentureEntity *sub = VENTURE_ENTITY(subscription);
 
@@ -1622,6 +1730,7 @@ perform(VentureBillingService *self, VentureEntity *request, const VentureActor 
 	g_autoptr(VentureMoney) before = NULL;
 	g_autoptr(VentureMoney) after = NULL;
 	g_autoptr(VentureMoney) prorated = NULL;
+	g_autoptr(VentureMoney) carried = NULL;
 	g_autoptr(GError) veto = NULL;
 	gint64 org = venture_entity_get_organization_id(request);
 	gint64 id = number(request, "subscription-id");
@@ -1762,9 +1871,11 @@ perform(VentureBillingService *self, VentureEntity *request, const VentureActor 
 					return refuse(error, VENTURE_ERROR_VALIDATION, "scheduled cancellation predates a later action; cancel immediately instead");
 				g_clear_pointer(&at, g_date_time_unref);
 				at = g_date_time_ref(end);
-				/* The ended period's usage is billed as it closes; the
-				 * invoice is never named on the cancel event. */
-				if (!venture_billing_usage_bill_final(self->database, sub, at, actor, &final_usage, error))
+				/* The ended period's usage, and the difference a change
+				 * carried to a renewal that will not come, are billed as
+				 * it closes; the event names that invoice apart. */
+				if (!carried_owed(self, sub, &carried, error) ||
+					!settle_ending(self, sub, carried, at, actor, &final_usage, error))
 					return FALSE;
 				state = 4;
 				kind = 7;
@@ -1871,20 +1982,24 @@ perform(VentureBillingService *self, VentureEntity *request, const VentureActor 
 			}
 			else
 			{
-				g_auto(UnusedCredit) credit = { NULL, NULL, 0, 0, 0 };
+				g_auto(UnusedCredit) credit = { NULL };
 				g_autoptr(VentureMoney) gross = NULL;
 				if (!unused_credit(self, sub, price, at, &credit, error))
 					return FALSE;
+				/* The days given back count the carried difference in. A
+				 * period that gives none back still owes it. */
+				if (credit.owed != NULL)
+					carried = venture_money_copy(credit.owed);
+				else if (!credit.settled && !carried_owed(self, sub, &carried, error))
+					return FALSE;
 				/* What was used up to now is billed as the subscription ends. */
-				if (!venture_billing_usage_bill_final(self->database, sub, at, actor, &final_usage, error))
+				if (!settle_ending(self, sub, carried, at, actor, &final_usage, error))
 					return FALSE;
 				if (!venture_money_is_zero(credit.net))
 				{
 					gross = unused_gross(&credit, error);
 					if (gross == NULL || !issue_unused_credit(self, sub, &credit, gross, at, actor, error))
 						return FALSE;
-					/* The carried difference is inside the credit now. */
-					g_object_set(sub, "pending-adjustment", NULL, NULL);
 					prorated = venture_money_negate(gross);
 					credited = TRUE;
 				}
