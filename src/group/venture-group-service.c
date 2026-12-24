@@ -261,6 +261,31 @@ period_matches(const gchar *elim_period, VentureDateRange *period)
 	return venture_date_range_overlaps(named, period);
 }
 
+/*
+ * Whether an elimination belongs in a figure as of @closing. A balance is
+ * what stands at that instant, so what is taken off it is the elimination of
+ * the period the instant falls in: a quarter's sheet and its last month's
+ * sheet are the same sheet. Adding each month's elimination of one unpaid
+ * balance would take that balance off as many times as it was carried.
+ */
+static gboolean
+stands_at(const gchar *elim_period, VentureDateRange *period, GDateTime *closing)
+{
+	const gchar *label = venture_date_range_get_label(period);
+	g_autoptr(VentureDateRange) named = NULL;
+
+	if (elim_period == NULL || elim_period[0] == '\0' || g_strcmp0(elim_period, label) == 0)
+		return TRUE;
+	named = venture_date_range_parse(elim_period, NULL, 1, NULL);
+	return named != NULL && venture_date_range_contains(named, closing);
+}
+
+static gboolean
+is_profit_kind(gint kind)
+{
+	return kind == VENTURE_ACCOUNT_KIND_INCOME || kind == VENTURE_ACCOUNT_KIND_EXPENSE;
+}
+
 VentureReportResult *
 venture_group_service_consolidated(VentureGroupService *self, gint64 parent_id,
 	const gchar *report_name, VentureDateRange *period, const gchar *currency, GError **error)
@@ -419,6 +444,17 @@ venture_group_service_consolidated(VentureGroupService *self, gint64 parent_id,
 			credit = venture_database_get(self->database, VENTURE_TYPE_ACCOUNT, credit_id, error);
 			if (debit == NULL || credit == NULL)
 				return NULL;
+			if (trial || sheet)
+			{
+				gint credit_kind;
+				g_object_get(debit, "kind", &kind, NULL);
+				g_object_get(credit, "kind", &credit_kind, NULL);
+				/* Two income or expense legs are the period's flow and
+				 * no balance; anything else corrects a balance. */
+				if (!(is_profit_kind(kind) && is_profit_kind(credit_kind)) &&
+					!stands_at(elim_period, period, when))
+					continue;
+			}
 			if (!trial && !sheet)
 			{
 				gint credit_kind;
