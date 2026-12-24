@@ -121,7 +121,13 @@ re-read, re-apply, retry -- never force it. Transport limits answer before
 any handler: 413 (body over `server.max_request_size_mb`, 32), 503 with
 `Retry-After` (receive budget full), 408 (slow request), or a closed
 connection. Do not blindly retry a write whose response was lost -- read
-its identity (`external_id`, the list) first.
+its identity (`external_id`, the list) first, or send an `Idempotency-Key`
+header (1-255 ASCII characters, one per intended write) from the start.
+`POST /:type`, `/links`, `/tickets/:id/worklog` and `/runs/external` honour
+it: the same key and the same bytes answer the first result again with
+`Idempotent-Replayed: true` and write nothing; the same key with another
+body is 422. Keys belong to the token, only a 2xx is kept, for 24 hours,
+and a server restart forgets them.
 
 ## Staging a write
 

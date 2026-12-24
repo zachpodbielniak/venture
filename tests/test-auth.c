@@ -19,6 +19,8 @@
 
 #include <unistd.h>
 
+#include "core/venture-fiber-private.h"
+#include "db/venture-database-test-private.h"
 #include "venture-test-util.h"
 #include "venture-test-forge.h"
 
@@ -5663,6 +5665,240 @@ test_auth_idempotency_key(
 	g_assert_false(replayed);
 }
 
+/* How many runs the install holds, read past every scope. */
+static gint64
+auth_count_runs(ServerFixture *fixture)
+{
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_FORGE_RUN);
+	g_autoptr(GPtrArray) runs = venture_database_find(fixture->database, query,
+	                                                  NULL);
+
+	g_assert_nonnull(runs);
+
+	return (gint64)runs->len;
+}
+
+/* An editor of @organization_id with a token of their own, as an agent of
+ * a fleet has; returns the token. */
+static gchar *
+auth_agent_token(
+	ServerFixture	*fixture,
+	const gchar	*username,
+	gint64		 organization_id
+){
+	g_autoptr(VentureEntity) member = NULL;
+	g_autofree gchar *cookie = NULL;
+	gint64 user_id = 0;
+
+	server_fixture_create_user(fixture, username, "a-long-password",
+	                           VENTURE_USER_ROLE_EDITOR, &user_id);
+	member = g_object_new(VENTURE_TYPE_ORGANIZATION_MEMBERSHIP,
+		"user-id", user_id, "organization-id", organization_id,
+		"role", VENTURE_ORGANIZATION_ROLE_EDITOR, "active", TRUE, NULL);
+	g_assert_true(venture_database_save(fixture->database, member, NULL, NULL));
+	cookie = server_fixture_login(fixture, username, "a-long-password");
+
+	return server_fixture_mint_token(fixture, cookie,
+		"name=agent&expires_in_days=30", NULL);
+}
+
+/* The body that opens a run on a new ticket of the default organization. */
+static gchar *
+auth_run_body(ServerFixture *fixture)
+{
+	g_autoptr(VentureEntity) ticket = VENTURE_ENTITY(venture_ticket_new());
+
+	g_object_set(ticket, "title", "Mirrored", NULL);
+	venture_entity_set_organization_id(ticket,
+		venture_context_get_default_organization_id(fixture->context));
+	g_assert_true(venture_database_save(fixture->database, ticket, NULL, NULL));
+
+	return g_strdup_printf("{\"ticket_id\":%" G_GINT64_FORMAT
+		",\"provider\":\"clawtilla\"}", venture_entity_get_id(ticket));
+}
+
+/*
+ * Idempotency-Key on POST /api/v1/runs/external.
+ *
+ * What breaks if this regresses: clawtilla's mirror opens a run, the
+ * answer is lost, and it asks again with the same key. A second run then
+ * stands beside the first; the mirror closes only the one it was told of,
+ * so the other is "running" on the Runs page for good and the agent looks
+ * twice as busy as it was. The key must also stay the caller's own: an
+ * agent that sends another's key gets its own answer, or its own refusal,
+ * never the other's run.
+ */
+static void
+test_auth_external_run_idempotency_key(
+	ServerFixture	*fixture,
+	gconstpointer	 user_data
+){
+	static const gchar path[] = "/api/v1/runs/external";
+	g_autoptr(VentureEntity) elsewhere = NULL;
+	g_autofree gchar *agent = NULL;
+	g_autofree gchar *colleague = NULL;
+	g_autofree gchar *stranger = NULL;
+	g_autofree gchar *body = NULL;
+	g_autofree gchar *changed = NULL;
+	gint64 home = venture_context_get_default_organization_id(fixture->context);
+	gint64 first = 0;
+	gint64 again = 0;
+	gint64 other = 0;
+	gboolean replayed = TRUE;
+
+	(void)user_data;
+
+	elsewhere = VENTURE_ENTITY(venture_organization_new());
+	g_object_set(elsewhere, "name", "Elsewhere", "slug", "elsewhere", NULL);
+	g_assert_true(venture_database_save(fixture->database, elsewhere, NULL,
+	                                    NULL));
+
+	agent = auth_agent_token(fixture, "agent", home);
+	colleague = auth_agent_token(fixture, "colleague", home);
+	stranger = auth_agent_token(fixture, "stranger",
+	                            venture_entity_get_id(elsewhere));
+	body = auth_run_body(fixture);
+	changed = auth_run_body(fixture);	/* another ticket */
+
+	g_assert_cmpuint(auth_post_keyed(fixture, agent, path, "run-1", body,
+		&first, &replayed), ==, SOUP_STATUS_CREATED);
+	g_assert_cmpint(first, >, 0);
+	g_assert_false(replayed);
+
+	/* the answer was lost: the same run, and no second row */
+	g_assert_cmpuint(auth_post_keyed(fixture, agent, path, "run-1", body,
+		&again, &replayed), ==, SOUP_STATUS_CREATED);
+	g_assert_cmpint(again, ==, first);
+	g_assert_true(replayed);
+	g_assert_cmpint(auth_count_runs(fixture), ==, 1);
+
+	/* the key reused for other work: refused, and the first run not told */
+	g_assert_cmpuint(auth_post_keyed(fixture, agent, path, "run-1", changed,
+		&other, &replayed), ==, SOUP_STATUS_UNPROCESSABLE_ENTITY);
+	g_assert_cmpint(other, ==, 0);
+	g_assert_false(replayed);
+	g_assert_cmpint(auth_count_runs(fixture), ==, 1);
+
+	/* a colleague's key space is its own */
+	g_assert_cmpuint(auth_post_keyed(fixture, colleague, path, "run-1", body,
+		&other, &replayed), ==, SOUP_STATUS_CREATED);
+	g_assert_cmpint(other, !=, first);
+	g_assert_false(replayed);
+	g_assert_cmpint(auth_count_runs(fixture), ==, 2);
+
+	/* an agent of another organization learns nothing by it */
+	g_assert_cmpuint(auth_post_keyed(fixture, stranger, path, "run-1", body,
+		&other, &replayed), ==, SOUP_STATUS_NOT_FOUND);
+	g_assert_cmpint(other, ==, 0);
+	g_assert_false(replayed);
+
+	/* a refusal is not kept: the key works once the request is right */
+	g_assert_cmpuint(auth_post_keyed(fixture, agent, path, "run-2",
+		"{\"ticket_id\":999999}", NULL, NULL), ==, SOUP_STATUS_NOT_FOUND);
+	g_assert_cmpuint(auth_post_keyed(fixture, agent, path, "run-2", body,
+		NULL, &replayed), ==, SOUP_STATUS_CREATED);
+	g_assert_false(replayed);
+	g_assert_cmpint(auth_count_runs(fixture), ==, 3);
+
+	/* no key: every request is a run, as always */
+	g_assert_cmpuint(auth_post_keyed(fixture, agent, path, NULL, body, &first,
+		&replayed), ==, SOUP_STATUS_CREATED);
+	g_assert_false(replayed);
+	g_assert_cmpuint(auth_post_keyed(fixture, agent, path, NULL, body, &again,
+		&replayed), ==, SOUP_STATUS_CREATED);
+	g_assert_false(replayed);
+	g_assert_cmpint(again, !=, first);
+	g_assert_cmpint(auth_count_runs(fixture), ==, 5);
+}
+
+/*
+ * The retry that overtakes: a client gives up on a slow answer and asks
+ * again while the first request is still being worked on. Every writer
+ * statement is slow here, so the first yields many times inside its write
+ * with the second already taken by the server; one of them must open the
+ * run and the other be told of it.
+ */
+static void
+test_auth_external_run_idempotency_race(
+	ServerFixture	*fixture,
+	gconstpointer	 user_data
+){
+	SoupMessage *messages[2] = { NULL, NULL };
+	RequestResult outcomes[2] = { { FALSE, NULL, NULL }, { FALSE, NULL, NULL } };
+	g_autofree gchar *token = NULL;
+	g_autofree gchar *body = NULL;
+	g_autofree gchar *authorization = NULL;
+	g_autofree gchar *url = NULL;
+	g_autoptr(GBytes) bytes = NULL;
+	gboolean overlapped = FALSE;
+	gint64 ids[2] = { 0, 0 };
+	guint replays = 0;
+	guint i;
+
+	(void)user_data;
+
+	token = auth_agent_token(fixture, "agent",
+		venture_context_get_default_organization_id(fixture->context));
+	body = auth_run_body(fixture);
+	bytes = g_bytes_new(body, strlen(body));
+	authorization = g_strconcat("Bearer ", token, NULL);
+	url = g_strdup_printf("http://127.0.0.1:%u/api/v1/runs/external",
+	                      fixture->port);
+
+	venture_database_set_statement_delay_writer_only(fixture->database, TRUE);
+	venture_database_set_statement_delay(fixture->database, 20);
+
+	for (i = 0; i < 2; i++)
+	{
+		SoupMessageHeaders *headers;
+
+		messages[i] = soup_message_new(SOUP_METHOD_POST, url);
+		headers = soup_message_get_request_headers(messages[i]);
+		soup_message_headers_append(headers, "Authorization", authorization);
+		soup_message_headers_append(headers, "Idempotency-Key", "run-1");
+		soup_message_set_request_body_from_bytes(messages[i],
+		                                         "application/json", bytes);
+		soup_session_send_and_read_async(fixture->session, messages[i],
+			G_PRIORITY_DEFAULT, NULL, server_fixture_request_done,
+			&outcomes[i]);
+	}
+
+	while (!outcomes[0].done || !outcomes[1].done)
+	{
+		g_main_context_iteration(NULL, TRUE);
+		/* both requests on their fibers, neither answered */
+		if (!outcomes[0].done && !outcomes[1].done &&
+		    venture_fiber_count() >= 2)
+			overlapped = TRUE;
+	}
+
+	venture_database_set_statement_delay(fixture->database, 0);
+
+	for (i = 0; i < 2; i++)
+	{
+		g_autoptr(JsonNode) node = NULL;
+
+		g_assert_no_error(outcomes[i].error);
+		g_assert_cmpuint(soup_message_get_status(messages[i]), ==,
+		                 SOUP_STATUS_CREATED);
+		node = venture_json_parse(g_bytes_get_data(outcomes[i].body, NULL),
+		                          NULL);
+		ids[i] = json_object_get_int_member(json_node_get_object(node), "id");
+		if (NULL != soup_message_headers_get_one(
+			soup_message_get_response_headers(messages[i]),
+			"Idempotent-Replayed"))
+			replays++;
+		g_clear_pointer(&outcomes[i].body, g_bytes_unref);
+		g_clear_object(&messages[i]);
+	}
+
+	g_assert_true(overlapped);
+	g_assert_cmpint(ids[0], >, 0);
+	g_assert_cmpint(ids[0], ==, ids[1]);
+	g_assert_cmpuint(replays, ==, 1);
+	g_assert_cmpint(auth_count_runs(fixture), ==, 1);
+}
+
 /*
  * An editor opens the page for their own tokens. It used to be admin-only
  * because it listed every credential. "Never" stays an administrator's
@@ -10169,6 +10405,12 @@ main(
 	           server_fixture_tear_down);
 	g_test_add("/auth/idempotency-key", ServerFixture, NULL,
 	           server_fixture_set_up, test_auth_idempotency_key,
+	           server_fixture_tear_down);
+	g_test_add("/auth/external-run-idempotency-key", ServerFixture, NULL,
+	           server_fixture_set_up, test_auth_external_run_idempotency_key,
+	           server_fixture_tear_down);
+	g_test_add("/auth/external-run-idempotency-race", ServerFixture, NULL,
+	           server_fixture_set_up, test_auth_external_run_idempotency_race,
 	           server_fixture_tear_down);
 	g_test_add("/auth/admin-mints-token-for-user", ServerFixture, NULL,
 	           server_fixture_set_up, test_auth_admin_mints_token_for_user,

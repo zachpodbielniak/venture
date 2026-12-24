@@ -40,7 +40,7 @@ A remote resolves only to a repository the asking agent can see, so a repository
 |---------+----------------------------|
 | =whoami= | learning each agent's actor and user, to tell its own changes from another's |
 | =external_ref= | stamping each mirrored ticket and comment with its task or note id, so a retried create finds the ticket it made (409) and an echo of its own comment is recognised ([[file:tickets.org::*A reference from another system][A reference from another system]]) |
-| =idempotency= | =Idempotency-Key= on its creates, so a create that timed out is not made twice ([[file:api.org::*Retrying a write: Idempotency-Key][Idempotency-Key]]) |
+| =idempotency= | =Idempotency-Key= on its creates, so a create that timed out is not made twice; the run it opens is covered since 0.16.6 ([[file:api.org::*Retrying a write: Idempotency-Key][Idempotency-Key]]) |
 | =repo_resolve= | finding the repository a task's checkout came from |
 | =webhook_changes= | telling, from an =*.updated= webhook, whether a change touched a field it mirrors |
 | =external_runs= | recording each agent run as a run -- tokens, cost, model, branch, pull request -- so the agent budgets, the Runs page and the delivery report count the fleet's work, and a hard-stop budget refuses it ([[file:forge.org::*Runs done somewhere else][Runs done somewhere else]]) |

@@ -48,6 +48,7 @@ in the repository lists today's.
 | `POST /sla/sweep`, `GET /sprints`, `GET /sprints/:id` | `sprints`, `sprint ID` |
 | `POST /incidents/:id/ticket`, `POST /incidents/:id/postmortem` | `incident ID ticket\|postmortem` |
 | `GET /runs?state=`, `GET /budgets` | `runs`, `budgets` |
+| `POST /runs/external` (`ticket_id`, `provider`, `model`, `branch`, `prompt`; honours `Idempotency-Key`; 409 when a hard-stop budget is spent), `PATCH /runs/external/:id` (`state`, `cost` with its currency, tokens, `summary`; 409 once finished): work done by an outside runner | -- |
 | `GET /kb/search?q=`, `POST /kb/:id/sync\|reindex\|import`, `GET /kb/:id/export`, `POST /kb/crossref/:type/:id`, `POST /kb/from/:type/:id` | `kb ...` |
 | `GET /factory`, `GET /factory/actions`, `GET /factory/briefing` | `factory [actions\|briefing]` |
 | `GET /releases/:id/readiness`, `POST /releases/:id/changelog\|publish\|deploy\|notes` | `release ...` |

@@ -19608,6 +19608,13 @@ venture_web_idempotent_expire(VentureWebServer *self, gint64 now)
  *   one-time token reveals. A client that must survive that dedupes on a
  *   field of its own (ticket.external_ref).
  *
+ * Two requests with one key at the same moment do not both reach @inner's
+ * write: a route that writes holds the writer turn from before this lookup
+ * until its answer is built (venture_web_route_dispatch()), and keeps it
+ * while it waits on a statement, so the second looks here only once the
+ * first's answer is kept. That holds for an @inner that waits on nothing
+ * but the database; any other wait gives the turn up part-way.
+ *
  * No header, no change: the request goes straight to @inner.
  */
 static HtmxResponse *
@@ -36388,6 +36395,21 @@ venture_web_api_external_run(
 }
 
 /*
+ * The POST alone: a client whose answer was lost sends its key again and
+ * is told which run it opened, where a second row would stay running for
+ * ever and be counted beside the first. A PATCH names its run already.
+ */
+static HtmxResponse *
+venture_web_api_external_run_start_idempotent(
+	HtmxRequest	*request,
+	GHashTable	*params,
+	gpointer	 user_data
+){
+	return venture_web_idempotent(user_data, request, params,
+	                              venture_web_api_external_run);
+}
+
+/*
  * GET /api/v1/runs and GET /api/v1/budgets.
  */
 static HtmxResponse *
@@ -38677,7 +38699,7 @@ venture_web_server_new(
 	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/api/v1/sprints/:id", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_api_sprint, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/incidents/:id/ticket", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_api_incident_ticket, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/api/v1/runs", VENTURE_DATA_CLASS_PLATFORM, VENTURE_HOSTED_ROUTE_NONE, venture_web_api_runs, self);
-	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/runs/external", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_api_external_run, self);
+	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/runs/external", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_api_external_run_start_idempotent, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_PATCH, "/api/v1/runs/external/:id", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_api_external_run, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/api/v1/budgets", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_api_budgets, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/api/v1/palette", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_api_palette, self);
