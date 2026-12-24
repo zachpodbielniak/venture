@@ -810,8 +810,8 @@ bankfeed_import_items(VentureBankFeedService *self, BankfeedSyncJob *job, GPtrAr
 	g_autoptr(JsonObject) args = json_object_new();
 	g_autoptr(JsonArray) transactions = json_array_new();
 	g_autoptr(VentureEntity) result = NULL;
-	g_autofree gchar *start = NULL, *end = NULL;
-	gint64 before, after;
+	g_autofree gchar *start = NULL, *end = NULL, *status = NULL;
+	gint64 before, after, held;
 	guint i;
 	const VentureActor *actor = job->has_actor ? &job->actor : NULL;
 	for (i = 0; i < items->len; i++)
@@ -860,7 +860,10 @@ bankfeed_import_items(VentureBankFeedService *self, BankfeedSyncJob *job, GPtrAr
 		venture_database_rollback(self->database);
 		return -1;
 	}
-	g_object_set(job->connection, "last-synced-at", job->now, "last-imported", (gint64)(after - before), "status", "linked", NULL);
+	held = venture_json_object_get_int(args, "held_back", 0);
+	status = held == 0 ? g_strdup("linked") :
+		g_strdup_printf("error: %" G_GINT64_FORMAT " transaction(s) dated in a reconciled period were not imported", held);
+	g_object_set(job->connection, "last-synced-at", job->now, "last-imported", (gint64)(after - before), "status", status, NULL);
 	if (!venture_database_save(self->database, job->connection, actor, error))
 	{
 		venture_database_rollback(self->database);
@@ -1034,6 +1037,9 @@ typedef struct
 	GDateTime *to;
 	guint next;
 	gint total;
+	guint failed;
+	GError *failure;	/* the first connection's */
+	GString *reasons;	/* every failed connection and why */
 	gboolean has_actor;
 	VentureActor actor;
 	gchar *actor_name;
@@ -1046,6 +1052,8 @@ static void
 bankfeed_due_job_free(gpointer data)
 {
 	BankfeedDueJob *job = data;
+	g_clear_error(&job->failure);
+	if (job->reasons != NULL) g_string_free(job->reasons, TRUE);
 	g_clear_pointer(&job->rows, g_ptr_array_unref);
 	g_clear_pointer(&job->from, g_date_time_unref);
 	g_clear_pointer(&job->to, g_date_time_unref);
@@ -1058,6 +1066,26 @@ bankfeed_due_job_free(gpointer data)
 
 static void bankfeed_due_step(GTask *task);
 
+/* Leaves the reason a scheduled sync failed on its connection, where its
+ * owner looks; the next sync that works clears it. A failure that repeats
+ * is written once. */
+static void
+bankfeed_record_failure(VentureBankFeedService *self, gint64 connection_id, const gchar *reason, const VentureActor *actor)
+{
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *status = g_strdup_printf("error: %s", reason), *current = NULL;
+	g_autoptr(VentureEntity) connection = venture_database_get(self->database, VENTURE_TYPE_BANK_CONNECTION, connection_id, &error);
+	if (connection != NULL)
+	{
+		g_object_get(connection, "status", &current, NULL);
+		if (venture_entity_is_deleted(connection) || !g_strcmp0(current, status)) return;
+		g_object_set(connection, "status", status, NULL);
+		if (venture_database_save(self->database, connection, actor, &error)) return;
+	}
+	g_warning("bank feed: the failure of connection %" G_GINT64_FORMAT " was not recorded: %s", connection_id,
+		error != NULL ? error->message : "it no longer exists");
+}
+
 static void
 bankfeed_due_synced(GObject *source, GAsyncResult *result, gpointer data)
 {
@@ -1068,11 +1096,28 @@ bankfeed_due_synced(GObject *source, GAsyncResult *result, gpointer data)
 
 	if (imported < 0)
 	{
-		g_task_return_error(task, g_steal_pointer(&error));
-		g_object_unref(task);
-		return;
+		VentureEntity *connection = g_ptr_array_index(job->rows, job->next - 1);
+		g_autofree gchar *name = NULL;
+
+		if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+		{
+			g_task_return_error(task, g_steal_pointer(&error));
+			g_object_unref(task);
+			return;
+		}
+		/* One bank that is down does not keep the others waiting. */
+		g_object_get(connection, "name", &name, NULL);
+		g_warning("bank feed: connection %" G_GINT64_FORMAT " did not sync: %s",
+			venture_entity_get_id(connection), error->message);
+		bankfeed_record_failure(VENTURE_BANKFEED_SERVICE(source), venture_entity_get_id(connection),
+			error->message, job->has_actor ? &job->actor : NULL);
+		if (job->reasons == NULL) job->reasons = g_string_new(NULL);
+		g_string_append_printf(job->reasons, "%s%s: %s", job->failed > 0 ? "; " : "",
+			name != NULL ? name : "bank connection", error->message);
+		job->failed++;
+		if (job->failure == NULL) job->failure = g_steal_pointer(&error);
 	}
-	job->total += imported;
+	else job->total += imported;
 	bankfeed_due_step(task);
 }
 
@@ -1085,7 +1130,12 @@ bankfeed_due_step(GTask *task)
 
 	if (job->next >= job->rows->len)
 	{
-		g_task_return_int(task, job->total);
+		if (job->failed > 0)
+			g_task_return_new_error(task, job->failure->domain, job->failure->code,
+				"%u of %u bank connections did not sync (%d rows imported from the others): %s",
+				job->failed, job->rows->len, job->total, job->reasons->str);
+		else
+			g_task_return_int(task, job->total);
 		g_object_unref(task);
 		return;
 	}
@@ -1101,12 +1151,15 @@ bankfeed_due_step(GTask *task)
  * @organization_id: whose connections
  * @actor: (nullable): copied before this returns
  * @cancellable: (nullable): cancels the sync under way
- * @callback: called once every connection is synced, or at the first failure
+ * @callback: called once every connection was tried
  * @user_data: for @callback
  *
  * Syncs the last 30 days of every bank connection of @organization_id,
- * one connection after another; never waits in place. The scheduled
- * import (the bankfeed_sync automation call) runs this.
+ * one connection after another; never waits in place. A connection that
+ * fails is logged, keeps the reason in its status and does not stop the
+ * ones after it; the answer is then an error naming every failed one, with
+ * the others' rows imported. The scheduled import (the bankfeed_sync
+ * automation call) runs this.
  */
 void
 venture_bankfeed_service_sync_due_async(VentureBankFeedService *self, gint64 organization_id,
@@ -1150,7 +1203,7 @@ venture_bankfeed_service_sync_due_async(VentureBankFeedService *self, gint64 org
  * @result: the result
  * @error: return location for an error
  *
- * Returns: rows imported across every connection, or -1 on error
+ * Returns: rows imported across every connection, or -1 when any failed
  */
 gint
 venture_bankfeed_service_sync_due_finish(VentureBankFeedService *self, GAsyncResult *result, GError **error)

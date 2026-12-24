@@ -111,6 +111,8 @@ dedupe (organization, bank account, provider transaction id). A second
 sync of the same window creates zero new rows. A failure rolls back the
 batch, including the connection's last-sync stamp.
 
+A bank sometimes reports a transaction late, dated in a period already reconciled. Finished evidence is not changed by a feed, so that one line is held back, a warning is logged and the connection's =status= reads =error: 1 transaction(s) dated in a reconciled period were not imported=. Every other line is imported. To bring it in, =reopen= the reconciliation with a reason, sync again (with =period_start= if it is more than 30 days old) and reconcile again. A statement file with such a line is still refused whole.
+
 * Scheduling
 
 Automation starts the same import the page runs, asynchronously:
@@ -122,7 +124,8 @@ bank_hour->on_schedule => venture->bankfeed_sync("1");
 
 The call answers ={'queued': true}= at once; the import goes on without
 waiting in place, its outcome is logged, and it is raised as the
-=bankfeed_synced= event with the rows imported (see [[file:automation.org::*Bank and shop import events][Automating VENTURE]]). The
+=bankfeed_synced= event with the rows imported.
+Every connection is tried. One that fails is logged and keeps =error:= and the reason in its =status=, shown on =/bankfeed= and on the record, until a sync works; the connections after it are still imported. The event then says =failed=, and its =error= names each failed connection and the number of rows the others brought in (see [[file:automation.org::*Bank and shop import events][Automating VENTURE]]). The
 call once answered =imported= itself.
 
 =venturectl bankfeed sync ID= and =POST /api/v1/bankfeed/:id/sync= take an

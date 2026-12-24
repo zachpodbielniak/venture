@@ -185,7 +185,7 @@ nested run of the main loop, so a rule that piped on it (={pipe->imported}=)
 now finds nothing there. What they answered is raised as an event when the
 import ends:
 
-- =bankfeed_synced= after =bankfeed_sync=: =organization_id=, =status= (=ok= or =failed=), =imported= (rows, 0 on failure), =error= (empty unless failed).
+- =bankfeed_synced= after =bankfeed_sync=: =organization_id=, =status= (=ok= or =failed=), =imported= (rows, 0 on failure), =error= (empty unless failed). One failed bank connection makes it =failed=, though the others were imported; =error= names the failed ones and counts the others' rows.
 - =commerce_imported= after =commerce_import=: the same, plus =connector=.
 
 A rule that used the old answer -- =bank_hour->on_schedule => venture->bankfeed_sync("1") | log->write_info("{pipe->imported} rows");= -- starts the import and binds the rest to the event instead:

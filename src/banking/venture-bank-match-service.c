@@ -324,12 +324,14 @@ state_is(VentureEntity *record, const gchar *wanted)
 	return g_strcmp0(state, wanted) == 0;
 }
 
+/* Whether finished reconciliation evidence covers the day of @transaction. */
 static gboolean
-unlocked(VentureBankMatchService *self, VentureEntity *transaction, GError **error)
+in_reconciled_period(VentureBankMatchService *self, VentureEntity *transaction, gboolean *covered, GError **error)
 {
 	g_autoptr(GPtrArray) found = NULL;
 	g_autoptr(GDateTime) date = NULL;
 	guint i;
+	*covered = FALSE;
 	found = rows(self->database, VENTURE_TYPE_RECONCILIATION, venture_entity_get_organization_id(transaction),
 		"bank-account-id", number(transaction, "bank-account-id"), error);
 	if (found == NULL) return FALSE;
@@ -340,9 +342,17 @@ unlocked(VentureBankMatchService *self, VentureEntity *transaction, GError **err
 		g_autoptr(GDateTime) end = NULL;
 		g_object_get(rec, "period-end", &end, NULL);
 		if (state_is(rec, "reconciled") && date != NULL && end != NULL && g_date_time_compare(date, end) <= 0)
-			return refuse(error, "reconciled transactions and matches are immutable");
+			*covered = TRUE;
 	}
 	return TRUE;
+}
+
+static gboolean
+unlocked(VentureBankMatchService *self, VentureEntity *transaction, GError **error)
+{
+	gboolean covered;
+	if (!in_reconciled_period(self, transaction, &covered, error)) return FALSE;
+	return !covered || refuse(error, "reconciled transactions and matches are immutable");
 }
 
 /* An adapter selects only registered cash documents. New vendor payment
@@ -908,8 +918,9 @@ static gboolean
 import_line(VentureBankMatchService *self, VentureEntity *bank, VentureEntity *statement,
 	const gchar *date_text, const gchar *amount_text, const gchar *description, const gchar *reference,
 	const gchar *external, const gchar *format, gboolean invert, ImportStamps *stamps, gboolean *stored,
-	const VentureActor *actor, GError **error)
+	gboolean *held_back, const VentureActor *actor, GError **error)
 {
+	gboolean covered = FALSE;
 	g_autofree gchar *currency = NULL;
 	g_autofree gchar *key = NULL;
 	g_autofree gchar *derived = NULL;
@@ -922,6 +933,7 @@ import_line(VentureBankMatchService *self, VentureEntity *bank, VentureEntity *s
 	g_autoptr(GPtrArray) duplicates = NULL;
 	gint64 org = venture_entity_get_organization_id(bank);
 	if (stored != NULL) *stored = FALSE;
+	if (held_back != NULL) *held_back = FALSE;
 	g_object_get(bank, "currency", &currency, NULL);
 	g_object_get(statement, "period-start", &start, "period-end", &end, NULL);
 	if (date == NULL || amount_text == NULL || *amount_text == '\0')
@@ -965,6 +977,9 @@ import_line(VentureBankMatchService *self, VentureEntity *bank, VentureEntity *s
 	g_object_set(transaction, "statement-id", venture_entity_get_id(statement), "bank-account-id", venture_entity_get_id(bank),
 		"date", date, "amount", amount, "description", description != NULL && *description ? description : "Bank transaction",
 		"reference", reference, "external-id", external, "external-key", key, "state", "unmatched", NULL);
+	/* A caller that can go on without the line is told; any other is refused. */
+	if (held_back != NULL && !in_reconciled_period(self, transaction, &covered, error)) return FALSE;
+	if (covered) { *held_back = TRUE; return TRUE; }
 	if (!unlocked(self, transaction, error)) return FALSE;
 	if (!save_owned(self, transaction, actor, error)) return FALSE;
 	if (stored != NULL) *stored = TRUE;
@@ -1078,7 +1093,7 @@ import_statement(VentureBankMatchService *self, VentureEntity *bank, JsonObject 
 			{ refuse(error, "CSV row is missing mapped columns"); return NULL; }
 			amount_text = csv_amount_text(line, n, a, debit, credit, locale);
 			if (!import_line(self, bank, statement, line[d], amount_text, cell(line, n, m), cell(line, n, r),
-				cell(line, n, x), df, !g_strcmp0(sign, "invert"), stamps, &stored, actor, error)) return NULL;
+				cell(line, n, x), df, !g_strcmp0(sign, "invert"), stamps, &stored, NULL, actor, error)) return NULL;
 			if (stored) count++;
 		}
 	}
@@ -1098,7 +1113,7 @@ import_statement(VentureBankMatchService *self, VentureEntity *bank, JsonObject 
 			memo = ofx_value(block, "MEMO"); ref = ofx_value(block, "CHECKNUM"); id = ofx_value(block, "FITID");
 			{
 				gboolean stored = FALSE;
-				if (!import_line(self, bank, statement, date, amount, memo, ref, id, "ofx", FALSE, stamps, &stored, actor, error))
+				if (!import_line(self, bank, statement, date, amount, memo, ref, id, "ofx", FALSE, stamps, &stored, NULL, actor, error))
 					return NULL;
 				if (stored) count++;
 			}
@@ -2302,7 +2317,7 @@ import_feed(VentureBankMatchService *self, VentureEntity *bank, JsonObject *args
 	g_autofree gchar *currency = NULL, *hash = NULL;
 	g_autoptr(VentureEntity) statement = NULL;
 	g_autoptr(ImportStamps) stamps = g_new0(ImportStamps, 1);
-	guint i, count = 0;
+	guint i, count = 0, held = 0;
 	if (node == NULL || !JSON_NODE_HOLDS_ARRAY(node) || start == NULL || end == NULL)
 	{
 		refuse(error, "feed import needs transactions and a period");
@@ -2325,7 +2340,7 @@ import_feed(VentureBankMatchService *self, VentureEntity *bank, JsonObject *args
 	for (i = 0; i < json_array_get_length(lines); i++)
 	{
 		JsonObject *row = json_array_get_object_element(lines, i);
-		gboolean stored = FALSE;
+		gboolean stored = FALSE, held_back = FALSE;
 		const gchar *date, *amount, *description, *reference, *external;
 		if (row == NULL)
 		{
@@ -2337,10 +2352,22 @@ import_feed(VentureBankMatchService *self, VentureEntity *bank, JsonObject *args
 		description = venture_json_object_get_string(row, "description", "Bank transaction");
 		reference = venture_json_object_get_string(row, "reference", NULL);
 		external = venture_json_object_get_string(row, "external_id", NULL);
-		if (!import_line(self, bank, statement, date, amount, description, reference, external, "%Y-%m-%d", FALSE, stamps, &stored, actor, error))
+		if (!import_line(self, bank, statement, date, amount, description, reference, external, "%Y-%m-%d", FALSE, stamps, &stored, &held_back, actor, error))
 			return NULL;
 		if (stored) count++;
+		if (held_back)
+		{
+			/* The bank reported it after its period was reconciled. That
+			 * evidence stands, and every other line still comes in: this
+			 * one is offered again by each sync until the period is
+			 * reopened. */
+			held++;
+			g_warning("bank feed: a transaction dated %s on bank account %" G_GINT64_FORMAT
+				" falls in a reconciled period and was not imported", date, venture_entity_get_id(bank));
+		}
 	}
+	/* Read back by the bank feed service, which keeps the connection's status. */
+	json_object_set_int_member(args, "held_back", held);
 	if (count == 0)
 	{
 		venture_database_turn_take(self->database);

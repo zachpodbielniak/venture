@@ -156,17 +156,19 @@ bankfeed_ui(HtmxRequest *request, GHashTable *params, gpointer data)
 		g_string_append(content, "</div>");
 		return venture_web_html_response(venture_web_page(self, request, "/bankfeed", "Bank feeds", content->str), 200);
 	}
-	g_string_append(content, "<table><thead><tr><th>Name</th><th>Provider</th><th></th></tr></thead><tbody>");
+	g_string_append(content, "<table><thead><tr><th>Name</th><th>Provider</th><th>Status</th><th></th></tr></thead><tbody>");
 	for (i = 0; i < rows->len; i++)
 	{
 		VentureEntity *row = g_ptr_array_index(rows, i);
-		g_autofree gchar *name = NULL, *provider = NULL;
-		g_object_get(row, "name", &name, "provider", &provider, NULL);
+		g_autofree gchar *name = NULL, *provider = NULL, *status = NULL;
+		g_object_get(row, "name", &name, "provider", &provider, "status", &status, NULL);
 		g_string_append_printf(content, "<tr><td><a href=\"/e/bank_connection/%" G_GINT64_FORMAT "\">",
 			venture_entity_get_id(row));
 		venture_html_escape_append(content, name);
 		g_string_append_printf(content, "</a> · <a href=\"/bankfeed/%" G_GINT64_FORMAT "/settings\">Settings</a></td><td>", venture_entity_get_id(row));
 		venture_html_escape_append(content, provider);
+		g_string_append(content, "</td><td>");
+		venture_html_escape_append(content, status);
 		g_string_append_printf(content, "</td><td><form method=\"post\" action=\"/bankfeed/%" G_GINT64_FORMAT "/sync\">"
 			"<input type=\"hidden\" name=\"action\" value=\"sync\"><button>Sync</button></form></td></tr>",
 			venture_entity_get_id(row));
