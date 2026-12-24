@@ -263,6 +263,104 @@ portal_price(Fixture *f, const gchar *plan_name, const gchar *code, const gchar 
 	return venture_entity_get_id(VENTURE_ENTITY(price));
 }
 
+static VentureEntity *
+draft_invoice(Fixture *f, const gchar *number)
+{
+	VentureEntity *invoice = g_object_new(VENTURE_TYPE_INVOICE, "organization-id", f->org, "number", number,
+		"company-id", f->company, NULL);
+	save(f, invoice);
+	return invoice;
+}
+
+static void
+void_invoice(Fixture *f, VentureEntity *invoice)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GDateTime) now = venture_time_now();
+	g_assert_true(venture_settlement_service_transition(venture_settlement_service_get(f->db),
+		VENTURE_INVOICE(invoice), "void", now, NULL, &error));
+	g_assert_no_error(error);
+}
+
+/* The portal listed every invoice of the customer's: one still being
+ * written, and one voided before it was ever sent, as well as those they
+ * had received. */
+static void
+test_unsent_invoices(Fixture *f, gconstpointer data)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureWebServer) server = NULL;
+	g_autoptr(VentureEntity) access = NULL, live = NULL, cancelled = NULL, draft = NULL, never = NULL;
+	g_autoptr(GPtrArray) invoices = NULL;
+	g_autofree gchar *dir = g_dir_make_tmp("venture-portal-XXXXXX", NULL);
+	g_autofree gchar *token = NULL, *path = NULL, *body = NULL;
+	VentureActor actor;
+	(void)data;
+	actor_init(&actor);
+	live = issued_invoice(f, f->company, "INV-LIVE", "10 USD");
+	cancelled = issued_invoice(f, f->company, "INV-CANCELLED", "20 USD");
+	void_invoice(f, cancelled);
+	draft = draft_invoice(f, "INV-DRAFT");
+	never = draft_invoice(f, "INV-NEVER");
+	void_invoice(f, never);
+	access = venture_portal_service_invite(venture_portal_service_get(f->db), f->org, f->company, "a@b.c", &actor, &error);
+	g_assert_no_error(error);
+	g_object_get(access, "token", &token, NULL);
+	invoices = venture_portal_service_invoices(venture_portal_service_get(f->db), VENTURE_CUSTOMER_PORTAL_ACCESS(access), &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(invoices->len, ==, 2);
+	g_object_set(f->config, "state-dir", dir, "server-bind-address", "127.0.0.1",
+		"server-port", (gint64)0, "security-require-auth", FALSE, NULL);
+	server = venture_web_server_new(f->context, &error);
+	g_assert_true(venture_web_server_start(server, &error));
+	path = g_strdup_printf("/portal/%s", token);
+	g_assert_cmpuint(http_request(server, "GET", path, NULL, &body), ==, 200);
+	g_assert_nonnull(strstr(body, "INV-LIVE</td>"));
+	g_assert_nonnull(strstr(body, "INV-CANCELLED (void)</td>"));
+	g_assert_null(strstr(body, "INV-DRAFT"));
+	g_assert_null(strstr(body, "INV-NEVER"));
+	venture_web_server_stop(server);
+	venture_test_remove_tree(dir);
+}
+
+/* An invitation with no company, or one that is not there, made a working
+ * link for company 0: every record that names no company. */
+static void
+test_no_company(Fixture *f, gconstpointer data)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureEntity) company = venture_database_get(f->db, VENTURE_TYPE_COMPANY, f->other, NULL);
+	g_autoptr(VentureEntity) access = NULL;
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_CUSTOMER_PORTAL_ACCESS);
+	g_autofree gchar *token = NULL;
+	VentureActor actor;
+	gint64 wrong[3];
+	guint i;
+	(void)data;
+	actor_init(&actor);
+	g_assert_true(venture_database_delete(f->db, company, NULL, &error));
+	g_assert_no_error(error);
+	wrong[0] = 0;
+	wrong[1] = 987654;
+	wrong[2] = f->other;
+	for (i = 0; i < G_N_ELEMENTS(wrong); i++)
+	{
+		g_assert_null(venture_portal_service_invite(venture_portal_service_get(f->db), f->org, wrong[i], "a@b.c", &actor, &error));
+		g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
+		g_clear_error(&error);
+	}
+	g_assert_cmpint(venture_database_count(f->db, query, &error), ==, 0);
+	g_assert_no_error(error);
+	/* One made before that was refused opens nothing. */
+	access = venture_portal_service_invite(venture_portal_service_get(f->db), f->org, f->company, "a@b.c", &actor, &error);
+	g_assert_no_error(error);
+	g_object_get(access, "token", &token, NULL);
+	g_assert_true(venture_database_execute(f->db, "UPDATE customer_portal_accesses SET company_id = 0", NULL, &error));
+	g_assert_no_error(error);
+	g_assert_null(venture_portal_service_lookup(venture_portal_service_get(f->db), token, &error));
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND);
+}
+
 /* A subscription started yesterday, so a change today is inside its first period. */
 static gint64
 portal_subscribe(Fixture *f, gint64 company, gint64 price)
@@ -468,6 +566,8 @@ main(int argc, char **argv)
 	g_test_add("/portal/invite-pay-revoke", Fixture, NULL, setup, test_invite_pay_revoke, teardown);
 	g_test_add("/portal/http-isolation", Fixture, NULL, setup, test_http_isolation, teardown);
 	g_test_add("/portal/private-invitation", Fixture, NULL, setup, test_private_invitation, teardown);
+	g_test_add("/portal/unsent-invoices", Fixture, NULL, setup, test_unsent_invoices, teardown);
+	g_test_add("/portal/no-company", Fixture, NULL, setup, test_no_company, teardown);
 	g_test_add("/portal/subscriptions", Fixture, NULL, setup, test_subscriptions, teardown);
 	return g_test_run();
 }

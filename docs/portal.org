@@ -5,6 +5,8 @@
 /portal/:token= lists that customer's invoices. Pay opens Stripe Checkout; only a verified provider completion records a receipt through =VentureSettlementService=. Revoke ends access without deleting history.
 Unknown or revoked tokens return 404.
 
+A draft is not listed: it is not the customer's until it is issued. A voided invoice the customer had been sent stays listed, marked =(void)= and with nothing to pay; one voided before it was ever issued is not listed. The invoices shown under a subscription follow the same rule.
+
 * Checkout
 
 The customer page's Checkout action revalidates the invitation token and
@@ -15,7 +17,7 @@ an amount to the portal does not pay an invoice.
 
 * Invitations
 
-=POST /api/v1/customer_portal/invite= accepts =company_id= and =email= for the active organization and requires editor access. Configure =server.base_url= as the public HTTPS URL and enable/configure transactional mail. Invitation creation and outbox enqueue share one transaction; the private link is stored in a sensitive mail-body field and is delivered only by the mail transport. Neither the access token nor the private body appears in generic API, UI, audit or AI output. Unknown, revoked and module-disabled invitations return 404.
+=POST /api/v1/customer_portal/invite= accepts =company_id= and =email= for the active organization and requires editor access. Configure =server.base_url= as the public HTTPS URL and enable/configure transactional mail. Invitation creation and outbox enqueue share one transaction; the private link is stored in a sensitive mail-body field and is delivered only by the mail transport. Neither the access token nor the private body appears in generic API, UI, audit or AI output. Unknown, revoked and module-disabled invitations return 404. The company must exist, undeleted, in the active organization: without one the invitation is refused with 422, customer and supplier alike. A customer link once made without a company opens nothing and answers 404.
 
 * Subscriptions
 
