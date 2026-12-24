@@ -53,6 +53,8 @@ the destination; numeric IDs are never assumed to identify the same person or
 organization across databases. Retain a full database and file backup for
 whole-installation disaster recovery.
 
+A restore that does not find such an identity is refused and names it by type and UUID. A record that names a row deleted outright from the database cannot be archived either: the snapshot is refused, and a scheduled run fails, with "expense_claim #12 names user #4 in employee-id, which no longer exists". Correct that record first.
+
 Version 3 remains supported only for manual opening-ledger imports. Its account and journal fields are validated before any write; malformed dates, line arrays and debit/credit sides are rejected without changing the destination.
 Its document packs lack the relationships needed for historical restoration and
 remain refused, as do versions 1 and 2. Export a fresh version 4 snapshot from
@@ -146,6 +148,8 @@ a scratch copy of the file -- opening SQLite rewrites its header, and the
 retained artefact is never touched -- and running the same comparison for
 every organization, leaving out the backup module's own records and the
 audit trail, which the act of backing up writes after the copy is taken.
+
+The scratch database holds no users and no other organizations, so verifying an organization snapshot looks its external identities up in the live database, which is where a restore would need them. One that is gone since makes the verdict =mismatch= and is named in =mismatches=; the rest of the books are still compared.
 
 A series store copy cannot be tied to anything live -- the store has moved on since -- so verifying one recomputes its digest and then opens the file immutable (no lock, no journal, not one byte written, so the digest still matches afterwards) and runs SQLite's =integrity_check=. It ties when the file is whole and at a schema this build reads; the report carries =store_uuid=, =schema_version=, =integrity= and the =venues=, =instruments= and =current_rows= it holds. Verifying reads the whole file on the request that asked, as verifying an installation copy does.
 

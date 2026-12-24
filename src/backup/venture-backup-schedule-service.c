@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
 #include "db/venture-database-context-private.h"
+#include "backup/venture-backup-private.h"
 #include <glib/gstdio.h>
 #include <string.h>
 #include <errno.h>
@@ -717,6 +718,8 @@ verify_organization_snapshot(VentureBackupScheduleService *self, Comparison *c, 
 	g_autoptr(VentureDatabase) temporary = venture_database_new("sqlite://:memory:", error);
 	g_autoptr(VentureOrganization) destination = venture_organization_new();
 	g_autoptr(GPtrArray) types = NULL;
+	g_autoptr(GPtrArray) missing = g_ptr_array_new_with_free_func(g_free);
+	guint i;
 	if (temporary == NULL || !venture_database_migrate(temporary, venture_entity_registry_get_default(), error))
 		return FALSE;
 	types = archive_types(payload, error);
@@ -724,9 +727,12 @@ verify_organization_snapshot(VentureBackupScheduleService *self, Comparison *c, 
 		return FALSE;
 	g_object_set(destination, "name", "Backup verification", "legal-name", "Backup verification", NULL);
 	if (!venture_database_save(temporary, VENTURE_ENTITY(destination), NULL, error) ||
-		!venture_backup_service_restore(venture_backup_service_get(temporary),
-			venture_entity_get_id(VENTURE_ENTITY(destination)), payload, NULL, error))
+		!venture_backup_service_restore_for_verification(venture_backup_service_get(temporary),
+			venture_entity_get_id(VENTURE_ENTITY(destination)), payload, self->database, missing, error))
 		return FALSE;
+	/* The file is whole, but a restore of it here would be refused. */
+	for (i = 0; i < missing->len; i++)
+		mismatch(c, g_ptr_array_index(missing, i));
 	json_builder_set_member_name(c->builder, "organizations");
 	json_builder_begin_array(c->builder);
 	json_builder_begin_object(c->builder);
@@ -1004,7 +1010,7 @@ venture_backup_schedule_service_run(VentureBackupScheduleService *self, VentureB
 		if (!stamp(self, VENTURE_ENTITY(run), STATUS_SUCCEEDED, NULL, finished, actor, error))
 			return NULL;
 	}
-	fresh = venture_database_get(self->database, VENTURE_TYPE_BACKUP_SCHEDULE, venture_entity_get_id(VENTURE_ENTITY(schedule)), error);
+	fresh = venture_database_get_existing(self->database, VENTURE_TYPE_BACKUP_SCHEDULE, venture_entity_get_id(VENTURE_ENTITY(schedule)), error);
 	if (fresh == NULL)
 		return NULL;
 	g_object_set(fresh, "last-run-at", now, NULL);

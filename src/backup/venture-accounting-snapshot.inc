@@ -117,7 +117,7 @@ snapshot_export(VentureBackupService *self, gint64 org, GError **error)
 	if (venture_database_get_backend(self->database) == VENTURE_DATABASE_BACKEND_POSTGRES &&
 		!venture_database_execute(self->database, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", NULL, error))
 		goto fail;
-	organization = venture_database_get(self->database, VENTURE_TYPE_ORGANIZATION, org, error);
+	organization = venture_database_get_existing(self->database, VENTURE_TYPE_ORGANIZATION, org, error);
 	if (organization == NULL)
 		goto fail;
 	g_object_get(organization, "default-currency", &currency, "fiscal-year-start-month", &fiscal_month, NULL);
@@ -160,6 +160,7 @@ snapshot_export(VentureBackupService *self, gint64 org, GError **error)
 		{
 			g_autofree gchar *owned = NULL, *key = NULL;
 			g_autoptr(VentureEntity) target = NULL;
+			g_autoptr(GError) missing = NULL;
 			const gchar *reference = snapshot_reference(record, properties[j]->name, &owned);
 			gint64 id = 0;
 			GType type;
@@ -177,9 +178,19 @@ snapshot_export(VentureBackupService *self, gint64 org, GError **error)
 				refuse(error, "archive contains an unknown reference type");
 				goto fail;
 			}
-			target = venture_database_get(self->database, type, id, error);
+			target = venture_database_get(self->database, type, id, &missing);
 			if (target == NULL)
+			{
+				/* An absent row is no error of its own, and a backup that
+				 * fails has to say which record cannot be archived. */
+				if (missing != NULL)
+					g_propagate_error(error, g_steal_pointer(&missing));
+				else
+					g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION,
+						"%s #%" G_GINT64_FORMAT " names %s #%" G_GINT64_FORMAT " in %s, which no longer exists",
+						venture_entity_get_entity_name(record), venture_entity_get_id(record), reference, id, properties[j]->name);
 				goto fail;
+			}
 			source_org = venture_entity_get_organization_id(target);
 			if (snapshot_type_allowed(reference) && (source_org == org || source_org == 0))
 				snapshot_add(target, rows, index);
@@ -534,9 +545,34 @@ snapshot_projections(GPtrArray *rows, GError **error)
 	return TRUE;
 }
 
+/*
+ * The record an archive's external identity names, by UUID, in @database;
+ * %NULL with no error when it has none. Only its existence and ID are used,
+ * so the lookup is the server's own: a reader who may not list users must
+ * not turn a user who exists into one who does not.
+ */
+static VentureEntity *
+snapshot_external(VentureDatabase *database, GType type, const gchar *uuid, GError **error)
+{
+	g_autoptr(VentureAccessScope) internal = venture_access_policy_enter(venture_database_get_access_policy(database), NULL);
+	g_autoptr(VentureQuery) query = venture_query_new(type);
+	venture_query_set_include_deleted(query, TRUE);
+	if (!venture_query_add_filter_string(query, "uuid", VENTURE_FILTER_OP_EQ, uuid, error))
+		return NULL;
+	return venture_database_find_one(database, query, error);
+}
+
+/*
+ * Restores @archive into @org. A real restore looks its external identities
+ * up in the destination and refuses one that is not there. A verification
+ * restores into a scratch database that holds no users and no other
+ * organizations, so it names the live database in @live: they are
+ * looked up there, which is where a real restore would need them, and one
+ * that is gone is described in @missing instead of ending the comparison.
+ */
 static gboolean
 snapshot_restore(VentureBackupService *self, gint64 org, JsonObject *archive,
-	const VentureActor *actor, GError **error)
+	VentureDatabase *live, GPtrArray *missing, const VentureActor *actor, GError **error)
 {
 	VentureEntityRegistry *registry = venture_entity_registry_get_default();
 	g_autoptr(GPtrArray) originals = g_ptr_array_new_with_free_func(g_object_unref);
@@ -570,7 +606,7 @@ snapshot_restore(VentureBackupService *self, gint64 org, JsonObject *archive,
 		return FALSE;
 	if (!venture_database_begin(self->database, error))
 		return FALSE;
-	organization = venture_database_get(self->database, VENTURE_TYPE_ORGANIZATION, org, error);
+	organization = venture_database_get_existing(self->database, VENTURE_TYPE_ORGANIZATION, org, error);
 	if (organization == NULL)
 		goto fail;
 	organization_version = venture_entity_get_version(organization);
@@ -616,7 +652,7 @@ snapshot_restore(VentureBackupService *self, gint64 org, JsonObject *archive,
 		gint64 id;
 		GType type;
 		g_autofree gchar *key = NULL;
-		g_autoptr(VentureQuery) query = NULL;
+		g_autoptr(GError) lookup = NULL;
 		g_autoptr(VentureEntity) target = NULL;
 		if (!JSON_NODE_HOLDS_OBJECT(node))
 		{
@@ -640,12 +676,24 @@ snapshot_restore(VentureBackupService *self, gint64 org, JsonObject *archive,
 			refuse(error, "duplicate archive identity");
 			goto fail;
 		}
-		query = venture_query_new(type);
-		venture_query_set_include_deleted(query, TRUE);
-		venture_query_add_filter_string(query, "uuid", VENTURE_FILTER_OP_EQ, uuid, NULL);
-		target = venture_database_find_one(self->database, query, error);
-		if (target == NULL)
+		target = snapshot_external(live != NULL ? live : self->database, type, uuid, &lookup);
+		if (target == NULL && lookup != NULL)
+		{
+			g_propagate_error(error, g_steal_pointer(&lookup));
 			goto fail;
+		}
+		if (target == NULL && live == NULL)
+		{
+			g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION,
+				"The archive refers to %s %s, which does not exist here; it must exist before the archive can be restored", name, uuid);
+			goto fail;
+		}
+		if (target == NULL)
+		{
+			/* A stand-in with the archived ID lets the books be compared. */
+			g_ptr_array_add(missing, g_strdup_printf("%s %s: named by the archive, no longer in this database", name, uuid));
+			target = g_object_new(type, "id", id, "uuid", uuid, NULL);
+		}
 		g_hash_table_insert(mapping, g_steal_pointer(&key), target);
 		g_ptr_array_add(external_rows, g_steal_pointer(&target));
 	}
