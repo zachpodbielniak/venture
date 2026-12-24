@@ -265,6 +265,86 @@ test_tax_not_in_balances(Fixture *f, gconstpointer data)
 	g_assert_true(seen);
 }
 
+static guint
+tax_rows_in(Fixture *f, gint64 asset_id, VentureScheduleState wanted)
+{
+	g_autoptr(GPtrArray) rows = rows_of(f, VENTURE_TYPE_TAX_DEPRECIATION_ENTRY);
+	guint i, count = 0;
+	for (i = 0; i < rows->len; i++)
+	{
+		gint64 owner = 0;
+		VentureScheduleState state;
+		g_object_get(g_ptr_array_index(rows, i), "asset-id", &owner, "state", &state, NULL);
+		if (owner == asset_id && state == wanted)
+			count++;
+	}
+	return count;
+}
+
+/* Disposing of an asset ended its book schedule but not its tax one, and
+ * the next tax run refused over the gone asset -- for every asset. */
+static void
+test_disposal_ends_tax_schedule(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureEntity) gone = asset(f, "GONE");
+	g_autoptr(VentureEntity) kept = NULL;
+	g_autoptr(VentureEntity) current = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *sql = NULL;
+	VentureAssetService *service = venture_asset_service_get(f->db);
+	gint64 gone_id, kept_id, kept_expense = 0;
+	(void)data;
+	place(f, gone);
+	gone_id = venture_entity_get_id(gone);
+	kept = VENTURE_ENTITY(g_object_new(VENTURE_TYPE_FIXED_ASSET, NULL));
+	{
+		g_autoptr(VentureMoney) cost = venture_money_new_for_currency(240000, "USD");
+		g_autoptr(VentureMoney) salvage = venture_money_new_zero("USD");
+		g_autoptr(GDateTime) date = g_date_time_new_utc(2026, 1, 1, 0, 0, 0);
+		gint64 asset_account = 0, accumulated = 0;
+		g_object_get(gone, "asset-account-id", &asset_account,
+			"accumulated-depreciation-account-id", &accumulated,
+			"depreciation-expense-account-id", &kept_expense, NULL);
+		g_object_set(kept, "organization-id", f->org, "name", "Kept", "tag", "KEPT", "cost", cost,
+			"salvage-value", salvage, "useful-life-months", (gint64)24, "tax-useful-life-months", (gint64)12,
+			"acquired-at", date, "in-service-at", date, "asset-account-id", asset_account,
+			"accumulated-depreciation-account-id", accumulated,
+			"depreciation-expense-account-id", kept_expense, NULL);
+		save(f, kept);
+	}
+	place(f, kept);
+	kept_id = venture_entity_get_id(kept);
+	g_assert_cmpint(venture_asset_service_run_tax_period(service, "2026-01", f->org, FALSE, NULL, &error), ==, 2);
+	g_assert_no_error(error);
+	current = venture_database_get(f->db, VENTURE_TYPE_FIXED_ASSET, gone_id, &error);
+	g_assert_true(venture_entity_set_field_from_string(current, "disposed-at", "2026-02-01", &error));
+	g_assert_true(venture_entity_set_field_from_string(current, "disposal-proceeds", "0 USD", &error));
+	g_assert_true(venture_asset_service_dispose(service, current, FALSE, NULL, &error));
+	g_assert_no_error(error);
+	g_assert_cmpuint(tax_rows_in(f, gone_id, VENTURE_SCHEDULE_STATE_SCHEDULED), ==, 0);
+	g_assert_cmpuint(tax_rows_in(f, gone_id, VENTURE_SCHEDULE_STATE_SKIPPED), ==, 11);
+	g_assert_cmpuint(tax_rows_in(f, gone_id, VENTURE_SCHEDULE_STATE_POSTED), ==, 1);
+	/* The other asset's schedule goes on. */
+	g_assert_cmpint(venture_asset_service_run_tax_period(service, "2026-02", f->org, FALSE, NULL, &error), ==, 1);
+	g_assert_no_error(error);
+
+	/* Rows left scheduled by a disposal made before this rule: the run
+	 * passes over them and ends them, a dry run only passes over them. */
+	sql = g_strdup_printf("UPDATE tax_depreciation_entries SET state = (SELECT state FROM tax_depreciation_entries"
+		" WHERE asset_id = %" G_GINT64_FORMAT " AND period = '2026-03') WHERE asset_id = %" G_GINT64_FORMAT
+		" AND period = '2026-03'", kept_id, gone_id);
+	g_assert_true(venture_database_execute(f->db, sql, NULL, &error));
+	g_assert_no_error(error);
+	g_assert_cmpuint(tax_rows_in(f, gone_id, VENTURE_SCHEDULE_STATE_SCHEDULED), ==, 1);
+	g_assert_cmpint(venture_asset_service_run_tax_period(service, "2026-03", f->org, TRUE, NULL, &error), ==, 1);
+	g_assert_no_error(error);
+	g_assert_cmpuint(tax_rows_in(f, gone_id, VENTURE_SCHEDULE_STATE_SCHEDULED), ==, 1);
+	g_assert_cmpint(venture_asset_service_run_tax_period(service, "2026-03", f->org, FALSE, NULL, &error), ==, 1);
+	g_assert_no_error(error);
+	g_assert_cmpuint(tax_rows_in(f, gone_id, VENTURE_SCHEDULE_STATE_SCHEDULED), ==, 0);
+	g_assert_cmpuint(tax_rows_in(f, kept_id, VENTURE_SCHEDULE_STATE_POSTED), ==, 3);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -273,5 +353,6 @@ main(int argc, char **argv)
 	g_test_add("/assets/tax-book-flag", Fixture, NULL, setup, test_tax_does_not_post_to_book, teardown);
 	g_test_add("/assets/tax-declining", Fixture, NULL, setup, test_declining_tax, teardown);
 	g_test_add("/assets/tax-not-in-balances", Fixture, NULL, setup, test_tax_not_in_balances, teardown);
+	g_test_add("/assets/tax-ends-with-asset", Fixture, NULL, setup, test_disposal_ends_tax_schedule, teardown);
 	return g_test_run();
 }

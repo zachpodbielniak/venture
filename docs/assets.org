@@ -88,7 +88,9 @@ debits proceeds to the chosen cash account, and recognizes the difference
 as gain or loss. =write-off= performs the same operation with zero proceeds.
 The disposal date cannot precede service or posted depreciation, and its
 period must be open. The journal, terminal asset state and skipped future
-schedule rows commit together. Posted history is retained.
+schedule rows commit together, in both the book and the tax schedule. Posted history is retained.
+
+An asset disposed of by an earlier version may still have scheduled tax rows. =run-tax-period= marks each =skipped= as its month comes up, says so in the log, and posts the other assets' rows; a dry run leaves them alone and does not count them. Any other bad row (a missing account, an asset moved to another organization) still refuses the month, as the book run does.
 
 Generic writes cannot change an asset's lifecycle status or rewrite a
 placed asset. They name =VentureAssetService= in the refusal. Deletion,
