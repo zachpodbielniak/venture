@@ -12850,6 +12850,12 @@ venture_web_append_related(
 			                   own_name))
 				continue;
 
+			/* Listing what points here through a sensitive reference
+			 * would say what that reference holds. */
+			if (0 != (venture_field_spec_get_flags(spec) &
+			          VENTURE_COLUMN_FLAG_SENSITIVE))
+				continue;
+
 			query = venture_query_new(types[i]);
 			venture_query_set_limit(query, 50);
 

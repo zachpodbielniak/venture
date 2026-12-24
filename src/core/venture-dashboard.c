@@ -441,7 +441,8 @@ venture_widget_build_query(
 		name = ('-' == order[0]) ? order + 1 : order;
 		property = venture_entity_column_to_property(name);
 
-		if (!venture_query_add_order(query, property, direction, error))
+		if (!venture_query_check_caller_field(query, property, error) ||
+		    !venture_query_add_order(query, property, direction, error))
 			return NULL;
 	}
 
@@ -646,7 +647,11 @@ venture_widget_find_spec(
 
 		spec = g_ptr_array_index(specs, i);
 
-		if (0 == g_strcmp0(venture_field_spec_get_name(spec), property))
+		/* A sensitive field is no field to a widget: a breakdown by one
+		 * or a list dated by one would show what it holds. */
+		if ((0 == g_strcmp0(venture_field_spec_get_name(spec), property)) &&
+		    (0 == (venture_field_spec_get_flags(spec) &
+		           VENTURE_COLUMN_FLAG_SENSITIVE)))
 			return spec;
 	}
 
@@ -685,9 +690,7 @@ venture_widget_choose_columns(
 			g_strstrip(names[i]);
 			spec = venture_widget_find_spec(specs, names[i]);
 
-			if ((NULL != spec) &&
-			    (0 == (venture_field_spec_get_flags(spec) &
-			           VENTURE_COLUMN_FLAG_SENSITIVE)))
+			if (NULL != spec)
 				g_ptr_array_add(chosen, spec);
 		}
 
@@ -825,7 +828,8 @@ venture_widget_kind_count(
 
 		property = venture_entity_column_to_property(field);
 
-		if (!venture_query_set_date_range(query, property, period, error))
+		if (!venture_query_check_caller_field(query, property, error) ||
+		    !venture_query_set_date_range(query, property, period, error))
 			return NULL;
 	}
 

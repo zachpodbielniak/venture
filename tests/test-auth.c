@@ -7807,6 +7807,50 @@ test_orgaccess_account_only(ServerFixture *fixture, gconstpointer user_data)
 	g_assert_true(venture_user_check_password(VENTURE_USER(user), "new-long-password"));
 }
 
+/*
+ * What breaks if this regresses: a contact's page lists the unfinished
+ * personal-link answers bound to it, which is what the sensitive reference on
+ * the draft exists not to say.
+ */
+static void
+test_auth_related_skips_sensitive_references(
+	ServerFixture	*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(VentureEntity) contact = NULL;
+	g_autofree gchar *cookie = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *body = NULL;
+	g_autofree gchar *sql = NULL;
+	g_autoptr(GError) error = NULL;
+	gint64 org;
+
+	(void)user_data;
+
+	org = venture_context_get_default_organization_id(fixture->context);
+	contact = g_object_new(VENTURE_TYPE_CONTACT, "name", "Bound",
+	                       "organization-id", org, NULL);
+	g_assert_true(venture_database_save(fixture->database, contact, NULL, NULL));
+
+	/* Only the forms service may write a draft; this is one it wrote. */
+	sql = g_strdup_printf("INSERT INTO form_drafts (uuid, organization_id,"
+		" version, created_at, updated_at, form_id, version_id, name, contact_id)"
+		" VALUES ('bound-draft', %" G_GINT64_FORMAT ", 1, '2026-01-01T00:00:00Z',"
+		" '2026-01-01T00:00:00Z', 1, 1, 'Draft', %" G_GINT64_FORMAT ")", org,
+		venture_entity_get_id(contact));
+	venture_database_execute(fixture->database, sql, NULL, &error);
+	g_assert_no_error(error);
+
+	server_fixture_create_user(fixture, "related-owner", "password",
+	                           VENTURE_USER_ROLE_OWNER, NULL);
+	cookie = server_fixture_login(fixture, "related-owner", "password");
+	path = g_strdup_printf("/e/contact/%" G_GINT64_FORMAT,
+	                       venture_entity_get_id(contact));
+	g_assert_cmpuint(server_fixture_request(fixture, "GET", path, cookie, NULL,
+		&body, NULL), ==, 200);
+	g_assert_null(strstr(body, "/e/form_draft/"));
+}
+
 static GError *
 orgaccess_export_veto(VentureAccessPolicy *policy, gpointer actor, const gchar *action, VentureEntity *entity, gpointer data)
 {
@@ -10655,6 +10699,7 @@ main(
 	g_test_add("/auth/telephony-routes", ServerFixture, NULL, server_fixture_set_up, test_auth_telephony_routes, server_fixture_tear_down);
 	g_test_add("/auth/inbox-routes", ServerFixture, NULL, server_fixture_set_up, test_auth_inbox_routes, server_fixture_tear_down);
 	g_test_add("/auth/ai-messages-routes", ServerFixture, NULL, server_fixture_set_up, test_auth_ai_messages_routes, server_fixture_tear_down);
+	g_test_add("/auth/related-skips-sensitive-references", ServerFixture, NULL, server_fixture_set_up, test_auth_related_skips_sensitive_references, server_fixture_tear_down);
 	g_test_add("/auth/settings-routes", ServerFixture, NULL, server_fixture_set_up, test_auth_settings_routes, server_fixture_tear_down);
 	return g_test_run();
 }

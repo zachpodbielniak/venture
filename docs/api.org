@@ -768,7 +768,9 @@ consumer that does not understand minor units still reports the right figure:
 
 Fields flagged sensitive — password hashes, token secrets, tax identifiers —
 are omitted entirely rather than nulled, so a client cannot tell "unset" from
-"withheld".
+"withheld". Nor can one be named in a filter, an =order= or a =period_field=:
+that is =403=, the same whatever is stored, because a comparison reads a value
+as surely as a response does.
 
 * Errors
 
