@@ -135,6 +135,7 @@ then attachments.
 
 A source id already imported by this batch or by an earlier batch of
 the same vendor that was not rolled back is =matched= to that record;
+a company or contact [[file:dedupe.org][merged]] into another since then is matched to the record that was kept;
 each row carries its batch's =source=, because HubSpot and Zoho CRM both
 number records and a Zoho account 101 is not a HubSpot company 101. Otherwise companies are
 matched against live companies by normalised domain, website or email,

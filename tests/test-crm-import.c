@@ -1022,6 +1022,58 @@ test_source_ids_scoped_by_vendor(Fixture *f, gconstpointer data)
 	}
 }
 
+/*
+ * The same export imported again after its company and contact were merged
+ * into others: the rows match the records that were kept, and what the new
+ * export adds hangs on them. Breaks if a row resolves to the merged-away
+ * record: it is deleted, the reference is refused and the batch with it.
+ */
+static void
+test_reimport_after_merge(Fixture *f, gconstpointer data)
+{
+	g_autoptr(JsonObject) payload = manifest(f, "hubspot", hubspot_files, NULL, NULL);
+	g_autoptr(VentureEntity) first = preview(f, payload);
+	g_autoptr(VentureEntity) second = NULL;
+	g_autoptr(VentureEntity) acme = NULL, bob = NULL, merged = NULL, now = NULL, zelda = NULL;
+	g_autoptr(VentureEntity) keep = VENTURE_ENTITY(venture_company_new());
+	g_autoptr(VentureEntity) kept_bob = VENTURE_ENTITY(venture_contact_new());
+	g_autoptr(GError) error = NULL;
+	JsonObject *csv;
+	g_autofree gchar *contacts = NULL;
+	(void)data;
+	import(f, first);
+	acme = record_of(f, first, "company", "101", VENTURE_TYPE_COMPANY);
+	bob = record_of(f, first, "contact", "202", VENTURE_TYPE_CONTACT);
+	g_object_set(keep, "name", "Acme Holdings", "organization-id", f->org, NULL);
+	g_assert_true(venture_database_save(f->db, keep, NULL, &error));
+	g_object_set(kept_bob, "name", "Robert Brown", "organization-id", f->org, NULL);
+	g_assert_true(venture_database_save(f->db, kept_bob, NULL, &error));
+	merged = venture_dedupe_service_merge_records(venture_dedupe_service_get(f->db), "company",
+		venture_entity_get_id(keep), venture_entity_get_id(acme), NULL, &error);
+	g_assert_no_error(error);
+	g_clear_object(&merged);
+	merged = venture_dedupe_service_merge_records(venture_dedupe_service_get(f->db), "contact",
+		venture_entity_get_id(kept_bob), venture_entity_get_id(bob), NULL, &error);
+	g_assert_no_error(error);
+	/* A person who joined Acme since the first export. */
+	csv = json_object_get_object_member(payload, "csv");
+	{
+		const gchar *text = json_object_get_string_member(csv, "contacts");
+		contacts = g_strconcat(text, g_str_has_suffix(text, "\n") ? "" : "\n",
+			"299,Zelda,Zimmer,zelda@acme.example,,101,Buyer,Jane Doe,2025-04-01 09:00\n", NULL);
+		json_object_set_string_member(csv, "contacts", contacts);
+	}
+	second = preview(f, payload);
+	import(f, second);
+	now = record_of(f, second, "company", "101", VENTURE_TYPE_COMPANY);
+	g_assert_cmpint(venture_entity_get_id(now), ==, venture_entity_get_id(keep));
+	g_clear_object(&now);
+	now = record_of(f, second, "contact", "202", VENTURE_TYPE_CONTACT);
+	g_assert_cmpint(venture_entity_get_id(now), ==, venture_entity_get_id(kept_bob));
+	zelda = record_of(f, second, "contact", "299", VENTURE_TYPE_CONTACT);
+	g_assert_cmpint(int_of(zelda, "company-id"), ==, venture_entity_get_id(keep));
+}
+
 static gint64
 scalar(VentureDatabase *db, const gchar *sql)
 {
@@ -1324,6 +1376,7 @@ main(int argc, char **argv)
 	g_test_add("/crm-import/generic-write", Fixture, NULL, setup, test_generic_write_refused, teardown);
 	g_test_add("/crm-import/import-atomic", Fixture, NULL, setup, test_import_atomic, teardown);
 	g_test_add("/crm-import/source-ids-scoped-by-vendor", Fixture, NULL, setup, test_source_ids_scoped_by_vendor, teardown);
+	g_test_add("/crm-import/reimport-after-merge", Fixture, NULL, setup, test_reimport_after_merge, teardown);
 	g_test_add("/crm-import/migration", Fixture, NULL, setup, test_migration, teardown);
 	g_test_add("/crm-import/surfaces", Fixture, NULL, setup, test_surfaces, teardown);
 	return g_test_run();
