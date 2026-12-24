@@ -363,9 +363,21 @@ VentureMailMessage *venture_sequence_mail_build(VentureDatabase *database, Ventu
 		"attachments", venture_string_is_empty(attachments) ? NULL : attachments,
 		"idempotency-key", key, NULL);
 }
-gboolean venture_sequence_mail_enqueue(VentureDatabase *database, VentureEntity *delivery,
-	const VentureActor *actor, GError **error)
+/* Whether a refusal can be the message's own fault. While the attachment
+ * directory is unset or unmounted every document is refused, and that must
+ * not end each recipient's sequence. */
+static gboolean storage_ready(VentureDatabase *database, VentureMailMessage *message)
 {
+	g_autofree gchar *refs = string(VENTURE_ENTITY(message), "attachments"), *root = NULL;
+	if (refs == NULL || *refs == '\0' || g_strcmp0(refs, "[]") == 0) return TRUE;
+	g_object_get(venture_database_get_mail_outbox(database), "attachment-root", &root, NULL);
+	return root != NULL && g_file_test(root, G_FILE_TEST_IS_DIR);
+}
+
+gboolean venture_sequence_mail_enqueue(VentureDatabase *database, VentureEntity *delivery,
+	const VentureActor *actor, gchar **refused, GError **error)
+{
+	g_autoptr(GError) failure = NULL;
 	SequenceMail *self = state(database);
 	g_autoptr(VentureMailMessage) message = NULL, queued = NULL;
 	if (choice(delivery, "channel") != 0 || choice(delivery, "state") != 0 ||
@@ -373,9 +385,46 @@ gboolean venture_sequence_mail_enqueue(VentureDatabase *database, VentureEntity 
 	message = venture_sequence_mail_build(database, delivery, error);
 	if (message == NULL) return FALSE;
 	self->enqueuing = delivery;
-	queued = venture_mail_outbox_enqueue(venture_database_get_mail_outbox(database), message, actor, error);
+	queued = venture_mail_outbox_enqueue(venture_database_get_mail_outbox(database), message, actor, &failure);
 	self->enqueuing = NULL;
-	return queued != NULL;
+	if (queued != NULL) return TRUE;
+	if (refused != NULL && g_error_matches(failure, VENTURE_ERROR, VENTURE_ERROR_VALIDATION) && storage_ready(database, message))
+		*refused = g_strdup(failure->message);
+	g_propagate_error(error, g_steal_pointer(&failure));
+	return FALSE;
+}
+
+/* One retained delivery: settled when its message exists, queued when it
+ * may go now, failed when the outbox refuses it. */
+static gboolean recover_one(VentureDatabase *database, gint64 organization, VentureEntity *delivery, GDateTime *now,
+	const VentureActor *actor, GError **error)
+{
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_MAIL_MESSAGE);
+	g_autoptr(VentureEntity) message = NULL;
+	g_autoptr(GError) failure = NULL;
+	g_autofree gchar *key = delivery_key(delivery), *refused = NULL;
+	gboolean defer = FALSE;
+	venture_query_set_organization(query, organization);
+	venture_query_add_filter_string(query, "idempotency-key", VENTURE_FILTER_OP_EQ, key, NULL);
+	message = venture_database_find_one(database, query, &failure);
+	if (failure != NULL) {
+		g_propagate_error(error, g_steal_pointer(&failure));
+		return FALSE;
+	}
+	if (message != NULL) return settle(state(database), venture_entity_get_id(message), error);
+	if (!venture_sequence_delivery_eligible(database, delivery, now, &defer, &failure)) {
+		if (g_error_matches(failure, VENTURE_ERROR, VENTURE_ERROR_VALIDATION) ||
+			g_error_matches(failure, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND)) return TRUE;
+		g_propagate_error(error, g_steal_pointer(&failure));
+		return FALSE;
+	}
+	if (defer || venture_sequence_mail_enqueue(database, delivery, actor, &refused, &failure)) return TRUE;
+	if (refused == NULL) {
+		g_propagate_error(error, g_steal_pointer(&failure));
+		return FALSE;
+	}
+	g_object_set(delivery, "state", 2, "error", refused, NULL);
+	return venture_database_save(database, delivery, actor, error);
 }
 
 gboolean venture_sequence_mail_recover(VentureDatabase *database, gint64 organization, GDateTime *now,
@@ -383,6 +432,7 @@ gboolean venture_sequence_mail_recover(VentureDatabase *database, gint64 organiz
 {
 	g_autoptr(VentureQuery) query = NULL;
 	g_autoptr(GPtrArray) pending = NULL;
+	g_autoptr(GError) first = NULL;
 	guint i;
 	if (!venture_entity_registry_lookup(venture_entity_registry_get_default(), "mail_message")) return TRUE;
 	query = venture_query_new(VENTURE_TYPE_SEQUENCE_DELIVERY);
@@ -394,28 +444,15 @@ gboolean venture_sequence_mail_recover(VentureDatabase *database, gint64 organiz
 	if (pending == NULL) return FALSE;
 	for (i = 0; i < pending->len; i++) {
 		VentureEntity *delivery = g_ptr_array_index(pending, i);
-		g_autoptr(VentureQuery) mail_query = venture_query_new(VENTURE_TYPE_MAIL_MESSAGE);
-		g_autoptr(VentureEntity) message = NULL;
-		g_autofree gchar *key = delivery_key(delivery);
-		venture_query_set_organization(mail_query, organization);
-		venture_query_add_filter_string(mail_query, "idempotency-key", VENTURE_FILTER_OP_EQ, key, NULL);
-		message = venture_database_find_one(database, mail_query, error);
-		if (message == NULL && error != NULL && *error != NULL) return FALSE;
-		if (message != NULL) {
-			if (!settle(state(database), venture_entity_get_id(message), error)) return FALSE;
-		} else {
-			g_autoptr(GError) eligibility_error = NULL;
-			gboolean defer = FALSE;
-			if (!venture_sequence_delivery_eligible(database, delivery, now, &defer, &eligibility_error)) {
-				if (g_error_matches(eligibility_error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION) ||
-					g_error_matches(eligibility_error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND)) continue;
-				g_propagate_error(error, g_steal_pointer(&eligibility_error));
-				return FALSE;
-			}
-			if (!defer && !venture_sequence_mail_enqueue(database, delivery, actor, error)) return FALSE;
-		}
+		g_autoptr(GError) failure = NULL;
+		if (recover_one(database, organization, delivery, now, actor, &failure)) continue;
+		g_message("Sequence delivery %" G_GINT64_FORMAT " could not be queued: %s", venture_entity_get_id(delivery),
+			failure != NULL ? failure->message : "unknown");
+		if (first == NULL) first = g_steal_pointer(&failure);
 	}
-	return TRUE;
+	if (first == NULL) return TRUE;
+	g_propagate_error(error, g_steal_pointer(&first));
+	return FALSE;
 }
 
 gboolean venture_sequence_mail_unsubscribe(VentureDatabase *database, const gchar *token, GError **error)

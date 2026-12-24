@@ -85,7 +85,7 @@ An enrollment carries the prospect's own documents the same way, sent with every
 
 - Only documents of the step's (or enrollment's) organization, at most ten, and nothing but documents: the list is checked when written, never when kept, so a document deleted since is refused when the step runs.
 - The list is fixed on the =sequence_delivery= (=attachments=) when the step runs, and handed to the outbox, which reads each file then -- an edit to the file afterwards does not change what was queued -- and holds the 20 MiB bound for all of them together ([[file:mail.org][Mail]]).
-- A step whose documents cannot be sent fails with the reason on its delivery, as a rendering error does; it does not go out without them. The [[file:mail.org][mail preview]] builds the same message, so it shows them.
+- A step whose documents cannot be sent fails with the reason on its delivery, as a rendering error does; it does not go out without them. That enrollment ends as =step_failed= and is not tried again; the others due in the same sweep still run. While the attachment directory itself is unset or missing nothing is failed: the enrollment stays due and the sweep reports the error. The [[file:mail.org][mail preview]] builds the same message, so it shows them.
 
 Storage: migration =001086_sequence_attachments=.
 
@@ -201,6 +201,10 @@ and file-backed restart.
 
 Sending or enrollment times beyond the representable calendar range are refused as validation errors; the sweep retains no delivery or progress from that failed transition.
 
+* One failure in a sweep
+
+=venture_sequence_service_run_due()= runs each enrollment in its own transaction and goes on past one that fails. A message the outbox refuses is recorded as that step's failure. Any other error keeps nothing for that enrollment, which stays due; the first such error is returned once the rest have run, so a sweep that answers with an error may still have sent mail for others.
+
 * Open and click tracking
 
 Tracking is off unless two switches agree: the organization's
@@ -210,8 +214,9 @@ transactional mail are untouched.
 
 When both are on, each email delivery receives a =tracking_token= (256 bits
 from the operating system, hex encoded) at the moment
-=venture_sequence_service_run_due()= renders it. Every absolute =http://= or
-=https://= link in the rendered body is rewritten to
+=venture_sequence_service_run_due()= renders it. In an HTML body the =href=
+of every anchor to an =http://= or =https://= address, and in a plain-text
+body every such address, is rewritten to
 =<base>/t/c/<token>/<n>=, numbered from one, and the original destinations
 are retained as =sequence_link= records. A one-pixel GIF,
 =<base>/t/o/<token>.gif=, is appended. =<base>= is the installation's

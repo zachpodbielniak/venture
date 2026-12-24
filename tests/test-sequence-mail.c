@@ -2,6 +2,8 @@
 #include <venture.h>
 #include "venture-test-util.h"
 #include <libsoup/soup.h>
+#include <glib/gstdio.h>
+#include <string.h>
 
 typedef struct {
 	VentureConfig *config;
@@ -625,10 +627,162 @@ static void test_attachments(Fixture *f, gconstpointer unused)
 	venture_test_remove_tree(root);
 }
 
+/* The newest delivery of @enrollment. */
+static VentureEntity *delivery_of(Fixture *f, VentureEntity *enrollment)
+{
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_SEQUENCE_DELIVERY);
+	g_autoptr(GError) error = NULL;
+	VentureEntity *found;
+	venture_query_add_filter_int(query, "enrollment-id", VENTURE_FILTER_OP_EQ, venture_entity_get_id(enrollment), NULL);
+	venture_query_add_order(query, "id", VENTURE_SORT_DESCENDING, NULL);
+	found = venture_database_find_one(f->db, query, &error);
+	g_assert_no_error(error);
+	return found;
+}
+
+/* A second reader in the same sequence, after the fixture's. */
+static VentureEntity *second_reader(Fixture *f)
+{
+	g_autoptr(VentureEntity) contact = g_object_new(VENTURE_TYPE_CONTACT, "organization-id", (gint64)1,
+		"name", "Second Reader", "email", "second@example.test", NULL);
+	VentureEntity *enrollment;
+	save(f, contact);
+	enrollment = g_object_new(VENTURE_TYPE_SEQUENCE_ENROLLMENT, "organization-id", (gint64)1,
+		"sequence-id", venture_entity_get_id(f->sequence), "contact-id", venture_entity_get_id(contact),
+		"enrolled-at", f->now, "enrollment-reason", "Requested information", NULL);
+	save(f, enrollment);
+	return enrollment;
+}
+
+/* Gives the fixture's enrollment a document whose file is then lost.
+ * Returns the attachment directory. */
+static gchar *lose_attachment(Fixture *f)
+{
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *refs = NULL, *path = NULL;
+	gchar *root = g_dir_make_tmp("venture-sequence-lost-XXXXXX", &error);
+	g_assert_no_error(error);
+	g_object_set(venture_context_get_mail_outbox(f->context), "attachment-root", root, NULL);
+	refs = g_strdup_printf("[{\"type\":\"document\",\"id\":%" G_GINT64_FORMAT "}]", attachable(f, root, 1, "mockup.png", "mockup"));
+	g_object_set(f->enrollment, "attachments", refs, NULL);
+	save(f, f->enrollment);
+	path = g_build_filename(root, "mockup.png", NULL);
+	g_assert_cmpint(g_remove(path), ==, 0);
+	return root;
+}
+
+/* One enrollment whose document cannot be attached stopped the sweep for
+ * the whole organization, at every sweep, and nothing said which one. */
+static void test_unsendable_attachment(Fixture *f, gconstpointer unused)
+{
+	g_autoptr(VentureEntity) second = second_reader(f);
+	g_autofree gchar *root = lose_attachment(f), *to = NULL, *why = NULL, *reason = NULL;
+	g_autoptr(GPtrArray) queued = NULL;
+	g_autoptr(VentureEntity) delivery = NULL, enrollment = NULL;
+	g_autoptr(GError) error = NULL;
+	gint state = 0, status = 0;
+	(void)unused;
+	run(f, 2);
+	queued = messages(f);
+	g_assert_cmpuint(queued->len, ==, 1);
+	g_object_get(g_ptr_array_index(queued, 0), "to", &to, NULL);
+	g_assert_cmpstr(to, ==, "second@example.test");
+	delivery = delivery_of(f, f->enrollment);
+	g_assert_nonnull(delivery);
+	g_object_get(delivery, "state", &state, "error", &why, NULL);
+	g_assert_cmpint(state, ==, 2);
+	g_assert_nonnull(strstr(why, "Attachment"));
+	enrollment = venture_database_get(f->db, VENTURE_TYPE_SEQUENCE_ENROLLMENT, venture_entity_get_id(f->enrollment), &error);
+	g_assert_no_error(error);
+	g_object_get(enrollment, "status", &status, "exit-reason", &reason, NULL);
+	g_assert_cmpint(status, ==, 4);
+	g_assert_cmpstr(reason, ==, "step_failed");
+	/* Recorded once: the next sweep does not try it again. */
+	run(f, 0);
+	venture_test_remove_tree(root);
+}
+
+/* With the attachment directory itself gone, nobody's sequence ends. */
+static void test_attachment_storage_missing(Fixture *f, gconstpointer unused)
+{
+	g_autoptr(VentureEntity) second = second_reader(f);
+	g_autofree gchar *root = lose_attachment(f);
+	g_autoptr(GPtrArray) queued = NULL;
+	g_autoptr(VentureEntity) delivery = NULL;
+	g_autoptr(GError) error = NULL;
+	(void)unused;
+	venture_test_remove_tree(root);
+	g_assert_cmpint(venture_sequence_service_run_due(venture_sequence_service_get(f->db), 1, f->now, NULL, &error), ==, -1);
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
+	queued = messages(f);
+	g_assert_cmpuint(queued->len, ==, 1);
+	delivery = delivery_of(f, f->enrollment);
+	g_assert_null(delivery);
+}
+
+/* The same for deliveries kept while the mail module was off. */
+static void test_unsendable_retained(Fixture *f, gconstpointer unused)
+{
+	g_autoptr(VentureEntity) second = second_reader(f), delivery = NULL;
+	g_autofree gchar *root = lose_attachment(f), *to = NULL, *why = NULL;
+	g_autoptr(GPtrArray) queued = NULL;
+	gint state = 0;
+	(void)unused;
+	venture_config_set_module_enabled(f->config, "marketing", FALSE);
+	venture_config_set_module_enabled(f->config, "telephony", FALSE); /* requires marketing */
+	venture_config_set_module_enabled(f->config, "recurring", FALSE);
+	venture_config_set_module_enabled(f->config, "mail_sync", FALSE);
+	venture_config_set_module_enabled(f->config, "dunning", FALSE);
+	venture_config_set_module_enabled(f->config, "late_fees", FALSE);
+	venture_config_set_module_enabled(f->config, "mail", FALSE);
+	restart(f);
+	run(f, 2);
+	venture_config_set_module_enabled(f->config, "mail", TRUE);
+	restart(f);
+	g_object_set(venture_context_get_mail_outbox(f->context), "attachment-root", root, NULL);
+	run(f, 0);
+	queued = messages(f);
+	g_assert_cmpuint(queued->len, ==, 1);
+	g_object_get(g_ptr_array_index(queued, 0), "to", &to, NULL);
+	g_assert_cmpstr(to, ==, "second@example.test");
+	delivery = delivery_of(f, f->enrollment);
+	g_object_get(delivery, "state", &state, "error", &why, NULL);
+	g_assert_cmpint(state, ==, 2);
+	g_assert_nonnull(strstr(why, "Attachment"));
+	venture_test_remove_tree(root);
+}
+
+/* A plain-text step is mailed with an HTML part as well, which showed the
+ * whole message as one paragraph. */
+static void test_plain_line_breaks(Fixture *f, gconstpointer unused)
+{
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_SEQUENCE_STEP);
+	g_autoptr(VentureEntity) step = NULL;
+	g_autoptr(GPtrArray) queued = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *html = NULL, *text = NULL;
+	(void)unused;
+	venture_query_add_order(query, "position", VENTURE_SORT_ASCENDING, NULL);
+	step = venture_database_find_one(f->db, query, &error);
+	g_assert_no_error(error);
+	g_object_set(step, "body", "Hello,\n\nTea & cake at 5 > 4.\nAda", NULL);
+	save(f, step);
+	run(f, 1);
+	queued = messages(f);
+	g_object_get(g_ptr_array_index(queued, 0), "private-html-body", &html, "private-text-body", &text, NULL);
+	g_assert_nonnull(html);
+	g_assert_nonnull(strstr(html, "Hello,<br>\n<br>\nTea &amp; cake at 5 &gt; 4.<br>\nAda"));
+	g_assert_nonnull(strstr(text, "Hello,\n\nTea & cake at 5 > 4.\nAda"));
+}
+
 int main(int argc, char **argv)
 {
 	g_test_init(&argc, &argv, NULL);
 	g_test_add("/sequence-mail/attachments", Fixture, NULL, setup, test_attachments, teardown);
+	g_test_add("/sequence-mail/unsendable-attachment", Fixture, NULL, setup, test_unsendable_attachment, teardown);
+	g_test_add("/sequence-mail/attachment-storage-missing", Fixture, NULL, setup, test_attachment_storage_missing, teardown);
+	g_test_add("/sequence-mail/unsendable-retained", Fixture, GINT_TO_POINTER(2), setup, test_unsendable_retained, teardown);
+	g_test_add("/sequence-mail/plain-line-breaks", Fixture, NULL, setup, test_plain_line_breaks, teardown);
 	g_test_add("/sequence-mail/outbox", Fixture, NULL, setup, test_outbox, teardown);
 	g_test_add("/sequence-mail/unsubscribe-trailing-slash", Fixture, NULL, setup, test_unsubscribe_trailing_slash, teardown);
 	g_test_add("/sequence-mail/missing-public-url", Fixture, NULL, setup, test_missing_public_url, teardown);
