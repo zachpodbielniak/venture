@@ -264,11 +264,11 @@ Rule resolution in every direction, including that no rule means nothing runs an
 
 ** =test-work-sandbox=
 
-The confinement the in-process runner rests on. Paths inside the workspace resolve; every way out is refused, including =..=, absolute paths, symlinks created during the run, and a sibling directory whose name merely starts with the workspace's. That last one is the classic prefix-match bug and it is the shortest route out of any sandbox. Also asserts the executor offers no shell — by calling =bash= and requiring an error, not by reading the tool list.
+The confinement the in-process runner rests on. Paths inside the workspace resolve; every way out is refused, including =..=, absolute paths, symlinks created during the run, and a sibling directory whose name merely starts with the workspace's. That last one is the classic prefix-match bug and it is the shortest route out of any sandbox. Also asserts the executor offers no shell — by calling =bash= and requiring an error, not by reading the tool list. A repository's own storage is refused under every spelling and every name it goes by, and the walking tools do not show it.
 
 ** =test-work-service=
 
-That runs are off unless the operator turns them on, that starting one returns while it is still live rather than blocking the main loop, that a ticket with no rule refuses, and that a run left in flight by a previous process is reconciled to =interrupted= rather than resumed.
+That runs are off unless the operator turns them on, that starting one returns while it is still live rather than blocking the main loop, that a ticket with no rule refuses, and that a run left in flight by a previous process is reconciled to =interrupted= rather than resumed, while one done elsewhere or waiting for a person is left alone. The rest runs against a model scripted on loopback and a real git whose clone comes from a directory: that every limit stops a run and says which it was, that a rule can lower a limit and not raise it, that a rule which asks before running waits for a person and refuses a token, that a session clones its repository once and stays closed when closed mid-turn, and that a checkout full of hostile git configuration runs none of it while the change is still committed and pushed.
 
 ** =test-customer-health=
 

@@ -2283,7 +2283,10 @@ typedef struct
 	gchar			*system_prompt;
 	GPtrArray		*history;
 	GCancellable		*cancellable;
-	gint			 max_turns;
+	/* The clone this turn has to make first, or NULL when there is none
+	 * to make; and why it cannot, when it cannot. */
+	VentureWorkJob		*checkout;
+	gchar			*checkout_failure;
 } SessionTurn;
 
 static void
@@ -2303,6 +2306,8 @@ session_turn_free(gpointer data)
 	g_free(turn->workspace);
 	g_free(turn->system_prompt);
 	g_clear_pointer(&turn->history, g_ptr_array_unref);
+	venture_work_job_free(turn->checkout);
+	g_free(turn->checkout_failure);
 	g_free(turn);
 }
 
@@ -2388,29 +2393,69 @@ venture_work_session_apply(gpointer user_data)
 		                      VENTURE_ENTITY(reply), &actor, NULL);
 	}
 
+	/*
+	 * The turn, onto the session as it is now. Closing one that is working
+	 * cancels the turn, and the turn's end arrives afterwards: a session
+	 * somebody closed stays closed, whatever became of what it was doing.
+	 * Read again on a conflict, which is a close saved in between.
+	 */
 	{
-		gint64 turns = 0;
-		gint64 input = 0;
-		gint64 output = 0;
+		guint tries;
 
-		g_object_get(session, "turns", &turns, "input-tokens", &input,
-		             "output-tokens", &output, NULL);
+		for (tries = 0; tries < 4; tries++)
+		{
+			g_autoptr(GError) error = NULL;
+			VentureAgentSessionState state = VENTURE_AGENT_SESSION_STATE_IDLE;
+			gint64 turns = 0;
+			gint64 input = 0;
+			gint64 output = 0;
 
-		g_object_set(session,
-			"state", venture_string_is_empty(update->failure)
-				? VENTURE_AGENT_SESSION_STATE_IDLE
-				: VENTURE_AGENT_SESSION_STATE_FAILED,
-			"turns", turns + 1,
-			"input-tokens", input + update->input_tokens,
-			"output-tokens", output + update->output_tokens,
-			"last-activity-at", now, NULL);
+			if (tries > 0)
+			{
+				g_clear_object(&session);
+				session = venture_database_get(
+					venture_context_get_database(self->context),
+					VENTURE_TYPE_AGENT_SESSION, update->session_id, NULL);
+				if (NULL == session)
+					break;
+			}
 
-		if (!venture_string_is_empty(update->failure))
-			g_object_set(session, "failure-reason", update->failure, NULL);
+			g_object_get(session, "state", &state, "turns", &turns,
+			             "input-tokens", &input, "output-tokens", &output,
+			             NULL);
+
+			g_object_set(session,
+				"turns", turns + 1,
+				"input-tokens", input + update->input_tokens,
+				"output-tokens", output + update->output_tokens,
+				"last-activity-at", now, NULL);
+
+			if (VENTURE_AGENT_SESSION_STATE_CLOSED != state)
+			{
+				gboolean failed = !venture_string_is_empty(update->failure);
+
+				g_object_set(session, "state", failed
+					? VENTURE_AGENT_SESSION_STATE_FAILED
+					: VENTURE_AGENT_SESSION_STATE_IDLE, NULL);
+				if (failed)
+					g_object_set(session, "failure-reason",
+					             update->failure, NULL);
+			}
+
+			if (venture_database_save(
+				venture_context_get_database(self->context),
+				VENTURE_ENTITY(session), &actor, &error))
+				break;
+			if (!g_error_matches(error, VENTURE_ERROR,
+			                     VENTURE_ERROR_CONFLICT) || tries == 3)
+			{
+				g_warning("venture_work_service: cannot record session #%"
+				          G_GINT64_FORMAT ": %s", update->session_id,
+				          error->message);
+				break;
+			}
+		}
 	}
-
-	venture_database_save(venture_context_get_database(self->context),
-	                      VENTURE_ENTITY(session), &actor, NULL);
 
 	g_mutex_lock(&self->lock);
 	g_hash_table_remove(self->session_live,
@@ -2506,6 +2551,67 @@ venture_work_session_on_event(
 	venture_work_session_post(turn->self, update);
 }
 
+/* Written into a session's repository once its checkout is complete. A
+ * server that stopped half-way through a clone leaves one without it. */
+#define VENTURE_WORK_SESSION_READY "venture-ready"
+
+/*
+ * Whether @workspace is a finished checkout, or something else that is not
+ * this file's to replace: a directory with files in it and no repository
+ * beside it was put there by somebody -- by hand, before sessions cloned
+ * anything -- and is worked in as it is.
+ */
+static gboolean
+venture_work_session_checked_out(const gchar *workspace)
+{
+	g_autofree gchar *gitdir = g_strconcat(workspace, ".gitdir", NULL);
+	g_autofree gchar *ready = g_build_filename(gitdir,
+	                                           VENTURE_WORK_SESSION_READY, NULL);
+	g_autoptr(GDir) dir = NULL;
+
+	if (g_file_test(ready, G_FILE_TEST_EXISTS) &&
+	    g_file_test(workspace, G_FILE_TEST_IS_DIR))
+		return TRUE;
+	if (g_file_test(gitdir, G_FILE_TEST_EXISTS))
+		return FALSE;
+	dir = g_dir_open(workspace, 0, NULL);
+	return (NULL != dir) && (NULL != g_dir_read_name(dir));
+}
+
+/* Clones a session's repository, on the agent thread. What it made is
+ * removed again if it did not finish, so the next turn starts clean. */
+static gboolean
+venture_work_session_clone(
+	SessionTurn	 *turn,
+	GError		**error
+){
+	VentureWorkJob *job = turn->checkout;
+	SessionUpdate *update;
+	g_autofree gchar *ready = NULL;
+	gulong handler;
+	gboolean ok;
+
+	update = g_new0(SessionUpdate, 1);
+	update->session_id = turn->session_id;
+	update->text = g_strdup("[cloning the repository]\n");
+	venture_work_session_post(turn->self, update);
+
+	/* Git waits on the credential's own cancellable; closing the session
+	 * has to reach it too. */
+	handler = g_cancellable_connect(turn->cancellable,
+		G_CALLBACK(git_wait_cancelled),
+		g_object_ref(venture_forge_credentials_get_cancellable(job->credentials)),
+		g_object_unref);
+	ready = g_build_filename(job->gitdir, VENTURE_WORK_SESSION_READY, NULL);
+	ok = venture_work_prepare(job, error) &&
+	     g_file_set_contents(ready, "", 0, error);
+	g_cancellable_disconnect(turn->cancellable, handler);
+
+	if (!ok)
+		venture_work_remove_checkout(job);
+	return ok;
+}
+
 /*
  * One turn, on the agent thread.
  *
@@ -2541,6 +2647,30 @@ venture_work_session_run(gpointer user_data)
 	}
 
 	provider = AI_PROVIDER(object);
+
+	/* The checkout, on the first turn that needs it. Here and not when
+	 * the session was opened: a clone takes as long as it takes. */
+	if (NULL != turn->checkout_failure || NULL != turn->checkout)
+	{
+		gboolean ready = (NULL != turn->checkout) &&
+		                 venture_work_session_clone(turn, &error);
+
+		if (!ready)
+		{
+			update = g_new0(SessionUpdate, 1);
+			update->session_id = turn->session_id;
+			update->finished = TRUE;
+			if (g_cancellable_is_cancelled(turn->cancellable))
+				update->failure = g_strdup("Stopped");
+			else
+				update->failure = g_strdup_printf(
+					"The repository could not be cloned: %s",
+					(NULL != turn->checkout_failure)
+						? turn->checkout_failure : error->message);
+			venture_work_session_post(turn->self, update);
+			return G_SOURCE_REMOVE;
+		}
+	}
 
 	if (!venture_string_is_empty(turn->model) && AI_IS_CLIENT(object))
 		ai_client_set_model(AI_CLIENT(object), turn->model);
@@ -2744,21 +2874,34 @@ venture_work_service_session_open(
 		g_autoptr(VentureEntity) repo = NULL;
 		g_autofree gchar *repo_name = NULL;
 		g_autofree gchar *slug = NULL;
+		g_autofree gchar *unique = NULL;
+		g_autofree gchar *directory = NULL;
 
 		repo = venture_database_get(venture_context_get_database(self->context),
 		                            VENTURE_TYPE_FORGE_REPO, spec->repo_id,
 		                            error);
 
 		if (NULL == repo)
+		{
+			if (NULL != error && NULL == *error)
+				g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND,
+				            "No repository #%" G_GINT64_FORMAT,
+				            spec->repo_id);
 			return 0;
+		}
 
 		g_object_get(repo, "name", &repo_name, NULL);
 		slug = venture_slugify(!venture_string_is_empty(repo_name)
 			? repo_name : "repo");
+		/* One checkout to a session: two on one repository would edit
+		 * the same files under each other. */
+		unique = g_uuid_string_random();
+		unique[8] = '\0';
+		directory = g_strdup_printf("%s-%s", slug, unique);
 		workspace = g_build_filename(
 			venture_config_get_state_dir(
 				venture_context_get_config(self->context)),
-			"forge", "sessions", slug, NULL);
+			"forge", "sessions", directory, NULL);
 		cloned = TRUE;
 	}
 
@@ -2795,6 +2938,66 @@ venture_work_service_session_open(
 	return venture_entity_get_id(VENTURE_ENTITY(session));
 }
 
+/*
+ * What a session's next turn has to clone, assembled on the main thread;
+ * NULL when nothing, or -- with @error set -- when it cannot be.
+ */
+static VentureWorkJob *
+venture_work_session_checkout(
+	VentureWorkService	 *self,
+	VentureEntity		 *session,
+	GError			**error
+){
+	g_autoptr(VentureEntity) repo = NULL;
+	g_autofree gchar *workspace = NULL;
+	g_autofree gchar *name = NULL;
+	g_autofree gchar *prefix = NULL;
+	VentureWorkJob *job;
+	gboolean cloned = FALSE;
+	gint64 repo_id = 0;
+
+	g_object_get(session, "workspace", &workspace, "cloned", &cloned,
+	             "repo-id", &repo_id, "name", &name, NULL);
+	if (!cloned || venture_string_is_empty(workspace) ||
+	    venture_work_session_checked_out(workspace))
+		return NULL;
+
+	repo = venture_database_get(venture_context_get_database(self->context),
+	                            VENTURE_TYPE_FORGE_REPO, repo_id, error);
+	if (NULL == repo)
+	{
+		if (NULL != error && NULL == *error)
+			g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND,
+			            "No repository #%" G_GINT64_FORMAT, repo_id);
+		return NULL;
+	}
+
+	job = venture_work_checkout_new(self, repo,
+		venture_entity_get_organization_id(session), error);
+	if (NULL == job)
+		return NULL;
+
+	/* A branch of its own, as a run has: what the session does is never
+	 * on the branch everybody else builds from. */
+	g_object_get(repo, "branch-prefix", &prefix, NULL);
+	job->branch = venture_forge_branch_name("session/{id}-{slug}", prefix,
+		VENTURE_ISSUE_TYPE_TASK, venture_entity_get_id(session), 0, name);
+	job->workspace = g_strdup(workspace);
+	job->gitdir = g_strconcat(workspace, ".gitdir", NULL);
+	return job;
+}
+
+/* The session is no longer working on anything. */
+static void
+venture_work_session_release(
+	VentureWorkService	*self,
+	gint64			 session_id
+){
+	g_mutex_lock(&self->lock);
+	g_hash_table_remove(self->session_live, GINT_TO_POINTER(session_id));
+	g_mutex_unlock(&self->lock);
+}
+
 gboolean
 venture_work_service_session_send(
 	VentureWorkService	 *self,
@@ -2802,6 +3005,7 @@ venture_work_service_session_send(
 	const gchar		 *prompt,
 	GError			**error
 ){
+	g_autoptr(GCancellable) cancellable = NULL;
 	g_autoptr(VentureEntity) session = NULL;
 	g_autoptr(VentureQuery) query = NULL;
 	g_autoptr(GPtrArray) stored = NULL;
@@ -2809,6 +3013,7 @@ venture_work_service_session_send(
 	VentureAgentSessionState state;
 	SessionTurn *turn;
 	VentureActor actor;
+	gboolean saved;
 	guint i;
 
 	g_return_val_if_fail(VENTURE_IS_WORK_SERVICE(self), FALSE);
@@ -2847,6 +3052,12 @@ venture_work_service_session_send(
 		return FALSE;
 	}
 
+	/* Taken before the first write, so that a close from here on finds
+	 * something to cancel, and a second prompt is refused. */
+	cancellable = g_cancellable_new();
+	g_hash_table_insert(self->session_live, GINT_TO_POINTER(session_id),
+	                    g_object_ref(cancellable));
+
 	g_mutex_unlock(&self->lock);
 
 	actor.kind = VENTURE_ACTOR_KIND_SYSTEM;
@@ -2869,7 +3080,10 @@ venture_work_service_session_send(
 
 		if (!venture_database_save(venture_context_get_database(self->context),
 		                           VENTURE_ENTITY(asked), &actor, error))
+		{
+			venture_work_session_release(self, session_id);
 			return FALSE;
+		}
 	}
 
 	turn = g_new0(SessionTurn, 1);
@@ -2883,7 +3097,7 @@ venture_work_service_session_send(
 		if (!turn->configured_provider) turn->provider_failure = g_strdup(provider_error->message);
 	}
 	turn->session_id = session_id;
-	turn->cancellable = g_cancellable_new();
+	turn->cancellable = g_object_ref(cancellable);
 	turn->history = g_ptr_array_new_with_free_func(session_message_free);
 	turn->system_prompt = g_strdup(
 		"You are an agent working for an operator who is reading your "
@@ -2893,6 +3107,15 @@ venture_work_service_session_send(
 
 	g_object_get(session, "provider", &turn->provider, "model", &turn->model,
 	             "effort", &turn->effort, "workspace", &turn->workspace, NULL);
+
+	{
+		g_autoptr(GError) checkout_error = NULL;
+
+		turn->checkout = venture_work_session_checkout(self, session,
+		                                               &checkout_error);
+		if (NULL != checkout_error)
+			turn->checkout_failure = g_strdup(checkout_error->message);
+	}
 
 	/* The whole conversation, oldest first, as plain data. */
 	query = venture_query_new(VENTURE_TYPE_AGENT_TURN);
@@ -2919,13 +3142,15 @@ venture_work_service_session_send(
 	now = venture_time_now();
 	g_object_set(session, "state", VENTURE_AGENT_SESSION_STATE_WORKING,
 	             "last-activity-at", now, NULL);
-	venture_database_save(venture_context_get_database(self->context),
-	                      VENTURE_ENTITY(session), &actor, NULL);
-
-	g_mutex_lock(&self->lock);
-	g_hash_table_insert(self->session_live, GINT_TO_POINTER(session_id),
-	                    g_object_ref(turn->cancellable));
-	g_mutex_unlock(&self->lock);
+	saved = venture_database_save(venture_context_get_database(self->context),
+	                              VENTURE_ENTITY(session), &actor, error);
+	if (!saved)
+	{
+		/* Closed, most likely, while the turn was being put together. */
+		venture_work_session_release(self, session_id);
+		session_turn_free(turn);
+		return FALSE;
+	}
 
 	/* Onto the agent thread. Everything after this happens there. */
 	g_main_context_invoke_full(self->agent_context, G_PRIORITY_DEFAULT,
@@ -2940,9 +3165,9 @@ venture_work_service_session_close(
 	VentureWorkService	*self,
 	gint64			 session_id
 ){
-	g_autoptr(VentureEntity) session = NULL;
 	GCancellable *cancellable;
 	VentureActor actor;
+	guint tries;
 
 	g_return_if_fail(VENTURE_IS_WORK_SERVICE(self));
 
@@ -2955,20 +3180,37 @@ venture_work_service_session_close(
 
 	g_mutex_unlock(&self->lock);
 
-	session = venture_database_get(venture_context_get_database(self->context),
-	                               VENTURE_TYPE_AGENT_SESSION, session_id,
-	                               NULL);
-
-	if (NULL == session)
-		return;
-
 	actor.kind = VENTURE_ACTOR_KIND_SYSTEM;
 	actor.name = "harness";
 	actor.prompt = NULL;
 	actor.request_id = NULL;
 	actor.approved_by = NULL;
 
-	g_object_set(session, "state", VENTURE_AGENT_SESSION_STATE_CLOSED, NULL);
-	venture_database_save(venture_context_get_database(self->context),
-	                      VENTURE_ENTITY(session), &actor, NULL);
+	/* The turn just cancelled ends with a write of its own, which may land
+	 * between this read and this save. Closing is the answer either way. */
+	for (tries = 0; tries < 4; tries++)
+	{
+		g_autoptr(VentureEntity) session = NULL;
+		g_autoptr(GError) error = NULL;
+
+		session = venture_database_get(
+			venture_context_get_database(self->context),
+			VENTURE_TYPE_AGENT_SESSION, session_id, NULL);
+
+		if (NULL == session)
+			return;
+
+		g_object_set(session, "state", VENTURE_AGENT_SESSION_STATE_CLOSED,
+		             NULL);
+		if (venture_database_save(venture_context_get_database(self->context),
+		                          VENTURE_ENTITY(session), &actor, &error))
+			return;
+		if (!g_error_matches(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT) ||
+		    tries == 3)
+		{
+			g_warning("venture_work_service: cannot close session #%"
+			          G_GINT64_FORMAT ": %s", session_id, error->message);
+			return;
+		}
+	}
 }

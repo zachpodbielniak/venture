@@ -51,6 +51,11 @@ forge:
 
 Name a =forge_repo= instead and the session works in a checkout under the state directory, the way a run does. Nothing outside it is writable, and the checkout is disposable.
 
+- The *first turn* clones it, with the forge's credentials and on a branch of the session's own (=session/ID-name=, after the repository's branch prefix). It shows =[cloning the repository]= while it does. A clone that fails ends the turn and says why; the next turn tries again.
+- Each session has a directory of its own (=forge/sessions/<repository>-<random>=), with the repository beside it in =<directory>.gitdir=. Two sessions on one repository do not see each other's files.
+- Nothing is committed or pushed for you. Work in the checkout with =git --git-dir=<directory>.gitdir --work-tree=<directory>=: do *not* trust a =.git= found inside it.
+- A session opened before this, whose directory you filled by hand, goes on using what is there.
+
 *** Neither
 
 A session with no workspace talks to the provider with no working directory. It can plan and it can answer; it cannot read or change a repository.
@@ -59,9 +64,9 @@ A session with no workspace talks to the provider with no working directory. It 
 
 Type what you want done and send; =Ctrl+Enter= sends too. What the agent says arrives as it says it, and a tool it calls shows as a line of its own — =[Bash]=, =[Edit]= — so a long turn reads as work rather than as a hang.
 
-One turn at a time per session. A second while one is in flight is refused rather than interleaved. Closing the tab does not cancel a turn: the agent is already working, and the turn is stored either way.
+One turn at a time per session. A second while one is in flight is refused rather than interleaved. Closing the /session/ stops the turn, and the session stays closed when it ends. Closing the tab does not cancel a turn: the agent is already working, and the turn is stored either way.
 
-Every turn rebuilds everything — the provider, the tools and the message list, from the turns on the record. Nothing about a session lives in memory between turns except the means to cancel it, which is why a session survives a restart of the server: there is no state to lose.
+Every turn rebuilds everything — the provider, the tools and the message list, from the turns on the record. Nothing about a session lives in memory between turns except the means to cancel it, which is why a session survives a restart of the server: there is no state to lose. A turn that was in flight when the server stopped is lost: the session comes back as =failed=, saying so, and takes another.
 
 ** What is recorded
 

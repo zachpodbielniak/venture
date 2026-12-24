@@ -205,6 +205,10 @@ typedef struct
  * quietly worked somewhere other than where it was told to is worse than
  * one that did not start.
  *
+ * A session on a repository gets a directory of its own under the state
+ * directory. Nothing is cloned yet: its first turn does that, with the
+ * repository's credentials and on a new branch, as a run's does.
+ *
  * Returns: the session's id, or 0 on error
  */
 gint64
@@ -245,7 +249,8 @@ venture_work_service_session_send(
  * @session_id: a session
  *
  * Ends a session, cancelling a turn in flight and dropping the agent
- * state. A cloned workspace is left where it is: the branch in it is
+ * state. A closed session stays closed, however the cancelled turn ends. A
+ * cloned workspace is left where it is: the branch in it is
  * often the point of the session.
  */
 void

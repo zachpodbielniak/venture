@@ -1378,6 +1378,172 @@ test_work_reconciles_running_runs(
 	g_assert_cmpint(state, ==, VENTURE_AGENT_SESSION_STATE_FAILED);
 }
 
+/* ── Sessions ──────────────────────────────────────────────────────────── */
+
+static void
+session_finished(
+	VentureWorkService	*service,
+	gint64			 session_id,
+	const gchar		*failure,
+	gpointer		 user_data
+){
+	(void)service;
+	(void)session_id;
+	(void)failure;
+	(*(guint *)user_data)++;
+}
+
+static void
+await_turns(
+	const guint	*finished,
+	guint		 wanted
+){
+	gint64 deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+
+	while (*finished < wanted)
+	{
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+		g_main_context_iteration(NULL, FALSE);
+		g_usleep(1000);
+	}
+}
+
+/* Closing a session that is working ends it: the cancelled turn finishes
+ * afterwards, and used to put the session back to failed. */
+static void
+test_work_session_close_while_working(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	Model *model = model_new(fixture);
+	g_autoptr(VentureWorkService) service = NULL;
+	g_autoptr(VentureEntity) session = NULL;
+	g_autoptr(GError) error = NULL;
+	VentureAgentSessionSpec spec;
+	VentureAgentSessionState state;
+	gint64 session_id;
+	gint64 deadline;
+	guint finished = 0;
+
+	(void)user_data;
+
+	model->hold = TRUE;
+	service = venture_work_service_new(fixture->context, &error);
+	g_assert_no_error(error);
+	g_signal_connect(service, "session-finished", G_CALLBACK(session_finished),
+	                 &finished);
+	memset(&spec, 0, sizeof(spec));
+	spec.organization_id = venture_context_get_default_organization_id(fixture->context);
+	spec.name = "Planning";
+	spec.provider = "organization";
+	session_id = venture_work_service_session_open(service, &spec, &error);
+	g_assert_no_error(error);
+	g_assert_true(venture_work_service_session_send(service, session_id,
+	                                                "think", &error));
+	g_assert_no_error(error);
+	deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+	while (0 == model->requests)
+	{
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+		g_main_context_iteration(NULL, FALSE);
+		g_usleep(1000);
+	}
+
+	venture_work_service_session_close(service, session_id);
+	await_turns(&finished, 1);
+
+	session = venture_database_get(fixture->database,
+		VENTURE_TYPE_AGENT_SESSION, session_id, &error);
+	g_assert_no_error(error);
+	g_object_get(session, "state", &state, NULL);
+	g_assert_cmpint(state, ==, VENTURE_AGENT_SESSION_STATE_CLOSED);
+	model_free(model);
+}
+
+/*
+ * A session on a repository works in a checkout of it: cloned by its first
+ * turn, on a branch of its own, and still there for the second.
+ */
+static void
+test_work_session_clones(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	Model *model = model_new(fixture);
+	g_autoptr(VentureWorkService) service = NULL;
+	g_autoptr(VentureEntity) session = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *count = g_build_filename(fixture->state_dir, "clones", NULL);
+	g_autofree gchar *extra = g_strdup_printf("echo x >> '%s'", count);
+	g_autofree gchar *workspace = NULL;
+	g_autofree gchar *other = NULL;
+	g_autofree gchar *file = NULL;
+	g_autofree gchar *head = NULL;
+	g_autofree gchar *contents = NULL;
+	g_autofree gchar *clones = NULL;
+	g_autofree gchar *branch = NULL;
+	VentureAgentSessionSpec spec;
+	VentureAgentSessionState state;
+	gint64 session_id;
+	gint64 second;
+	guint finished = 0;
+
+	(void)user_data;
+
+	install_git(fixture, extra);
+	model_calls(model, "write", "{\"path\":\"NOTES\",\"contents\":\"one\"}");
+	model_says(model, "Wrote NOTES");
+	service = venture_work_service_new(fixture->context, &error);
+	g_assert_no_error(error);
+	g_signal_connect(service, "session-finished", G_CALLBACK(session_finished),
+	                 &finished);
+	memset(&spec, 0, sizeof(spec));
+	spec.organization_id = venture_context_get_default_organization_id(fixture->context);
+	spec.name = "Fix it";
+	spec.provider = "organization";
+	spec.repo_id = fixture->repo_id;
+	session_id = venture_work_service_session_open(service, &spec, &error);
+	g_assert_no_error(error);
+	g_assert_true(venture_work_service_session_send(service, session_id,
+	                                                "write a note", &error));
+	g_assert_no_error(error);
+	await_turns(&finished, 1);
+	g_assert_true(venture_work_service_session_send(service, session_id,
+	                                                "again", &error));
+	g_assert_no_error(error);
+	await_turns(&finished, 2);
+
+	session = venture_database_get(fixture->database,
+		VENTURE_TYPE_AGENT_SESSION, session_id, &error);
+	g_object_get(session, "state", &state, "workspace", &workspace, NULL);
+	g_assert_cmpint(state, ==, VENTURE_AGENT_SESSION_STATE_IDLE);
+	file = g_build_filename(workspace, "README", NULL);
+	g_assert_true(g_file_test(file, G_FILE_TEST_EXISTS));
+	g_free(file);
+	file = g_build_filename(workspace, "NOTES", NULL);
+	g_assert_true(g_file_get_contents(file, &contents, NULL, NULL));
+	g_assert_cmpstr(contents, ==, "one");
+	g_assert_true(g_file_get_contents(count, &clones, NULL, NULL));
+	g_assert_cmpstr(clones, ==, "x\n");
+
+	/* The repository is beside the files, on the session's branch. */
+	g_clear_pointer(&contents, g_free);
+	head = g_strconcat(workspace, ".gitdir/HEAD", NULL);
+	g_assert_true(g_file_get_contents(head, &contents, NULL, NULL));
+	branch = g_strdup_printf("session/%" G_GINT64_FORMAT "-fix-it", session_id);
+	g_assert_nonnull(strstr(contents, branch));
+
+	/* Another session on the same repository is somewhere else. */
+	second = venture_work_service_session_open(service, &spec, &error);
+	g_assert_no_error(error);
+	g_clear_object(&session);
+	session = venture_database_get(fixture->database,
+		VENTURE_TYPE_AGENT_SESSION, second, &error);
+	g_object_get(session, "workspace", &other, NULL);
+	g_assert_cmpstr(other, !=, workspace);
+	model_free(model);
+}
+
 /* ── What the agent leaves behind ──────────────────────────────────────── */
 
 /*
@@ -1516,6 +1682,9 @@ main(
 	ADD("/work/daily-limit", test_work_daily_limit);
 	ADD("/work/one-run-per-ticket", test_work_one_run_per_ticket);
 	ADD("/work/approval-gate", test_work_approval_gate);
+	ADD("/work/session-close-while-working",
+	    test_work_session_close_while_working);
+	ADD("/work/session-clones", test_work_session_clones);
 	ADD("/work/git-ignores-the-checkout", test_work_git_ignores_the_checkout);
 	ADD("/work/refuses-a-nested-repository",
 	    test_work_refuses_a_nested_repository);
