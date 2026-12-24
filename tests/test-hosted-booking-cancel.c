@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /*
- * POST /api/v1/hosted/bookings/:id/cancel: Lightsite's daemon cancelling a
+ * POST /api/v1/hosted/bookings/:id/cancel: the hosted platform's daemon cancelling a
  * confirmed booking because the business owner cancelled it from the office.
  * The trusted service token is the authority; :id is the booking's meeting
  * and organization_id the business it must belong to.
@@ -94,7 +94,7 @@ static void setup(Fixture *f, gconstpointer unused)
 	(void)unused;
 	f->db = venture_test_accounting_database(&error); g_assert_no_error(error);
 	f->config = venture_config_new();
-	f->directory = g_dir_make_tmp("venture-lightsite-cancel-XXXXXX", &error); g_assert_no_error(error);
+	f->directory = g_dir_make_tmp("venture-hosted-cancel-XXXXXX", &error); g_assert_no_error(error);
 	g_object_set(f->config, "hosted-enabled", TRUE, "hosted-workspace-id", "8f062b79-1d2b-4d7f-99e5-bd3bf588e05a",
 		"hosted-origin", "https://example.test", "security-password-iterations", (gint64)2000,
 		"state-dir", f->directory, "server-bind-address", bind, "server-port", (gint64)0, NULL);
@@ -258,7 +258,7 @@ static void test_wrong_organization(Fixture *f, gconstpointer unused)
 	g_assert_cmpint(letters(f, NULL), ==, 1);
 }
 
-/* A repeated cancel is safe to retry: Lightsite's daemon calls again after
+/* A repeated cancel is safe to retry: the hosted platform's daemon calls again after
  * a crash and needs the booking for the letter. The second answer is the
  * first, and nothing changes. */
 static void test_repeat(Fixture *f, gconstpointer unused)
@@ -364,12 +364,12 @@ static void test_generic_action_unknown(Fixture *f, gconstpointer unused)
 int main(int argc, char **argv)
 {
 	g_test_init(&argc, &argv, NULL);
-	g_test_add("/lightsite-booking-cancel/cancels", Fixture, NULL, setup, test_cancels, teardown);
-	g_test_add("/lightsite-booking-cancel/wrong-organization", Fixture, NULL, setup, test_wrong_organization, teardown);
-	g_test_add("/lightsite-booking-cancel/repeat", Fixture, NULL, setup, test_repeat, teardown);
-	g_test_add("/lightsite-booking-cancel/not-confirmed", Fixture, NULL, setup, test_not_confirmed, teardown);
-	g_test_add("/lightsite-booking-cancel/unauthenticated", Fixture, NULL, setup, test_unauthenticated, teardown);
-	g_test_add("/lightsite-booking-cancel/invalid", Fixture, NULL, setup, test_invalid, teardown);
-	g_test_add("/lightsite-booking-cancel/generic-action-unknown", Fixture, NULL, setup, test_generic_action_unknown, teardown);
+	g_test_add("/hosted-booking-cancel/cancels", Fixture, NULL, setup, test_cancels, teardown);
+	g_test_add("/hosted-booking-cancel/wrong-organization", Fixture, NULL, setup, test_wrong_organization, teardown);
+	g_test_add("/hosted-booking-cancel/repeat", Fixture, NULL, setup, test_repeat, teardown);
+	g_test_add("/hosted-booking-cancel/not-confirmed", Fixture, NULL, setup, test_not_confirmed, teardown);
+	g_test_add("/hosted-booking-cancel/unauthenticated", Fixture, NULL, setup, test_unauthenticated, teardown);
+	g_test_add("/hosted-booking-cancel/invalid", Fixture, NULL, setup, test_invalid, teardown);
+	g_test_add("/hosted-booking-cancel/generic-action-unknown", Fixture, NULL, setup, test_generic_action_unknown, teardown);
 	return g_test_run();
 }

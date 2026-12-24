@@ -15,7 +15,7 @@ make DEBUG=1 test-valgrind           # under valgrind, if installed
 #+end_src
 
 The trusted-service sign-up name regressions run with
-=make DEBUG=1 test-one T=test-lightsite-signup=. Before the change, a request
+=make DEBUG=1 test-one T=test-hosted-signup=. Before the change, a request
 with first and last names returned 422 instead of 201, while the old nameless
 request returned 201 instead of 422. The tests check trimmed Unicode display
 names, missing/blank/malformed/overlong names, identical retries and conflicts
@@ -976,7 +976,7 @@ schema. No fixture resets =public=. The opt-in test database is disposable;
 these checks cover logical reconnect and transaction behavior, not physical
 recovery performance. See [[file:marketing-demonstration.org][the built-artifact transcripts]].
 
-* First-party attribution and signed Lightsite intake (#121 / #125)
+* First-party attribution and signed hosted intake (#121 / #125)
 
 The attribution fixture reuses canonical lead capture/conversion and settlement,
 with schema-isolated SQLite/PostgreSQL helpers. It tests separate anonymous and

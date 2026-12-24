@@ -124,7 +124,7 @@ VENTURE_DECLARE_ENTITY(VentureUsageRecord, venture_usage_record, USAGE_RECORD)
 VENTURE_DECLARE_ENTITY(VentureLightsiteBillingReceipt, venture_lightsite_billing_receipt, LIGHTSITE_BILLING_RECEIPT)
 /**
  * venture_lightsite_billing_receipt_new:
- * Returns: (transfer full): the receipt of one Lightsite billing instruction
+ * Returns: (transfer full): the receipt of one hosted billing instruction
  */
 G_END_DECLS
 #endif

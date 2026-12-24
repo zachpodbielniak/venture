@@ -43,7 +43,7 @@ events and the `venturectl` verbs. Consequences you can rely on:
 | `venturectl mcp` | outside AI agents | the REST API; writes staged by default |
 | In-process assistant (`/ui/chat`) | people via chat | the repository, under `ai.policy` |
 | Automations (podomation pods) | rules | the repository as the automation actor |
-| Webhooks in (`/hooks/forge/:id`, Stripe, Lightsite) | other systems | HMAC/signature, then services |
+| Webhooks in (`/hooks/forge/:id`, Stripe, the hosted platform) | other systems | HMAC/signature, then services |
 
 Every door ends in `venture_database_save()`: the same validators,
 reference checks, optimistic concurrency, period guards, access policy and

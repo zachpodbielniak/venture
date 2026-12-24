@@ -4,7 +4,7 @@
 static void assert_hosted_notice(Fixture *f, gint64 business, const gchar *kind)
 {
 	g_autoptr(GError) error = NULL;
-	g_autoptr(JsonNode) answer = venture_lightsite_billing_notifications(f->database, f->organization_id, business, &error);
+	g_autoptr(JsonNode) answer = venture_hosted_billing_notifications(f->database, f->organization_id, business, &error);
 	JsonArray *events;
 	guint i;
 	gboolean found = FALSE;
@@ -36,7 +36,7 @@ money_back_after_payment(Fixture *f, FakeTransport *transport, gint64 business, 
 			g_autoptr(VentureAccessScope) internal = venture_access_policy_enter(venture_database_get_access_policy(f->database), NULL);
 			g_assert_true(venture_database_execute(f->database, sql, NULL, &error)); g_assert_no_error(error);
 		}
-		g_assert_null(venture_lightsite_billing_money_back(f->context, f->organization_id, business, &error));
+		g_assert_null(venture_hosted_billing_money_back(f->context, f->organization_id, business, &error));
 		g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT);
 		g_assert_cmpuint(transport->refund_creates, ==, 0);
 		g_test_message("Money back after thirty days: refused, no provider call");
@@ -46,11 +46,11 @@ money_back_after_payment(Fixture *f, FakeTransport *transport, gint64 business, 
 		/* The provider makes the refund but the answer is lost: the request
 		 * fails, and the retry finds that refund instead of making another. */
 		transport->drop_refund = TRUE;
-		g_assert_null(venture_lightsite_billing_money_back(f->context, f->organization_id, business, &error));
+		g_assert_null(venture_hosted_billing_money_back(f->context, f->organization_id, business, &error));
 		g_assert_nonnull(error); g_clear_error(&error);
 		g_assert_cmpuint(transport->refund_creates, ==, 1);
 	}
-	refunded = venture_lightsite_billing_money_back(f->context, f->organization_id, business, &error);
+	refunded = venture_hosted_billing_money_back(f->context, f->organization_id, business, &error);
 	g_assert_no_error(error); g_assert_nonnull(refunded);
 	object = json_node_get_object(refunded);
 	g_assert_cmpint(json_object_get_int_member(object, "organization_id"), ==, business);
@@ -62,7 +62,7 @@ money_back_after_payment(Fixture *f, FakeTransport *transport, gint64 business, 
 	g_assert_false(json_object_get_boolean_member(json_array_get_object_element(list, 0), "by_hand"));
 	g_assert_cmpuint(transport->refund_creates, ==, 1);
 	g_assert_nonnull(strstr(transport->refund_key, "money-back"));
-	replayed = venture_lightsite_billing_money_back(f->context, f->organization_id, business, &error);
+	replayed = venture_hosted_billing_money_back(f->context, f->organization_id, business, &error);
 	g_assert_no_error(error);
 	g_assert_true(json_node_equal(refunded, replayed));
 	g_assert_cmpuint(transport->refund_creates, ==, 1);
@@ -85,7 +85,7 @@ static void
 assert_view_card(Fixture *f, gint64 business, const gchar *brand, const gchar *last4, gint64 month, gint64 year)
 {
 	g_autoptr(GError) error = NULL;
-	g_autoptr(JsonNode) view = venture_lightsite_billing_view(f->database, f->organization_id, business, &error);
+	g_autoptr(JsonNode) view = venture_hosted_billing_view(f->database, f->organization_id, business, &error);
 	JsonObject *card;
 	g_assert_no_error(error); g_assert_nonnull(view);
 	card = json_object_get_object_member(json_node_get_object(view), "card");
@@ -101,7 +101,7 @@ static guint
 hosted_notice_count(Fixture *f, gint64 business, const gchar *kind)
 {
 	g_autoptr(GError) error = NULL;
-	g_autoptr(JsonNode) answer = venture_lightsite_billing_notifications(f->database, f->organization_id, business, &error);
+	g_autoptr(JsonNode) answer = venture_hosted_billing_notifications(f->database, f->organization_id, business, &error);
 	JsonArray *events;
 	guint i, count = 0;
 	g_assert_no_error(error); g_assert_nonnull(answer);
@@ -139,14 +139,14 @@ hosted_change_card(Fixture *f, VentureStripeService *provider, FakeTransport *tr
 	g_autoptr(GPtrArray) events = NULL;
 	gboolean enabled = FALSE;
 	assert_view_card(f, business, "visa", "4242", 8, 2028);
-	change = venture_lightsite_billing_change_card(f->context, f->organization_id, business, &error);
+	change = venture_hosted_billing_change_card(f->context, f->organization_id, business, &error);
 	g_assert_no_error(error); g_assert_nonnull(change);
 	g_assert_cmpuint(json_object_get_size(json_node_get_object(change)), ==, 2);
 	g_assert_cmpstr(json_object_get_string_member(json_node_get_object(change), "state"), ==, "awaiting_card");
 	url = g_strdup(json_object_get_string_member(json_node_get_object(change), "url"));
 	g_assert_true(g_str_has_prefix(url, "https://checkout.stripe.com/"));
 	/* Asking again while the page is open is the same page, not a second. */
-	again = venture_lightsite_billing_change_card(f->context, f->organization_id, business, &error);
+	again = venture_hosted_billing_change_card(f->context, f->organization_id, business, &error);
 	g_assert_no_error(error);
 	g_assert_cmpstr(json_object_get_string_member(json_node_get_object(again), "url"), ==, url);
 	first = authorization_at(f, 0, &status, &enabled);
@@ -166,7 +166,7 @@ hosted_change_card(Fixture *f, VentureStripeService *provider, FakeTransport *tr
 	 * answers card_ready (there is a card) and changes nothing. */
 	transport->setup_open = TRUE;
 	{
-		g_autoptr(JsonNode) back = venture_lightsite_billing_setup(f->context, f->organization_id, business, &error);
+		g_autoptr(JsonNode) back = venture_hosted_billing_setup(f->context, f->organization_id, business, &error);
 		g_assert_no_error(error);
 		g_assert_cmpstr(json_object_get_string_member(json_node_get_object(back), "state"), ==, "card_ready");
 	}
@@ -176,7 +176,7 @@ hosted_change_card(Fixture *f, VentureStripeService *provider, FakeTransport *tr
 		/* Back with the page finished, before Stripe's callback: the
 		 * answer comes from Stripe's record of the Setup, so the new card
 		 * is the card the moment the owner is back. */
-		g_autoptr(JsonNode) back = venture_lightsite_billing_setup(f->context, f->organization_id, business, &error);
+		g_autoptr(JsonNode) back = venture_hosted_billing_setup(f->context, f->organization_id, business, &error);
 		g_assert_no_error(error);
 		g_assert_cmpstr(json_object_get_string_member(json_node_get_object(back), "state"), ==, "card_ready");
 		assert_view_card(f, business, "mastercard", "4444", 12, 2030);
@@ -213,7 +213,7 @@ hosted_change_card(Fixture *f, VentureStripeService *provider, FakeTransport *tr
 	g_assert_cmpuint(hosted_notice_count(f, business, "card_changed"), ==, 1);
 	/* Setup still answers card_ready: the business has a card. */
 	{
-		g_autoptr(JsonNode) ready = venture_lightsite_billing_setup(f->context, f->organization_id, business, &error);
+		g_autoptr(JsonNode) ready = venture_hosted_billing_setup(f->context, f->organization_id, business, &error);
 		g_assert_no_error(error);
 		g_assert_cmpstr(json_object_get_string_member(json_node_get_object(ready), "state"), ==, "card_ready");
 	}
@@ -223,11 +223,11 @@ hosted_change_card(Fixture *f, VentureStripeService *provider, FakeTransport *tr
 	raw_detached = g_bytes_new(detached, strlen(detached));
 	g_assert_true(venture_stripe_service_handle_webhook(provider, raw_detached, detached_sig, &error)); g_assert_no_error(error);
 	{
-		g_autoptr(JsonNode) view = venture_lightsite_billing_view(f->database, f->organization_id, business, &error);
+		g_autoptr(JsonNode) view = venture_hosted_billing_view(f->database, f->organization_id, business, &error);
 		g_assert_no_error(error);
 		g_assert_true(json_node_is_null(json_object_get_member(json_node_get_object(view), "card")));
 	}
-	refused = venture_lightsite_billing_change_card(f->context, f->organization_id, business, &error);
+	refused = venture_hosted_billing_change_card(f->context, f->organization_id, business, &error);
 	g_assert_null(refused);
 	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT);
 	(void)transport;
@@ -303,7 +303,7 @@ hosted_retire_dying_page(Fixture *f, VentureStripeService *provider, FakeTranspo
 		g_assert_true(venture_database_execute(f->database, sql, NULL, &error));
 		g_assert_no_error(error);
 	}
-	refused = venture_lightsite_billing_change_card(f->context, f->organization_id, business, &error);
+	refused = venture_hosted_billing_change_card(f->context, f->organization_id, business, &error);
 	g_assert_null(refused);
 	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT);
 	g_clear_error(&error);
@@ -315,7 +315,7 @@ hosted_retire_dying_page(Fixture *f, VentureStripeService *provider, FakeTranspo
 		g_assert_true(venture_database_execute(f->database, sql, NULL, &error));
 		g_assert_no_error(error);
 	}
-	change = venture_lightsite_billing_change_card(f->context, f->organization_id, business, &error);
+	change = venture_hosted_billing_change_card(f->context, f->organization_id, business, &error);
 	g_assert_no_error(error);
 	url = g_strdup(json_object_get_string_member(json_node_get_object(change), "url"));
 	dying = authorization_at(f, 1, &status, &enabled);
@@ -337,7 +337,7 @@ hosted_retire_dying_page(Fixture *f, VentureStripeService *provider, FakeTranspo
 		g_assert_no_error(error);
 		fake_setup_set_deadline(transport, session, unix_deadline);
 	}
-	again = venture_lightsite_billing_change_card(f->context, f->organization_id, business, &error);
+	again = venture_hosted_billing_change_card(f->context, f->organization_id, business, &error);
 	g_assert_no_error(error);
 	url2 = g_strdup(json_object_get_string_member(json_node_get_object(again), "url"));
 	g_assert_cmpstr(url2, !=, url);
@@ -476,10 +476,10 @@ hosted_enrolled(Fixture *f, GObject *transport, VentureStripeService **provider,
 	principal.token_id = venture_entity_get_id(VENTURE_ENTITY(token));
 	principal.role = VENTURE_USER_ROLE_EDITOR; principal.authenticated = TRUE; principal.name = (gchar *)"Example service";
 	*scope = venture_access_policy_enter(venture_database_get_access_policy(f->database), &principal);
-	signup = venture_tenant_service_lightsite_signup(tenant, "hosted-example", "owner@example.test", "https://id.example.test", "example-owner", "Example business", "Alex", "Example", NULL, &created, &error);
+	signup = venture_tenant_service_hosted_signup(tenant, "hosted-example", "owner@example.test", "https://id.example.test", "example-owner", "Example business", "Alex", "Example", NULL, &created, &error);
 	g_assert_no_error(error); g_assert_nonnull(signup);
 	business = json_object_get_int_member(json_node_get_object(signup), "organization_id");
-	*enrolled = venture_lightsite_billing_enroll(f->database, f->organization_id, business, venture_entity_get_id(price), &created, &error);
+	*enrolled = venture_hosted_billing_enroll(f->database, f->organization_id, business, venture_entity_get_id(price), &created, &error);
 	g_assert_no_error(error); g_assert_true(created);
 	return business;
 }
@@ -497,9 +497,9 @@ race_settled(gpointer data)
 }
 
 /* The hold one business's provider operations run under
- * (LIGHTSITE_HOLD_FORMAT in src/billing/venture-lightsite-billing.c). */
+ * (HOSTED_HOLD_FORMAT in src/billing/venture-hosted-billing.c). */
 static gchar *
-lightsite_hold_key(Fixture *f, gint64 business)
+hosted_hold_key(Fixture *f, gint64 business)
 {
 	return g_strdup_printf("venture-lightsite-business:%" G_GINT64_FORMAT ":%" G_GINT64_FORMAT,
 		f->organization_id, business);
@@ -567,7 +567,7 @@ hosted_money_back_race(Fixture *f, FakeTransport *fake, gint64 business, const g
 {
 	g_autoptr(JsonParser) one_parser = json_parser_new(), two_parser = json_parser_new();
 	g_autoptr(GError) error = NULL;
-	g_autofree gchar *key = lightsite_hold_key(f, business);
+	g_autofree gchar *key = hosted_hold_key(f, business);
 	SlowCall one = { 0 }, two = { 0 };
 	gboolean queued;
 	gint refused = g_atomic_int_get(&fake->keys_refused);
@@ -624,10 +624,10 @@ test_hosted_card_race(Fixture *f, gconstpointer data)
 	gint refused;
 	JsonObject *answer;
 	gint64 business = hosted_enrolled(f, transport, &provider, &secret, &scope, &enrolled);
-	key = lightsite_hold_key(f, business);
+	key = hosted_hold_key(f, business);
 	if (change) {
 		/* A saved card first, as test_hosted_saved_card() saves one. */
-		g_autoptr(JsonNode) setup = venture_lightsite_billing_setup(f->context, f->organization_id, business, &error);
+		g_autoptr(JsonNode) setup = venture_hosted_billing_setup(f->context, f->organization_id, business, &error);
 		g_autoptr(JsonNode) ready = NULL;
 		g_assert_no_error(error); g_assert_nonnull(setup);
 		{
@@ -638,7 +638,7 @@ test_hosted_card_race(Fixture *f, gconstpointer data)
 				venture_entity_get_id(g_ptr_array_index(authorizations, 0)), NULL, &error));
 			g_assert_no_error(error);
 		}
-		ready = venture_lightsite_billing_setup(f->context, f->organization_id, business, &error);
+		ready = venture_hosted_billing_setup(f->context, f->organization_id, business, &error);
 		g_assert_no_error(error);
 		g_assert_cmpstr(json_object_get_string_member(json_node_get_object(ready), "state"), ==, "card_ready");
 	}
@@ -699,7 +699,7 @@ static void
 hosted_save_card(Fixture *f, VentureStripeService *provider, gint64 business)
 {
 	g_autoptr(GError) error = NULL;
-	g_autoptr(JsonNode) setup = venture_lightsite_billing_setup(f->context, f->organization_id, business, &error);
+	g_autoptr(JsonNode) setup = venture_hosted_billing_setup(f->context, f->organization_id, business, &error);
 	g_autoptr(JsonNode) ready = NULL;
 	g_assert_no_error(error); g_assert_nonnull(setup);
 	{
@@ -710,7 +710,7 @@ hosted_save_card(Fixture *f, VentureStripeService *provider, gint64 business)
 			venture_entity_get_id(g_ptr_array_index(authorizations, 0)), NULL, &error));
 		g_assert_no_error(error);
 	}
-	ready = venture_lightsite_billing_setup(f->context, f->organization_id, business, &error);
+	ready = venture_hosted_billing_setup(f->context, f->organization_id, business, &error);
 	g_assert_no_error(error);
 	g_assert_cmpstr(json_object_get_string_member(json_node_get_object(ready), "state"), ==, "card_ready");
 }
@@ -728,7 +728,7 @@ hosted_only_invoice(Fixture *f)
 /*
  * A hosted operation for a business and something else that reaches Stripe
  * for the same customer, at once (VENTURE #78). The hosted routes hold the
- * business (lightsite_hold()); the record actions and the collection sweep
+ * business (hosted_hold()); the record actions and the collection sweep
  * hold the customer (stripe_party_hold()). Before #78 the two holds never
  * met, so these ran side by side:
  *
@@ -960,7 +960,7 @@ test_hosted_verify_race(Fixture *f, gconstpointer data)
 
 	business = hosted_enrolled(f, transport, &provider, &secret, &scope, &enrolled);
 	/* The page is opened; the owner finishes it at Stripe. */
-	setup = venture_lightsite_billing_setup(f->context, f->organization_id, business, &error);
+	setup = venture_hosted_billing_setup(f->context, f->organization_id, business, &error);
 	g_assert_no_error(error);
 	g_assert_cmpstr(json_object_get_string_member(json_node_get_object(setup), "state"), ==, "awaiting_card");
 	{
@@ -1049,8 +1049,8 @@ test_hosted_setup_timer_race(Fixture *f, gconstpointer data)
 	business = hosted_enrolled(f, transport, &provider, &secret, &scope, &enrolled);
 	subscription = json_object_get_int_member(json_node_get_object(enrolled), "subscription_id");
 	key = hosted_customer_key(f, subscription);
-	business_key = lightsite_hold_key(f, business);
-	setup = venture_lightsite_billing_setup(f->context, f->organization_id, business, &error);
+	business_key = hosted_hold_key(f, business);
+	setup = venture_hosted_billing_setup(f->context, f->organization_id, business, &error);
 	g_assert_no_error(error);
 	g_assert_cmpstr(json_object_get_string_member(json_node_get_object(setup), "state"), ==, "awaiting_card");
 	{
@@ -1219,7 +1219,7 @@ test_hosted_saved_card(Fixture *f, gconstpointer data)
 	g_autofree gchar *secret = NULL;
 	gint64 business, invoice;
 	business = hosted_enrolled(f, transport, &provider, &secret, &scope, &enrolled);
-	setup = venture_lightsite_billing_setup(f->context, f->organization_id, business, &error);
+	setup = venture_hosted_billing_setup(f->context, f->organization_id, business, &error);
 	g_assert_no_error(error); g_assert_nonnull(setup);
 	g_assert_cmpstr(json_object_get_string_member(json_node_get_object(setup), "state"), ==, "awaiting_card");
 	g_assert_true(g_str_has_prefix(json_object_get_string_member(json_node_get_object(setup), "url"), "https://checkout.stripe.com/"));
@@ -1242,14 +1242,14 @@ test_hosted_saved_card(Fixture *f, gconstpointer data)
 		 * first: an unfinished Setup still waits for the card... */
 		((FakeTransport *)transport)->setup_open = TRUE;
 		g_clear_pointer(&setup, json_node_unref);
-		setup = venture_lightsite_billing_setup(f->context, f->organization_id, business, &error);
+		setup = venture_hosted_billing_setup(f->context, f->organization_id, business, &error);
 		g_assert_no_error(error);
 		g_assert_cmpstr(json_object_get_string_member(json_node_get_object(setup), "state"), ==, "awaiting_card");
 		((FakeTransport *)transport)->setup_open = FALSE;
 		/* ...and a finished one is a saved card, with no callback at all. */
 	}
 	g_clear_pointer(&setup, json_node_unref);
-	setup = venture_lightsite_billing_setup(f->context, f->organization_id, business, &error);
+	setup = venture_hosted_billing_setup(f->context, f->organization_id, business, &error);
 	g_assert_no_error(error);
 	g_assert_cmpstr(json_object_get_string_member(json_node_get_object(setup), "state"), ==, "card_ready");
 	assert_hosted_notice(f, business, "card_saved");
@@ -1267,7 +1267,7 @@ test_hosted_saved_card(Fixture *f, gconstpointer data)
 		 * past expires_at, the sweep, the provider collector and the
 		 * unpublished first charge issue nothing and call the provider
 		 * for nothing; publishing then activates, invoices and collects. */
-		g_autoptr(JsonNode) waiting = venture_lightsite_billing_first_charge(f->context, f->organization_id, business, FALSE, &error);
+		g_autoptr(JsonNode) waiting = venture_hosted_billing_first_charge(f->context, f->organization_id, business, FALSE, &error);
 		g_autoptr(JsonNode) late = NULL;
 		g_autoptr(GDateTime) now = venture_time_now(), enrolled_at = g_date_time_add_days(now, -31), end = g_date_time_add_days(enrolled_at, 30);
 		g_autofree gchar *start = venture_time_to_string(enrolled_at), *date = venture_time_to_string(end), *receipt = NULL, *sql = NULL;
@@ -1292,7 +1292,7 @@ test_hosted_saved_card(Fixture *f, gconstpointer data)
 		g_assert_cmpint(venture_stripe_service_collect_due(provider, now, 10, NULL, &error), >=, 0); g_assert_no_error(error);
 		/* The hosted operation runs as the service token, as the API does. */
 		g_clear_object(&internal);
-		late = venture_lightsite_billing_first_charge(f->context, f->organization_id, business, FALSE, &error);
+		late = venture_hosted_billing_first_charge(f->context, f->organization_id, business, FALSE, &error);
 		g_assert_no_error(error);
 		g_assert_cmpstr(json_object_get_string_member(json_node_get_object(late), "state"), ==, "expired");
 		g_assert_cmpint(json_object_get_int_member(json_node_get_object(late), "invoice_id"), ==, 0);
@@ -1309,7 +1309,7 @@ test_hosted_saved_card(Fixture *f, gconstpointer data)
 		 * one invoice, one collection, one charge at Stripe. */
 		SlowCall publish = { 0 }, first = { 0 };
 		g_autoptr(JsonParser) parser = json_parser_new();
-		g_autofree gchar *key = lightsite_hold_key(f, business);
+		g_autofree gchar *key = hosted_hold_key(f, business);
 		gint refused = g_atomic_int_get(&((FakeTransport *)transport)->keys_refused);
 		hosted_race(f, (FakeTransport *)transport, business, secret,
 			"/api/v1/hosted/billing/publish", "/api/v1/hosted/billing/first-charge", &publish, &first, key);
@@ -1337,7 +1337,7 @@ test_hosted_saved_card(Fixture *f, gconstpointer data)
 		slow_call_clear(&first);
 	}
 	else
-		charged = venture_lightsite_billing_first_charge(f->context, f->organization_id, business, TRUE, &error);
+		charged = venture_hosted_billing_first_charge(f->context, f->organization_id, business, TRUE, &error);
 	g_assert_no_error(error); g_assert_nonnull(charged);
 	invoice = json_object_get_int_member(json_node_get_object(charged), "invoice_id"); g_assert_cmpint(invoice, >, 0);
 	if (expired) {
@@ -1349,7 +1349,7 @@ test_hosted_saved_card(Fixture *f, gconstpointer data)
 		g_assert_cmpint(state, ==, 1);
 		g_test_message("Published after the window: activated, one invoice, collection started");
 	}
-	repeated = venture_lightsite_billing_first_charge(f->context, f->organization_id, business, TRUE, &error);
+	repeated = venture_hosted_billing_first_charge(f->context, f->organization_id, business, TRUE, &error);
 	g_assert_no_error(error);
 	g_assert_cmpint(json_object_get_int_member(json_node_get_object(repeated), "invoice_id"), ==, invoice);
 	{
@@ -1358,7 +1358,7 @@ test_hosted_saved_card(Fixture *f, gconstpointer data)
 		g_assert_cmpuint(invoices->len, ==, 1); g_assert_cmpuint(attempts->len, ==, 1);
 		g_assert_true(automatic_fixture_event(provider, (FakeTransport *)transport, "evt_hosted_paid", TRUE, &error)); g_assert_no_error(error);
 	}
-	paid = venture_lightsite_billing_first_charge(f->context, f->organization_id, business, TRUE, &error);
+	paid = venture_hosted_billing_first_charge(f->context, f->organization_id, business, TRUE, &error);
 	g_assert_no_error(error);
 	g_assert_cmpstr(json_object_get_string_member(json_node_get_object(paid), "state"), ==, "paid");
 	assert_hosted_notice(f, business, "receipt");
@@ -1450,11 +1450,11 @@ test_hosted_slow_provider_order(Fixture *f, gconstpointer data)
 	gint64 business = hosted_enrolled(f, transport, &provider, &secret, &scope, &enrolled), other;
 	(void)data;
 	/* Two businesses, so neither request waits on the other's records. */
-	second = venture_tenant_service_lightsite_signup(venture_tenant_service_get(f->database), "hosted-second",
+	second = venture_tenant_service_hosted_signup(venture_tenant_service_get(f->database), "hosted-second",
 		"second@example.test", "https://id.example.test", "second-owner", "Second business", "Sam", "Second", NULL, &created, &error);
 	g_assert_no_error(error); g_assert_nonnull(second);
 	other = json_object_get_int_member(json_node_get_object(second), "organization_id");
-	second_enrolled = venture_lightsite_billing_enroll(f->database, f->organization_id, other,
+	second_enrolled = venture_hosted_billing_enroll(f->database, f->organization_id, other,
 		json_object_get_int_member(json_node_get_object(enrolled), "plan_price_id"), &created, &error);
 	g_assert_no_error(error); g_assert_true(created);
 	g_clear_object(&scope);

@@ -403,12 +403,12 @@ VENTURE_DEFINE_ENTITY_WITH_CODE(VentureUsageRecord, venture_usage_record, usage_
 	venture_entity_class_set_labels(VENTURE_ENTITY_CLASS(klass), "Usage", "Usage");)
 
 /*
- * One row per Lightsite billing instruction, keyed by the caller's
+ * One row per hosted billing instruction, keyed by the caller's
  * idempotency key in the billing organization. The unique key is what turns
  * a retry into a replay of the answer it was given, instead of a second
  * subscription or a second first invoice; the request hash is what makes a
  * reused key for another request a conflict. Written only by
- * venture_lightsite_billing_subscribe(); the billing save hook refuses
+ * venture_hosted_billing_subscribe(); the billing save hook refuses
  * every other writer and every removal.
  */
 static const VentureFieldDecl lightsite_billing_receipt_fields[] = {

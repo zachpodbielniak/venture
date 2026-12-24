@@ -202,7 +202,7 @@ mail_delivery_run(gpointer data)
 	return;
 }
 
-/* Hosted workspaces do not run automation rules. Visit one due Lightsite
+/* Hosted workspaces do not run automation rules. Visit one due hosted
  * mailbox on each short tick; its shared inbox can serve many businesses,
  * but the sync service admits only that business's delivery alias. */
 static void

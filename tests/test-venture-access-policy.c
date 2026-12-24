@@ -384,7 +384,7 @@ static const gchar *const lists[] = {
 	"/api/v1/organization?order=id&limit=1", "/api/v1/organization",
 };
 
-/* Lightsite's Home reads the owner's business with
+/* The hosted platform's Home reads the owner's business with
  * GET /api/v1/organization?order=id&limit=1. A hosted install judges a
  * list row by row, and every other business's rows were read and built only
  * to be passed over: with 1,278 businesses on staging that one-row read

@@ -245,13 +245,13 @@ many documents all-or-nothing. A non-admin must name the organization.
   `Stripe-Signature` (400 invalid, 200 processed/duplicate, 503 provider
   unavailable).
 
-### Lightsite billing
+### Hosted billing
 
-Lightsite customers are billed from the operator's own organization, named by
+Hosted customers are billed from the operator's own organization, named by
 `hosted.billing_organization_id` (0 disables the billing routes).
 Staging needs plans coded `team`, `growth` and `starter`, each with exactly
 one active monthly `plan_price`, created with ordinary `venturectl create`
-commands in that organization. See `docs/lightsite-billing.org` for the recipe.
+commands in that organization. See `docs/hosted-platform-billing.org` for the recipe.
 A business appears there as a `company` with
 `external_id=lightsite:organization:<id>`; change its subscription through
 `billing change`, never by editing the subscription record directly.

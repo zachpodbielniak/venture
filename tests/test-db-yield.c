@@ -1350,6 +1350,7 @@ test_read_given_up(void)
 	GivenUp neighbour = { NULL, LONG_READ, NULL, 0, NULL };
 	GivenUp waiting = { NULL, LONG_READ, NULL, 0, NULL };
 	Started first, second;
+	gint64 deadline;
 
 	/* One read connection, so the second read waits behind the first. */
 	test_db_open(&t, FALSE, 1);
@@ -1374,6 +1375,12 @@ test_read_given_up(void)
 	g_assert_no_error(neighbour.error);
 	g_assert_cmpint(neighbour.answer, ==, 3000000);
 	g_assert_error(waiting.error, VENTURE_ERROR, VENTURE_ERROR_TIMEOUT);
+	/* The connection's thread may still hold the last task for a moment
+	 * after its answer is in; a leak would hold it for good. */
+	deadline = g_get_monotonic_time() + 5 * G_TIME_SPAN_SECOND;
+	while (venture_database_get_live_statement_yields() != 0 &&
+	       g_get_monotonic_time() < deadline)
+		g_main_context_iteration(NULL, FALSE);
 	g_assert_cmpint(venture_database_get_live_statement_yields(), ==, 0);
 
 	g_clear_error(&endless.error);

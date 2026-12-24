@@ -1433,7 +1433,7 @@ def parser():
     sub = command.add_subparsers(dest="operation", required=True)
     sub.add_parser("init", help="Create a new private host registration")
     create = sub.add_parser(
-        "provision", help="Create an isolated stopped workspace; no Lightsite operation"
+        "provision", help="Create an isolated stopped workspace; no hosted operation"
     )
     create.add_argument("tenant")
     create.add_argument("--origin", required=True)

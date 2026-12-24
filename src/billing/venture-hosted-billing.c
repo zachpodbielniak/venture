@@ -5,7 +5,7 @@
 #include "stripe/venture-stripe-service-private.h"
 
 /*
- * Lightsite billing: the operator billing each Lightsite customer business from
+ * Hosted billing: the operator billing each hosted customer business from
  * the operator's own Venture organization, the billing organization.
  *
  * Two organizations are involved and they must not be confused. The
@@ -23,18 +23,18 @@
  * failed payment is reported, not acted on.
  */
 
-#define LIGHTSITE_REFERENCE_PREFIX "lightsite:organization:"
-#define LIGHTSITE_WRITING_KEY "venture-lightsite-billing-writing"
+#define HOSTED_REFERENCE_PREFIX "lightsite:organization:"
+#define HOSTED_WRITING_KEY "venture-hosted-billing-writing"
 /* Past this many customers the overview refuses rather than truncating:
  * a staff list that silently stops is a customer nobody chases. */
-#define LIGHTSITE_MAX_CUSTOMERS 2000
+#define HOSTED_MAX_CUSTOMERS 2000
 
 static const gchar *const plan_codes[] = { "team", "growth", "starter" };
 
 static gboolean
 refuse(GError **error, VentureError code, const gchar *message)
 {
-	g_set_error(error, VENTURE_ERROR, code, "Lightsite billing: %s", message);
+	g_set_error(error, VENTURE_ERROR, code, "Hosted billing: %s", message);
 	return FALSE;
 }
 
@@ -147,7 +147,7 @@ customer_company(VentureDatabase *database, gint64 billing, gint64 organization_
 {
 	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_COMPANY);
 	g_autoptr(GPtrArray) rows = NULL;
-	g_autofree gchar *reference = g_strdup_printf(LIGHTSITE_REFERENCE_PREFIX "%" G_GINT64_FORMAT, organization_id);
+	g_autofree gchar *reference = g_strdup_printf(HOSTED_REFERENCE_PREFIX "%" G_GINT64_FORMAT, organization_id);
 	venture_query_set_organization(query, billing);
 	venture_query_add_filter_string(query, "external-id", VENTURE_FILTER_OP_EQ, reference, NULL);
 	venture_query_add_order(query, "id", VENTURE_SORT_ASCENDING, NULL);
@@ -217,7 +217,7 @@ monthly_price(VentureDatabase *database, gint64 billing, const gchar *code, GErr
 	}
 	if (!plan) {
 		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND,
-			"Lightsite billing: the billing organization does not offer the %s plan", code);
+			"Hosted billing: the billing organization does not offer the %s plan", code);
 		return NULL;
 	}
 	prices = venture_query_new(VENTURE_TYPE_PLAN_PRICE);
@@ -235,12 +235,12 @@ monthly_price(VentureDatabase *database, gint64 billing, const gchar *code, GErr
 	}
 	if (found == 0) {
 		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND,
-			"Lightsite billing: the %s plan has no active monthly price", code);
+			"Hosted billing: the %s plan has no active monthly price", code);
 		return NULL;
 	}
 	if (found > 1) {
 		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT,
-			"Lightsite billing: the %s plan has more than one active monthly price; retire all but one", code);
+			"Hosted billing: the %s plan has more than one active monthly price; retire all but one", code);
 		return NULL;
 	}
 	return g_object_ref(chosen);
@@ -730,8 +730,8 @@ business_of(VentureEntity *company, gint64 *organization_id)
 {
 	g_autofree gchar *reference = NULL;
 	g_object_get(company, "external-id", &reference, NULL);
-	return reference && g_str_has_prefix(reference, LIGHTSITE_REFERENCE_PREFIX) &&
-		g_ascii_string_to_signed(reference + strlen(LIGHTSITE_REFERENCE_PREFIX), 10, 1, G_MAXINT64, organization_id, NULL);
+	return reference && g_str_has_prefix(reference, HOSTED_REFERENCE_PREFIX) &&
+		g_ascii_string_to_signed(reference + strlen(HOSTED_REFERENCE_PREFIX), 10, 1, G_MAXINT64, organization_id, NULL);
 }
 
 static JsonNode *
@@ -755,7 +755,7 @@ overview_impl(VentureDatabase *database, gint64 billing_organization_id, GError 
 	internal = venture_access_policy_enter(venture_database_get_access_policy(database), NULL);
 	query = venture_query_new(VENTURE_TYPE_COMPANY);
 	venture_query_set_organization(query, billing_organization_id);
-	venture_query_add_filter_string(query, "external-id", VENTURE_FILTER_OP_LIKE, LIGHTSITE_REFERENCE_PREFIX "%", NULL);
+	venture_query_add_filter_string(query, "external-id", VENTURE_FILTER_OP_LIKE, HOSTED_REFERENCE_PREFIX "%", NULL);
 	venture_query_add_order(query, "id", VENTURE_SORT_ASCENDING, NULL);
 	companies = find(database, query, error);
 	if (!companies) return NULL;
@@ -771,8 +771,8 @@ overview_impl(VentureDatabase *database, gint64 billing_organization_id, GError 
 		gint64 organization_id = 0;
 		business_of(company, &organization_id);
 		if (g_hash_table_contains(seen, &organization_id) || !subscription_of(&reads, company)) continue;
-		if (chosen->len >= LIGHTSITE_MAX_CUSTOMERS) {
-			ok = refuse(error, VENTURE_ERROR_VALIDATION, "more Lightsite customers than one overview answers");
+		if (chosen->len >= HOSTED_MAX_CUSTOMERS) {
+			ok = refuse(error, VENTURE_ERROR_VALIDATION, "more hosted customers than one overview answers");
 			break;
 		}
 		g_hash_table_add(seen, g_memdup2(&organization_id, sizeof organization_id));
@@ -848,19 +848,19 @@ replay(VentureEntity *receipt, const gchar *hash, GError **error)
 }
 
 gboolean
-venture_lightsite_billing_check_save(VentureDatabase *database, VentureEntity *record, GError **error)
+venture_hosted_billing_check_save(VentureDatabase *database, VentureEntity *record, GError **error)
 {
-	if (g_object_get_data(G_OBJECT(database), LIGHTSITE_WRITING_KEY) == record) return TRUE;
-	return refuse(error, VENTURE_ERROR_VALIDATION, "receipts are written only by the Lightsite billing operation");
+	if (g_object_get_data(G_OBJECT(database), HOSTED_WRITING_KEY) == record) return TRUE;
+	return refuse(error, VENTURE_ERROR_VALIDATION, "receipts are written only by the hosted billing operation");
 }
 
 static gboolean
 save_receipt(VentureDatabase *database, VentureEntity *receipt, const VentureActor *actor, GError **error)
 {
 	gboolean ok;
-	g_object_set_data(G_OBJECT(database), LIGHTSITE_WRITING_KEY, receipt);
+	g_object_set_data(G_OBJECT(database), HOSTED_WRITING_KEY, receipt);
 	ok = venture_database_save(database, receipt, actor, error);
-	g_object_set_data(G_OBJECT(database), LIGHTSITE_WRITING_KEY, NULL);
+	g_object_set_data(G_OBJECT(database), HOSTED_WRITING_KEY, NULL);
 	return ok;
 }
 
@@ -972,7 +972,7 @@ subscribe_impl(VentureDatabase *database, gint64 billing_organization_id, gint64
 	receipt = find_receipt(database, billing, idempotency_key, error);
 	if (receipt || (error && *error)) goto rollback;
 	if (!company) {
-		g_autofree gchar *reference = g_strdup_printf(LIGHTSITE_REFERENCE_PREFIX "%" G_GINT64_FORMAT, organization_id);
+		g_autofree gchar *reference = g_strdup_printf(HOSTED_REFERENCE_PREFIX "%" G_GINT64_FORMAT, organization_id);
 		company = g_object_new(VENTURE_TYPE_COMPANY, "name", business_name, "external-id", reference,
 			"source", "lightsite", "active", TRUE, NULL);
 		venture_entity_set_organization_id(company, billing);
@@ -1018,7 +1018,7 @@ rollback:
 /* Internally a NULL result with no error means "none", so every entry
  * point hands the work a real error location and propagates it after. */
 JsonNode *
-venture_lightsite_billing_view(VentureDatabase *database, gint64 billing_organization_id, gint64 organization_id,
+venture_hosted_billing_view(VentureDatabase *database, gint64 billing_organization_id, gint64 organization_id,
 	GError **error)
 {
 	g_autoptr(GError) local = NULL;
@@ -1033,7 +1033,7 @@ venture_lightsite_billing_view(VentureDatabase *database, gint64 billing_organiz
 }
 
 JsonNode *
-venture_lightsite_billing_overview(VentureDatabase *database, gint64 billing_organization_id, GError **error)
+venture_hosted_billing_overview(VentureDatabase *database, gint64 billing_organization_id, GError **error)
 {
 	g_autoptr(GError) local = NULL;
 	JsonNode *result;
@@ -1047,7 +1047,7 @@ venture_lightsite_billing_overview(VentureDatabase *database, gint64 billing_org
 }
 
 JsonNode *
-venture_lightsite_billing_subscribe(VentureDatabase *database, gint64 billing_organization_id, gint64 organization_id,
+venture_hosted_billing_subscribe(VentureDatabase *database, gint64 billing_organization_id, gint64 organization_id,
 	const gchar *plan_code, const gchar *idempotency_key, gboolean *created, GError **error)
 {
 	g_autoptr(GError) local = NULL;
@@ -1066,12 +1066,12 @@ venture_lightsite_billing_subscribe(VentureDatabase *database, gint64 billing_or
  * organization, then business. Tests wait on venture_fiber_hold_waiting()
  * with the same key.
  */
-#define LIGHTSITE_HOLD_FORMAT "venture-lightsite-business:%" G_GINT64_FORMAT ":%" G_GINT64_FORMAT
+#define HOSTED_HOLD_FORMAT "venture-lightsite-business:%" G_GINT64_FORMAT ":%" G_GINT64_FORMAT
 
 /*
  * One provider operation per business at a time. The routes that ask
  * Stripe are answered from a fiber (VENTURE_WEB_LATER_ROUTE in
- * venture-lightsite-billing-web.inc), and a fiber yields while Stripe is
+ * venture-hosted-billing-web.inc), and a fiber yields while Stripe is
  * asked. Each reads what is already done, asks Stripe under an idempotency
  * key made from what it read, then records the answer; two at once for one
  * business would both read "not done" and send the same key while the
@@ -1085,22 +1085,22 @@ venture_lightsite_billing_subscribe(VentureDatabase *database, gint64 billing_or
  * for the stack that holds it.
  */
 static VentureFiberHold *
-lightsite_hold(VentureDatabase *database, gint64 billing, gint64 business)
+hosted_hold(VentureDatabase *database, gint64 billing, gint64 business)
 {
 	g_autofree gchar *key = NULL;
-	/* Lock order: business, then customer (lightsite_customer_hold()). A
+	/* Lock order: business, then customer (hosted_customer_hold()). A
 	 * stack that holds a customer and asks for a business could wait on a
 	 * stack doing the reverse; refused loudly instead (fatal in tests). */
 	g_return_val_if_fail(!venture_fiber_holds_prefixed(VENTURE_STRIPE_PARTY_KEY_PREFIX), NULL);
 	if (venture_database_has_transaction(database)) return NULL;
-	key = g_strdup_printf(LIGHTSITE_HOLD_FORMAT, billing, business);
+	key = g_strdup_printf(HOSTED_HOLD_FORMAT, billing, business);
 	return venture_fiber_hold(key, database);
 }
 
 /*
  * The Stripe service's hold for the business's customer company in the
  * billing organization (venture_stripe_hold_party()), taken under
- * lightsite_hold() and let go before it. The business's hold keeps two
+ * hosted_hold() and let go before it. The business's hold keeps two
  * hosted operations apart; this one keeps a hosted operation apart from
  * the Stripe record actions on the same customer's subscription,
  * authorization and invoices (authorize_payment, verify, collect,
@@ -1111,15 +1111,15 @@ lightsite_hold(VentureDatabase *database, gint64 billing, gint64 business)
  * action one collection's keys (venture-collection-<uuid>-<step>): Stripe's
  * 409, a 500 to whoever came second.
  *
- * Always after lightsite_hold(), never the other way round; nothing that
+ * Always after hosted_hold(), never the other way round; nothing that
  * holds a customer then asks for a business, so no two stacks wait on
  * each other. The company is found by its reference to the business,
- * which an enrollment fixes and nothing changes. %NULL as lightsite_hold()
+ * which an enrollment fixes and nothing changes. %NULL as hosted_hold()
  * answers it, and when the business has no customer yet: then nothing
  * else bills it either.
  */
 static VentureFiberHold *
-lightsite_customer_hold(VentureDatabase *database, gint64 billing, gint64 business)
+hosted_customer_hold(VentureDatabase *database, gint64 billing, gint64 business)
 {
 	g_autoptr(VentureAccessScope) internal = NULL;
 	g_autoptr(VentureEntity) company = NULL;
@@ -1132,9 +1132,9 @@ lightsite_customer_hold(VentureDatabase *database, gint64 billing, gint64 busine
 	return venture_stripe_hold_party(database, billing, venture_entity_get_id(company), 0);
 }
 
-#include "venture-lightsite-enrollment.inc"
-#include "venture-lightsite-cancel.inc"
-#include "venture-lightsite-money-back.inc"
-#include "venture-lightsite-made-back.inc"
-#include "venture-lightsite-notifications.inc"
-#include "venture-lightsite-switch.inc"
+#include "venture-hosted-enrollment.inc"
+#include "venture-hosted-cancel.inc"
+#include "venture-hosted-money-back.inc"
+#include "venture-hosted-made-back.inc"
+#include "venture-hosted-notifications.inc"
+#include "venture-hosted-switch.inc"

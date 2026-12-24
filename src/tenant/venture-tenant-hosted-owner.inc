@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /*
- * The Lightsite owner read: which business a Lightsite sign-up made for an
- * identity-provider subject, and the owner's names and address. Lightsite's
+ * The hosted owner read: which business a hosted sign-up made for an
+ * identity-provider subject, and the owner's names and address. The hosted platform's
  * daemon asks it after Keycloak signs a person in, so it can show them their
  * own business without keeping a copy of the account.
  *
@@ -14,7 +14,7 @@
  */
 
 JsonNode *
-venture_tenant_service_lightsite_owner(VentureTenantService *self,
+venture_tenant_service_hosted_owner(VentureTenantService *self,
 	const gchar *issuer, const gchar *subject, GError **error)
 {
 	g_autoptr(VentureAccessScope) internal = NULL;
@@ -26,16 +26,16 @@ venture_tenant_service_lightsite_owner(VentureTenantService *self,
 	JsonNode *node;
 	gint64 organization_id = 0, user_id = 0;
 	g_return_val_if_fail(VENTURE_IS_TENANT_SERVICE(self), NULL);
-	/* Own prefix: this is a read, and "Lightsite sign-up" would send an
+	/* Own prefix: this is a read, and "Hosted sign-up" would send an
 	 * operator looking at the wrong route. */
 	if (!signup_issuer_valid(issuer)) {
 		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION,
-			"Lightsite owner: issuer must be an https URL without credentials, query or fragment");
+			"Hosted owner: issuer must be an https URL without credentials, query or fragment");
 		return NULL;
 	}
 	if (!signup_text_valid(subject, 255)) {
 		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION,
-			"Lightsite owner: subject must be 1-255 characters without control characters");
+			"Hosted owner: subject must be 1-255 characters without control characters");
 		return NULL;
 	}
 	if (!venture_tenant_service_check_trusted_service(self, NULL, error)) return NULL;
@@ -56,7 +56,7 @@ venture_tenant_service_lightsite_owner(VentureTenantService *self,
 	if (organization_id > 0) organization = venture_database_get(self->database, VENTURE_TYPE_ORGANIZATION, organization_id, NULL);
 	if (user_id > 0) user = venture_database_get(self->database, VENTURE_TYPE_USER, user_id, NULL);
 	if (!organization || venture_entity_is_deleted(organization) || !user || venture_entity_is_deleted(user)) {
-		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND, "No Lightsite sign-up for this identity");
+		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND, "No hosted sign-up for this identity");
 		return NULL;
 	}
 	g_object_get(organization, "name", &business_name, NULL);

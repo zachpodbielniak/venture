@@ -27,8 +27,8 @@ The =hosted:= receipt prefix is reserved from legacy subscription requests.
 Enrollment creates a thirty-day setup window (=defer_days= 30) through the
 billing service without changing the catalogue price or issuing an invoice.
 Nothing is charged before the site goes live: the window gives the owner enough
-to get set up, and at its end Lightsite switches the unpublished business off.
-Lightsite owns that switch-off and its reminders; Venture only stops charging
+to get set up, and at its end the hosted platform switches the unpublished business off.
+The hosted platform owns that switch-off and its reminders; Venture only stops charging
 and reports the date. The receipt retains the subscription, billing customer,
 =enrolled_at=, =expires_at= (exactly =enrolled_at= plus thirty days, same ISO
 format; there is no =charge_due_at=) and guarantee cap. The subscription gets
@@ -89,7 +89,7 @@ server receipt time without it, becomes the immutable =go_live_at=: the billing
 clock starts at actual publication, not when the request arrives. A time in
 the future or before enrollment is refused. Retrying never restarts the clock,
 whatever time a later request carries. The C API is
-=venture_lightsite_billing_publish()=.
+=venture_hosted_billing_publish()=.
 Publication is recorded even when the owner has not completed payment setup.
 
 =POST /api/v1/hosted/billing/first-charge= accepts the same object. The client
@@ -351,9 +351,9 @@ The hosted routes that reach Stripe (=setup=, =change-card=, =publish=, =first-c
 
 ** The holds and their order
 
-- *The business* (=venture-lightsite-business:<billing>:<business>=, =lightsite_hold()= in =src/billing/venture-lightsite-billing.c=): one hosted operation per business at a time (VENTURE #70).
-- *The customer* (=venture-stripe-party:<billing>:company:<id>=, =stripe_party_hold()= in =src/stripe/venture-stripe-customers.inc=): taken by every Stripe record action (=venture_stripe_service_hold_record()=), the collection sweep, Pay now and Stripe customer creation -- and, since VENTURE #78, by =setup=, =change-card=, =publish= and =first-charge= too (=lightsite_customer_hold()=), right after the business. Before that the two holds never met: a hosted Setup held opening the card page, its key =venture-authorization-<uuid>= in flight, and an =authorize_payment= action on the same subscription reused its reservation and sent the same key; a =publish= held creating the first invoice's collection and a =collect= action on that invoice sent =venture-collection-<uuid>-create=. Either way the second got a =500=. =money-back= takes only the business: its refund keys (=hosted:<business>:money-back:<payment>=) are made nowhere else.
-- *Order:* business, then customer, never the reverse. Nothing that holds a customer asks for a business, so no two stacks wait on each other. =lightsite_hold()= checks it: it refuses, with a critical (fatal in the tests), a stack that already holds a customer (=venture_fiber_holds_prefixed()=).
+- *The business* (=venture-lightsite-business:<billing>:<business>=, =hosted_hold()= in =src/billing/venture-hosted-billing.c=): one hosted operation per business at a time (VENTURE #70).
+- *The customer* (=venture-stripe-party:<billing>:company:<id>=, =stripe_party_hold()= in =src/stripe/venture-stripe-customers.inc=): taken by every Stripe record action (=venture_stripe_service_hold_record()=), the collection sweep, Pay now and Stripe customer creation -- and, since VENTURE #78, by =setup=, =change-card=, =publish= and =first-charge= too (=hosted_customer_hold()=), right after the business. Before that the two holds never met: a hosted Setup held opening the card page, its key =venture-authorization-<uuid>= in flight, and an =authorize_payment= action on the same subscription reused its reservation and sent the same key; a =publish= held creating the first invoice's collection and a =collect= action on that invoice sent =venture-collection-<uuid>-create=. Either way the second got a =500=. =money-back= takes only the business: its refund keys (=hosted:<business>:money-back:<payment>=) are made nowhere else.
+- *Order:* business, then customer, never the reverse. Nothing that holds a customer asks for a business, so no two stacks wait on each other. =hosted_hold()= checks it: it refuses, with a critical (fatal in the tests), a stack that already holds a customer (=venture_fiber_holds_prefixed()=).
 
 =test-stripe /stripe/hosted-setup-action-race= and =/stripe/hosted-publish-collect-race= hold the hosted call at Stripe and send the action; =/stripe/hosted-action-setup-race= sends the action first: no key was refused there, because the Setup waited for the customer inside Stripe customer creation, but it had read the reservation before waiting and then saved that stale copy over the action's, which was refused as changed by someone else (=409=).
 

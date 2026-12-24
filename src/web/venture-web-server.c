@@ -592,9 +592,9 @@ venture_web_set_module_disabled_error(
 
 #include "venture-web-account-identity.inc"
 static gboolean venture_web_require_for_type(VentureWebServer *self, VentureAuthPrincipal *principal, GType entity_type, VentureUserRole ordinary, GError **error);
-#include "venture-web-lightsite-areas.inc"
-#include "venture-web-lightsite-bookings.inc"
-#include "venture-web-lightsite-departure.inc"
+#include "venture-web-hosted-areas.inc"
+#include "venture-web-hosted-bookings.inc"
+#include "venture-web-hosted-departure.inc"
 
 /*
  * Refuses an API request into a module that is off.
@@ -10087,7 +10087,7 @@ venture_web_ui_login_form(
 	self = user_data;
 
 	if (venture_oidc_service_hosted_enabled(venture_oidc_service_get(venture_context_get_database(self->context))))
-		g_string_append(body, "<p><a class=\"btn btn-primary btn-lg\" href=\"/auth/hosted/start\">Continue with Lightsite</a></p>");
+		g_string_append(body, "<p><a class=\"btn btn-primary btn-lg\" href=\"/auth/hosted/start\">Continue with your hosted account</a></p>");
 	g_string_append(body,
 		"<form class=\"auth-form\" method=\"post\" action=\"/login\">"
 		"<div class=\"field\"><label for=\"u\">Username</label>"
@@ -12727,7 +12727,7 @@ static void document_append_parties(VentureWebServer *self, GString *html,
 #include "web/venture-company-people-web.inc"
 #include "billing/venture-subscription-web.inc"
 #include "billing/venture-billing-web.inc"
-#include "billing/venture-lightsite-billing-web.inc"
+#include "billing/venture-hosted-billing-web.inc"
 #include "documents/venture-financial-documents-web.inc"
 #include "printing/venture-printing-web.inc"
 
@@ -24734,7 +24734,7 @@ venture_web_api_mint_token(
 	 * is owned by them, carries their role and a snapshot of their active
 	 * organization memberships (venture-access-policy.c), so it can never
 	 * do more than the session that made it -- which is what lets a
-	 * hosted site owner hand Lightsite their own credential.
+	 * hosted site owner hand the hosted platform their own credential.
 	 *
 	 * A bearer token minting another stays an administrative act: that
 	 * would let a leaked token outlive its own revocation or expiry.
@@ -38453,7 +38453,7 @@ venture_web_server_new(
 	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/accounting", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, accounting_ui_home, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/api/v1/accounting/home", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, accounting_api_home, self);
 	venture_budget_web_register(router, self);
-	venture_lightsite_billing_web_register(router, self);
+	venture_hosted_billing_web_register(router, self);
 	venture_equity_web_register(router, self);
 	venture_group_web_register(router, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/invoices/:id/print", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_ui_invoice_print, self);
@@ -38640,15 +38640,15 @@ venture_web_server_new(
 	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/api/v1/inbox", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_api_inbox, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/api/v1/account-authority", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_account_authority, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/api/v1/account-identity/:id", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_account_identity, self);
-	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/hosted/signups", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_signup, self);
-	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/api/v1/hosted/owner", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_owner, self);
-	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/hosted/bookings/:id/move", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_booking_move, self);
-	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/hosted/bookings/:id/cancel", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_booking_cancel, self);
-	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/api/v1/hosted/departure/:org", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_departure, self);
-	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/hosted/departure/:org/:action", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_departure, self);
-	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/hosted/schedule-tokens/:id/rotate", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_schedule_token, self);
-	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/hosted/schedule-tokens/:id/revoke", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_schedule_token, self);
-	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/api/v1/organizations/:organization_id/hosted-areas", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_areas, self);
+	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/hosted/signups", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_hosted_signup, self);
+	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/api/v1/hosted/owner", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_hosted_owner, self);
+	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/hosted/bookings/:id/move", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_hosted_booking_move, self);
+	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/hosted/bookings/:id/cancel", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_hosted_booking_cancel, self);
+	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/api/v1/hosted/departure/:org", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_hosted_departure, self);
+	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/hosted/departure/:org/:action", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_hosted_departure, self);
+	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/hosted/schedule-tokens/:id/rotate", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_hosted_schedule_token, self);
+	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/hosted/schedule-tokens/:id/revoke", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_hosted_schedule_token, self);
+	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/api/v1/organizations/:organization_id/hosted-areas", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_hosted_areas, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/api/v1/organizations/:organization_id/members", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_api_organization_members, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/api/v1/organizations/:organization_id/invitations", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_tenant_web_owner_invitations, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/organizations/:organization_id/invitations", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_tenant_web_owner_invitations, self);
@@ -38883,8 +38883,8 @@ venture_web_server_new(
 	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/api/v1/marketing_consent/current", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_marketing_current, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/attribution.js", VENTURE_DATA_CLASS_REFERENCE, VENTURE_HOSTED_ROUTE_NONE, venture_web_attribution_script, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/attribution/:site/:operation", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_CAPABILITY_ORIGIN, venture_web_attribution_ingest, self);
-	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/hooks/hosted/:site/:connection/forms", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_form_receive, self);
-	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/hooks/hosted/:site/:connection", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_receive, self);
+	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/hooks/hosted/:site/:connection/forms", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_hosted_form_receive, self);
+	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/hooks/hosted/:site/:connection", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_hosted_receive, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/organizations/:id/settings/attribution", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_attribution_settings, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/organizations/:id/settings/attribution", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_attribution_settings, self);
 

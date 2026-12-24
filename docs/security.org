@@ -252,7 +252,7 @@ and are told nothing.
 
 * Passwords in request bodies
 
-A password reaches the server in a request body: the sign-in form, a password change, the MFA confirmation, an invitation or Lightsite sign-up, an OIDC link, and =POST /api/v1/users= with a =password= member. Until 2026-11-12 every copy of that body was freed without being cleared, so the plaintext stayed in the heap until the allocator reused the block, readable by a core dump, a crash report or an unrelated over-read.
+A password reaches the server in a request body: the sign-in form, a password change, the MFA confirmation, an invitation or hosted sign-up, an OIDC link, and =POST /api/v1/users= with a =password= member. Until 2026-11-12 every copy of that body was freed without being cleared, so the plaintext stayed in the heap until the allocator reused the block, readable by a core dump, a crash report or an unrelated over-read.
 
 Every copy is now cleared before its memory is released:
 

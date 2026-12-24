@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /*
- * /api/v1/hosted/billing: the operator billing each Lightsite customer from
+ * /api/v1/hosted/billing: the operator billing each hosted customer from
  * its own billing organization. A workspace administrator's service token
  * binds a business (an organization made by the sign-up route) to a plan;
  * Venture finds or creates the customer company for that business in the
@@ -17,7 +17,7 @@
  * subscription or issues a second first invoice; a reused key silently
  * changes a customer's plan; a plan change bills now instead of at renewal;
  * an overdue invoice or a failed payment reads as healthy; a Stripe key or
- * account id reaches Lightsite; an ordinary member's token -- or a browser
+ * account id reaches the hosted platform; an ordinary member's token -- or a browser
  * session -- moves money; an install that never configured a billing
  * organization bills from whichever one happened to be first.
  */
@@ -238,7 +238,7 @@ mint(VentureDatabase *db, gint64 user_id, gint role)
 	g_autoptr(GError) error = NULL;
 	g_autoptr(VentureApiToken) token = venture_api_token_new();
 	gchar *secret;
-	g_object_set(token, "name", "Lightsite service", "user-id", user_id, "role", role, NULL);
+	g_object_set(token, "name", "Hosted service", "user-id", user_id, "role", role, NULL);
 	secret = venture_api_token_generate(token);
 	g_assert_true(venture_database_save(db, VENTURE_ENTITY(token), NULL, &error)); g_assert_no_error(error);
 	return secret;
@@ -274,7 +274,7 @@ login_status(Fixture *f, const gchar *username, const gchar *password, gchar **c
 	return exchange(f, "POST", "/login", NULL, NULL, NULL, "application/x-www-form-urlencoded", form, cookie, NULL, NULL);
 }
 
-/* A business made the way Lightsite makes one: through the sign-up route. */
+/* A business made the way the hosted platform makes one: through the sign-up route. */
 static gint64
 business(Fixture *f, const gchar *slug, const gchar *name)
 {
@@ -322,7 +322,7 @@ create_accounts(Fixture *f)
 	}
 }
 
-/* The disposable example in docs/lightsite-billing.org, as records. */
+/* The disposable example in docs/hosted-platform-billing.org, as records. */
 static void
 create_plans(Fixture *f)
 {
@@ -358,7 +358,7 @@ setup(Fixture *f, gconstpointer data)
 	f->config = venture_config_new();
 	/* data "stripe": the operator collects through Stripe, so saved cards show. */
 	if (g_strcmp0(data, "stripe") == 0) g_object_set(f->config, "stripe-enabled", TRUE, NULL);
-	f->directory = g_dir_make_tmp("venture-lightsite-billing-XXXXXX", &error); g_assert_no_error(error);
+	f->directory = g_dir_make_tmp("venture-hosted-billing-XXXXXX", &error); g_assert_no_error(error);
 	f->session = soup_session_new_with_options("timeout", 10, NULL);
 	g_object_set(f->config, "hosted-enabled", TRUE, "hosted-workspace-id", WORKSPACE, "hosted-origin", ORIGIN,
 		"security-password-iterations", (gint64)2000, "state-dir", f->directory,
@@ -711,7 +711,7 @@ test_stripe_connected(Fixture *f, gconstpointer data)
 	g_assert_null(strstr(text, "pk_test"));
 }
 
-/* Staff see every Lightsite customer with a subscription, and nobody else. */
+/* Staff see every hosted customer with a subscription, and nobody else. */
 static void
 test_staff_list(Fixture *f, gconstpointer data)
 {
@@ -728,7 +728,7 @@ test_staff_list(Fixture *f, gconstpointer data)
 	(void)data;
 	a = subscribe(f, cal, "growth", "bill:cal:1", 201);
 	b = subscribe(f, bea, "starter", "bill:bea:1", 201);
-	/* A customer of the operator's that is not a Lightsite business. */
+	/* A customer of the operator's that is not a hosted business. */
 	direct = g_object_new(type_named("company"), NULL);
 	venture_entity_set_organization_id(direct, f->home);
 	g_object_set(direct, "name", "Consulting client", "active", TRUE, NULL);
@@ -1086,7 +1086,7 @@ test_overview_matches_views(Fixture *f, gconstpointer data)
 			"next_check_at, connection_id, subscription_id, company_id, plan_price_id, price_version, seats, enabled, status, "
 			"expires_at, success_url, cancel_url, method_brand, method_last4, method_exp_month, method_exp_year) VALUES "
 			"('6d1f0f59-3c2a-4a43-9a51-0c2b6c3d4e5f', %" G_GINT64_FORMAT ", '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z', 1, "
-			"'2026-11-01T00:00:00Z', %" G_GINT64_FORMAT ", %" G_GINT64_FORMAT ", %" G_GINT64_FORMAT ", %" G_GINT64_FORMAT ", 1, 1, 1, 'active', "
+			"'2026-11-01T00:00:00Z', %" G_GINT64_FORMAT ", %" G_GINT64_FORMAT ", %" G_GINT64_FORMAT ", %" G_GINT64_FORMAT ", 1, 1, TRUE, 'active', "
 			"'2026-11-02T00:00:00Z', 'https://example.test/paid', 'https://example.test/cancel', 'visa', '4242', 12, 2030)",
 			f->home, venture_entity_get_id(VENTURE_ENTITY(operator)), venture_entity_get_id(subscription),
 			venture_entity_get_id(company), integer(subscription, "plan-price-id"));
@@ -1168,18 +1168,18 @@ int
 main(int argc, char **argv)
 {
 	g_test_init(&argc, &argv, NULL);
-	g_test_add("/lightsite-billing/subscribe-new", Fixture, NULL, setup, test_subscribe_new, teardown);
-	g_test_add("/lightsite-billing/replay", Fixture, NULL, setup, test_replay, teardown);
-	g_test_add("/lightsite-billing/change-plan", Fixture, NULL, setup, test_change_plan, teardown);
-	g_test_add("/lightsite-billing/overdue-and-failed", Fixture, NULL, setup, test_overdue_and_failed, teardown);
-	g_test_add("/lightsite-billing/stripe-connected", Fixture, NULL, setup, test_stripe_connected, teardown);
-	g_test_add("/lightsite-billing/staff-list", Fixture, NULL, setup, test_staff_list, teardown);
-	g_test_add("/lightsite-billing/overview-matches-views", Fixture, "stripe", setup, test_overview_matches_views, teardown);
-	g_test_add("/lightsite-billing/overview-statements", Fixture, NULL, setup, test_overview_statements, teardown);
-	g_test_add("/lightsite-billing/authority", Fixture, NULL, setup, test_authority, teardown);
-	g_test_add("/lightsite-billing/unconfigured", Fixture, NULL, setup, test_unconfigured, teardown);
-	g_test_add("/lightsite-billing/body", Fixture, NULL, setup, test_body, teardown);
-	g_test_add("/lightsite-billing/rollback", Fixture, NULL, setup, test_rollback, teardown);
-	g_test_add("/lightsite-billing/receipts-guarded", Fixture, NULL, setup, test_receipts_guarded, teardown);
+	g_test_add("/hosted-platform-billing/subscribe-new", Fixture, NULL, setup, test_subscribe_new, teardown);
+	g_test_add("/hosted-platform-billing/replay", Fixture, NULL, setup, test_replay, teardown);
+	g_test_add("/hosted-platform-billing/change-plan", Fixture, NULL, setup, test_change_plan, teardown);
+	g_test_add("/hosted-platform-billing/overdue-and-failed", Fixture, NULL, setup, test_overdue_and_failed, teardown);
+	g_test_add("/hosted-platform-billing/stripe-connected", Fixture, NULL, setup, test_stripe_connected, teardown);
+	g_test_add("/hosted-platform-billing/staff-list", Fixture, NULL, setup, test_staff_list, teardown);
+	g_test_add("/hosted-platform-billing/overview-matches-views", Fixture, "stripe", setup, test_overview_matches_views, teardown);
+	g_test_add("/hosted-platform-billing/overview-statements", Fixture, NULL, setup, test_overview_statements, teardown);
+	g_test_add("/hosted-platform-billing/authority", Fixture, NULL, setup, test_authority, teardown);
+	g_test_add("/hosted-platform-billing/unconfigured", Fixture, NULL, setup, test_unconfigured, teardown);
+	g_test_add("/hosted-platform-billing/body", Fixture, NULL, setup, test_body, teardown);
+	g_test_add("/hosted-platform-billing/rollback", Fixture, NULL, setup, test_rollback, teardown);
+	g_test_add("/hosted-platform-billing/receipts-guarded", Fixture, NULL, setup, test_receipts_guarded, teardown);
 	return g_test_run();
 }

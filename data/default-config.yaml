@@ -724,9 +724,9 @@ backup:
 #   # Maximum nested dynamic HTTP handlers, 1 through 256.
 #   http_concurrency: 8
 
-# Hosted platform billing (see docs/lightsite-billing.org). The organization
+# Hosted platform billing (see docs/hosted-platform-billing.org). The organization
 # whose plans, prices and Stripe connection bill each business of the
-# trusted hosted platform (Lightsite is the first); 0 leaves the
+# trusted hosted platform (a separate site); 0 leaves the
 # /api/v1/hosted/billing routes off (404). Also
 # VENTURE_HOSTED_BILLING_ORGANIZATION_ID. It belongs in the hosted: section
 # above and is shown apart only for its comment. The old

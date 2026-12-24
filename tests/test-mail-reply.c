@@ -153,7 +153,7 @@ test_reply_threads(Fixture *f, gconstpointer data)
 	g_assert_cmpstr(body, ==, "Yes, the first week of March.");
 }
 
-/* A Lightsite alias remains the customer's Reply-To after an office answer,
+/* A hosted alias remains the customer's Reply-To after an office answer,
  * so their next message returns to the same business and Venture thread. */
 static void
 test_reply_keeps_booking_alias(Fixture *f, gconstpointer data)

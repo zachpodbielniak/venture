@@ -420,7 +420,7 @@ static gchar *sign_body(const gchar *timestamp, const gchar *body)
 	g_autofree gchar *material = g_strdup_printf("%s\n%s", timestamp, body);
 	return g_compute_hmac_for_string(G_CHECKSUM_SHA256, (const guchar *)signing_secret, strlen(signing_secret), material, -1);
 }
-/* The verified Lightsite event's tenant/site cannot be replaced by caller IDs. */
+/* The verified hosted event's tenant/site cannot be replaced by caller IDs. */
 static void test_signed_capture(Fixture *f, gconstpointer data)
 {
 	g_autoptr(VentureIntegrationConnection) connection = connect_site(f);
@@ -695,7 +695,7 @@ static void test_report_surfaces(Fixture *f, gconstpointer data)
 	g_test_message("Built CLI report JSON: %s", reply.out);
 	g_free(reply.out); g_free(reply.err);
 	{
-		g_autoptr(VentureIntegrationConnection) lightsite = connect_site(f), other = NULL, current = NULL;
+		g_autoptr(VentureIntegrationConnection) hosted = connect_site(f), other = NULL, current = NULL;
 		g_autoptr(JsonNode) settings = json_from_string("{\"fixture\":true}", NULL);
 		g_autofree gchar *form = NULL;
 		other = venture_integration_service_configure(venture_integration_service_get(f->db), 1, "other_fixture", "account", "test", settings, 0, NULL, &error); g_assert_no_error(error);
@@ -708,7 +708,7 @@ static void test_report_surfaces(Fixture *f, gconstpointer data)
 		g_assert_nonnull(strstr(text, "type=\"password\"")); g_assert_null(strstr(text, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
 		g_clear_pointer(&text, g_free); g_clear_pointer(&form, g_free);
 		form = g_strdup_printf("operation=disconnect&connection_id=%" G_GINT64_FORMAT "&version=%" G_GINT64_FORMAT,
-			venture_entity_get_id(VENTURE_ENTITY(lightsite)), venture_entity_get_version(VENTURE_ENTITY(lightsite)));
+			venture_entity_get_id(VENTURE_ENTITY(hosted)), venture_entity_get_version(VENTURE_ENTITY(hosted)));
 		g_assert_cmpuint(attribution_http(session, base, "POST", "/organizations/1/settings/attribution", NULL, form, &text, NULL), ==, 200);
 		g_assert_nonnull(strstr(text, "Disconnected")); g_clear_pointer(&text, g_free);
 	}

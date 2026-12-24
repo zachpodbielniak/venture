@@ -280,7 +280,7 @@ made_back_impl(VentureDatabase *database, gint64 billing, gint64 business,
 }
 
 JsonNode *
-venture_lightsite_billing_made_back(VentureDatabase *database, gint64 billing, gint64 business,
+venture_hosted_billing_made_back(VentureDatabase *database, gint64 billing, gint64 business,
 	GDateTime *until, GError **error)
 {
 	g_autoptr(GError) local = NULL;

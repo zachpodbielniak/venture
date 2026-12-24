@@ -58,7 +58,7 @@ optimistic version before changing identities, invitations or memberships.
 
 * The trusted hosted platform's routes
 
-VENTURE serves one trusted hosted platform: a separate site that signs businesses up, bills them through the operator's own organization, moves their bookings and forwards their forms (VENTURE #700). Lightsite is the first, and its routes were once named after it. They have one spelling, which says what each is:
+VENTURE serves one trusted hosted platform: a separate site that signs businesses up, bills them through the operator's own organization, moves their bookings and forwards their forms (VENTURE #700). The hosted platform is the first, and its routes were once named after it. They have one spelling, which says what each is:
 
 | Route or key | What it is |
 |--------------------------------------------------+-----------------------------------------------------|
@@ -73,9 +73,9 @@ VENTURE serves one trusted hosted platform: a separate site that signs businesse
 
 ** Removed in 0.16.0: the =lightsite= spellings
 
-0.15.0 served every route above under its older =/api/v1/lightsite/...=, =/hooks/lightsite/...= and =.../lightsite-areas= spelling as well, and read =lightsite.billing_organization_id= when =hosted.billing_organization_id= was 0. 0.16.0 removes all of them: an old path is no route at all and gets what any unknown path gets (on a hosted install 403 "Workspace access is unavailable", elsewhere 404, or 401 to an anonymous caller under =/api/v1/=), and a =lightsite:= section in the configuration is an unknown key, reported and ignored, so the billing routes stay off until =hosted.billing_organization_id= is set. A platform client upgrades by changing its path prefix and the operator by renaming the key; nothing stored changes. =/hosted-billing/one-spelling= in =tests/test-hosted-billing.c= holds both halves.
+0.15.0 served every route above under its older =/api/v1/lightsite/...=, =/hooks/lightsite/...= and =.../lightsite-areas= spelling as well, and read =lightsite.billing_organization_id= when =hosted.billing_organization_id= was 0. 0.16.0 removes all of them: an old path is no route at all and gets what any unknown path gets (on a hosted install 403 "Workspace access is unavailable", elsewhere 404, or 401 to an anonymous caller under =/api/v1/=), and a =hosted:= section in the configuration is an unknown key, reported and ignored, so the billing routes stay off until =hosted.billing_organization_id= is set. A platform client upgrades by changing its path prefix and the operator by renaming the key; nothing stored changes. =/hosted-billing/one-spelling= in =tests/test-hosted-billing.c= holds both halves.
 
-The internal names (=venture_lightsite_*=, the =lightsite_billing_receipt= type and its table, the =lightsite:organization:<id>= external id and the =lightsite:schedule= token scope) are unchanged: they are stored and on the wire, so renaming them is a migration of its own.
+The internal names (=venture_hosted_*=, the =lightsite_billing_receipt= type and its table, the =lightsite:organization:<id>= external id and the =lightsite:schedule= token scope) are unchanged: they are stored and on the wire, so renaming them is a migration of its own.
 
 * Invitations
 

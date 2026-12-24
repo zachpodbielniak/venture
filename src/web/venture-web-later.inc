@@ -458,7 +458,7 @@ venture_web_route_dispatch(HtmxRequest *request, GHashTable *params, gpointer da
  * router directly. The hosted platform's routes have one spelling,
  * /api/v1/hosted/..., /hooks/hosted/... and .../hosted-areas; the
  * /api/v1/lightsite/ spellings that #700 kept beside them were removed in
- * 0.16.0 once Lightsite's client had moved.
+ * 0.16.0 once the hosted platform's client had moved.
  */
 static void
 venture_web_route_add(VentureWebServer *self, HtmxMethod method, const gchar *pattern,

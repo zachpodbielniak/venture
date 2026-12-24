@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /*
- * POST /api/v1/hosted/signups: Lightsite's daemon finishing a self
+ * POST /api/v1/hosted/signups: the hosted platform's daemon finishing a self
  * sign-up. A workspace administrator's service token asserts a verified
  * email; Venture creates or links the user, makes the business they own and
  * keeps a receipt, all in one transaction. Everything here goes through a
@@ -197,7 +197,7 @@ mint(VentureDatabase *db, gint64 user_id, gint role)
 	g_autoptr(GError) error = NULL;
 	g_autoptr(VentureApiToken) token = venture_api_token_new();
 	gchar *secret;
-	g_object_set(token, "name", "Lightsite service", "user-id", user_id, "role", role, NULL);
+	g_object_set(token, "name", "Hosted service", "user-id", user_id, "role", role, NULL);
 	secret = venture_api_token_generate(token);
 	g_assert_true(venture_database_save(db, VENTURE_ENTITY(token), NULL, &error)); g_assert_no_error(error);
 	return secret;
@@ -892,7 +892,7 @@ test_business_takes_money(Fixture *f, gconstpointer data)
 	g_assert_no_error(error);
 }
 
-/* Lightsite owns its welcome email; neither provisioning nor a retry may
+/* The hosted platform owns its welcome email; neither provisioning nor a retry may
  * introduce a second, unrelated Venture welcome into this business. */
 static void
 test_no_venture_welcome(Fixture *f, gconstpointer data)
@@ -1210,7 +1210,7 @@ test_timezone_repeat(Fixture *f, gconstpointer data)
 static void
 test_timezone_documented(void)
 {
-	static const gchar *const files[] = { "docs/api.org", "docs/lightsite-accounts.org" };
+	static const gchar *const files[] = { "docs/api.org", "docs/hosted-accounts.org" };
 	guint i;
 	for (i = 0; i < G_N_ELEMENTS(files); i++) {
 		g_autofree gchar *text = NULL;
@@ -1228,27 +1228,27 @@ main(int argc, char **argv)
 	g_test_init(&argc, &argv, NULL);
 	g_test_add("/signup/person-names", Fixture, NULL, setup, test_person_names, teardown);
 	g_test_add("/signup/required-names", Fixture, NULL, setup, test_required_names, teardown);
-	g_test_add("/lightsite-signup/creates-owner", Fixture, NULL, setup, test_creates_owner, teardown);
-	g_test_add("/lightsite-signup/no-venture-welcome", Fixture, NULL, setup, test_no_venture_welcome, teardown);
-	g_test_add("/lightsite-signup/business-takes-money", Fixture, NULL, setup, test_business_takes_money, teardown);
-	g_test_add("/lightsite-signup/links-existing", Fixture, NULL, setup, test_links_existing, teardown);
-	g_test_add("/lightsite-signup/replay", Fixture, NULL, setup, test_replay, teardown);
-	g_test_add("/lightsite-signup/schedule-token", Fixture, NULL, setup, test_schedule_token, teardown);
-	g_test_add("/lightsite-signup/refuses-unavailable-identity", Fixture, NULL, setup, test_refuses_unavailable_identity, teardown);
-	g_test_add("/lightsite-signup/authority", Fixture, NULL, setup, test_authority, teardown);
-	g_test_add("/lightsite-signup/body", Fixture, NULL, setup, test_body, teardown);
-	g_test_add("/lightsite-signup/rollback", Fixture, NULL, setup, test_rollback, teardown);
-	g_test_add("/lightsite-signup/usernames", Fixture, NULL, setup, test_usernames, teardown);
-	g_test_add("/lightsite-signup/passwordless-recovery", Fixture, NULL, setup, test_passwordless_recovery, teardown);
-	g_test_add("/lightsite-signup/timezone/saved", Fixture, NULL, setup, test_timezone_saved, teardown);
-	g_test_add("/lightsite-signup/timezone/refused", Fixture, NULL, setup, test_timezone_refused, teardown);
-	g_test_add("/lightsite-signup/timezone/absent", Fixture, NULL, setup, test_timezone_absent, teardown);
-	g_test_add("/lightsite-signup/timezone/repeat", Fixture, NULL, setup, test_timezone_repeat, teardown);
-	g_test_add_func("/lightsite-signup/timezone/documented", test_timezone_documented);
-	g_test_add("/lightsite-owner/found", Fixture, NULL, setup, test_owner_found, teardown);
-	g_test_add("/lightsite-owner/names", Fixture, NULL, setup, test_owner_names, teardown);
-	g_test_add("/lightsite-owner/not-found", Fixture, NULL, setup, test_owner_not_found, teardown);
-	g_test_add("/lightsite-owner/authority", Fixture, NULL, setup, test_owner_authority, teardown);
-	g_test_add("/lightsite-owner/follows-records", Fixture, NULL, setup, test_owner_follows_records, teardown);
+	g_test_add("/hosted-signup/creates-owner", Fixture, NULL, setup, test_creates_owner, teardown);
+	g_test_add("/hosted-signup/no-venture-welcome", Fixture, NULL, setup, test_no_venture_welcome, teardown);
+	g_test_add("/hosted-signup/business-takes-money", Fixture, NULL, setup, test_business_takes_money, teardown);
+	g_test_add("/hosted-signup/links-existing", Fixture, NULL, setup, test_links_existing, teardown);
+	g_test_add("/hosted-signup/replay", Fixture, NULL, setup, test_replay, teardown);
+	g_test_add("/hosted-signup/schedule-token", Fixture, NULL, setup, test_schedule_token, teardown);
+	g_test_add("/hosted-signup/refuses-unavailable-identity", Fixture, NULL, setup, test_refuses_unavailable_identity, teardown);
+	g_test_add("/hosted-signup/authority", Fixture, NULL, setup, test_authority, teardown);
+	g_test_add("/hosted-signup/body", Fixture, NULL, setup, test_body, teardown);
+	g_test_add("/hosted-signup/rollback", Fixture, NULL, setup, test_rollback, teardown);
+	g_test_add("/hosted-signup/usernames", Fixture, NULL, setup, test_usernames, teardown);
+	g_test_add("/hosted-signup/passwordless-recovery", Fixture, NULL, setup, test_passwordless_recovery, teardown);
+	g_test_add("/hosted-signup/timezone/saved", Fixture, NULL, setup, test_timezone_saved, teardown);
+	g_test_add("/hosted-signup/timezone/refused", Fixture, NULL, setup, test_timezone_refused, teardown);
+	g_test_add("/hosted-signup/timezone/absent", Fixture, NULL, setup, test_timezone_absent, teardown);
+	g_test_add("/hosted-signup/timezone/repeat", Fixture, NULL, setup, test_timezone_repeat, teardown);
+	g_test_add_func("/hosted-signup/timezone/documented", test_timezone_documented);
+	g_test_add("/hosted-owner/found", Fixture, NULL, setup, test_owner_found, teardown);
+	g_test_add("/hosted-owner/names", Fixture, NULL, setup, test_owner_names, teardown);
+	g_test_add("/hosted-owner/not-found", Fixture, NULL, setup, test_owner_not_found, teardown);
+	g_test_add("/hosted-owner/authority", Fixture, NULL, setup, test_owner_authority, teardown);
+	g_test_add("/hosted-owner/follows-records", Fixture, NULL, setup, test_owner_follows_records, teardown);
 	return g_test_run();
 }

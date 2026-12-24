@@ -297,7 +297,7 @@ static void test_cli_preview(Fixture *f, gconstpointer unused)
 	g_assert_cmpuint(request(f, "GET", "/api/v1/mail/preview/alert/1", NULL, &page), ==, 404);
 	g_assert_cmpuint(venture_log_mailer_get_messages(f->mailer)->len, ==, 0);
 }
-/* Lightsite turns mail on with the address customers should see. The relay
+/* the hosted platform turns mail on with the address customers should see. The relay
  * is the operator's single plaintext endpoint, never something the owner types. */
 static void
 test_connect_one_relay(Fixture *f, gconstpointer unused)

@@ -49,7 +49,7 @@ static void test_browser_records(Fixture *f, gconstpointer data)
 	g_assert_cmpuint(exchange(f, "GET", own_path, NULL, NULL, NULL, NULL, NULL, NULL), ==, 302);
 	g_assert_true(g_str_has_prefix(f->location, "/auth/hosted/start?return_to="));
 	g_assert_cmpuint(exchange(f, "GET", "/login", NULL, NULL, NULL, NULL, &body, NULL), ==, 200);
-	g_assert_nonnull(strstr(body, "Continue with Lightsite")); g_clear_pointer(&body, g_free);
+	g_assert_nonnull(strstr(body, "Continue with your hosted account")); g_clear_pointer(&body, g_free);
 	cookie = browser_login(f, own_path);
 	g_assert_cmpuint(exchange(f, "GET", own_path, cookie, NULL, NULL, NULL, &body, NULL), ==, 200);
 	g_assert_nonnull(strstr(body, "Example Co")); g_assert_null(strstr(body, "Other Example Co"));
@@ -109,7 +109,7 @@ static void test_browser_policy(Fixture *f, gconstpointer data)
 	g_assert_cmpuint(exchange(f, "GET", "/api/v1/account-authority", cookie, NULL, NULL, NULL, NULL, NULL), ==, 401);
 	g_object_set(f->config, "hosted-identity-browser-client", "", NULL);
 	g_assert_cmpuint(exchange(f, "GET", "/login", NULL, NULL, NULL, NULL, &body, NULL), ==, 200);
-	g_assert_null(strstr(body, "Continue with Lightsite"));
+	g_assert_null(strstr(body, "Continue with your hosted account"));
 	g_assert_cmpuint(exchange(f, "GET", "/auth/hosted/start", NULL, NULL, NULL, NULL, NULL, NULL), ==, 401);
 	g_object_set(f->config, "hosted-identity-browser-client", "source-browser", "security-cookie-secure", FALSE, NULL);
 	g_assert_cmpuint(exchange(f, "GET", "/auth/hosted/start", NULL, NULL, NULL, NULL, NULL, NULL), ==, 401);

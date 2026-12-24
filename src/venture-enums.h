@@ -65,8 +65,8 @@ typedef enum
  *   calendar months of leaving
  * @VENTURE_DEPARTURE_STATE_PURGED: deleted for good
  *
- * Where a hosted business is in leaving Lightsite. Venture owns it, beside
- * the organization's left_at; Lightsite only shows it.
+ * Where a hosted business is in leaving the hosted platform. Venture owns it, beside
+ * the organization's left_at; the hosted platform only shows it.
  */
 typedef enum
 {

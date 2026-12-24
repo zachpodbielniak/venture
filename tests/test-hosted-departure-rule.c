@@ -116,8 +116,8 @@ int
 main(int argc, char **argv)
 {
 	g_test_init(&argc, &argv, NULL);
-	g_test_add_func("/lightsite-departure-rule/table", test_table);
-	g_test_add_func("/lightsite-departure-rule/six-months", test_six_months);
-	g_test_add_func("/lightsite-departure-rule/names", test_names);
+	g_test_add_func("/hosted-departure-rule/table", test_table);
+	g_test_add_func("/hosted-departure-rule/six-months", test_six_months);
+	g_test_add_func("/hosted-departure-rule/names", test_names);
 	return g_test_run();
 }

@@ -5,21 +5,21 @@ static gboolean signing_settings(JsonNode *node, GError **error)
 	JsonObject *object;
 	const gchar *secret, *environment;
 	guint i;
-	if (!node || !JSON_NODE_HOLDS_OBJECT(node)) return refuse(error, "Lightsite settings require an object");
+	if (!node || !JSON_NODE_HOLDS_OBJECT(node)) return refuse(error, "Hosted settings require an object");
 	object = json_node_get_object(node);
 	if (!fields_valid(object, names, 128, error)) return FALSE;
 	secret = venture_json_object_get_string(object, "signing_secret", "");
 	environment = venture_json_object_get_string(object, "environment", "");
 	if (!identifier(venture_json_object_get_string(object, "tenant_id", "")) ||
 		(g_strcmp0(environment, "test") && g_strcmp0(environment, "live")) || strlen(secret) != 64)
-		return refuse(error, "Lightsite requires tenant identity, test/live environment and a 64-character hexadecimal shared secret");
-	for (i = 0; i < 64; i++) if (!g_ascii_isxdigit(secret[i])) return refuse(error, "Invalid Lightsite shared secret format");
+		return refuse(error, "The hosted platform requires tenant identity, test/live environment and a 64-character hexadecimal shared secret");
+	for (i = 0; i < 64; i++) if (!g_ascii_isxdigit(secret[i])) return refuse(error, "Invalid hosted shared secret format");
 	return TRUE;
 }
 JsonNode *venture_attribution_settings_schema(void)
 {
 	return json_from_string("{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"tenant_id\",\"environment\",\"signing_secret\"],\"properties\":{"
-		"\"tenant_id\":{\"type\":\"string\",\"title\":\"Verified Lightsite tenant identity\"},"
+		"\"tenant_id\":{\"type\":\"string\",\"title\":\"Verified hosted tenant identity\"},"
 		"\"environment\":{\"type\":\"string\",\"enum\":[\"test\",\"live\"],\"title\":\"Environment\"},"
 		"\"signing_secret\":{\"type\":\"string\",\"format\":\"password\",\"writeOnly\":true,\"x-sensitive\":true,\"title\":\"Shared signing secret (64 hexadecimal characters)\"}}}", NULL);
 }
@@ -39,7 +39,7 @@ VentureIntegrationConnection *venture_attribution_settings_configure(VentureData
 		g_propagate_error(error, g_steal_pointer(&local)); goto fail;
 	}
 	if ((current ? venture_entity_get_id(VENTURE_ENTITY(current)) : 0) != expected_connection) {
-		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT, "Lightsite connection changed; reload settings"); goto fail;
+		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT, "Hosted connection changed; reload settings"); goto fail;
 	}
 	object = json_node_get_object(settings);
 	result = venture_integration_service_configure(integrations, org, "lightsite_capture",
@@ -70,17 +70,17 @@ static gboolean signature_valid(const gchar *timestamp, const gchar *signature, 
 	g_hmac_update(hmac, bytes, length);
 	if (venture_constant_time_equal(g_hmac_get_string(hmac), signature)) return TRUE;
 denied:
-	g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_PERMISSION_DENIED, "Lightsite delivery authentication refused"); return FALSE;
+	g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_PERMISSION_DENIED, "Hosted delivery authentication refused"); return FALSE;
 }
 typedef struct {
 	VentureAttributionService *service;
 	VentureEntity *site;
 	VentureEntity *connection;
-} LightsiteFormGuard;
+} HostedFormGuard;
 
-static gboolean lightsite_form_check(gpointer data, GError **error)
+static gboolean hosted_form_check(gpointer data, GError **error)
 {
-	LightsiteFormGuard *guard = data;
+	HostedFormGuard *guard = data;
 	g_autoptr(VentureEntity) site = NULL, connection = NULL;
 	site = site_get(guard->service, venture_entity_get_uuid(guard->site), NULL, TRUE, error);
 	if (site == NULL) return FALSE;
@@ -91,7 +91,7 @@ static gboolean lightsite_form_check(gpointer data, GError **error)
 	    venture_entity_get_version(connection) != venture_entity_get_version(guard->connection))
 	{
 		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT,
-			"Lightsite pairing changed during delivery; retry");
+			"Hosted pairing changed during delivery; retry");
 		return FALSE;
 	}
 	return TRUE;
@@ -99,7 +99,7 @@ static gboolean lightsite_form_check(gpointer data, GError **error)
 
 /* Forms owns response persistence. A retry repairs this independent evidence
  * transaction using the immutable response identity, without another lead. */
-static gboolean lightsite_form_evidence(LightsiteFormGuard *guard,
+static gboolean hosted_form_evidence(HostedFormGuard *guard,
 	VentureEntity *response, JsonObject *payload, GError **error)
 {
 	VentureAttributionService *self = guard->service;
@@ -111,7 +111,7 @@ static gboolean lightsite_form_evidence(LightsiteFormGuard *guard,
 	if (!response || number(response, "lead-id") <= 0) return TRUE;
 	key = g_strdup_printf("hosted-form:%s", venture_entity_get_uuid(response));
 	if (!venture_database_begin_serializable(self->database, error)) return FALSE;
-	if (!lightsite_form_check(guard, error)) goto fail;
+	if (!hosted_form_check(guard, error)) goto fail;
 	submission = find_string(self, VENTURE_TYPE_ATTRIBUTION_SUBMISSION, org, "submission-key", key, error);
 	if (error && *error) goto fail;
 	if (submission) goto commit;
@@ -153,7 +153,7 @@ fail:
 	return FALSE;
 }
 
-static VentureEntity *lightsite_receive(VentureAttributionService *self,
+static VentureEntity *hosted_receive(VentureAttributionService *self,
 	const gchar *site_uuid, gint64 connection_id, const gchar *timestamp, const gchar *signature,
 	GBytes *body, GDateTime *now, gboolean form_relay, JsonNode **relay_result, GError **error)
 {
@@ -177,37 +177,37 @@ static VentureEntity *lightsite_receive(VentureAttributionService *self,
 	connection = get_row(self, VENTURE_TYPE_INTEGRATION_CONNECTION, org, connection_id, error); if (!connection) goto fail;
 	provider = string(connection, "provider"); account = string(connection, "account-id"); tenant = string(site, "external-tenant-id");
 	environment = string(connection, "environment"); version = venture_entity_get_version(connection);
-	if (g_strcmp0(provider, "lightsite_capture") || g_strcmp0(account, tenant)) { refuse(error, "Lightsite account does not match configured site"); goto fail; }
+	if (g_strcmp0(provider, "lightsite_capture") || g_strcmp0(account, tenant)) { refuse(error, "Hosted account does not match configured site"); goto fail; }
 	settings = venture_integration_service_resolve_version(venture_integration_service_get(self->database), org, connection_id, version, FALSE, error);
 	if (!settings || !signing_settings(settings, error)) goto fail;
 	object = json_node_get_object(settings);
 	if (g_strcmp0(json_object_get_string_member(object, "tenant_id"), tenant) ||
-		g_strcmp0(json_object_get_string_member(object, "environment"), environment)) { refuse(error, "Lightsite encrypted identity mismatch"); goto fail; }
+		g_strcmp0(json_object_get_string_member(object, "environment"), environment)) { refuse(error, "Hosted encrypted identity mismatch"); goto fail; }
 	if (!signature_valid(timestamp, signature, body, json_object_get_string_member(object, "signing_secret"), now, error)) goto fail;
 	bytes = g_bytes_get_data(body, &length);
 	if (memchr(bytes, 0, length) || !json_parser_load_from_data(parser, (const gchar *)bytes, length, NULL) ||
-		!JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser))) { refuse(error, "Lightsite delivery requires bounded JSON without embedded NUL"); goto fail; }
+		!JSON_NODE_HOLDS_OBJECT(json_parser_get_root(parser))) { refuse(error, "Hosted delivery requires bounded JSON without embedded NUL"); goto fail; }
 	payload = json_node_get_object(json_parser_get_root(parser));
 	if (!json_object_has_member(payload, "tenant_id") || !json_object_has_member(payload, "site_id") || (!form_relay && !json_object_has_member(payload, "origin"))) {
-		refuse(error, "Signed Lightsite delivery requires verified tenant, site and origin"); goto fail;
+		refuse(error, "Signed hosted delivery requires verified tenant, site and origin"); goto fail;
 	}
 	if (form_relay) {
 		g_autofree gchar *origin = string(site, "origin");
 		g_autofree gchar *external = string(site, "external-site-id");
 		g_autofree gchar *scope = g_strdup_printf("%s:%s", venture_entity_get_uuid(site), venture_entity_get_uuid(connection));
-		LightsiteFormGuard guard;
+		HostedFormGuard guard;
 		g_autoptr(VentureEntity) response = NULL;
 		const gchar *sent_tenant = optional_string(payload, "tenant_id", &local);
 		const gchar *sent_site = local ? NULL : optional_string(payload, "site_id", &local);
-		if (!local && (g_strcmp0(sent_tenant, tenant) || g_strcmp0(sent_site, external))) refuse(&local, "Lightsite form identity mismatch");
+		if (!local && (g_strcmp0(sent_tenant, tenant) || g_strcmp0(sent_site, external))) refuse(&local, "Hosted form identity mismatch");
 		if (local) { g_propagate_error(error, g_steal_pointer(&local)); goto fail; }
 		/* The form service owns its rollback/retry boundary. Revalidate this
 		 * authenticated snapshot inside each write, including after automation. */
 		if (!venture_database_commit(self->database, error)) goto fail;
 		guard.service = self; guard.site = site; guard.connection = connection;
 		*relay_result = venture_forms_relay_checked(self->database, org, scope, origin,
-			payload, now, lightsite_form_check, &guard, &response, error);
-		if (*relay_result && !lightsite_form_evidence(&guard, response, payload, error))
+			payload, now, hosted_form_check, &guard, &response, error);
+		if (*relay_result && !hosted_form_evidence(&guard, response, payload, error))
 			g_clear_pointer(relay_result, json_node_unref);
 		return NULL;
 	} else result = capture_payload(self, site, connection, version, payload, now, &local);
@@ -215,7 +215,7 @@ static VentureEntity *lightsite_receive(VentureAttributionService *self,
 	/* Automation may disconnect or rotate synchronously during capture. */
 	current = get_row(self, VENTURE_TYPE_INTEGRATION_CONNECTION, org, connection_id, error); if (!current) goto fail;
 	if (venture_entity_get_version(current) != version) {
-		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT, "Lightsite connection changed during delivery; retry"); goto fail;
+		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT, "Hosted connection changed during delivery; retry"); goto fail;
 	}
 	if (!venture_database_commit(self->database, error)) goto fail;
 	return g_steal_pointer(&result);
@@ -228,7 +228,7 @@ VentureAttributionSubmission *venture_attribution_service_receive(VentureAttribu
 	const gchar *site_uuid, gint64 connection_id, const gchar *timestamp, const gchar *signature,
 	GBytes *body, GDateTime *now, GError **error)
 {
-	return VENTURE_ATTRIBUTION_SUBMISSION(lightsite_receive(self, site_uuid, connection_id,
+	return VENTURE_ATTRIBUTION_SUBMISSION(hosted_receive(self, site_uuid, connection_id,
 		timestamp, signature, body, now, FALSE, NULL, error));
 }
 
@@ -237,6 +237,6 @@ JsonNode *venture_attribution_service_receive_form(VentureAttributionService *se
 	GBytes *body, GDateTime *now, GError **error)
 {
 	JsonNode *result = NULL;
-	lightsite_receive(self, site_uuid, connection_id, timestamp, signature, body, now, TRUE, &result, error);
+	hosted_receive(self, site_uuid, connection_id, timestamp, signature, body, now, TRUE, &result, error);
 	return result;
 }

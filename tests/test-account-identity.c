@@ -113,7 +113,7 @@ static void identity_http(void)
 	/* Created after bootstrap: this organization is outside the token snapshot. */
 	g_assert_true(venture_database_save(db, other, NULL, &error)); g_assert_no_error(error);
 	users = venture_database_find(db, query, &error); g_assert_no_error(error);
-	g_object_set(token, "name", "Lightsite provisioning", "user-id", venture_entity_get_id(g_ptr_array_index(users, 0)),
+	g_object_set(token, "name", "Hosted provisioning", "user-id", venture_entity_get_id(g_ptr_array_index(users, 0)),
 		"role", VENTURE_USER_ROLE_EDITOR, NULL);
 	secret = venture_api_token_generate(token);
 	g_assert_true(venture_database_save(db, VENTURE_ENTITY(token), NULL, &error)); g_assert_no_error(error);
@@ -304,7 +304,7 @@ static gdouble token_days_left(VentureDatabase *db, gint64 id)
 	g_assert_nonnull(expires);
 	return (gdouble)g_date_time_difference(expires, now) / (gdouble)G_TIME_SPAN_DAY;
 }
-/* Lightsite is told to use the signed-in owner's own bearer token, so an
+/* the hosted platform is told to use the signed-in owner's own bearer token, so an
  * ordinary hosted member must be able to mint one from a browser session.
  * The token is theirs: their role, their memberships at the moment of
  * minting, and nothing a token can use to mint another. */
@@ -365,9 +365,9 @@ static void member_mint_http(void)
 		"username=site-owner&password=member-test-password", &cookie, NULL), ==, 302);
 	g_assert_nonnull(cookie);
 	g_assert_cmpuint(exchange(session, base, "POST", "/api/v1/tokens", NULL, NULL, "application/json",
-		"{\"name\":\"Lightsite\"}", NULL, NULL), ==, 401);
+		"{\"name\":\"the hosted platform\"}", NULL, NULL), ==, 401);
 	g_assert_cmpuint(exchange(session, base, "POST", "/api/v1/tokens", cookie, NULL, "application/json",
-		"{\"name\":\"Lightsite\"}", NULL, &body), ==, 201);
+		"{\"name\":\"the hosted platform\"}", NULL, &body), ==, 201);
 	minted = venture_json_parse(body, &error); g_assert_no_error(error);
 	secret = g_strdup(json_object_get_string_member(json_node_get_object(minted), "token"));
 	g_assert_nonnull(secret);
@@ -577,13 +577,13 @@ static void owner_edits_own_organization_http(void)
 		g_assert_cmpuint(exchange(session, base, "PATCH", path, admin_cookie, NULL, "application/json",
 			adopt, NULL, NULL), ==, 200);
 	}
-	/* Her own token, for Lightsite: it belongs to her organization, not to the
+	/* Her own token, for the hosted platform: it belongs to her organization, not to the
 	 * workspace's default one she cannot see, and manages her bakery. */
 	{
 		g_autofree gchar *minted = NULL, *authority = NULL;
 		g_autoptr(JsonNode) token = NULL, answer = NULL;
 		g_assert_cmpuint(exchange(session, base, "POST", "/api/v1/tokens", owner_cookie, NULL, "application/json",
-			"{\"name\":\"lightsite\"}", NULL, &minted), ==, 201);
+			"{\"name\":\"hosted\"}", NULL, &minted), ==, 201);
 		token = venture_json_parse(minted, &error); g_assert_no_error(error);
 		g_assert_cmpuint(exchange(session, base, "GET", "/api/v1/account-authority", NULL,
 			json_object_get_string_member(json_node_get_object(token), "token"), NULL, NULL, NULL, &authority), ==, 200);

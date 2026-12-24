@@ -185,7 +185,7 @@ def main():
         server.stop()
         if succeeded:
             shutil.rmtree(root)
-            print("PASS owned private fixture removed; no external provider or Lightsite provisioning was invoked", flush=True)
+            print("PASS owned private fixture removed; no external provider or hosted provisioning was invoked", flush=True)
         else:
             print("FAILED: private diagnostic fixture retained at " + str(root), flush=True)
 

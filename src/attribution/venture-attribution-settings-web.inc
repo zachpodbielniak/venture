@@ -9,7 +9,7 @@ static HtmxResponse *venture_web_attribution_settings(HtmxRequest *request, GHas
 	g_autoptr(VentureIntegrationConnection) connection = NULL;
 	g_autoptr(VentureEntity) organization = NULL;
 	g_autoptr(JsonNode) schema = venture_attribution_settings_schema();
-	g_autoptr(GString) content = g_string_new("<h1>Lightsite form settings</h1>");
+	g_autoptr(GString) content = g_string_new("<h1>Hosted form settings</h1>");
 	g_autoptr(GError) error = NULL;
 	g_autofree gchar *account = NULL;
 	gint64 id = 0, version = 0, connection_id = 0;
@@ -54,18 +54,18 @@ static HtmxResponse *venture_web_attribution_settings(HtmxRequest *request, GHas
 					json_node_set_object(settings, values);
 					connection = venture_attribution_settings_configure(database, id, settings, version, connection_id, &actor, &error);
 				}
-			if (connection != NULL) g_string_append(content, "<p>Signing settings saved. Verify the paired Lightsite forwarder with a signed form submission.</p>");
+			if (connection != NULL) g_string_append(content, "<p>Signing settings saved. Verify the paired hosted forwarder with a signed form submission.</p>");
 		}
 		else if (!g_strcmp0(operation, "disconnect"))
 		{
 			connection = venture_integration_service_find(integrations, id, "lightsite_capture", &error);
 			if (connection != NULL && venture_entity_get_id(VENTURE_ENTITY(connection)) != connection_id)
-				g_set_error_literal(&error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT, "Lightsite connection changed; reload settings");
+				g_set_error_literal(&error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT, "Hosted connection changed; reload settings");
 			if (connection != NULL && error == NULL &&
 				venture_integration_service_disable(integrations, id, connection_id, version, &actor, &error))
 				g_string_append(content, "<p>Disconnected. New signed deliveries are refused; existing submission evidence remains.</p>");
 		}
-		else g_set_error_literal(&error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION, "Choose a Lightsite settings operation");
+		else g_set_error_literal(&error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION, "Choose a hosted settings operation");
 		if (error != NULL)
 		{
 			g_string_append(content, "<p role=\"alert\">"); venture_html_escape_append(content, error->message); g_string_append(content, "</p>");
@@ -78,18 +78,18 @@ static HtmxResponse *venture_web_attribution_settings(HtmxRequest *request, GHas
 	if (connection != NULL)
 	{
 		g_object_get(connection, "account-id", &account, NULL);
-		g_string_append(content, "<p>Connected Lightsite tenant: <code>");
+		g_string_append(content, "<p>Connected hosted tenant: <code>");
 		venture_html_escape_append(content, account);
 		g_string_append(content, "</code></p>");
 	}
-	else g_string_append(content, "<p>Lightsite forwarding is unconfigured. Browser capture remains independently consent-gated.</p>");
-	g_string_append(content, "<p>Supply the complete settings when connecting or rotating. Credential inputs remain blank. Account replacement requires disconnect. Pair this secret with the trusted Lightsite event forwarder. These settings do not deploy or provision a site.</p><form method=\"post\">");
+	else g_string_append(content, "<p>Hosted forwarding is unconfigured. Browser capture remains independently consent-gated.</p>");
+	g_string_append(content, "<p>Supply the complete settings when connecting or rotating. Credential inputs remain blank. Account replacement requires disconnect. Pair this secret with the trusted hosted event forwarder. These settings do not deploy or provision a site.</p><form method=\"post\">");
 	g_string_append_printf(content, "<input type=\"hidden\" name=\"version\" value=\"%" G_GINT64_FORMAT "\"><input type=\"hidden\" name=\"connection_id\" value=\"%" G_GINT64_FORMAT "\">", version, connection_id);
 	venture_integration_web_fields(content, schema);
 	g_string_append(content, "<button name=\"operation\" value=\"configure\">Connect or rotate</button>");
 	if (connection != NULL) g_string_append(content, "<button name=\"operation\" value=\"disconnect\">Disconnect</button>");
 	g_string_append(content, "</form>");
-	return venture_web_html_response(venture_web_page(self, request, "/organizations", "Lightsite form settings", content->str), error != NULL ? 400 : 200);
+	return venture_web_html_response(venture_web_page(self, request, "/organizations", "Hosted form settings", content->str), error != NULL ? 400 : 200);
 }
 
 static void venture_attribution_web_settings_link(VentureWebServer *self, GString *content,
@@ -101,5 +101,5 @@ static void venture_attribution_web_settings_link(VentureWebServer *self, GStrin
 		!venture_context_module_enabled(self->context, "integrations")) return;
 	if (!venture_access_policy_has_organization_role(venture_database_get_access_policy(
 		venture_context_get_database(self->context)), principal, id, roles, G_N_ELEMENTS(roles))) return;
-	g_string_append_printf(content, "<p><a class=\"btn\" href=\"/organizations/%" G_GINT64_FORMAT "/settings/attribution\">Lightsite form settings</a></p>", id);
+	g_string_append_printf(content, "<p><a class=\"btn\" href=\"/organizations/%" G_GINT64_FORMAT "/settings/attribution\">Hosted form settings</a></p>", id);
 }

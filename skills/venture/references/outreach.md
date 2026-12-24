@@ -137,10 +137,10 @@ HTTPS `origin`, verified `external_tenant_id`/`external_site_id`,
 bounded UTM labels to same-organization campaign ids. Lookback/retention
 default to 30 days; a changed configuration needs fresh analytics
 permission. Pair/rotate/disconnect write-only signing credentials on the
-organization's Lightsite form settings page, then name that
+organization's hosted form settings page, then name that
 `connection_id` on the site. No secrets in records or CLI arguments. Site
 identities cannot be deleted: deactivate them so existing withdrawal
-capabilities keep working. No Lightsite provisioning is performed here.
+capabilities keep working. No hosted provisioning is performed here.
 
 ```bash
 venturectl report attribution 2026-09 organization_id=1 model=first [details=true]

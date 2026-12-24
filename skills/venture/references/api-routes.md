@@ -159,7 +159,7 @@ invoice says so, anything else unknown is 404),
 (`/e/TYPE`, `/e/TYPE/ID`, `/e/TYPE/import`, `/e/TYPE/export`, `/tickets`,
 `/books`, `/market/...`) need a session and are not an API.
 
-## Lightsite provisioning
+## Hosted provisioning
 
 | Route | Purpose | venturectl |
 |---|---|---|
@@ -201,7 +201,7 @@ Hosted browser authentication (not bearer API routes): `GET /auth/hosted/start`
 accepts a local `return_to` path; `GET /auth/hosted/callback` consumes the
 browser-bound authorization response. These routes are opt-in through
 `hosted.identity_browser_client`, use the signup identity link and never
-create accounts. Owners follow record links or **Continue with Lightsite**.
+create accounts. Owners follow record links or **Continue with your hosted account**.
 
 ## Home-services visits
 

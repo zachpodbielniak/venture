@@ -2065,7 +2065,7 @@ sweep(VentureBillingService *self, VentureEntity *request, const VentureActor *a
 		if (identity && g_str_has_prefix(identity, "prepaid:") && !flag(sub, "cancel-at-period-end"))
 			continue;
 		/* Nor are unpublished hosted enrollments: their setup window ends
-		 * in Lightsite switching the business off, never in an invoice. */
+		 * in the hosted platform switching the business off, never in an invoice. */
 		if (hosted_unpublished(sub, identity))
 			continue;
 		if (steps == NULL)
@@ -2401,7 +2401,7 @@ venture_billing_save_hook(VentureDatabase *database, VentureEntity *record,
 	if (type == VENTURE_TYPE_USAGE_RECORD)
 		return venture_billing_usage_check_save(database, record, error);
 	if (type == VENTURE_TYPE_LIGHTSITE_BILLING_RECEIPT)
-		return venture_lightsite_billing_check_save(database, record, error);
+		return venture_hosted_billing_check_save(database, record, error);
 	self = venture_billing_service_get(database);
 	if (self->writing == record)
 	{

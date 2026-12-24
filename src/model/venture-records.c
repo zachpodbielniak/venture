@@ -94,9 +94,9 @@ static const VentureFieldDecl venture_organization_fields[] = {
 	 * T- and close/fix/resolve with their -s and -d forms. */
 	VENTURE_FIELD("forge-ticket-prefix", "Ticket reference prefix", "What a commit message writes before a ticket number, for example T- in closes T-12; empty is T-", VENTURE_FIELD_KIND_STRING, VENTURE_COLUMN_FLAG_NONE),
 	VENTURE_FIELD("forge-closing-keywords", "Closing keywords", "Words before a ticket reference that close it, comma-separated; empty is close, closes, closed, fix, fixes, fixed, resolve, resolves, resolved", VENTURE_FIELD_KIND_STRING, VENTURE_COLUMN_FLAG_NONE),
-	/* Leaving Lightsite (docs/api.org, the departure routes). Only the
-	 * trusted service moves these; see venture-lightsite-departure.h. */
-	VENTURE_FIELD_ENUM("departure-state", "Leaving state", "active, closing, closed or purged; set by Lightsite through Venture's rules",
+	/* Leaving the hosted platform (docs/api.org, the departure routes). Only the
+	 * trusted service moves these; see venture-hosted-departure.h. */
+	VENTURE_FIELD_ENUM("departure-state", "Leaving state", "active, closing, closed or purged; set by the hosted platform through Venture's rules",
 	                   venture_departure_state_get_type, VENTURE_COLUMN_FLAG_NONE),
 	VENTURE_FIELD("left-at", "Left", "When the business closed", VENTURE_FIELD_KIND_DATETIME, VENTURE_COLUMN_FLAG_NONE),
 	VENTURE_FIELD("returned-at", "Came back", "When the business last came back", VENTURE_FIELD_KIND_DATETIME, VENTURE_COLUMN_FLAG_NONE),

@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-#ifndef VENTURE_LIGHTSITE_BILLING_H
-#define VENTURE_LIGHTSITE_BILLING_H
+#ifndef VENTURE_HOSTED_BILLING_H
+#define VENTURE_HOSTED_BILLING_H
 #if !defined(VENTURE_INSIDE) && !defined(VENTURE_COMPILATION)
 #error "Only <venture.h> can be included directly."
 #endif
 G_BEGIN_DECLS
 /**
- * venture_lightsite_billing_notifications:
+ * venture_hosted_billing_notifications:
  * @database: hosted source database
  * @billing: configured operator billing organization
  * @business: customer business identity
@@ -18,10 +18,10 @@ G_BEGIN_DECLS
  *
  * Returns: (transfer full) (nullable): scoped events with stable identities
  */
-JsonNode *venture_lightsite_billing_notifications(VentureDatabase *database, gint64 billing,
+JsonNode *venture_hosted_billing_notifications(VentureDatabase *database, gint64 billing,
 	gint64 business, GError **error);
 /**
- * venture_lightsite_billing_cancel:
+ * venture_hosted_billing_cancel:
  * @database: hosted database
  * @billing: configured billing organization
  * @business: enrolled customer business
@@ -37,10 +37,10 @@ JsonNode *venture_lightsite_billing_notifications(VentureDatabase *database, gin
  *
  * Returns: (transfer full) (nullable): the original cancellation decision
  */
-JsonNode *venture_lightsite_billing_cancel(VentureDatabase *database, gint64 billing,
+JsonNode *venture_hosted_billing_cancel(VentureDatabase *database, gint64 billing,
 	gint64 business, GError **error);
 /**
- * venture_lightsite_billing_prepay:
+ * venture_hosted_billing_prepay:
  * @database: hosted database
  * @billing: configured billing organization
  * @business: customer business
@@ -55,10 +55,10 @@ JsonNode *venture_lightsite_billing_cancel(VentureDatabase *database, gint64 bil
  *
  * Returns: (transfer full) (nullable): frozen terms and enrollment identity
  */
-JsonNode *venture_lightsite_billing_prepay(VentureDatabase *database, gint64 billing,
+JsonNode *venture_hosted_billing_prepay(VentureDatabase *database, gint64 billing,
 	gint64 business, gint64 price_id, const gchar *payment_path, JsonArray *shares, gboolean *created, GError **error);
 /**
- * venture_lightsite_billing_enroll:
+ * venture_hosted_billing_enroll:
  * @database: hosted database
  * @billing: configured billing organization
  * @business: customer business
@@ -74,10 +74,10 @@ JsonNode *venture_lightsite_billing_prepay(VentureDatabase *database, gint64 bil
  *
  * Returns: (transfer full) (nullable): durable enrollment identity and terms
  */
-JsonNode *venture_lightsite_billing_enroll(VentureDatabase *database, gint64 billing,
+JsonNode *venture_hosted_billing_enroll(VentureDatabase *database, gint64 billing,
 	gint64 business, gint64 price_id, gboolean *created, GError **error);
 /**
- * venture_lightsite_billing_setup:
+ * venture_hosted_billing_setup:
  * @context: hosted application context
  * @billing: configured billing organization
  * @business: enrolled customer business
@@ -89,10 +89,10 @@ JsonNode *venture_lightsite_billing_enroll(VentureDatabase *database, gint64 bil
  *
  * Returns: (transfer full) (nullable): state and transient hosted URL
  */
-JsonNode *venture_lightsite_billing_setup(VentureContext *context, gint64 billing,
+JsonNode *venture_hosted_billing_setup(VentureContext *context, gint64 billing,
 	gint64 business, GError **error);
 /**
- * venture_lightsite_billing_change_card:
+ * venture_hosted_billing_change_card:
  * @context: hosted application context
  * @billing: configured billing organization
  * @business: customer business with a verified saved card
@@ -105,10 +105,10 @@ JsonNode *venture_lightsite_billing_setup(VentureContext *context, gint64 billin
  *
  * Returns: (transfer full) (nullable): state awaiting_card and a transient hosted URL
  */
-JsonNode *venture_lightsite_billing_change_card(VentureContext *context, gint64 billing,
+JsonNode *venture_hosted_billing_change_card(VentureContext *context, gint64 billing,
 	gint64 business, GError **error);
 /**
- * venture_lightsite_billing_first_charge:
+ * venture_hosted_billing_first_charge:
  * @context: hosted application context
  * @billing: configured billing organization
  * @business: enrolled customer business
@@ -124,27 +124,27 @@ JsonNode *venture_lightsite_billing_change_card(VentureContext *context, gint64 
  *
  * Returns: (transfer full) (nullable): go-live, invoice identity and current state
  */
-JsonNode *venture_lightsite_billing_first_charge(VentureContext *context, gint64 billing,
+JsonNode *venture_hosted_billing_first_charge(VentureContext *context, gint64 billing,
 	gint64 business, gboolean published, GError **error);
 /**
- * venture_lightsite_billing_publish:
+ * venture_hosted_billing_publish:
  * @context: hosted application context
  * @billing: configured billing organization
  * @business: enrolled customer business
  * @published_at: (nullable): when the site actually went live; %NULL is now
  * @error: return location for an error
  *
- * venture_lightsite_billing_first_charge() as a publication notice, with the
+ * venture_hosted_billing_first_charge() as a publication notice, with the
  * moment the site actually went live. That moment becomes go-live, the start
  * of the billing clock, the first time only: a later notice never moves it.
  * A moment in the future or before enrollment is refused.
  *
  * Returns: (transfer full) (nullable): go-live, invoice identity and current state
  */
-JsonNode *venture_lightsite_billing_publish(VentureContext *context, gint64 billing,
+JsonNode *venture_hosted_billing_publish(VentureContext *context, gint64 billing,
 	gint64 business, GDateTime *published_at, GError **error);
 /**
- * venture_lightsite_billing_money_back:
+ * venture_hosted_billing_money_back:
  * @context: hosted application context
  * @billing: configured billing organization
  * @business: enrolled and published business
@@ -159,10 +159,10 @@ JsonNode *venture_lightsite_billing_publish(VentureContext *context, gint64 bill
  *
  * Returns: (transfer full) (nullable): the cancellation and the refunds made
  */
-JsonNode *venture_lightsite_billing_money_back(VentureContext *context, gint64 billing,
+JsonNode *venture_hosted_billing_money_back(VentureContext *context, gint64 billing,
 	gint64 business, GError **error);
 /**
- * venture_lightsite_billing_made_back:
+ * venture_hosted_billing_made_back:
  * @database: hosted database
  * @billing: configured billing organization
  * @business: enrolled and published business
@@ -176,10 +176,10 @@ JsonNode *venture_lightsite_billing_money_back(VentureContext *context, gint64 b
  *
  * Returns: (transfer full) (nullable): exact totals and measurement period
  */
-JsonNode *venture_lightsite_billing_made_back(VentureDatabase *database, gint64 billing,
+JsonNode *venture_hosted_billing_made_back(VentureDatabase *database, gint64 billing,
 	gint64 business, GDateTime *until, GError **error);
 /**
- * venture_lightsite_billing_guarantee:
+ * venture_hosted_billing_guarantee:
  * @database: hosted database
  * @billing: configured billing organization
  * @business: enrolled customer business
@@ -197,11 +197,11 @@ JsonNode *venture_lightsite_billing_made_back(VentureDatabase *database, gint64 
  *
  * Returns: (transfer full) (nullable): frozen measurement and credit identity
  */
-JsonNode *venture_lightsite_billing_guarantee(VentureDatabase *database, gint64 billing,
+JsonNode *venture_hosted_billing_guarantee(VentureDatabase *database, gint64 billing,
 	gint64 business, const VentureMoney *shortfall, gboolean eligible,
 	const gchar *measurement, GError **error);
 /**
- * venture_lightsite_billing_subscribe:
+ * venture_hosted_billing_subscribe:
  * @database: the hosted workspace's database
  * @billing_organization_id: the configured billing organization, 0 when unset
  * @organization_id: the customer business's own organization
@@ -210,7 +210,7 @@ JsonNode *venture_lightsite_billing_guarantee(VentureDatabase *database, gint64 
  * @created: (out) (optional): %TRUE when this call wrote the instruction
  * @error: return location for a #GError
  *
- * Binds a Lightsite business to a plan, in the billing organization: finds
+ * Binds a hosted business to a plan, in the billing organization: finds
  * or creates the customer company that refers to @organization_id, then
  * starts the plan's monthly price, or -- when the business already has a
  * live subscription -- changes it to that price at the end of the period,
@@ -221,10 +221,10 @@ JsonNode *venture_lightsite_billing_guarantee(VentureDatabase *database, gint64 
  *
  * Returns: (transfer full) (nullable): the business's billing view, or %NULL
  */
-JsonNode *venture_lightsite_billing_subscribe(VentureDatabase *database, gint64 billing_organization_id,
+JsonNode *venture_hosted_billing_subscribe(VentureDatabase *database, gint64 billing_organization_id,
 	gint64 organization_id, const gchar *plan_code, const gchar *idempotency_key, gboolean *created, GError **error);
 /**
- * venture_lightsite_billing_switch:
+ * venture_hosted_billing_switch:
  * @database: the hosted workspace's database
  * @billing_organization_id: the configured billing organization, 0 when unset
  * @organization_id: the business switching plan
@@ -243,10 +243,10 @@ JsonNode *venture_lightsite_billing_subscribe(VentureDatabase *database, gint64 
  *
  * Returns: (transfer full) (nullable): the current and chosen plans, when the change applies and what the next bill is
  */
-JsonNode *venture_lightsite_billing_switch(VentureDatabase *database, gint64 billing_organization_id,
+JsonNode *venture_hosted_billing_switch(VentureDatabase *database, gint64 billing_organization_id,
 	gint64 organization_id, gint64 plan_price_id, gboolean confirm, gboolean *created, GError **error);
 /**
- * venture_lightsite_billing_view:
+ * venture_hosted_billing_view:
  * @database: the hosted workspace's database
  * @billing_organization_id: the configured billing organization, 0 when unset
  * @organization_id: the customer business's own organization
@@ -259,29 +259,29 @@ JsonNode *venture_lightsite_billing_switch(VentureDatabase *database, gint64 bil
  *
  * Returns: (transfer full) (nullable): the billing view, or %NULL
  */
-JsonNode *venture_lightsite_billing_view(VentureDatabase *database, gint64 billing_organization_id,
+JsonNode *venture_hosted_billing_view(VentureDatabase *database, gint64 billing_organization_id,
 	gint64 organization_id, GError **error);
 /**
- * venture_lightsite_billing_overview:
+ * venture_hosted_billing_overview:
  * @database: the hosted workspace's database
  * @billing_organization_id: the configured billing organization, 0 when unset
  * @error: return location for a #GError
  *
- * The billing view of every Lightsite business that has a subscription in
+ * The billing view of every hosted business that has a subscription in
  * the billing organization, ordered by organization, as
  * `{"customers": [...]}`. Writes nothing.
  *
  * Returns: (transfer full) (nullable): the overview, or %NULL
  */
-JsonNode *venture_lightsite_billing_overview(VentureDatabase *database, gint64 billing_organization_id, GError **error);
+JsonNode *venture_hosted_billing_overview(VentureDatabase *database, gint64 billing_organization_id, GError **error);
 /**
- * venture_lightsite_billing_check_save: (skip)
+ * venture_hosted_billing_check_save: (skip)
  * @database: the database with its lock held
  * @record: a proposed lightsite_billing_receipt save
  * @error: (out) (optional): error location
  *
- * Returns: %TRUE only for the receipt venture_lightsite_billing_subscribe() is writing
+ * Returns: %TRUE only for the receipt venture_hosted_billing_subscribe() is writing
  */
-gboolean venture_lightsite_billing_check_save(VentureDatabase *database, VentureEntity *record, GError **error);
+gboolean venture_hosted_billing_check_save(VentureDatabase *database, VentureEntity *record, GError **error);
 G_END_DECLS
 #endif

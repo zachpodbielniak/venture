@@ -103,7 +103,7 @@ static gboolean site_validate(VentureAttributionService *self, VentureEntity *ro
 		if (!connection) return FALSE;
 		provider = string(connection, "provider"); account = string(connection, "account-id");
 		if (g_strcmp0(provider, "lightsite_capture") || g_strcmp0(account, tenant))
-			return refuse(error, "Site must name its own organization's exact Lightsite tenant account");
+			return refuse(error, "Site must name its own organization's exact hosted tenant account");
 	}
 	mapping = campaign_mapping(row, error);
 	if (!mapping && !venture_string_is_empty(map_text)) return FALSE;
@@ -161,7 +161,7 @@ static gboolean validate(VentureDatabase *database, VentureEntity *row, VentureE
 #include "venture-attribution-retention.inc"
 #include "venture-attribution-capture.inc"
 #include "venture-attribution-bindings.inc"
-#include "venture-attribution-lightsite.inc"
+#include "venture-attribution-hosted.inc"
 #include "venture-attribution-actions.inc"
 
 static void finalize(GObject *object)

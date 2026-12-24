@@ -131,7 +131,7 @@ scoped support capability. Never pass passwords in argv. See
 trusted-operator tool: it provisions isolated stopped workspaces and
 supports status, stop/start, offline state changes, encrypted
 export/restore, bounded maintenance upgrades and retained offboarding. It
-never provisions Lightsite. Success exits 0; refusals and failures exit 2.
+never provisions the hosted platform. Success exits 0; refusals and failures exit 2.
 Read `docs/tenant-operations.org` for private password/key files,
 immutable identity, maintenance locks, restore quarantine, explicit
 administrator recovery, and offboarding versus erasure.
@@ -204,7 +204,7 @@ curl -H "Authorization: Bearer vk_..." http://venture:8747/metrics
 Series store upkeep (retention in batches, vacuum, the one-time
 `rebuild=1`) is in [feeds.md](feeds.md).
 
-## Trusted Lightsite self-sign-up
+## Trusted hosted self sign-up
 
 `POST /api/v1/hosted/signups` accepts a trusted workspace administrator's
 write token, not a browser session or an anonymous caller. The body is a
@@ -224,12 +224,12 @@ signed up twice, `first_name` and `last_name` as stored (empty on an older
 receipt), and `business_name` and `email` from the business and the owner
 now. A missing receipt, or a business or owner removed since, is 404; a bad
 issuer or subject is 422. Every answer is `Cache-Control: no-store`. See
-`docs/lightsite-accounts.org` for bounds and authority. A per-business schedule token (`lightsite:schedule`,
-editor, `vk_`) is minted at Lightsite sign-up and may call only
+`docs/hosted-accounts.org` for bounds and authority. A per-business schedule token (`lightsite:schedule`,
+editor, `vk_`) is minted at hosted sign-up and may call only
 `POST /api/v1/dunning_policy/0/actions/sweep` and `POST /api/v1/mail/deliver`.
 `POST /api/v1/hosted/schedule-tokens/:id/rotate|revoke` needs the trusted
 admin bearer, returns a new secret once on rotate, and deactivates the
-previous tokens of that scope. See `docs/lightsite-schedule-token.org`.
+previous tokens of that scope. See `docs/hosted-schedule-token.org`.
 `POST /api/v1/hosted/bookings/:id/move` is the same trusted admin bearer
 moving a confirmed booking when the business owner reschedules it: `:id` is
 the booking's meeting, the body exactly `{"organization_id": N, "starts_at":

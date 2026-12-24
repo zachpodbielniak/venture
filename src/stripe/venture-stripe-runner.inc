@@ -132,7 +132,7 @@ venture_stripe_service_collect_due(VentureStripeService *self, GDateTime *now,
 		 * this sweep is one of those actions too, answered from a fiber, and
 		 * the two would otherwise send one collection's idempotency key at
 		 * once. Taken with no transaction open, and let go after each. */
-		/* Lock order: business (src/billing/ lightsite_hold()), then customer; this is the customer. */
+		/* Lock order: business (src/billing/ hosted_hold()), then customer; this is the customer. */
 		hold = stripe_party_hold(self, stripe_number(current, "company-id"), 0);
 		/* A plain stack -- a caller of this function that is not on a
 		 * fiber -- cannot wait for the hold. It runs to its end while the

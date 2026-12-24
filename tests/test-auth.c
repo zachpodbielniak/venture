@@ -9624,7 +9624,7 @@ static void test_auth_connector_settings(ServerFixture *fixture, gconstpointer u
 	g_assert_cmpuint(server_fixture_request(fixture, "POST", path, bob,
 		"operation=configure&binding_id=0&version=0&password=OTHER_UI_PASSWORD", NULL, NULL), ==, SOUP_STATUS_NOT_FOUND);
 }
-/* Lightsite provisions the same scoped mailbox for one business without
+/* the hosted platform provisions the same scoped mailbox for one business without
  * exposing its password in a normal mail_account record. Retrying must not
  * rotate the connector or create a second binding. */
 static void test_auth_booking_reply_connector(ServerFixture *fixture, gconstpointer unused)

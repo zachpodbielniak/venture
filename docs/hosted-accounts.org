@@ -1,4 +1,4 @@
-#+TITLE: Lightsite account validation
+#+TITLE: Hosted account validation
 
 * Purpose and boundary
 
@@ -34,7 +34,7 @@ signed-in user may mint a token for their own account, owned by them and
 carrying their own global role and current membership snapshot. That token
 expires: 30 days by default, or =expires_in_days= from 1 to 90 (anything else
 is refused with 422). An expired token gets 401 from =account-authority=, so
-Lightsite must treat 401 as "ask the owner for a fresh token", not as a
+the hosted platform must treat 401 as "ask the owner for a fresh token", not as a
 revoked account. A bearer
 token cannot mint one unless it carries the global admin role, and the
 =/account/tokens= page stays administrator-only. See [[file:api.org][the API's
@@ -67,7 +67,7 @@ all non-200 responses as refusal; response wording is not an API contract.
 
 * Consumer requirements
 
-Lightsite selects a trusted connection from private operator configuration.
+The hosted platform selects a trusted connection from private operator configuration.
 It compares the returned origin, workspace UUID and organization ID against
 the complete requested reference, and requires =state: active=. A bare
 organization ID, owner email or submitted workspace UUID is insufficient.
@@ -109,8 +109,8 @@ make DEBUG=1 test-one T=test-tenant
 make DEBUG=1 test-one T=test-auth
 #+end_src
 
-The end-to-end Lightsite demonstration is linked from the prerequisite PR
-and Lightsite PR #23. It uses the actual provisioning command and this built
+The end-to-end hosted demonstration is linked from the prerequisite PR
+and the platform client PR #23. It uses the actual provisioning command and this built
 server; fixture responses alone do not establish interoperability.
 
 Refusals produced by the account-identity handler emit one server diagnostic
@@ -123,8 +123,8 @@ uncacheable; this diagnostic does not grant or weaken provisioning authority.
 =GET /api/v1/account-authority= authenticates the requesting Venture user
 (session or that user's normal bearer token). It accepts no target user and
 never infers identity from email, a domain, a site or a shared provisioning
-token. Lightsite must forward/use a credential belonging to the signed-in
-principal; this endpoint does not turn a Lightsite cookie into Venture identity.
+token. The hosted platform must forward/use a credential belonging to the signed-in
+principal; this endpoint does not turn a hosted cookie into Venture identity.
 
 #+begin_src json
 {"origin":"https://venture.example","workspace_id":"8f062b79-1d2b-4d7f-99e5-bd3bf588e05a","state":"active","user_id":7,"organizations":[{"organization_id":42,"role":"admin","can_manage_sites":true,"can_edit_sites":true,"can_view_sites":true}]}
@@ -142,14 +142,14 @@ an editor may change a business's sites without managing them. A token minted
 while its user was a viewer keeps =can_edit_sites: false= after a promotion, and
 a global viewer credential never edits. =can_view_sites= is true for every
 listed organization: any active membership the credential carries may read its
-business's sites. Other roles receive no site-management permission from this API. What each flag allows is Lightsite's to decide.
+business's sites. Other roles receive no site-management permission from this API. What each flag allows is the hosted platform's to decide.
 
 Only explicit active memberships in active, non-deleted organizations appear.
 Workspace/platform administration does not fabricate organization membership.
 Inactive users, revoked/expired credentials, non-active workspace lifecycle,
 identity mismatch and support sessions fail closed. Storage failure returns an
 error, never a successful empty authority list. There is no permission cache:
-responses use =Cache-Control: no-store=. Lightsite must validate current authority
+responses use =Cache-Control: no-store=. The hosted platform must validate current authority
 on management operations, refuse redirects and bound the complete request and
 body as described in its =docs/venture-accounts.org= (five seconds, 4096 bytes).
 
@@ -161,8 +161,8 @@ Provisioning still uses the unchanged =/api/v1/account-identity/:id= contract.
 
 * Trusted-service self sign-up
 
-=POST /api/v1/hosted/signups= finishes a Lightsite self sign-up
-(Lightsite daemon #60). Lightsite has already created the person's
+=POST /api/v1/hosted/signups= finishes a hosted self sign-up
+(the platform daemon issue #60). The hosted platform has already created the person's
 identity-provider account and confirmed their email; Venture links or
 creates the matching local user, creates a business they own and returns its
 account reference. The business gets the same starter chart of accounts a new
@@ -262,7 +262,7 @@ administration lock:
 4. The receipt (key, request hash, user, business, =linked=, issuer, subject,
    the trimmed first and last name, administrator) is stored and a =tenant.lightsite_signup= (or
    =tenant.lightsite_signup_link=) workspace event recorded. The ordinary
-   audit entries name the writer as =API token #<id>=. Lightsite owns the
+   audit entries name the writer as =API token #<id>=. The hosted platform owns the
    welcome email: this explicit passwordless provisioning path queues no
    Venture-branded welcome, including on replay. Ordinary Venture user
    creation and later password-change notifications keep their normal mail
@@ -296,13 +296,13 @@ credential that has owner/admin authority over the business in both its
 current membership and its snapshot, exactly as for any other business: the
 owner's own token does. The administrator's service token used for the
 sign-up does *not*: its snapshot predates the new organization, and a later
-grant never enlarges an existing token. Lightsite should treat the sign-up
+grant never enlarges an existing token. The hosted platform should treat the sign-up
 response itself, matched against its configured origin and workspace, as the
 validated reference for the binding it makes at sign-up time.
 
 ** Reading the owner back
 
-=GET /api/v1/hosted/owner?issuer=<url>&subject=<sub>= tells Lightsite which
+=GET /api/v1/hosted/owner?issuer=<url>&subject=<sub>= tells the hosted platform which
 business its sign-up made for an identity-provider subject, so the daemon can
 show a person signed in through Keycloak their own business without keeping a
 copy of the account. Authority is exactly the sign-up's (see "Authority"
@@ -342,7 +342,7 @@ Every answer carries =Cache-Control: no-store=.
 
 ** The owner's own sign-in
 
-A hosted workspace may trust one identity provider, Lightsite's Keycloak
+A hosted workspace may trust one identity provider, the hosted platform's Keycloak
 realm:
 
 #+begin_src yaml
@@ -368,7 +368,7 @@ membership and role, lifecycle, MFA policy), exactly as their own signed-in
 session would, so =account-authority= reports their current memberships.
 Anything that does not verify, or is not linked, is a plain 401; the token is
 never stored or logged. In Keycloak, add an audience mapper for =venture-api=
-to the client Lightsite signs people in with.
+to the client the hosted platform signs people in with.
 
 A link is made only two ways:
 - the trusted sign-up above, for the person it creates or links;
@@ -394,7 +394,7 @@ pages. They nevertheless exist
 fully as the business's owner: the owner membership and the workspace
 membership are active, and they appear normally in organization membership
 and, once they hold a credential, in =account-authority= as =owner= with
-=can_manage_sites= true. Their business is usable by Lightsite through the
+=can_manage_sites= true. Their business is usable by the hosted platform through the
 reference above.
 
 To give them a Venture password today, a workspace administrator uses the
@@ -408,9 +408,9 @@ password stays refused by the quarantine rule, unchanged.
 
 Billing the business afterwards -- binding it to a plan in the operator's billing
 organization and reading what it owes -- uses this same authority; see
-[[file:lightsite-billing.org][Lightsite billing]].
+[[file:hosted-platform-billing.org][hosted billing]].
 
-=tests/test-lightsite-signup.c= runs a real hosted server with real bearer
+=tests/test-hosted-signup.c= runs a real hosted server with real bearer
 tokens: creation, case-insensitive linking, replay and conflicting reuse with
 row counts, inactive/deleted/non-member addresses, every authority refusal
 including a session cookie and a token without the captured workspace role,
@@ -418,7 +418,7 @@ body shape and bounds, required and trimmed owner names (including a joined
 Unicode display name, a conflict when either name changes, and an existing
 member whose display name stays put), rollback after a failed membership
 write followed by a successful retry, username derivation and the recovery
-path above. The =/lightsite-owner/= cases in the same file read the owner
+path above. The =/hosted-owner/= cases in the same file read the owner
 back: found for a created and a linked owner, the names as given in a table
 of plain, padded Unicode and multi-word names, 404 and 422 for unknown or
 malformed identities, and every authority refusal. See
@@ -434,7 +434,7 @@ pages without creating a separate local password. Set
 use authorization code with PKCE S256; no password or implicit grant is
 needed. Unset, hosted browser sign-in is disabled and local login is unchanged.
 
-The login page offers =Continue with Lightsite=. An anonymous request for a
+The login page offers =Continue with your hosted account=. An anonymous request for a
 protected page starts the handoff with its local return path. The service
 uses the configured trusted issuer, bounded same-origin discovery, PKCE,
 a nonce, and five-minute one-use state bound to a secure HttpOnly browser

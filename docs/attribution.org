@@ -7,7 +7,7 @@ existing lead capture, routing, deduplication, conversion and accounting
 services. It requires =leads= and =integrations=. Financial and comparison
 reports contribute only while their owning modules are enabled. There is no
 third-party analytics service, raw IP/user-agent retention, probabilistic
-identity matching, installation credential fallback or Lightsite provisioning.
+identity matching, installation credential fallback or hosted provisioning.
 
 Five metadata-owned records appear through the usual describe/list/form/API
 surfaces: =attribution_site=, =attribution_visitor=, =attribution_touch=,
@@ -175,7 +175,7 @@ installation serializes check/write transactions; this is not a distributed
 edge rate limiter. Rate refusal is HTTP 429 with =Retry-After: 60=. Nonempty
 honeypots return an accepted response without creating business evidence.
 
-* Lightsite pairing and signed intake
+* Hosted pairing and signed intake
 
 Organization owners/admins use =/organizations/:id/settings/attribution= to
 connect, rotate or disconnect =lightsite_capture= credentials. Settings contain
@@ -184,7 +184,7 @@ connect, rotate or disconnect =lightsite_capture= credentials. Settings contain
 The HMAC key is the UTF-8 text of that string, not the decoded 32 bytes. Inputs
 remain blank/write-only; the core integration service encrypts the complete
 settings under the installation key. Pair the same secret with a trusted
-Lightsite event forwarder. This is manual cryptographic pairing, not a remote
+hosted event forwarder. This is manual cryptographic pairing, not a remote
 account-discovery or deployed-forwarder verification claim.
 
 A site must explicitly name =connection_id= for signed delivery. The connection
@@ -205,9 +205,9 @@ or disconnect during capture rolls the delivery back.
 #+begin_src json
 {
   "version": 1,
-  "submission_id": "original-lightsite-submission-uuid",
-  "tenant_id": "verified-lightsite-tenant",
-  "site_id": "verified-lightsite-site",
+  "submission_id": "original-hosted-submission-uuid",
+  "tenant_id": "verified-hosted-tenant",
+  "site_id": "verified-hosted-site",
   "origin": "https://site.example.test",
   "fields": {"name":"Reader","email":"reader@example.test","message":"Inquiry"}
 }
@@ -229,14 +229,14 @@ are 404. Accepted public responses contain no CRM record or private visitor
 history. Disconnect/configuration refusals should be reviewed instead of retried
 indefinitely; transport failures and 429 may retry the same identity/body.
 
-Read-only inspection of Lightsite's =form-submit-routes.c= confirmed its
+Read-only inspection of the hosted platform's =form-submit-routes.c= confirmed its
 =/api/v1/forms/submit= verifies the embed token's site identity and allowed
 origin, stores a submission UUID, and emits =form.submission.received= with
 verified tenant/site/form context and name/email/message. A forwarder must use
 that verified context and original UUID, not body-selected organization values.
 No Venture forwarder was present in the inspected checkout. This change supplies
 the Venture-side signed contract and executable fixtures; it does not edit,
-deploy or provision a Lightsite installation. A live paired deployment must
+deploy or provision a hosted installation. A live paired deployment must
 perform a signed submission smoke test before claiming production connectivity.
 
 * Attribution report
@@ -341,7 +341,7 @@ attribution's first-applied-cash count and the existing CAC denominator under
 the same scope; a nonzero difference requires evidence review.
 
 See [[file:attribution-demonstration.org][the built-artifact demonstration]] for reproducible consent,
-Lightsite intake, CRM conversion, financial and transport transcripts.
+the hosted platform intake, CRM conversion, financial and transport transcripts.
 
 * Hosted public intake
 
@@ -365,7 +365,7 @@ consent, signed capture, CRM conversion, ordinary date-only invoicing, partial
 receipt, independent email withdrawal and exact replay after server restart.
 The [[file:evidence/125-attribution-server.org][recorded transcript]] explains expected amounts, source identities, cleanup
 and the boundaries of this demonstration. It sends no mail and invokes no
-external provider or Lightsite provisioning.
+external provider or hosted provisioning.
 
 * Operational failures
 

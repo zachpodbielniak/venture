@@ -22,7 +22,7 @@ account_identity_finish(HtmxResponse *response)
 static HtmxResponse *
 signup_finish(HtmxResponse *response)
 {
-	return account_request_finish(response, "Lightsite sign-up");
+	return account_request_finish(response, "Hosted sign-up");
 }
 
 static HtmxResponse *
@@ -54,7 +54,7 @@ venture_web_account_identity(HtmxRequest *request, GHashTable *params, gpointer 
  * reaches the service, which decides the authority. A browser session is
  * refused as no service credential. */
 static HtmxResponse *
-venture_web_lightsite_signup(HtmxRequest *request, GHashTable *params, gpointer data)
+venture_web_hosted_signup(HtmxRequest *request, GHashTable *params, gpointer data)
 {
 	static const gchar *const members[] = { "idempotency_key", "email", "issuer", "subject", "business_name", "first_name", "last_name" };
 	VentureWebServer *self = data;
@@ -105,7 +105,7 @@ venture_web_lightsite_signup(HtmxRequest *request, GHashTable *params, gpointer 
 		values[i] = json_node_get_string(member);
 	}
 	scope = venture_access_policy_enter(venture_database_get_access_policy(database), principal);
-	result = venture_tenant_service_lightsite_signup(venture_tenant_service_get(database),
+	result = venture_tenant_service_hosted_signup(venture_tenant_service_get(database),
 		values[0], values[1], values[2], values[3], values[4], values[5], values[6], timezone, &created, &error);
 	return signup_finish(result ? venture_web_json_response(result, created ? 201 : 200) : venture_web_error_response(error));
 malformed:
@@ -115,7 +115,7 @@ malformed:
 }
 
 static HtmxResponse *
-venture_web_lightsite_schedule_token(HtmxRequest *request, GHashTable *params, gpointer data)
+venture_web_hosted_schedule_token(HtmxRequest *request, GHashTable *params, gpointer data)
 {
 	VentureWebServer *self = data;
 	VentureDatabase *database = venture_context_get_database(self->context);
@@ -136,7 +136,7 @@ venture_web_lightsite_schedule_token(HtmxRequest *request, GHashTable *params, g
 	}
 	principal = venture_auth_authenticate(self->auth, request);
 	scope = venture_access_policy_enter(venture_database_get_access_policy(database), principal);
-	result = venture_tenant_service_lightsite_schedule_token(venture_tenant_service_get(database),
+	result = venture_tenant_service_hosted_schedule_token(venture_tenant_service_get(database),
 		organization_id, revoke, &error);
 	return signup_finish(result ? venture_web_json_response(result, 200) : venture_web_error_response(error));
 }
@@ -144,14 +144,14 @@ venture_web_lightsite_schedule_token(HtmxRequest *request, GHashTable *params, g
 static HtmxResponse *
 owner_finish(HtmxResponse *response)
 {
-	return account_request_finish(response, "Lightsite owner");
+	return account_request_finish(response, "Hosted owner");
 }
 
 /* GET /api/v1/hosted/owner?issuer=&subject=. The sign-up's authority:
  * only a bearer token reaches the service; a browser session is refused as
  * no service credential. */
 static HtmxResponse *
-venture_web_lightsite_owner(HtmxRequest *request, GHashTable *params, gpointer data)
+venture_web_hosted_owner(HtmxRequest *request, GHashTable *params, gpointer data)
 {
 	VentureWebServer *self = data;
 	VentureDatabase *database = venture_context_get_database(self->context);
@@ -168,7 +168,7 @@ venture_web_lightsite_owner(HtmxRequest *request, GHashTable *params, gpointer d
 		return owner_finish(venture_web_error_response(error));
 	}
 	scope = venture_access_policy_enter(venture_database_get_access_policy(database), principal);
-	result = venture_tenant_service_lightsite_owner(venture_tenant_service_get(database),
+	result = venture_tenant_service_hosted_owner(venture_tenant_service_get(database),
 		htmx_request_get_query_param(request, "issuer"), htmx_request_get_query_param(request, "subject"), &error);
 	return owner_finish(result ? venture_web_json_response(result, 200) : venture_web_error_response(error));
 }

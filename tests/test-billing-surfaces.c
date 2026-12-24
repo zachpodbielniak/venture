@@ -43,7 +43,7 @@ setup(Fixture *f, gconstpointer data)
 	f->context = venture_context_new(f->config, f->database);
 	g_assert_true(venture_database_migrate(f->database, venture_entity_registry_get_default(), &error));
 	g_assert_no_error(error);
-	g_object_set(company, "name", "Lightsite customer", NULL);
+	g_object_set(company, "name", "Hosted customer", NULL);
 	save(f, VENTURE_ENTITY(company));
 	g_object_set(plan, "name", "Starter", "code", "starter", "active", TRUE, NULL);
 	save(f, VENTURE_ENTITY(plan));
@@ -456,7 +456,7 @@ test_plan_move(Fixture *f, gconstpointer data)
 	g_clear_pointer(&body, g_free);
 	post = g_strdup_printf("to=%" G_GINT64_FORMAT "&at-period-end=true", venture_entity_get_id(VENTURE_ENTITY(next)));
 	g_assert_cmpuint(request(f, "POST", form, "application/x-www-form-urlencoded", post, &body), ==, 422);
-	g_assert_nonnull(strstr(body, "Nobody was moved: Lightsite customer could not be moved"));
+	g_assert_nonnull(strstr(body, "Nobody was moved: Hosted customer could not be moved"));
 
 	{
 		g_autoptr(VentureBillingRequest) sweep = venture_billing_request_new();
@@ -842,7 +842,7 @@ test_assistant_stale(Fixture *f, gconstpointer data)
 	VentureActor actor;
 	actor.kind = VENTURE_ACTOR_KIND_AI;
 	actor.name = "assistant";
-	actor.prompt = "Cancel the Lightsite subscription";
+	actor.prompt = "Cancel the hosted subscription";
 	actor.request_id = NULL;
 	actor.approved_by = NULL;
 	g_object_set(proposed, "organization-id", (gint64)1, "subscription-id", f->subscription, "action", "cancel", NULL);

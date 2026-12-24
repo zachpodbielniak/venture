@@ -6,7 +6,7 @@
 endpoint and is not installed as an assistant tool. It requires rootless Podman,
 Python 3.9 or later, locally available immutable application/PostgreSQL 18 images,
 and a private operator root. Business organizations remain inside one workspace;
-customer company rows do not create tenants. No command provisions Lightsite.
+customer company rows do not create tenants. No command provisions the hosted platform.
 
 Successful commands exit 0; refused operations, invalid input and failed external
 commands exit 2 with a redacted diagnostic on stderr. =status= and =provision=

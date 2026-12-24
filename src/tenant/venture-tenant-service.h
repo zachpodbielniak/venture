@@ -81,7 +81,7 @@ JsonNode *venture_tenant_service_account_authority(VentureTenantService *self, G
 JsonNode *venture_tenant_service_account_identity(VentureTenantService *self,
 	gint64 organization_id, GError **error);
 /**
- * venture_tenant_service_lightsite_signup:
+ * venture_tenant_service_hosted_signup:
  * @self: the hosted tenant service
  * @idempotency_key: caller's key, 1-128 of `[A-Za-z0-9._:-]`
  * @email: address the caller has verified
@@ -109,18 +109,18 @@ JsonNode *venture_tenant_service_account_identity(VentureTenantService *self,
  *
  * Returns: (transfer full) (nullable): the account reference, or %NULL
  */
-JsonNode *venture_tenant_service_lightsite_signup(VentureTenantService *self, const gchar *idempotency_key,
+JsonNode *venture_tenant_service_hosted_signup(VentureTenantService *self, const gchar *idempotency_key,
 	const gchar *email, const gchar *issuer, const gchar *subject, const gchar *business_name,
 	const gchar *first_name, const gchar *last_name, const gchar *timezone,
 	gboolean *created, GError **error);
 /**
- * venture_tenant_service_lightsite_owner:
+ * venture_tenant_service_hosted_owner:
  * @self: the hosted tenant service
  * @issuer: https URL of the identity realm, as sent at sign-up
  * @subject: provider subject, as sent at sign-up
  * @error: return location for a #GError
  *
- * Reads the business a Lightsite sign-up made for @issuer and @subject
+ * Reads the business a hosted sign-up made for @issuer and @subject
  * (matched exactly; the earliest receipt if the person signed up more than
  * once), under the authority of venture_tenant_service_check_trusted_service().
  * No such receipt, or a business or owner removed since, is
@@ -131,19 +131,19 @@ JsonNode *venture_tenant_service_lightsite_signup(VentureTenantService *self, co
  * Returns: (transfer full) (nullable): {organization_id, business_name,
  *   first_name, last_name, email}, or %NULL with @error
  */
-JsonNode *venture_tenant_service_lightsite_owner(VentureTenantService *self,
+JsonNode *venture_tenant_service_hosted_owner(VentureTenantService *self,
 	const gchar *issuer, const gchar *subject, GError **error);
 /**
- * venture_tenant_service_lightsite_schedule_token:
+ * venture_tenant_service_hosted_schedule_token:
  * @self: the tenant service
- * @organization_id: the business from a Lightsite sign-up
+ * @organization_id: the business from a hosted sign-up
  * @revoke: %TRUE to revoke without a replacement
  * @error: return location for an error
  *
  * Changes only the schedule token for the specified business.
  * Returns: (transfer full) (nullable): a one-time token or revocation result
  */
-JsonNode *venture_tenant_service_lightsite_schedule_token(VentureTenantService *self,
+JsonNode *venture_tenant_service_hosted_schedule_token(VentureTenantService *self,
 	gint64 organization_id, gboolean revoke, GError **error);
 /**
  * venture_tenant_service_trusts_identity:
@@ -183,8 +183,8 @@ JsonNode *venture_tenant_service_link_identity(VentureTenantService *self, const
  * @actor_user_id: (out) (optional): the administrator the token belongs to
  * @error: return location for a #GError
  *
- * The authority of a trusted-service operation such as the Lightsite
- * sign-up or Lightsite billing: the current principal, read from the
+ * The authority of a trusted-service operation such as the hosted
+ * sign-up or hosted billing: the current principal, read from the
  * database access scope, must be a write-capable bearer token of an active
  * member who is a workspace administrator both now and as the token
  * captured it when minted, in an initialized hosted workspace whose

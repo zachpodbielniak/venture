@@ -173,7 +173,7 @@ static void test_enrollment(Fixture *f, gconstpointer unused)
 	g_assert_cmpint(json_object_get_int_member(json_node_get_object(first), "subscription_id"), ==,
 		json_object_get_int_member(json_node_get_object(replay), "subscription_id"));
 	/* The receipt names the end of the 30-day setup window, never a charge
-	 * date: Lightsite's daemon deactivates on expires_at, and nothing in
+	 * date: the hosted platform's daemon deactivates on expires_at, and nothing in
 	 * Venture charges on it. A receipt with charge_due_at would make the
 	 * daemon promise a charge that never comes. */
 	{
@@ -595,7 +595,7 @@ static void test_prepaid_isk_shares(Fixture *f, gconstpointer unused)
 		g_assert_nonnull(shown);
 		g_assert_cmpstr(venture_money_to_string(shown), ==, "100.00 ISK");
 	}
-	setup = venture_lightsite_billing_setup(f->context, f->billing, f->business, &error);
+	setup = venture_hosted_billing_setup(f->context, f->billing, f->business, &error);
 	g_assert_null(setup); g_assert_nonnull(error);
 	g_assert_null(strstr(error->message, "share")); g_assert_null(strstr(error->message, "Share"));
 	g_test_message("ISK shares stay minor units and scale to Stripe charge units before collection");

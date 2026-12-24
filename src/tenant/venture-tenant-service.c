@@ -1532,14 +1532,14 @@ rollback:
 static gboolean
 signup_refuse(GError **error, const gchar *message)
 {
-	g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION, "Lightsite sign-up: %s", message);
+	g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION, "Hosted sign-up: %s", message);
 	return FALSE;
 }
 
 static gboolean
 signup_conflict(GError **error, const gchar *message)
 {
-	g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT, "Lightsite sign-up: %s", message);
+	g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT, "Hosted sign-up: %s", message);
 	return FALSE;
 }
 
@@ -1816,7 +1816,7 @@ signup_schedule_token(VentureTenantService *self, gint64 organization_id, gint64
 	const VentureActor *audit, GError **error)
 {
 	g_autoptr(VentureApiToken) token = venture_api_token_new();
-	g_autofree gchar *name = g_strdup_printf("Lightsite schedule for organization %" G_GINT64_FORMAT, organization_id);
+	g_autofree gchar *name = g_strdup_printf("Hosted schedule for organization %" G_GINT64_FORMAT, organization_id);
 	gchar *secret;
 	g_object_set(token, "name", name, "user-id", user_id, "role", VENTURE_USER_ROLE_EDITOR,
 		"scopes", "lightsite:schedule", NULL);
@@ -1834,7 +1834,7 @@ signup_schedule_token(VentureTenantService *self, gint64 organization_id, gint64
 }
 
 JsonNode *
-venture_tenant_service_lightsite_signup(VentureTenantService *self, const gchar *idempotency_key,
+venture_tenant_service_hosted_signup(VentureTenantService *self, const gchar *idempotency_key,
 	const gchar *email, const gchar *issuer, const gchar *subject, const gchar *business_name,
 	const gchar *first_name, const gchar *last_name, const gchar *timezone,
 	gboolean *created, GError **error)
@@ -1936,7 +1936,7 @@ venture_tenant_service_lightsite_signup(VentureTenantService *self, const gchar 
 		 * through targeted recovery. The user belongs to the business it owns. */
 		user = g_object_new(VENTURE_TYPE_USER, "username", username, "email", email, "display-name", display,
 			"role", VENTURE_USER_ROLE_EDITOR, "active", TRUE, "organization-id", organization_id, NULL);
-		/* Lightsite owns onboarding and sends its own welcome. */
+		/* the hosted platform owns onboarding and sends its own welcome. */
 		if (!venture_mail_outbox_create_external_user(venture_database_get_mail_outbox(self->database),
 		        user, &audit, error)) goto rollback;
 		user_id = venture_entity_get_id(user);
@@ -1949,7 +1949,7 @@ venture_tenant_service_lightsite_signup(VentureTenantService *self, const gchar 
 	schedule_token = signup_schedule_token(self, organization_id, user_id, &audit, error);
 	if (!schedule_token ||
 	    !venture_database_save(self->database, receipt, &audit, error) ||
-	    /* The person Lightsite signed in through the trusted provider is this user. */
+	    /* The person the hosted platform signed in through the trusted provider is this user. */
 	    (venture_tenant_service_trusts_identity(self, issuer) && !identity_link_locked(self, user_id, subject, &audit, error)) ||
 	    !record_event(self, linked ? "tenant.lightsite_signup_link" : "tenant.lightsite_signup", actor_id, 0, "organization",
 		linked ? "Trusted sign-up linked a verified address to a new business" :
@@ -1967,7 +1967,7 @@ done:
 }
 
 JsonNode *
-venture_tenant_service_lightsite_schedule_token(VentureTenantService *self,
+venture_tenant_service_hosted_schedule_token(VentureTenantService *self,
 	gint64 organization_id, gboolean revoke, GError **error)
 {
 	const VentureAuthPrincipal *principal;
@@ -2001,7 +2001,7 @@ venture_tenant_service_lightsite_schedule_token(VentureTenantService *self,
 	rows = venture_database_find(self->database, query, error);
 	if (!rows) goto rollback;
 	if (rows->len != 1) {
-		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND, "Lightsite business not found");
+		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND, "Hosted business not found");
 		goto rollback;
 	}
 	g_object_get(g_ptr_array_index(rows, 0), "user-id", &user_id, NULL);
@@ -2023,7 +2023,7 @@ venture_tenant_service_lightsite_schedule_token(VentureTenantService *self,
 		if (!secret) goto rollback;
 	}
 	if (!record_event(self, revoke ? "tenant.lightsite_schedule_revoke" : "tenant.lightsite_schedule_rotate",
-		actor_id, 0, "organization", "Lightsite schedule token changed", error)) goto rollback;
+		actor_id, 0, "organization", "Hosted schedule token changed", error)) goto rollback;
 	committed = venture_database_commit(self->database, error);
 	goto done;
 rollback:
@@ -2217,4 +2217,4 @@ venture_tenant_service_link_identity(VentureTenantService *self, const gchar *to
 }
 
 #include "venture-tenant-owner-invitations.inc"
-#include "venture-tenant-lightsite-owner.inc"
+#include "venture-tenant-hosted-owner.inc"

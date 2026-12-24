@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /*
- * A hosted workspace that trusts one identity provider (Lightsite's Keycloak
+ * A hosted workspace that trusts one identity provider (the hosted platform's Keycloak
  * realm) accepts that provider's access token as the bearer of an API call:
  * the person's one passwordless sign-in, with no Venture key pasted anywhere.
  * The token must be signed by the provider's key, name the configured issuer
@@ -267,7 +267,7 @@ static gchar *mint(VentureDatabase *db, gint64 user_id, gint role)
 	g_autoptr(GError) error = NULL;
 	g_autoptr(VentureApiToken) token = venture_api_token_new();
 	gchar *secret;
-	g_object_set(token, "name", "Lightsite service", "user-id", user_id, "role", role, NULL);
+	g_object_set(token, "name", "Hosted service", "user-id", user_id, "role", role, NULL);
 	secret = venture_api_token_generate(token);
 	g_assert_true(venture_database_save(db, VENTURE_ENTITY(token), NULL, &error)); g_assert_no_error(error);
 	return secret;

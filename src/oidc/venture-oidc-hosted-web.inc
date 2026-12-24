@@ -96,7 +96,7 @@ static HtmxResponse *venture_hosted_browser_callback_perform(HtmxRequest *reques
 		cookies ? g_hash_table_lookup(cookies, "venture_hosted") : NULL, &target, &error);
 	if (!identity || !venture_auth_login_identity(self->auth, -venture_entity_get_id(VENTURE_ENTITY(identity)), &session, &mfa, &error)) {
 		response = venture_web_html_response(venture_web_auth_page(self, request,
-			"<h2>We couldn't sign you in</h2><p>Please start again from Lightsite.</p><a href=\"/auth/hosted/start\">Try again</a>"), 401);
+			"<h2>We couldn't sign you in</h2><p>Please start again from your hosted account.</p><a href=\"/auth/hosted/start\">Try again</a>"), 401);
 	} else {
 		g_autofree gchar *business = venture_hosted_browser_business(self, venture_entity_get_id(VENTURE_ENTITY(identity)), target);
 		g_autofree gchar *local = venture_web_safe_local_path(target, "/");

@@ -86,7 +86,7 @@ static void test_cancel_late(Fixture *f, gconstpointer kind)
 
 /* Nothing is charged before go-live, so there is no paid period to run out:
  * an unpublished enrollment with no invoice cancels now and free on day 20,
- * inside the setup window, and on day 31, after Lightsite switched it off.
+ * inside the setup window, and on day 31, after the hosted platform switched it off.
  * A period-end cancellation here would leave a trial the sweep could still
  * end in an invoice. */
 static void test_cancel_unpublished_late(Fixture *f, gconstpointer days)

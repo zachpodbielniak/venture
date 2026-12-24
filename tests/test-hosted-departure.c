@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* A Lightsite business's leaving state lives on its Venture organization:
+/* A hosted business's leaving state lives on its Venture organization:
  * leave, close, return within six calendar months, or purge. Only the
  * trusted service reads or moves it, and a repeat changes nothing. */
 #include <venture.h>
@@ -122,7 +122,7 @@ static void setup(Fixture *f, gconstpointer unused)
 	(void)unused;
 	f->db = venture_test_accounting_database(&error); g_assert_no_error(error);
 	f->config = venture_config_new();
-	f->directory = g_dir_make_tmp("venture-lightsite-departure-XXXXXX", &error); g_assert_no_error(error);
+	f->directory = g_dir_make_tmp("venture-hosted-departure-XXXXXX", &error); g_assert_no_error(error);
 	g_object_set(f->config, "hosted-enabled", TRUE, "hosted-workspace-id", "8f062b79-1d2b-4d7f-99e5-bd3bf588e05a",
 		"hosted-origin", "https://example.test", "security-password-iterations", (gint64)2000,
 		"state-dir", f->directory, "server-bind-address", bind, "server-port", (gint64)0, NULL);
@@ -185,7 +185,7 @@ static void backdate(Fixture *f, gint months, gint days)
 	g_object_set(organization, "left-at", when, NULL);
 	/* The fixture's context installed the save validator. This helper is
 	 * how the window tests place left_at; it is not a generic write. */
-	venture_lightsite_departure_permit(organization);
+	venture_hosted_departure_permit(organization);
 	save(f, organization);
 }
 
@@ -435,12 +435,12 @@ static void test_migration(void)
 int main(int argc, char **argv)
 {
 	g_test_init(&argc, &argv, NULL);
-	g_test_add("/lightsite-departure/new-active", Fixture, NULL, setup, test_new_active, teardown);
-	g_test_add("/lightsite-departure/actions", Fixture, NULL, setup, test_actions, teardown);
-	g_test_add("/lightsite-departure/repeats", Fixture, NULL, setup, test_repeats, teardown);
-	g_test_add("/lightsite-departure/wrong-state", Fixture, NULL, setup, test_wrong_state, teardown);
-	g_test_add("/lightsite-departure/authority", Fixture, NULL, setup, test_authority, teardown);
-	g_test_add("/lightsite-departure/generic-write", Fixture, NULL, setup, test_generic_write, teardown);
-	g_test_add_func("/lightsite-departure/migration", test_migration);
+	g_test_add("/hosted-departure/new-active", Fixture, NULL, setup, test_new_active, teardown);
+	g_test_add("/hosted-departure/actions", Fixture, NULL, setup, test_actions, teardown);
+	g_test_add("/hosted-departure/repeats", Fixture, NULL, setup, test_repeats, teardown);
+	g_test_add("/hosted-departure/wrong-state", Fixture, NULL, setup, test_wrong_state, teardown);
+	g_test_add("/hosted-departure/authority", Fixture, NULL, setup, test_authority, teardown);
+	g_test_add("/hosted-departure/generic-write", Fixture, NULL, setup, test_generic_write, teardown);
+	g_test_add_func("/hosted-departure/migration", test_migration);
 	return g_test_run();
 }

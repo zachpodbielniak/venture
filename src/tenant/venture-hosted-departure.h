@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-#ifndef VENTURE_LIGHTSITE_DEPARTURE_H
-#define VENTURE_LIGHTSITE_DEPARTURE_H
+#ifndef VENTURE_HOSTED_DEPARTURE_H
+#define VENTURE_HOSTED_DEPARTURE_H
 #if !defined(VENTURE_INSIDE) && !defined(VENTURE_COMPILATION)
 #error "Only <venture.h> can be included directly."
 #endif
@@ -49,7 +49,7 @@ gboolean venture_departure_action_from_string(const gchar *name, VentureDepartur
 /**
  * venture_departure_decide:
  * @state: the business's state now
- * @action: what Lightsite asks for
+ * @action: what the hosted platform asks for
  * @left_at: (nullable): when the business closed
  * @returned_at: (nullable): when the business last came back
  * @now: the time of the call
@@ -69,7 +69,7 @@ VentureDepartureOutcome venture_departure_decide(VentureDepartureState state, Ve
 	GDateTime *left_at, GDateTime *returned_at, GDateTime *now, VentureDepartureState *next);
 
 /**
- * venture_lightsite_departure_read:
+ * venture_hosted_departure_read:
  * @database: the database
  * @organization_id: the business
  * @error: (out) (optional): %VENTURE_ERROR_PERMISSION_DENIED unless the
@@ -79,16 +79,16 @@ VentureDepartureOutcome venture_departure_decide(VentureDepartureState state, Ve
  * Returns: (transfer full) (nullable): {"organization_id", "state",
  *   "left_at", "returned_at", "purged_at"}, times ISO 8601 or null
  */
-JsonNode *venture_lightsite_departure_read(VentureDatabase *database, gint64 organization_id, GError **error);
+JsonNode *venture_hosted_departure_read(VentureDatabase *database, gint64 organization_id, GError **error);
 
 /**
- * venture_lightsite_departure_act:
+ * venture_hosted_departure_act:
  * @database: the database
  * @organization_id: the business
- * @action: what Lightsite asks for
+ * @action: what the hosted platform asks for
  * @actor: (nullable): who, for the audit
  * @gone: (out) (optional): %TRUE when the refusal is a 410, not a 409
- * @error: (out) (optional): as venture_lightsite_departure_read(), and
+ * @error: (out) (optional): as venture_hosted_departure_read(), and
  *   %VENTURE_ERROR_CONFLICT for the wrong state
  *
  * Applies venture_departure_decide() and stores the change, setting
@@ -97,29 +97,29 @@ JsonNode *venture_lightsite_departure_read(VentureDatabase *database, gint64 org
  *
  * Returns: (transfer full) (nullable): the state after, as the read
  */
-JsonNode *venture_lightsite_departure_act(VentureDatabase *database, gint64 organization_id,
+JsonNode *venture_hosted_departure_act(VentureDatabase *database, gint64 organization_id,
 	VentureDepartureAction action, const VentureActor *actor, gboolean *gone, GError **error);
 
 /**
- * venture_lightsite_departure_permit:
+ * venture_hosted_departure_permit:
  * @organization: the organization about to be saved
  *
  * Lets the next save of @organization change its leaving fields. The permit
  * is on this object only, so a later load of the same row does not keep it.
- * venture_lightsite_departure_act() is the writer that sets it.
+ * venture_hosted_departure_act() is the writer that sets it.
  */
-void venture_lightsite_departure_permit(VentureEntity *organization);
+void venture_hosted_departure_permit(VentureEntity *organization);
 
 /**
- * venture_lightsite_departure_install:
+ * venture_hosted_departure_install:
  * @database: the database
  *
  * Refuses an organization save that changes departure-state, left-at,
- * returned-at or purged-at unless venture_lightsite_departure_permit() was
+ * returned-at or purged-at unless venture_hosted_departure_permit() was
  * called on that object. A new organization, and a save that leaves the
  * four as they are, still succeeds. Safe to call more than once.
  */
-void venture_lightsite_departure_install(VentureDatabase *database);
+void venture_hosted_departure_install(VentureDatabase *database);
 
 G_END_DECLS
 #endif

@@ -93,10 +93,10 @@ VentureAttributionSubmission *venture_attribution_service_capture(VentureAttribu
  * venture_attribution_service_receive:
  * @self: service
  * @site_uuid: configured site identity
- * @connection_id: exact Lightsite account binding
+ * @connection_id: exact hosted account binding
  * @timestamp: signed decimal Unix timestamp
  * @signature: hexadecimal HMAC-SHA256 of timestamp, newline and exact body
- * @body: bounded version-one Lightsite submission bytes
+ * @body: bounded version-one hosted submission bytes
  * @now: trusted server receipt clock
  * @error: (out) (optional): authentication or capture refusal
  * Returns: (transfer full) (nullable): accepted submission, or NULL for refused/bot input
@@ -118,7 +118,7 @@ gint venture_attribution_service_sweep(VentureAttributionService *self, gint64 o
 	guint limit, GDateTime *now, const VentureActor *actor, GError **error);
 /**
  * venture_attribution_settings_schema:
- * Returns: (transfer full): schema for write-only Lightsite credentials
+ * Returns: (transfer full): schema for write-only hosted platform credentials
  */
 JsonNode *venture_attribution_settings_schema(void);
 /**
@@ -160,7 +160,7 @@ void venture_attribution_register_reports(VentureReportRegistry *registry);
  * @now: trusted receipt time
  * @error: return location for an error
  *
- * Authenticates a bounded form relay using the existing Lightsite pairing.
+ * Authenticates a bounded form relay using the existing hosted pairing.
  * The site's stored origin and organization, never browser values, govern intake.
  * Returns: (transfer full) (nullable): acceptance or field validation result
  */

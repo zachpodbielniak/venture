@@ -112,7 +112,7 @@ stripe_customer(VentureStripeService *self, gint64 company_id, gint64 contact_id
 	g_autoptr(VentureFiberHold) hold = NULL;
 	gchar *customer_id = NULL;
 	if (!customer) return NULL;
-	/* Lock order: business (src/billing/ lightsite_hold()), then customer; this is the customer. */
+	/* Lock order: business (src/billing/ hosted_hold()), then customer; this is the customer. */
 	hold = stripe_party_hold(self, company_id, contact_id);
 	links = find_id(self, VENTURE_TYPE_STRIPE_CUSTOMER_LINK, field, party_id, error);
 	if (!links) return NULL;

@@ -2,7 +2,7 @@
 /*
  * venture-stripe-service-private.h - The Stripe service's party hold, for
  * the rest of src/stripe/ and for the hosted billing (src/billing/
- * venture-lightsite-billing.c), which reaches Stripe for the same customers
+ * venture-hosted-billing.c), which reaches Stripe for the same customers
  *
  * Private to VENTURE. Not installed, not introspected.
  */
@@ -17,8 +17,8 @@ G_BEGIN_DECLS
 
 /*
  * The start of every customer (paying party) hold's key. Lock order:
- * a business hold (lightsite_hold() in src/billing/), then a customer
- * hold, never the other way round; lightsite_hold() refuses a stack that
+ * a business hold (hosted_hold() in src/billing/), then a customer
+ * hold, never the other way round; hosted_hold() refuses a stack that
  * already holds a key starting with this.
  */
 #define VENTURE_STRIPE_PARTY_KEY_PREFIX "venture-stripe-party:"
@@ -61,7 +61,7 @@ venture_stripe_service_hold_record(
  *
  * The same party hold, for a caller that has no service yet: the hosted
  * billing takes it for the business's customer company under its own
- * business hold (lightsite_hold()), always in that order, so a record
+ * business hold (hosted_hold()), always in that order, so a record
  * action or a collection sweep for that customer waits for a hosted
  * operation and the hosted operation for them (VENTURE #78).
  *

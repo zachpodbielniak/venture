@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /*
- * A hosted business leaving Lightsite: leave, close, return, purge. The
+ * A hosted business leaving the hosted platform: leave, close, return, purge. The
  * state lives on the Venture organization because Venture owns the
- * business; Lightsite only shows it. The rule is venture_departure_decide()
+ * business; the hosted platform only shows it. The rule is venture_departure_decide()
  * and nothing else here decides anything: the rest reads the organization,
  * stores the change and answers.
  */
@@ -56,7 +56,7 @@ venture_departure_decide(VentureDepartureState state, VentureDepartureAction act
 			if (within_window(left_at, now)) { to = VENTURE_DEPARTURE_STATE_ACTIVE; outcome = VENTURE_DEPARTURE_OUTCOME_CHANGED; }
 			else outcome = VENTURE_DEPARTURE_OUTCOME_GONE;
 		}
-		/* Already came back: a repeat, as Lightsite sends after a crash. */
+		/* Already came back: a repeat, as the hosted platform sends after a crash. */
 		else if (from == VENTURE_DEPARTURE_STATE_ACTIVE && returned_at) outcome = VENTURE_DEPARTURE_OUTCOME_UNCHANGED;
 		break;
 	case VENTURE_DEPARTURE_ACTION_PURGE:
@@ -123,7 +123,7 @@ business(VentureDatabase *database, gint64 organization_id, GError **error)
 }
 
 JsonNode *
-venture_lightsite_departure_read(VentureDatabase *database, gint64 organization_id, GError **error)
+venture_hosted_departure_read(VentureDatabase *database, gint64 organization_id, GError **error)
 {
 	g_autoptr(VentureEntity) organization = NULL;
 	if (!venture_tenant_service_check_trusted_service(venture_tenant_service_get(database), NULL, error))
@@ -133,7 +133,7 @@ venture_lightsite_departure_read(VentureDatabase *database, gint64 organization_
 }
 
 JsonNode *
-venture_lightsite_departure_act(VentureDatabase *database, gint64 organization_id,
+venture_hosted_departure_act(VentureDatabase *database, gint64 organization_id,
 	VentureDepartureAction action, const VentureActor *actor, gboolean *gone, GError **error)
 {
 	g_autoptr(VentureAccessScope) internal = NULL;
@@ -168,7 +168,7 @@ venture_lightsite_departure_act(VentureDatabase *database, gint64 organization_i
 		else if (action == VENTURE_DEPARTURE_ACTION_PURGE) g_object_set(organization, "purged-at", now, NULL);
 		/* The organization validator refuses these four unless this save
 		 * is the one the departure routes just decided. */
-		venture_lightsite_departure_permit(organization);
+		venture_hosted_departure_permit(organization);
 		if (!venture_database_save(database, organization, actor, error)) goto fail;
 	}
 	answer = view(organization);
@@ -228,19 +228,19 @@ departure_fields_held(VentureDatabase *database, VentureEntity *entity,
 	if (field == NULL)
 		return TRUE;
 	venture_set_error_validation(error, field,
-		"Only the Lightsite departure service may change this");
+		"Only the hosted departure service may change this");
 	return FALSE;
 }
 
 void
-venture_lightsite_departure_permit(VentureEntity *organization)
+venture_hosted_departure_permit(VentureEntity *organization)
 {
 	g_return_if_fail(VENTURE_IS_ENTITY(organization));
 	g_object_set_data(G_OBJECT(organization), DEPARTURE_PERMIT, GINT_TO_POINTER(1));
 }
 
 void
-venture_lightsite_departure_install(VentureDatabase *database)
+venture_hosted_departure_install(VentureDatabase *database)
 {
 	g_return_if_fail(VENTURE_IS_DATABASE(database));
 	if (g_object_get_data(G_OBJECT(database), "venture-departure-installed") != NULL)

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 static VentureMoney *enrollment_money(JsonObject *object, const gchar *name, GError **error);
 
-/* The setup window: Lightsite switches an unpublished business off this many
+/* The setup window: the hosted platform switches an unpublished business off this many
  * days after enrollment. Nothing in Venture charges at its end. */
 #define ENROLLMENT_WINDOW_DAYS 30
 
@@ -189,7 +189,7 @@ enrollment_create(VentureDatabase *database, gint64 billing, gint64 business,
 		g_autofree gchar *name = NULL;
 		if (!organization) goto fail;
 		g_object_get(organization, "name", &name, NULL);
-		reference = g_strdup_printf(LIGHTSITE_REFERENCE_PREFIX "%" G_GINT64_FORMAT, business);
+		reference = g_strdup_printf(HOSTED_REFERENCE_PREFIX "%" G_GINT64_FORMAT, business);
 		company = g_object_new(VENTURE_TYPE_COMPANY, "name", name, "external-id", reference,
 			"source", "lightsite", "active", TRUE, NULL);
 		venture_entity_set_organization_id(company, billing);
@@ -255,14 +255,14 @@ fail:
 }
 
 JsonNode *
-venture_lightsite_billing_enroll(VentureDatabase *database, gint64 billing, gint64 business,
+venture_hosted_billing_enroll(VentureDatabase *database, gint64 billing, gint64 business,
 	gint64 price_id, gboolean *created, GError **error)
 {
 	return enrollment_create(database, billing, business, price_id, NULL, NULL, created, error);
 }
 
 JsonNode *
-venture_lightsite_billing_prepay(VentureDatabase *database, gint64 billing, gint64 business,
+venture_hosted_billing_prepay(VentureDatabase *database, gint64 billing, gint64 business,
 	gint64 price_id, const gchar *payment_path, JsonArray *shares, gboolean *created, GError **error)
 {
 	if (!payment_path) {
@@ -350,7 +350,7 @@ enrollment_confirm_change(VentureContext *context, VentureDatabase *db, gint64 b
 }
 
 JsonNode *
-venture_lightsite_billing_setup(VentureContext *context, gint64 billing, gint64 business, GError **error)
+venture_hosted_billing_setup(VentureContext *context, gint64 billing, gint64 business, GError **error)
 {
 	g_autoptr(VentureFiberHold) hold = NULL;
 	g_autoptr(VentureFiberHold) customer_hold = NULL;
@@ -368,21 +368,21 @@ venture_lightsite_billing_setup(VentureContext *context, gint64 billing, gint64 
 	gint64 subscription;
 	VentureActor actor = { VENTURE_ACTOR_KIND_IMPORT, "Hosted payment setup", NULL, NULL, NULL };
 	if (!error) error = &discarded;
-	/* Under the business's hold (lightsite_hold()) until the page is
+	/* Under the business's hold (hosted_hold()) until the page is
 	 * known. Two at once otherwise both reused one reservation, and the
 	 * second sent its key (venture-authorization-<uuid>) while the first
 	 * still had it in flight: Stripe's 409, a 500 to the owner. Or both
 	 * verified one pending Setup, and the second lost the save and was
 	 * refused as a changed authorization. Held, the second waits, then
 	 * reads what the first recorded and answers the same page. */
-	hold = lightsite_hold(db, billing, business);
+	hold = hosted_hold(db, billing, business);
 	if (!prepare(db, billing, NULL, error)) return NULL;
 	internal = venture_access_policy_enter(venture_database_get_access_policy(db), NULL);
 	if (!business_valid(db, billing, business, error)) return NULL;
 	/* Lock order: business, then customer. The customer as the Stripe
 	 * record actions and the collection sweep hold it
-	 * (lightsite_customer_hold()); declared after @hold, so let go first. */
-	customer_hold = lightsite_customer_hold(db, billing, business);
+	 * (hosted_customer_hold()); declared after @hold, so let go first. */
+	customer_hold = hosted_customer_hold(db, billing, business);
 	cancellation = enrollment_read(db, billing, business, "cancel", error);
 	if (error && *error) return NULL;
 	if (cancellation && json_object_get_boolean_member(json_node_get_object(cancellation), "no_charge")) {
@@ -467,7 +467,7 @@ venture_lightsite_billing_setup(VentureContext *context, gint64 billing, gint64 
 }
 
 JsonNode *
-venture_lightsite_billing_change_card(VentureContext *context, gint64 billing, gint64 business, GError **error)
+venture_hosted_billing_change_card(VentureContext *context, gint64 billing, gint64 business, GError **error)
 {
 	g_autoptr(VentureFiberHold) hold = NULL;
 	g_autoptr(VentureFiberHold) customer_hold = NULL;
@@ -485,14 +485,14 @@ venture_lightsite_billing_change_card(VentureContext *context, gint64 billing, g
 	if (!error) error = &discarded;
 	/* Under the business's hold, as setup is: the second change reuses the
 	 * first one's open change and would send its key while in flight. */
-	hold = lightsite_hold(db, billing, business);
+	hold = hosted_hold(db, billing, business);
 	if (!prepare(db, billing, NULL, error)) return NULL;
 	internal = venture_access_policy_enter(venture_database_get_access_policy(db), NULL);
 	if (!business_valid(db, billing, business, error)) return NULL;
 	/* Lock order: business, then customer. The customer as the Stripe
 	 * record actions and the collection sweep hold it
-	 * (lightsite_customer_hold()); declared after @hold, so let go first. */
-	customer_hold = lightsite_customer_hold(db, billing, business);
+	 * (hosted_customer_hold()); declared after @hold, so let go first. */
+	customer_hold = hosted_customer_hold(db, billing, business);
 	cancellation = enrollment_read(db, billing, business, "cancel", error);
 	if (*error) return NULL;
 	if (cancellation) {
@@ -555,7 +555,7 @@ first_charge(VentureContext *context, gint64 billing, gint64 business,
 	gint64 subscription, invoice = 0;
 	VentureActor actor = { VENTURE_ACTOR_KIND_IMPORT, "Hosted first charge", NULL, NULL, NULL };
 	if (!error) error = &discarded;
-	/* Under the business's hold (lightsite_hold()) until the collection
+	/* Under the business's hold (hosted_hold()) until the collection
 	 * has been asked for. Publication and the first charge for one
 	 * business at once otherwise both reached the invoice's collection,
 	 * and the second sent each step's idempotency key while the first
@@ -563,14 +563,14 @@ first_charge(VentureContext *context, gint64 billing, gint64 business,
 	 * second hid as collection_pending, and its failed step was recorded
 	 * as an uncertain creation. Held, the second waits, then finds the
 	 * first one's receipt and its collection already asked for. */
-	hold = lightsite_hold(db, billing, business);
+	hold = hosted_hold(db, billing, business);
 	if (!prepare(db, billing, NULL, error)) return NULL;
 	internal = venture_access_policy_enter(venture_database_get_access_policy(db), NULL);
 	if (!business_valid(db, billing, business, error)) return NULL;
 	/* Lock order: business, then customer. The customer as the Stripe
 	 * record actions and the collection sweep hold it
-	 * (lightsite_customer_hold()); declared after @hold, so let go first. */
-	customer_hold = lightsite_customer_hold(db, billing, business);
+	 * (hosted_customer_hold()); declared after @hold, so let go first. */
+	customer_hold = hosted_customer_hold(db, billing, business);
 	/* Bind financial consent before the serializable business transaction. */
 	operation = venture_accounting_operation_begin(db, "hosted.first-charge", NULL, NULL,
 		g_variant_new("(xb)", business, published), billing, &actor, error);
@@ -649,7 +649,7 @@ first_charge(VentureContext *context, gint64 billing, gint64 business,
 	if (error && *error) goto fail;
 	if (permission) g_object_get(permission, "status", &status, NULL);
 	/* Only publication bills. The end of the setup window charges nothing:
-	 * Lightsite switches the business off, and publishing later still
+	 * The hosted platform switches the business off, and publishing later still
 	 * activates the trial and issues the first invoice. */
 	if (!invoice && !g_strcmp0(status, "active") && publication) {
 		invoice = enrollment_first_invoice(db, billing, subscription, error);
@@ -697,14 +697,14 @@ fail:
 }
 
 JsonNode *
-venture_lightsite_billing_first_charge(VentureContext *context, gint64 billing, gint64 business,
+venture_hosted_billing_first_charge(VentureContext *context, gint64 billing, gint64 business,
 	gboolean published, GError **error)
 {
 	return first_charge(context, billing, business, published, NULL, error);
 }
 
 JsonNode *
-venture_lightsite_billing_publish(VentureContext *context, gint64 billing, gint64 business,
+venture_hosted_billing_publish(VentureContext *context, gint64 billing, gint64 business,
 	GDateTime *published_at, GError **error)
 {
 	return first_charge(context, billing, business, TRUE, published_at, error);
@@ -719,7 +719,7 @@ enrollment_money(JsonObject *object, const gchar *name, GError **error)
 }
 
 JsonNode *
-venture_lightsite_billing_guarantee(VentureDatabase *database, gint64 billing, gint64 business,
+venture_hosted_billing_guarantee(VentureDatabase *database, gint64 billing, gint64 business,
 	const VentureMoney *shortfall, gboolean eligible, const gchar *measurement, GError **error)
 {
 	g_autoptr(GError) discarded = NULL;

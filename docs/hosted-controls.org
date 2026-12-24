@@ -8,7 +8,7 @@ This matrix accompanies [[file:post-parity.org][issue 125's delivery contract]],
 [[file:tenant-recovery.org][the recovery contract]]. It records technical controls;
 it is not a certification, legal retention determination or hosted-launch approval.
 A passing small fixture does not satisfy the capacity or deployment gates.
-Lightsite provisioning is excluded. Its separate capture contract is unaffected.
+Hosted provisioning is excluded. Its separate capture contract is unaffected.
 
 An implementation lane is not integrated evidence. Record the exact PR revision,
 image digest, configuration, database version and test transcript before marking a

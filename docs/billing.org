@@ -1,7 +1,7 @@
 #+title: SaaS billing
 #+description: Plans, subscription terms and recurring customer revenue
 
-* Selling Lightsite
+* Selling the hosted platform
 
 =billing= requires =invoicing= and =receivables=. A =plan= describes Starter
 or Pro; a =plan_price= describes one version of what it costs for one
@@ -35,7 +35,7 @@ flag: make a new price version rather than changing an existing customer's
 terms underneath them. Customer, contact and price must belong to the same
 organization, and the contact must belong to the customer company.
 
-For example, with organization 1, Lightsite venture 1 and customer company 1
+For example, with organization 1, venture 1 and customer company 1
 already present (use the IDs returned by each create):
 
 #+begin_src sh
@@ -45,7 +45,7 @@ venturectl create plan_price organization_id=1 plan_id=1 currency=USD interval=m
 venturectl create plan_price organization_id=1 plan_id=1 currency=USD interval=year amount='300 USD' per_seat=true active=true
 venturectl create plan_price organization_id=1 plan_id=2 currency=USD interval=month amount='60 USD' per_seat=true active=true
 venturectl create plan_price organization_id=1 plan_id=2 currency=USD interval=year amount='600 USD' per_seat=true active=true
-venturectl billing start organization_id=1 company_id=1 plan_price_id=1 seats=2 external_id=lightsite-customer-1 --as-of 2026-01-01
+venturectl billing start organization_id=1 company_id=1 plan_price_id=1 seats=2 external_id=hosted-customer-1 --as-of 2026-01-01
 venturectl billing renew --as-of 2026-01-15 --dry-run
 venturectl billing renew --as-of 2026-01-15
 venturectl billing change 1 plan_price=3 at_period_end=true --as-of 2026-01-20

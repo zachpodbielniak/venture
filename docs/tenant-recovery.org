@@ -12,7 +12,7 @@ The hosted tenant boundary is one application process, PostgreSQL database
 and database role, with private configuration and attachment/state roots.
 An organization inside that workspace is not another tenant. Recovery is a
 platform operation; no tenant administrator receives container or filesystem
-capabilities. Lightsite provisioning is excluded.
+capabilities. Hosted provisioning is excluded.
 
 The recovery utility operates on an explicitly registered local tenant.
 Creation and restoration verify container ownership labels, state/config
@@ -88,7 +88,7 @@ acceptance ledger in [[file:post-parity.org][post-parity delivery]] remains auth
 Use =--help= for complete syntax. It takes an existing =--root=, =--tenant=
 and out-of-band =--key-file=. Use a random single printable ASCII line of
 at least 32 characters (for example, =openssl rand -hex 32= written to a
-private file); a long file padded after a short first line is refused. It never provisions Lightsite or contacts a
+private file); a long file padded after a short first line is refused. It never provisions the hosted platform or contacts a
 business provider. Fedora dependencies are =bash=, =podman=, =jq=, =gnupg2=,
 =tar=, =coreutils=, =diffutils= (for =cmp=), =grep=, =gawk=, =findutils=,
 =util-linux= and =python3= (the tool delegates catalog registration and

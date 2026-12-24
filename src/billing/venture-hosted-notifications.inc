@@ -177,7 +177,7 @@ mail_installment(VentureDatabase *db, gint64 billing, gint64 subscription, JsonA
 }
 
 JsonNode *
-venture_lightsite_billing_notifications(VentureDatabase *database, gint64 billing, gint64 business, GError **error)
+venture_hosted_billing_notifications(VentureDatabase *database, gint64 billing, gint64 business, GError **error)
 {
 	g_autoptr(GError) discarded = NULL;
 	g_autoptr(VentureAccessScope) internal = NULL;

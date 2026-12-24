@@ -70,11 +70,11 @@ setup(Fixture *f, gconstpointer data)
 	g_assert_no_error(error);
 	f->org = 1;
 	company = record(f, "company");
-	g_object_set(company, "name", "Lightsite customer", NULL);
+	g_object_set(company, "name", "Hosted customer", NULL);
 	save(f, company);
 	f->company = venture_entity_get_id(company);
 	plan = record(f, "plan");
-	g_object_set(plan, "name", "Lightsite Starter", "code", "starter", "active", TRUE, NULL);
+	g_object_set(plan, "name", "Hosted Starter", "code", "starter", "active", TRUE, NULL);
 	save(f, plan);
 	price = record(f, "plan_price");
 	g_object_set(price, "plan-id", venture_entity_get_id(plan), "currency", "USD",
@@ -714,7 +714,7 @@ test_price_change_notice(Fixture *f, gconstpointer data)
 	(void)data;
 	(void)price;
 	customer_email(f, "accounts@customer.test");
-	g_object_set(pro, "name", "Lightsite Pro", "code", "pro", "active", TRUE, NULL);
+	g_object_set(pro, "name", "Hosted Pro", "code", "pro", "active", TRUE, NULL);
 	save(f, pro);
 	g_object_set(pro_price, "plan-id", venture_entity_get_id(pro), "currency", "USD", "active", TRUE, "per-seat", TRUE, NULL);
 	field(pro_price, "amount", "60 USD");
@@ -751,11 +751,11 @@ test_price_change_notice(Fixture *f, gconstpointer data)
 		g_autofree gchar *seats = text(g_ptr_array_index(sent, 0), "text-body");
 		g_autofree gchar *plan = text(g_ptr_array_index(sent, 1), "text-body");
 		g_autofree gchar *subject = text(g_ptr_array_index(sent, 1), "subject");
-		g_assert_nonnull(strstr(seats, "from Lightsite Starter at $30.00 a month per seat, 2 seats to "
-			"Lightsite Starter at $30.00 a month per seat, 3 seats"));
+		g_assert_nonnull(strstr(seats, "from Hosted Starter at $30.00 a month per seat, 2 seats to "
+			"Hosted Starter at $30.00 a month per seat, 3 seats"));
 		g_assert_nonnull(strstr(seats, "This took effect on 2026-01-17."));
 		g_assert_nonnull(strstr(seats, "Your next invoice, on 2026-02-01, will be $104.48, including $14.48"));
-		g_assert_nonnull(strstr(plan, "to Lightsite Pro at $60.00 a month per seat, 3 seats"));
+		g_assert_nonnull(strstr(plan, "to Hosted Pro at $60.00 a month per seat, 3 seats"));
 		g_assert_nonnull(strstr(plan, "This takes effect on 2026-02-01, when it renews"));
 		/* Pro for three seats, plus the seat carried from January. */
 		g_assert_nonnull(strstr(plan, "will be $194.48"));
@@ -1578,7 +1578,7 @@ test_upgrade_disabled_restart(void)
 	g_assert_no_error(error);
 	g_assert_cmpuint(venture_entity_registry_lookup(venture_entity_registry_get_default(), "customer_subscription"), ==, G_TYPE_INVALID);
 	g_assert_null(venture_report_registry_lookup(venture_context_get_report_registry(context), "mrr"));
-	g_object_set(company, "name", "Pre-billing Lightsite customer", "organization-id", (gint64)1, NULL);
+	g_object_set(company, "name", "Pre-billing hosted customer", "organization-id", (gint64)1, NULL);
 	g_assert_true(venture_database_save(db, VENTURE_ENTITY(company), NULL, &error));
 	g_assert_no_error(error);
 	id = venture_entity_get_id(VENTURE_ENTITY(company));
@@ -1600,7 +1600,7 @@ test_upgrade_disabled_restart(void)
 		saved = venture_database_get(db, VENTURE_TYPE_COMPANY, id, &error);
 		g_assert_no_error(error);
 		g_object_get(saved, "name", &name, NULL);
-		g_assert_cmpstr(name, ==, "Pre-billing Lightsite customer");
+		g_assert_cmpstr(name, ==, "Pre-billing hosted customer");
 		g_assert_nonnull(venture_report_registry_lookup(venture_context_get_report_registry(context), "mrr"));
 		g_clear_object(&context);
 		g_clear_object(&db);

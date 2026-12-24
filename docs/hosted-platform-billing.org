@@ -1,8 +1,8 @@
-#+TITLE: Lightsite billing
+#+TITLE: Hosted platform billing
 
 * Two organizations, two Stripe connections
 
-the operator bills each Lightsite customer from *the operator's own* Venture
+the operator bills each hosted customer from *the operator's own* Venture
 organization, the /billing organization/: its plans and monthly prices,
 its invoices, its dunning and its Stripe connection (=/organizations/<id>/settings/stripe=
 on that organization, see [[file:stripe.org][Stripe payments]]). There is no second billing
@@ -10,7 +10,7 @@ system; everything below is [[file:billing.org][SaaS billing]] driven through
 =VentureBillingService=.
 
 Each customer *business* is an organization of its own, made by
-=POST /api/v1/hosted/signups= ([[file:lightsite-accounts.org][Lightsite account validation]]). It keeps its
+=POST /api/v1/hosted/signups= ([[file:hosted-accounts.org][hosted account validation]]). It keeps its
 own books and connects *its own* Stripe through its own
 =/organizations/<id>/settings/stripe=. In the billing organization the
 business appears as an ordinary customer company:
@@ -23,7 +23,7 @@ business appears as an ordinary customer company:
 | =kind= | =customer= |
 
 Nothing is written to the business's own organization. No key, secret or
-account ID of either Stripe connection is ever returned: Lightsite only
+account ID of either Stripe connection is ever returned: the hosted platform only
 learns whether the business has connected its own.
 
 Plans for now, all monthly, managed AI included (no usage lines):
@@ -40,7 +40,7 @@ Plans for now, all monthly, managed AI included (no usage lines):
 |------+-------------+---------|
 | =hosted.billing_organization_id= | =VENTURE_HOSTED_BILLING_ORGANIZATION_ID= | =0= |
 
-The ID of the billing organization. =0= (unset) turns every Lightsite billing
+The ID of the billing organization. =0= (unset) turns every hosted billing
 route off: an authorized caller gets 404. A configured ID that is not a live
 organization is also 404. Nothing ever falls back to the default
 organization -- billing from whichever organization happens to be first is
@@ -52,7 +52,7 @@ the one-time guarantee and cancellation are [[file:hosted-billing.org][Hosted en
 
 * Authority
 
-Exactly the [[file:lightsite-accounts.org][trusted-service sign-up]]'s, through the same check
+Exactly the [[file:hosted-accounts.org][trusted-service sign-up]]'s, through the same check
 (=venture_tenant_service_check_trusted_service()=), for every route below
 and in [[file:hosted-billing.org][Hosted enrollment and guarantee]], reads included:
 
@@ -181,10 +181,10 @@ in the billing organization run as they always do.
 
 * =GET /api/v1/hosted/billing=
 
-The staff overview: the same view for every Lightsite business with a
+The staff overview: the same view for every hosted business with a
 subscription (any state) in the billing organization, ordered by
 =organization_id=. Companies of the billing organization that are not
-Lightsite businesses are not listed.
+hosted businesses are not listed.
 
 #+begin_src json
 {"customers":[{"organization_id":3,"plan":{"code":"starter",...},...},
@@ -218,9 +218,9 @@ venturectl create account organization_id=$BILLING code=1100 name="Accounts rece
 venturectl create account organization_id=$BILLING code=4000 name=Sales kind=income active=true
 
 # The three plans and their monthly prices. Managed AI is included.
-venturectl create plan organization_id=$BILLING name="Plan A" code=team description="Lightsite Plan A, managed AI included" active=true
-venturectl create plan organization_id=$BILLING name="Plan B" code=growth description="Lightsite Plan B, managed AI included" active=true
-venturectl create plan organization_id=$BILLING name="Plan C" code=starter description="Lightsite Plan C, managed AI included" active=true
+venturectl create plan organization_id=$BILLING name="Plan A" code=team description="Hosted Plan A, managed AI included" active=true
+venturectl create plan organization_id=$BILLING name="Plan B" code=growth description="Hosted Plan B, managed AI included" active=true
+venturectl create plan organization_id=$BILLING name="Plan C" code=starter description="Hosted Plan C, managed AI included" active=true
 venturectl create plan_price organization_id=$BILLING plan_id=PLAN_A_ID currency=USD interval=month amount='10 USD' per_seat=false trial_days=0 active=true
 venturectl create plan_price organization_id=$BILLING plan_id=PLAN_B_ID currency=USD interval=month amount='20 USD' per_seat=false trial_days=0 active=true
 venturectl create plan_price organization_id=$BILLING plan_id=PLAN_C_ID currency=USD interval=month amount='30 USD' per_seat=false trial_days=0 active=true
@@ -239,7 +239,7 @@ price and retire the old one, then move its customers ([[file:billing.org][SaaS 
 
 * Verification
 
-=tests/test-lightsite-billing.c= runs a real hosted server with real bearer
+=tests/test-hosted-platform-billing.c= runs a real hosted server with real bearer
 tokens, makes each business through the sign-up route and creates the three
 plans in the billing organization:
 
@@ -257,7 +257,7 @@ plans in the billing organization:
 - =stripe_connected= false, still false after the operator connects Stripe on the
   billing organization, true once the business's own organization has its
   binding, with no key or account ID in the answer;
-- the staff list: Lightsite businesses only, ordered, each entry the
+- the staff list: hosted businesses only, ordered, each entry the
   business's own view; a business with no subscription answered as =none=;
 - every authority refusal on all three routes, including a session cookie
   and a token without the captured workspace role, with no rows written;
@@ -274,8 +274,8 @@ with the guard disabled. =tests/test-auth.c= includes the three routes in its
 anonymous checks.
 
 #+begin_src sh
-make DEBUG=1 test-one T=test-lightsite-billing
-make DEBUG=1 test-one T=test-lightsite-signup
+make DEBUG=1 test-one T=test-hosted-platform-billing
+make DEBUG=1 test-one T=test-hosted-signup
 make DEBUG=1 test-one T=test-auth
 #+end_src
 
@@ -298,7 +298,7 @@ actual assessment receipt; this read never invents eligibility or grants money.
 There is no =charge_due= event for a deferred enrollment: nothing is charged
 before the site goes live, and publication itself issues the first invoice.
 The thirty-day setup window's =expires_at= is on the enrollment receipt;
-Lightsite sends its own reminders and switches the business off at expiry.
+the hosted platform sends its own reminders and switches the business off at expiry.
 Installment notices are unchanged.
 
 Customer quote acceptance enqueues its confirmation inside the acceptance

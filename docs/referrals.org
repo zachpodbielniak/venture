@@ -74,9 +74,9 @@ input:
   =referral_code= -- usually a hidden question keyed =ref= with
   =allow_prefill= on, so a program whose =landing_url= is the hosted form
   fills it from the shared link's =?ref==, with nothing typed
-- the signed Lightsite form relay, as =referral_code= beside =answers=
+- the signed hosted form relay, as =referral_code= beside =answers=
   (see [[file:forms.org][Forms]]), which a mapped question's answer outranks
-- the Lightsite site capture, as a mapped =referral_code= field (see
+- the hosted site capture, as a mapped =referral_code= field (see
   [[file:attribution.org][Attribution]])
 
 When the lead is saved, a code that matches a live, unretired code in an

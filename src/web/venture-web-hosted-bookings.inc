@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-/* POST /api/v1/hosted/bookings/:id/move and /cancel: Lightsite's daemon
+/* POST /api/v1/hosted/bookings/:id/move and /cancel: the hosted platform's daemon
  * changing a confirmed booking because its business owner rescheduled or
  * cancelled it. :id is the booking's meeting; the body is exactly
  * {"organization_id": N, "starts_at": "<ISO 8601>"} for a move and
@@ -9,15 +9,15 @@
  * signed booking hook body carries, read after the change: the caller writes
  * the customer's letter and its token cannot read booking records. */
 static HtmxResponse *
-lightsite_booking_finish(HtmxResponse *response, gboolean move)
+hosted_booking_finish(HtmxResponse *response, gboolean move)
 {
-	return account_request_finish(response, move ? "Lightsite booking move" : "Lightsite booking cancel");
+	return account_request_finish(response, move ? "Hosted booking move" : "Hosted booking cancel");
 }
 
 /* The change is committed, so a failed read answers null, never an error: a
  * retry would be refused, the booking having already changed. */
 static JsonNode *
-lightsite_booking_details(VentureDatabase *database, VentureBookingService *service, gint64 organization_id,
+hosted_booking_details(VentureDatabase *database, VentureBookingService *service, gint64 organization_id,
 	gint64 activity_id)
 {
 	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_BOOKING_RESERVATION);
@@ -31,13 +31,13 @@ lightsite_booking_details(VentureDatabase *database, VentureBookingService *serv
 	if (details) return details;
 	/* A miss here is the documented 200 with booking null. g_warning is
 	 * fatal under the test harness, so this must not be one. */
-	g_message("Lightsite booking %" G_GINT64_FORMAT ": no booking details: %s", activity_id,
+	g_message("Hosted booking %" G_GINT64_FORMAT ": no booking details: %s", activity_id,
 		error ? error->message : "no reservation");
 	return json_node_new(JSON_NODE_NULL);
 }
 
 static HtmxResponse *
-lightsite_booking_change(VentureWebServer *self, HtmxRequest *request, GHashTable *params, gboolean move)
+hosted_booking_change(VentureWebServer *self, HtmxRequest *request, GHashTable *params, gboolean move)
 {
 	VentureDatabase *database = venture_context_get_database(self->context);
 	VentureAccessPolicy *policy = venture_database_get_access_policy(database);
@@ -59,15 +59,15 @@ lightsite_booking_change(VentureWebServer *self, HtmxRequest *request, GHashTabl
 	gint64 activity_id = 0, organization_id;
 	VentureActor actor;
 	HtmxResponse *response = venture_web_api_require(self, request, VENTURE_USER_ROLE_VIEWER);
-	if (response) return lightsite_booking_finish(response, move);
+	if (response) return hosted_booking_finish(response, move);
 	principal = venture_auth_authenticate(self->auth, request);
 	if (principal->token_id <= 0) {
 		g_set_error_literal(&error, VENTURE_ERROR, VENTURE_ERROR_UNAUTHENTICATED, "A service bearer token is required");
-		return lightsite_booking_finish(venture_web_error_response(error), move);
+		return hosted_booking_finish(venture_web_error_response(error), move);
 	}
 	if (!g_ascii_string_to_signed(g_hash_table_lookup(params, "id"), 10, 1, G_MAXINT64, &activity_id, NULL)) {
 		g_set_error_literal(&error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION, "A positive booking ID is required");
-		return lightsite_booking_finish(venture_web_error_response(error), move);
+		return hosted_booking_finish(venture_web_error_response(error), move);
 	}
 	if (body) bytes = g_bytes_get_data(body, &length);
 	/* An escaped NUL would silently truncate the time once it is a C string. */
@@ -89,7 +89,7 @@ lightsite_booking_change(VentureWebServer *self, HtmxRequest *request, GHashTabl
 	}
 	scope = venture_access_policy_enter(policy, principal);
 	if (!venture_tenant_service_check_trusted_service(venture_tenant_service_get(database), NULL, &error))
-		return lightsite_booking_finish(venture_web_error_response(error), move);
+		return hosted_booking_finish(venture_web_error_response(error), move);
 	venture_auth_to_actor(principal, &actor);
 	/* The trusted service acts for the business, not as one of its members. */
 	internal = venture_access_policy_enter(policy, NULL);
@@ -97,7 +97,7 @@ lightsite_booking_change(VentureWebServer *self, HtmxRequest *request, GHashTabl
 	changed = move
 		? venture_booking_service_move(service, organization_id, activity_id, json_node_get_string(start), NULL, &actor, &error)
 		: venture_booking_service_cancel(service, organization_id, activity_id, &actor, &error);
-	if (!changed) return lightsite_booking_finish(venture_web_error_response(error), move);
+	if (!changed) return hosted_booking_finish(venture_web_error_response(error), move);
 	answer = json_object_new();
 	if (move) {
 		g_object_get(changed, "starts-at", &starts, "ends-at", &ends, NULL);
@@ -106,25 +106,25 @@ lightsite_booking_change(VentureWebServer *self, HtmxRequest *request, GHashTabl
 		json_object_set_string_member(answer, "starts_at", starts_text);
 		json_object_set_string_member(answer, "ends_at", ends_text);
 	}
-	json_object_set_member(answer, "booking", lightsite_booking_details(database, service, organization_id, activity_id));
+	json_object_set_member(answer, "booking", hosted_booking_details(database, service, organization_id, activity_id));
 	result = json_node_new(JSON_NODE_OBJECT);
 	json_node_take_object(result, answer);
-	return lightsite_booking_finish(venture_web_json_response(result, 200), move);
+	return hosted_booking_finish(venture_web_json_response(result, 200), move);
 malformed:
 	g_set_error_literal(&error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION, move
 		? "Expected a JSON object of exactly a positive organization_id and an ISO 8601 starts_at"
 		: "Expected a JSON object of exactly a positive organization_id");
-	return lightsite_booking_finish(venture_web_error_response(error), move);
+	return hosted_booking_finish(venture_web_error_response(error), move);
 }
 
 static HtmxResponse *
-venture_web_lightsite_booking_move(HtmxRequest *request, GHashTable *params, gpointer data)
+venture_web_hosted_booking_move(HtmxRequest *request, GHashTable *params, gpointer data)
 {
-	return lightsite_booking_change(data, request, params, TRUE);
+	return hosted_booking_change(data, request, params, TRUE);
 }
 
 static HtmxResponse *
-venture_web_lightsite_booking_cancel(HtmxRequest *request, GHashTable *params, gpointer data)
+venture_web_hosted_booking_cancel(HtmxRequest *request, GHashTable *params, gpointer data)
 {
-	return lightsite_booking_change(data, request, params, FALSE);
+	return hosted_booking_change(data, request, params, FALSE);
 }

@@ -39,7 +39,7 @@ test_descriptor_suffix(Fixture *f, gconstpointer data)
 	JsonObject *object = json_node_get_object(settings);
 	(void)data;
 	g_assert_true(venture_integration_service_set_key(venture_integration_service_get(f->database), encryption_key, &error));
-	json_object_set_string_member(object, "statement_descriptor_suffix", "LIGHTSITE");
+	json_object_set_string_member(object, "statement_descriptor_suffix", "HOSTED");
 	connection = venture_stripe_settings_configure(f->database, f->organization_id, settings,
 		0, 0, STRIPE_TRANSPORT(transport), NULL, &error);
 	g_assert_no_error(error); g_assert_nonnull(connection);
@@ -49,7 +49,7 @@ test_descriptor_suffix(Fixture *f, gconstpointer data)
 	invoice = invoice_new(f, "descriptor-invoice", "2026-01-01", "100 USD");
 	checkout = venture_stripe_service_checkout(service, venture_entity_get_id(invoice), NULL, &error);
 	g_assert_no_error(error); g_assert_nonnull(checkout);
-	g_assert_cmpstr(((FakeTransport *)transport)->checkout_suffix, ==, "LIGHTSITE");
+	g_assert_cmpstr(((FakeTransport *)transport)->checkout_suffix, ==, "HOSTED");
 	json_object_set_string_member(object, "statement_descriptor_suffix", "TOO LONG FOR VENDOR");
 	{
 		g_autoptr(VentureIntegrationConnection) rejected = venture_stripe_settings_configure(f->database,
@@ -122,7 +122,7 @@ test_return_urls_alone(Fixture *f, gconstpointer data)
 	guint i;
 	(void)data;
 	g_assert_true(venture_integration_service_set_key(venture_integration_service_get(f->database), encryption_key, &error));
-	json_object_set_string_member(json_node_get_object(settings), "statement_descriptor_suffix", "LIGHTSITE");
+	json_object_set_string_member(json_node_get_object(settings), "statement_descriptor_suffix", "HOSTED");
 	json_object_set_boolean_member(json_node_get_object(settings), "ach_enabled", TRUE);
 	connection = venture_stripe_settings_configure(f->database, f->organization_id, settings,
 		0, 0, STRIPE_TRANSPORT(transport), NULL, &error);
@@ -181,7 +181,7 @@ test_binding(Fixture *f, gconstpointer data)
 	gint64 id;
 	g_assert_true(venture_integration_service_set_key(venture_integration_service_get(f->database), encryption_key, &error));
 	if (!strcmp(mode, "settings-ui"))
-		json_object_set_string_member(json_node_get_object(settings), "statement_descriptor_suffix", "LIGHTSITE");
+		json_object_set_string_member(json_node_get_object(settings), "statement_descriptor_suffix", "HOSTED");
 	connection = venture_stripe_settings_configure(f->database, f->organization_id, settings, 0, 0, STRIPE_TRANSPORT(transport), NULL, &error);
 	g_assert_no_error(error);
 	g_assert_nonnull(connection);
@@ -225,7 +225,7 @@ test_binding(Fixture *f, gconstpointer data)
 		g_assert_nonnull(strstr(body, "Save statement name</button></form>"));
 		g_assert_true(strstr(body, "Save statement name</button></form>") <
 			strstr(body, "Credentials are write-only"));
-		g_assert_nonnull(strstr(body, "LIGHTSITE"));
+		g_assert_nonnull(strstr(body, "HOSTED"));
 		g_assert_null(strstr(body, "whsec_original"));
 		g_assert_null(strstr(body, "sk_test_fixture_only"));
 		{
@@ -235,7 +235,7 @@ test_binding(Fixture *f, gconstpointer data)
 			g_clear_pointer(&body, g_free);
 			g_assert_cmpuint(http_request(server, "POST", path, "application/x-www-form-urlencoded", edit, &body), ==, 400);
 			g_assert_nonnull(strstr(body, "letters, digits and spaces"));
-			g_assert_nonnull(strstr(body, "LIGHTSITE"));
+			g_assert_nonnull(strstr(body, "HOSTED"));
 		}
 		g_clear_pointer(&body, g_free);
 		g_assert_cmpuint(http_request(server, "POST", path, "application/x-www-form-urlencoded", "operation=configure&secret_key=do-not-echo", &body), ==, 400);
@@ -400,7 +400,10 @@ test_binding(Fixture *f, gconstpointer data)
 }
 
 /* A legacy UNIQUE(event_id) must not survive the metadata upgrade, and
- * widening its scope must retain plugin columns, indexes, triggers and IDs. */
+ * widening its scope must retain plugin columns, indexes, triggers and IDs.
+ * The hand-made table has every column an index is declared on, as it does
+ * in an upgrade, where missing columns are added before this runs: SQLite
+ * would read an unknown quoted name as text, PostgreSQL refuses it. */
 static void
 test_binding_migration(Fixture *f, gconstpointer data)
 {
@@ -419,9 +422,9 @@ test_binding_migration(Fixture *f, gconstpointer data)
 	}
 	dialect = orm_engine_get_dialect_type(orm_connection_get_engine(connection));
 	if (dialect == ORM_DIALECT_SQLITE)
-		ddl = "DROP TABLE stripe_events; CREATE TABLE stripe_events (id INTEGER PRIMARY KEY AUTOINCREMENT, organization_id BIGINT, uuid TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT, version BIGINT, connection_id BIGINT, \"event_id\" TEXT UNIQUE, plugin_note TEXT); CREATE INDEX plugin_event_note ON stripe_events(plugin_note); CREATE TRIGGER plugin_event_insert AFTER INSERT ON stripe_events BEGIN UPDATE stripe_events SET plugin_note = 'trigger-kept' WHERE id = NEW.id; END; INSERT INTO stripe_events(id, organization_id, event_id) VALUES (100, 1, 'deleted'); DELETE FROM stripe_events WHERE id = 100";
+		ddl = "DROP TABLE stripe_events; CREATE TABLE stripe_events (id INTEGER PRIMARY KEY AUTOINCREMENT, organization_id BIGINT, uuid TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT, version BIGINT, recorded_by BIGINT, changed_by BIGINT, assigned_to BIGINT, connection_id BIGINT, \"event_id\" TEXT UNIQUE, plugin_note TEXT); CREATE INDEX plugin_event_note ON stripe_events(plugin_note); CREATE TRIGGER plugin_event_insert AFTER INSERT ON stripe_events BEGIN UPDATE stripe_events SET plugin_note = 'trigger-kept' WHERE id = NEW.id; END; INSERT INTO stripe_events(id, organization_id, event_id) VALUES (100, 1, 'deleted'); DELETE FROM stripe_events WHERE id = 100";
 	else
-		ddl = "DROP TABLE stripe_events; CREATE TABLE stripe_events (id BIGSERIAL PRIMARY KEY, organization_id BIGINT, uuid TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT, version BIGINT, connection_id BIGINT, \"event_id\" TEXT UNIQUE, plugin_note TEXT); CREATE INDEX plugin_event_note ON stripe_events(plugin_note)";
+		ddl = "DROP TABLE stripe_events; CREATE TABLE stripe_events (id BIGSERIAL PRIMARY KEY, organization_id BIGINT, uuid TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT, version BIGINT, recorded_by BIGINT, changed_by BIGINT, assigned_to BIGINT, connection_id BIGINT, \"event_id\" TEXT UNIQUE, plugin_note TEXT); CREATE INDEX plugin_event_note ON stripe_events(plugin_note)";
 	g_assert_true(orm_connection_execute(connection, ddl, &error));
 	g_assert_no_error(error);
 	g_assert_true(orm_connection_execute(connection, "CREATE UNIQUE INDEX uq_stripe_events_organization_event_id ON stripe_events(organization_id, event_id)", &error));

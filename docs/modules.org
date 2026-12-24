@@ -293,5 +293,5 @@ are platform administration, not tenant-owned credentials. See
 The existing =stripe= module owns customer payment authorizations and collection
 attempts. Billing still owns subscription invoice generation; signed provider
 settlement alone posts payment. Disabling collection does not remove retained
-account identities or authorize another provider account. Lightsite provisioning
+account identities or authorize another provider account. Hosted provisioning
 is excluded. See [[file:stripe.org][the recurring collection contract]].

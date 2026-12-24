@@ -13,8 +13,8 @@
 #define TOUCHES RETAIN("first-touch-id","First touch","attribution_touch"), RETAIN("last-touch-id","Last touch","attribution_touch"), TECH_STR("first-source","First-touch source"), TECH_STR("last-source","Last-touch source"), REF("first-campaign-id","First-touch campaign","campaign"), REF("last-campaign-id","Last-touch campaign","campaign"), STR("first-evidence","First-touch evidence"), STR("last-evidence","Last-touch evidence")
 static const VentureFieldDecl site_fields[] = {
 	VENTURE_FIELD_NAME("name","Name",NULL), STR("origin","Allowed HTTPS site origin"),
-	STR("external-site-id","Lightsite site identity"), STR("external-tenant-id","Lightsite tenant identity"),
-	REF("lead-form-id","Capture field mapping","lead_form"), REF("connection-id","Lightsite account","integration_connection"),
+	STR("external-site-id","Hosted site identity"), STR("external-tenant-id","Hosted tenant identity"),
+	REF("lead-form-id","Capture field mapping","lead_form"), REF("connection-id","Hosted account","integration_connection"),
 	VENTURE_FIELD("campaign-map","UTM campaign mapping","JSON object of external campaign labels to same-organization campaign IDs",VENTURE_FIELD_KIND_JSON,VENTURE_COLUMN_FLAG_NONE),
 	STR("consent-policy","Anonymous analytics consent policy version"),
 	STR("marketing-policy","Optional email permission policy version"),
@@ -62,7 +62,7 @@ static const VentureFieldDecl submission_fields[] = {
 	TECH_INT("lookback-days","Attribution window (days)"),
 	VENTURE_FIELD("submission-key","Submission replay identity",NULL,VENTURE_FIELD_KIND_STRING,VENTURE_COLUMN_FLAG_UNIQUE_ORGANIZATION | VENTURE_COLUMN_FLAG_TECHNICAL),
 	SECRET("payload-hash","Exact submission digest"),
-	REF("connection-id","Lightsite account","integration_connection"), TECH_INT("connection-version","Account configuration revision")
+	REF("connection-id","Hosted account","integration_connection"), TECH_INT("connection-version","Account configuration revision")
 };
 /* Titled by whoever wrote in; a submission is somebody, not a number. */
 static gchar *

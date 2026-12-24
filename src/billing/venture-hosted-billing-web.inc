@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /*
- * /api/v1/hosted/billing: Lightsite binding a business to a plan and
+ * /api/v1/hosted/billing: the hosted platform binding a business to a plan and
  * reading what it owes. Included after venture-web-account-identity.inc,
  * whose boundary diagnostic and no-store header every answer shares. Like
  * the sign-up, only a bearer token reaches the service, which judges the
@@ -8,13 +8,13 @@
  */
 
 static HtmxResponse *
-lightsite_billing_finish(HtmxResponse *response)
+hosted_billing_finish(HtmxResponse *response)
 {
 	return account_request_finish(response, "Hosted billing");
 }
 
 static gint64
-lightsite_billing_organization(VentureWebServer *self)
+hosted_billing_organization(VentureWebServer *self)
 {
 	gint64 id = 0;
 	/* hosted.billing_organization_id; the deprecated lightsite.* spelling
@@ -25,7 +25,7 @@ lightsite_billing_organization(VentureWebServer *self)
 
 /* NULL to proceed, with @principal set; otherwise the refusal. */
 static HtmxResponse *
-lightsite_billing_gate(VentureWebServer *self, HtmxRequest *request, VentureAuthPrincipal **principal)
+hosted_billing_gate(VentureWebServer *self, HtmxRequest *request, VentureAuthPrincipal **principal)
 {
 	g_autoptr(GError) error = NULL;
 	HtmxResponse *response = venture_web_api_require(self, request, VENTURE_USER_ROLE_VIEWER);
@@ -42,7 +42,7 @@ lightsite_billing_gate(VentureWebServer *self, HtmxRequest *request, VentureAuth
  * organization_id (an integer), plan_code and idempotency_key (strings),
  * at most 4096 bytes. */
 static HtmxResponse *
-venture_web_lightsite_billing_subscribe(HtmxRequest *request, GHashTable *params, gpointer data)
+venture_web_hosted_billing_subscribe(HtmxRequest *request, GHashTable *params, gpointer data)
 {
 	VentureWebServer *self = data;
 	VentureDatabase *database = venture_context_get_database(self->context);
@@ -57,15 +57,15 @@ venture_web_lightsite_billing_subscribe(HtmxRequest *request, GHashTable *params
 	JsonNode *root, *organization, *plan, *idempotency;
 	gsize length = 0;
 	gboolean created = FALSE;
-	HtmxResponse *response = lightsite_billing_gate(self, request, &principal);
+	HtmxResponse *response = hosted_billing_gate(self, request, &principal);
 	(void)params;
-	if (response) return lightsite_billing_finish(response);
+	if (response) return hosted_billing_finish(response);
 	if (body) bytes = g_bytes_get_data(body, &length);
 	if (length > 4096) {
 		g_set_error_literal(&error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION, "Billing body exceeds 4096 bytes");
 		response = venture_web_error_response(error);
 		htmx_response_set_status(response, 413);
-		return lightsite_billing_finish(response);
+		return hosted_billing_finish(response);
 	}
 	/* An escaped NUL would silently truncate a member once it is a C string. */
 	if (!bytes || !length || memchr(bytes, '\0', length) || g_strstr_len(bytes, (gssize)length, "\\u0000") ||
@@ -88,18 +88,18 @@ venture_web_lightsite_billing_subscribe(HtmxRequest *request, GHashTable *params
 	plan_code = json_node_get_string(plan);
 	key = json_node_get_string(idempotency);
 	scope = venture_access_policy_enter(venture_database_get_access_policy(database), principal);
-	result = venture_lightsite_billing_subscribe(database, lightsite_billing_organization(self),
+	result = venture_hosted_billing_subscribe(database, hosted_billing_organization(self),
 		json_node_get_int(organization), plan_code, key, &created, &error);
-	return lightsite_billing_finish(result ? venture_web_json_response(result, created ? 201 : 200) : venture_web_error_response(error));
+	return hosted_billing_finish(result ? venture_web_json_response(result, created ? 201 : 200) : venture_web_error_response(error));
 malformed:
 	g_set_error_literal(&error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION,
 		"Expected a JSON object of exactly organization_id (integer), plan_code and idempotency_key (strings)");
-	return lightsite_billing_finish(venture_web_error_response(error));
+	return hosted_billing_finish(venture_web_error_response(error));
 }
 
 /* GET /api/v1/hosted/billing/:organization_id */
 static HtmxResponse *
-venture_web_lightsite_billing_view(HtmxRequest *request, GHashTable *params, gpointer data)
+venture_web_hosted_billing_view(HtmxRequest *request, GHashTable *params, gpointer data)
 {
 	VentureWebServer *self = data;
 	VentureDatabase *database = venture_context_get_database(self->context);
@@ -108,25 +108,25 @@ venture_web_lightsite_billing_view(HtmxRequest *request, GHashTable *params, gpo
 	g_autoptr(GError) error = NULL;
 	g_autoptr(JsonNode) result = NULL;
 	gint64 id = 0;
-	HtmxResponse *response = lightsite_billing_gate(self, request, &principal);
-	if (response) return lightsite_billing_finish(response);
+	HtmxResponse *response = hosted_billing_gate(self, request, &principal);
+	if (response) return hosted_billing_finish(response);
 	if (!g_ascii_string_to_signed(g_hash_table_lookup(params, "organization_id"), 10, 1, G_MAXINT64, &id, NULL)) {
 		g_set_error_literal(&error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION, "A positive organization ID is required");
-		return lightsite_billing_finish(venture_web_error_response(error));
+		return hosted_billing_finish(venture_web_error_response(error));
 	}
 	scope = venture_access_policy_enter(venture_database_get_access_policy(database), principal);
 	if (g_str_has_suffix(htmx_request_get_path(request), "/notifications"))
-		result = venture_lightsite_billing_notifications(database, lightsite_billing_organization(self), id, &error);
+		result = venture_hosted_billing_notifications(database, hosted_billing_organization(self), id, &error);
 	else
 	if (g_str_has_suffix(htmx_request_get_path(request), "/made-back"))
-		result = venture_lightsite_billing_made_back(database, lightsite_billing_organization(self), id, NULL, &error);
-	else result = venture_lightsite_billing_view(database, lightsite_billing_organization(self), id, &error);
-	return lightsite_billing_finish(result ? venture_web_json_response(result, 200) : venture_web_error_response(error));
+		result = venture_hosted_billing_made_back(database, hosted_billing_organization(self), id, NULL, &error);
+	else result = venture_hosted_billing_view(database, hosted_billing_organization(self), id, &error);
+	return hosted_billing_finish(result ? venture_web_json_response(result, 200) : venture_web_error_response(error));
 }
 
 /* GET /api/v1/hosted/billing: the staff overview. */
 static HtmxResponse *
-venture_web_lightsite_billing_overview(HtmxRequest *request, GHashTable *params, gpointer data)
+venture_web_hosted_billing_overview(HtmxRequest *request, GHashTable *params, gpointer data)
 {
 	VentureWebServer *self = data;
 	VentureDatabase *database = venture_context_get_database(self->context);
@@ -134,16 +134,16 @@ venture_web_lightsite_billing_overview(HtmxRequest *request, GHashTable *params,
 	g_autoptr(VentureAccessScope) scope = NULL;
 	g_autoptr(GError) error = NULL;
 	g_autoptr(JsonNode) result = NULL;
-	HtmxResponse *response = lightsite_billing_gate(self, request, &principal);
+	HtmxResponse *response = hosted_billing_gate(self, request, &principal);
 	(void)params;
-	if (response) return lightsite_billing_finish(response);
+	if (response) return hosted_billing_finish(response);
 	scope = venture_access_policy_enter(venture_database_get_access_policy(database), principal);
-	result = venture_lightsite_billing_overview(database, lightsite_billing_organization(self), &error);
-	return lightsite_billing_finish(result ? venture_web_json_response(result, 200) : venture_web_error_response(error));
+	result = venture_hosted_billing_overview(database, hosted_billing_organization(self), &error);
+	return hosted_billing_finish(result ? venture_web_json_response(result, 200) : venture_web_error_response(error));
 }
 
 static HtmxResponse *
-venture_web_lightsite_billing_enroll(HtmxRequest *request, GHashTable *params, gpointer data)
+venture_web_hosted_billing_enroll(HtmxRequest *request, GHashTable *params, gpointer data)
 {
 	VentureWebServer *self = data;
 	VentureDatabase *db = venture_context_get_database(self->context);
@@ -158,9 +158,9 @@ venture_web_lightsite_billing_enroll(HtmxRequest *request, GHashTable *params, g
 	JsonNode *root, *business, *price, *payment_path, *shares;
 	JsonObject *object;
 	gboolean created = FALSE;
-	HtmxResponse *response = lightsite_billing_gate(self, request, &principal);
+	HtmxResponse *response = hosted_billing_gate(self, request, &principal);
 	(void)params;
-	if (response) return lightsite_billing_finish(response);
+	if (response) return hosted_billing_finish(response);
 	if (!bytes || !length || length > 4096 || memchr(bytes, '\0', length) ||
 		g_strstr_len(bytes, length, "\\u0000") ||
 		!json_parser_load_from_data(parser, bytes, length, NULL)) goto malformed;
@@ -182,19 +182,19 @@ venture_web_lightsite_billing_enroll(HtmxRequest *request, GHashTable *params, g
 		json_node_get_int(business) <= 0 || json_node_get_int(business) == G_MAXINT64 ||
 		json_node_get_int(price) <= 0 || json_node_get_int(price) == G_MAXINT64) goto malformed;
 	scope = venture_access_policy_enter(venture_database_get_access_policy(db), principal);
-	if (payment_path) result = venture_lightsite_billing_prepay(db, lightsite_billing_organization(self),
+	if (payment_path) result = venture_hosted_billing_prepay(db, hosted_billing_organization(self),
 		json_node_get_int(business), json_node_get_int(price), json_node_get_string(payment_path), shares ? json_node_get_array(shares) : NULL, &created, &error);
-	else result = venture_lightsite_billing_enroll(db, lightsite_billing_organization(self),
+	else result = venture_hosted_billing_enroll(db, hosted_billing_organization(self),
 		json_node_get_int(business), json_node_get_int(price), &created, &error);
-	return lightsite_billing_finish(result ? venture_web_json_response(result, created ? 201 : 200) : venture_web_error_response(error));
+	return hosted_billing_finish(result ? venture_web_json_response(result, created ? 201 : 200) : venture_web_error_response(error));
 malformed:
 	g_set_error_literal(&error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION,
 		"Expected organization_id and plan_price_id as positive integers");
-	return lightsite_billing_finish(venture_web_error_response(error));
+	return hosted_billing_finish(venture_web_error_response(error));
 }
 
 static HtmxResponse *
-venture_web_lightsite_billing_transition(HtmxRequest *request, GHashTable *params, gpointer data)
+venture_web_hosted_billing_transition(HtmxRequest *request, GHashTable *params, gpointer data)
 {
 	VentureWebServer *self = data;
 	VentureDatabase *db = venture_context_get_database(self->context);
@@ -211,9 +211,9 @@ venture_web_lightsite_billing_transition(HtmxRequest *request, GHashTable *param
 	JsonObject *object;
 	g_autoptr(GDateTime) published_at = NULL;
 	gboolean publish = g_str_has_suffix(path, "/publish");
-	HtmxResponse *response = lightsite_billing_gate(self, request, &principal);
+	HtmxResponse *response = hosted_billing_gate(self, request, &principal);
 	(void)params;
-	if (response) return lightsite_billing_finish(response);
+	if (response) return hosted_billing_finish(response);
 	if (!bytes || !length || length > 4096 || memchr(bytes, '\0', length) ||
 		g_strstr_len(bytes, length, "\\u0000") || !json_parser_load_from_data(parser, bytes, length, NULL)) goto malformed;
 	root = json_parser_get_root(parser);
@@ -230,33 +230,33 @@ venture_web_lightsite_billing_transition(HtmxRequest *request, GHashTable *param
 		json_node_get_int(business) == G_MAXINT64) goto malformed;
 	scope = venture_access_policy_enter(venture_database_get_access_policy(db), principal);
 	if (g_str_has_suffix(path, "/money-back"))
-		result = venture_lightsite_billing_money_back(self->context, lightsite_billing_organization(self), json_node_get_int(business), &error);
+		result = venture_hosted_billing_money_back(self->context, hosted_billing_organization(self), json_node_get_int(business), &error);
 	else if (g_str_has_suffix(path, "/cancel"))
-		result = venture_lightsite_billing_cancel(db, lightsite_billing_organization(self), json_node_get_int(business), &error);
+		result = venture_hosted_billing_cancel(db, hosted_billing_organization(self), json_node_get_int(business), &error);
 	else if (g_str_has_suffix(path, "/change-card"))
-		result = venture_lightsite_billing_change_card(self->context, lightsite_billing_organization(self), json_node_get_int(business), &error);
+		result = venture_hosted_billing_change_card(self->context, hosted_billing_organization(self), json_node_get_int(business), &error);
 	else if (g_str_has_suffix(path, "/setup"))
-		result = venture_lightsite_billing_setup(self->context, lightsite_billing_organization(self), json_node_get_int(business), &error);
+		result = venture_hosted_billing_setup(self->context, hosted_billing_organization(self), json_node_get_int(business), &error);
 	else if (publish)
-		result = venture_lightsite_billing_publish(self->context, lightsite_billing_organization(self),
+		result = venture_hosted_billing_publish(self->context, hosted_billing_organization(self),
 			json_node_get_int(business), published_at, &error);
-	else result = venture_lightsite_billing_first_charge(self->context, lightsite_billing_organization(self),
+	else result = venture_hosted_billing_first_charge(self->context, hosted_billing_organization(self),
 		json_node_get_int(business), FALSE, &error);
-	return lightsite_billing_finish(result ? venture_web_json_response(result, 200) : venture_web_error_response(error));
+	return hosted_billing_finish(result ? venture_web_json_response(result, 200) : venture_web_error_response(error));
 malformed:
 	g_set_error_literal(&error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION,
 		publish ? "Expected one positive organization_id and an optional published_at time" : "Expected exactly one positive organization_id");
-	return lightsite_billing_finish(venture_web_error_response(error));
+	return hosted_billing_finish(venture_web_error_response(error));
 }
 
 /* Setup, a card change, publication, the first charge and money back can
  * each wait on Stripe, so they are answered from the main loop and every
  * other request is served while they wait (venture-web-later.inc).
  * Cancel never calls Stripe and stays synchronous. */
-VENTURE_WEB_LATER_ROUTE(venture_web_lightsite_billing_provider, venture_web_lightsite_billing_transition)
+VENTURE_WEB_LATER_ROUTE(venture_web_hosted_billing_provider, venture_web_hosted_billing_transition)
 
 static HtmxResponse *
-venture_web_lightsite_billing_guarantee(HtmxRequest *request, GHashTable *params, gpointer data)
+venture_web_hosted_billing_guarantee(HtmxRequest *request, GHashTable *params, gpointer data)
 {
 	VentureWebServer *self = data;
 	VentureDatabase *db = venture_context_get_database(self->context);
@@ -271,9 +271,9 @@ venture_web_lightsite_billing_guarantee(HtmxRequest *request, GHashTable *params
 	const gchar *bytes = body ? g_bytes_get_data(body, &length) : NULL;
 	JsonNode *root, *business, *shortfall, *eligible, *measurement;
 	JsonObject *object;
-	HtmxResponse *response = lightsite_billing_gate(self, request, &principal);
+	HtmxResponse *response = hosted_billing_gate(self, request, &principal);
 	(void)params;
-	if (response) return lightsite_billing_finish(response);
+	if (response) return hosted_billing_finish(response);
 	if (!bytes || !length || length > 4096 || memchr(bytes, '\0', length) ||
 		g_strstr_len(bytes, length, "\\u0000") || !json_parser_load_from_data(parser, bytes, length, NULL)) goto malformed;
 	root = json_parser_get_root(parser);
@@ -290,15 +290,15 @@ venture_web_lightsite_billing_guarantee(HtmxRequest *request, GHashTable *params
 		json_node_get_int(business) == G_MAXINT64) goto malformed;
 #undef HAS_TYPE
 	amount = venture_money_from_string(json_node_get_string(shortfall), NULL, &error);
-	if (!amount) return lightsite_billing_finish(venture_web_error_response(error));
+	if (!amount) return hosted_billing_finish(venture_web_error_response(error));
 	scope = venture_access_policy_enter(venture_database_get_access_policy(db), principal);
-	result = venture_lightsite_billing_guarantee(db, lightsite_billing_organization(self), json_node_get_int(business),
+	result = venture_hosted_billing_guarantee(db, hosted_billing_organization(self), json_node_get_int(business),
 		amount, json_node_get_boolean(eligible), json_node_get_string(measurement), &error);
-	return lightsite_billing_finish(result ? venture_web_json_response(result, 200) : venture_web_error_response(error));
+	return hosted_billing_finish(result ? venture_web_json_response(result, 200) : venture_web_error_response(error));
 malformed:
 	g_set_error_literal(&error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION,
 		"Expected organization_id, shortfall as exact money, eligible and measurement");
-	return lightsite_billing_finish(venture_web_error_response(error));
+	return hosted_billing_finish(venture_web_error_response(error));
 }
 
 /* POST /api/v1/hosted/billing/switch-preview and /switch. The owner's
@@ -306,7 +306,7 @@ malformed:
  * trusted service's token; the service judges which. A closed object of
  * organization_id and plan_price_id, and for /switch accepted: true. */
 static HtmxResponse *
-venture_web_lightsite_billing_switch(HtmxRequest *request, GHashTable *params, gpointer data)
+venture_web_hosted_billing_switch(HtmxRequest *request, GHashTable *params, gpointer data)
 {
 	VentureWebServer *self = data;
 	VentureDatabase *db = venture_context_get_database(self->context);
@@ -324,7 +324,7 @@ venture_web_lightsite_billing_switch(HtmxRequest *request, GHashTable *params, g
 	JsonObject *object;
 	HtmxResponse *response = venture_web_api_require(self, request, VENTURE_USER_ROLE_VIEWER);
 	(void)params;
-	if (response) return lightsite_billing_finish(response);
+	if (response) return hosted_billing_finish(response);
 	principal = venture_auth_authenticate(self->auth, request);
 	if (!bytes || !length || length > 4096 || memchr(bytes, '\0', length) ||
 		g_strstr_len(bytes, length, "\\u0000") || !json_parser_load_from_data(parser, bytes, length, NULL)) goto malformed;
@@ -343,50 +343,50 @@ venture_web_lightsite_billing_switch(HtmxRequest *request, GHashTable *params, g
 	if (confirm && (!accepted || !JSON_NODE_HOLDS_VALUE(accepted) ||
 		json_node_get_value_type(accepted) != G_TYPE_BOOLEAN || !json_node_get_boolean(accepted))) goto malformed;
 	scope = venture_access_policy_enter(venture_database_get_access_policy(db), principal);
-	result = venture_lightsite_billing_switch(db, lightsite_billing_organization(self), json_node_get_int(business),
+	result = venture_hosted_billing_switch(db, hosted_billing_organization(self), json_node_get_int(business),
 		json_node_get_int(price), confirm, &created, &error);
-	return lightsite_billing_finish(result ? venture_web_json_response(result, created ? 201 : 200) : venture_web_error_response(error));
+	return hosted_billing_finish(result ? venture_web_json_response(result, created ? 201 : 200) : venture_web_error_response(error));
 malformed:
 	g_set_error_literal(&error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION, confirm ?
 		"Expected exactly organization_id and plan_price_id as positive integers and accepted: true" :
 		"Expected exactly organization_id and plan_price_id as positive integers");
-	return lightsite_billing_finish(venture_web_error_response(error));
+	return hosted_billing_finish(venture_web_error_response(error));
 }
 
 static void
-venture_lightsite_billing_web_register(HtmxRouter *router, VentureWebServer *self)
+venture_hosted_billing_web_register(HtmxRouter *router, VentureWebServer *self)
 {
 	(void)router;
 	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/api/v1/hosted/billing/:organization_id/notifications",
-		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_billing_view, self);
+		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_hosted_billing_view, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/hosted/billing/cancel",
-		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_billing_transition, self);
+		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_hosted_billing_transition, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/hosted/billing/money-back",
-		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_billing_provider, self);
+		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_hosted_billing_provider, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/hosted/billing/prepay",
-		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_billing_enroll, self);
+		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_hosted_billing_enroll, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/api/v1/hosted/billing/:organization_id/made-back",
-		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_billing_view, self);
+		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_hosted_billing_view, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/hosted/billing/guarantee",
-		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_billing_guarantee, self);
+		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_hosted_billing_guarantee, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/hosted/billing/setup",
-		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_billing_provider, self);
+		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_hosted_billing_provider, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/hosted/billing/change-card",
-		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_billing_provider, self);
+		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_hosted_billing_provider, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/hosted/billing/publish",
-		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_billing_provider, self);
+		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_hosted_billing_provider, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/hosted/billing/first-charge",
-		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_billing_provider, self);
+		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_hosted_billing_provider, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/hosted/billing/switch-preview",
-		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_billing_switch, self);
+		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_hosted_billing_switch, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/hosted/billing/switch",
-		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_billing_switch, self);
+		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_hosted_billing_switch, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/hosted/billing/enroll",
-		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_billing_enroll, self);
+		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_hosted_billing_enroll, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_POST, "/api/v1/hosted/billing/subscriptions",
-		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_billing_subscribe, self);
+		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_hosted_billing_subscribe, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/api/v1/hosted/billing/:organization_id",
-		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_billing_view, self);
+		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_hosted_billing_view, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/api/v1/hosted/billing",
-		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_lightsite_billing_overview, self);
+		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_hosted_billing_overview, self);
 }

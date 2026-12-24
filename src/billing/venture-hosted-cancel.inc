@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 JsonNode *
-venture_lightsite_billing_cancel(VentureDatabase *database, gint64 billing,
+venture_hosted_billing_cancel(VentureDatabase *database, gint64 billing,
 	gint64 business, GError **error)
 {
 	g_autoptr(GError) discarded = NULL;
@@ -43,7 +43,7 @@ venture_lightsite_billing_cancel(VentureDatabase *database, gint64 billing,
 	if (!sub) goto fail;
 	/* Nothing is charged before go-live, so an unpublished enrollment with
 	 * no invoice has no paid period to run out: it ends now and free, inside
-	 * the setup window or after Lightsite switched the business off. */
+	 * the setup window or after the hosted platform switched the business off. */
 	no_charge = !publication && !invoice;
 	if (no_charge && g_strcmp0(enum_nick(sub, "status"), "trialing") &&
 		g_strcmp0(enum_nick(sub, "status"), "cancelled")) {

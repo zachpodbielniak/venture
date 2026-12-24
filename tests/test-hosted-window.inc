@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* The 30-day setup window. Nothing is charged before the business's site
  * goes live: no sweep, renewal or first-charge call may issue an invoice for
- * an unpublished deferred enrollment, on day 14, day 31 or ever. Lightsite's
+ * an unpublished deferred enrollment, on day 14, day 31 or ever. The hosted platform's
  * daemon switches the account off at expires_at; publishing later still
  * activates and bills it. If this regresses, a business is charged for a
  * site it never launched. */

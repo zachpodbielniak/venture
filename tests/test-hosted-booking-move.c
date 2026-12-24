@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /*
- * POST /api/v1/hosted/bookings/:id/move: Lightsite's daemon moving a
+ * POST /api/v1/hosted/bookings/:id/move: the hosted platform's daemon moving a
  * confirmed booking because the business owner rescheduled it. The trusted
  * service token is the authority; :id is the booking's meeting and
  * organization_id the business it must belong to.
@@ -96,7 +96,7 @@ static void setup(Fixture *f, gconstpointer unused)
 	(void)unused;
 	f->db = venture_test_accounting_database(&error); g_assert_no_error(error);
 	f->config = venture_config_new();
-	f->directory = g_dir_make_tmp("venture-lightsite-move-XXXXXX", &error); g_assert_no_error(error);
+	f->directory = g_dir_make_tmp("venture-hosted-move-XXXXXX", &error); g_assert_no_error(error);
 	g_object_set(f->config, "hosted-enabled", TRUE, "hosted-workspace-id", "8f062b79-1d2b-4d7f-99e5-bd3bf588e05a",
 		"hosted-origin", "https://example.test", "security-password-iterations", (gint64)2000,
 		"state-dir", f->directory, "server-bind-address", bind, "server-port", (gint64)0, NULL);
@@ -363,12 +363,12 @@ static void test_invalid(Fixture *f, gconstpointer unused)
 int main(int argc, char **argv)
 {
 	g_test_init(&argc, &argv, NULL);
-	g_test_add("/lightsite-booking-move/unauthenticated", Fixture, NULL, setup, test_unauthenticated, teardown);
-	g_test_add("/lightsite-booking-move/moves-and-keeps-length", Fixture, NULL, setup, test_moves_and_keeps_length, teardown);
-	g_test_add("/lightsite-booking-move/answers-booking-details", Fixture, NULL, setup, test_answers_booking_details, teardown);
-	g_test_add("/lightsite-booking-move/customer-reschedule-mails", Fixture, NULL, setup, test_customer_reschedule_mails, teardown);
-	g_test_add("/lightsite-booking-move/wrong-organization", Fixture, NULL, setup, test_wrong_organization, teardown);
-	g_test_add("/lightsite-booking-move/conflict", Fixture, NULL, setup, test_conflict, teardown);
-	g_test_add("/lightsite-booking-move/invalid", Fixture, NULL, setup, test_invalid, teardown);
+	g_test_add("/hosted-booking-move/unauthenticated", Fixture, NULL, setup, test_unauthenticated, teardown);
+	g_test_add("/hosted-booking-move/moves-and-keeps-length", Fixture, NULL, setup, test_moves_and_keeps_length, teardown);
+	g_test_add("/hosted-booking-move/answers-booking-details", Fixture, NULL, setup, test_answers_booking_details, teardown);
+	g_test_add("/hosted-booking-move/customer-reschedule-mails", Fixture, NULL, setup, test_customer_reschedule_mails, teardown);
+	g_test_add("/hosted-booking-move/wrong-organization", Fixture, NULL, setup, test_wrong_organization, teardown);
+	g_test_add("/hosted-booking-move/conflict", Fixture, NULL, setup, test_conflict, teardown);
+	g_test_add("/hosted-booking-move/invalid", Fixture, NULL, setup, test_invalid, teardown);
 	return g_test_run();
 }

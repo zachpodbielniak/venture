@@ -304,16 +304,16 @@ A sent quote's `POST /api/v1/quotes/compose` reply includes
 the acceptance token (`receivables.md`).
 Named booking resources, a published price, job windows that block public
 slots, sequence one-click stop (`/sequences/u/:token`), a per-business
-Lightsite schedule token, `until_at` on tickets, and the `people` and
+hosted schedule token, `until_at` on tickets, and the `people` and
 `open_invoices` reports (both refuse past the row bound) are in this
 baseline (`mail.md`, `outreach.md`, `operations.md`, `reports.md`,
 `planner.md`).
 A company can be a customer and a supplier (`crm.md`). Browser reports
 follow the sidebar business when that business is readable (`reports.md`).
 CRM import keeps attachment bytes and dated commercial history (`crm.md`).
-The staff billing overview reads each kind once for every Lightsite
+The staff billing overview reads each kind once for every hosted
 customer, including Stripe bindings and past-due balances
-(`docs/lightsite-billing.org`).
+(`docs/hosted-platform-billing.org`).
 `GET /api/v1/organizations/ID/hosted-areas?types=` names which asked
 area types this caller may open. A referral program's
 `refund_window_days` revokes a reward after a refund inside that window
@@ -352,7 +352,7 @@ and `~/.agents/skills/venture` by `make install-skill`.
 - [`references/payables.md`](references/payables.md) -- bills, purchasing and sales orders, capture and OCR, claims, payroll, banking, tax filings
 - [`references/jobs.md`](references/jobs.md) -- customer properties, equipment, job actions, technician day and maintenance visits
 - [`references/crm.md`](references/crm.md) -- companies, contacts, leads, routing and scoring, deals, activities and calls, customer health, duplicates, territories, CRM import
-- [`references/forms.md`](references/forms.md) -- forms: questions, publishing, embeds, results, languages, quizzes, bookings, payments, uploads, Lightsite forms
+- [`references/forms.md`](references/forms.md) -- forms: questions, publishing, embeds, results, languages, quizzes, bookings, payments, uploads, hosted forms
 - [`references/outreach.md`](references/outreach.md) -- sequences, marketing sends and consent, attribution, campaigns
 - [`references/mail.md`](references/mail.md) -- the outbox, SMTP accounts, inbound IMAP, CalDAV, booking pages
 - [`references/desk.md`](references/desk.md) -- tickets, epics and their hierarchy, milestones, SLAs, macros, sprints, AI triage, comments on any record, knowledge bases, the assistant
@@ -507,14 +507,14 @@ ids, notes) in words.
 | Request | Answer | Guide |
 |---|---|---|
 | "Change the text quiet hours" (or any workflow default) | `venturectl settings set telephony.quiet-hours 20:00-07:00`; `settings list` names every key; one audit entry | [platform.md](references/platform.md) |
-| "Provision a Lightsite owner" | `POST /api/v1/hosted/signups`: seven strings, including `first_name` and `last_name`, plus optional `timezone`; the old five-member body is 422 | [operations.md](references/operations.md) |
-| "Move a Lightsite business's leaving state" | `GET`/`POST /api/v1/hosted/departure/:organization_id[/:action]` with the trusted sign-up token; `leave`, `close`, `return`, `purge`; do not edit the four organization fields | [operations.md](references/operations.md) |
-| "Which business did this Lightsite sign-in get?" | `GET /api/v1/hosted/owner?issuer=&subject=` with the trusted sign-up token; earliest receipt; no-store | [operations.md](references/operations.md) |
+| "Provision a hosted owner" | `POST /api/v1/hosted/signups`: seven strings, including `first_name` and `last_name`, plus optional `timezone`; the old five-member body is 422 | [operations.md](references/operations.md) |
+| "Move a hosted business's leaving state" | `GET`/`POST /api/v1/hosted/departure/:organization_id[/:action]` with the trusted sign-up token; `leave`, `close`, `return`, `purge`; do not edit the four organization fields | [operations.md](references/operations.md) |
+| "Which business did this hosted sign-in get?" | `GET /api/v1/hosted/owner?issuer=&subject=` with the trusted sign-up token; earliest receipt; no-store | [operations.md](references/operations.md) |
 | "Use an owner's provider token" | link and verify issuer/subject; check current authority | [platform.md](references/platform.md) |
-| "Sign an enrolled owner into the browser" | `hosted.identity_browser_client`, then Continue with Lightsite; never creates an account | [platform.md](references/platform.md) |
-| "Bill a Lightsite business" | bind its plan through the operator's billing organization | [billing.md](references/billing.md) |
+| "Sign an enrolled owner into the browser" | `hosted.identity_browser_client`, then Continue with your hosted account; never creates an account | [platform.md](references/platform.md) |
+| "Bill a hosted business" | bind its plan through the operator's billing organization | [billing.md](references/billing.md) |
 | "Enroll a hosted business or credit the guarantee" | trusted `/api/v1/hosted/billing/enroll` (thirty-day setup window, no charge before go-live), `prepay`, `setup`, `publish` (`published_at` optional; publication is what first invoices), `first-charge`, `cancel` (unpublished and uninvoiced is free), `money-back` (thirty days from go-live), `guarantee`; `made-back` and `notifications` are reads | [billing.md](references/billing.md) |
-| "Let an owner switch their Lightsite plan" | `POST /api/v1/hosted/billing/switch-preview` then `switch` with `accepted: true`; owner's own credential; from the next bill, no charge or proration today | [billing.md](references/billing.md) |
+| "Let an owner switch their hosted plan" | `POST /api/v1/hosted/billing/switch-preview` then `switch` with `accepted: true`; owner's own credential; from the next bill, no charge or proration today | [billing.md](references/billing.md) |
 | "Let an owner invite their staff" | `POST /api/v1/organizations/ID/invitations` (`email`, `role`, `idempotency_key`, `confirmed: true`); sent in the business's own mail; `resend`, `revoke`, `GET` list | [operations.md](references/operations.md) |
 | "Is the server up / what version / which modules?" | `health`, `modules` | [system.md](references/system.md) |
 | "What fields does X have?" | `describe X`; actions from `/api/v1/schema/X` | [records.md](references/records.md) |

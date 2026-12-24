@@ -578,17 +578,17 @@ tenant_user_token(TenantFixture *f, gint64 user_id, const gchar *name, gint64 *t
 	return secret;
 }
 
-/* A business made the way Lightsite makes one: the trusted sign-up, run as
+/* A business made the way the hosted platform makes one: the trusted sign-up, run as
  * a workspace administrator's service token. Returns the organization. */
 static gint64
-tenant_lightsite_business(TenantFixture *f, const VentureAuthPrincipal *service, const gchar *key,
+tenant_hosted_business(TenantFixture *f, const VentureAuthPrincipal *service, const gchar *key,
 	const gchar *email, const gchar *business, gint64 *owner_id)
 {
 	g_autoptr(GError) error = NULL;
 	g_autoptr(VentureAccessScope) scope = venture_access_policy_enter(venture_database_get_access_policy(f->database), service);
 	g_autoptr(JsonNode) signup = NULL;
 	gboolean created = FALSE;
-	signup = venture_tenant_service_lightsite_signup(f->service, key, email, "https://id.example.test", key,
+	signup = venture_tenant_service_hosted_signup(f->service, key, email, "https://id.example.test", key,
 		business, "Alex", "Example", NULL, &created, &error);
 	g_assert_no_error(error); g_assert_nonnull(signup); g_assert_true(created);
 	*owner_id = json_object_get_int_member(json_node_get_object(signup), "user_id");
@@ -606,7 +606,7 @@ tenant_page_body(gint64 organization_id, const gchar *slug, gint64 owner_user_id
 
 /*
  * A booking page's owner is a username, and an organization owner's token
- * cannot read a username: /api/v1/user/:id is the platform owner's. Lightsite
+ * cannot read a username: /api/v1/user/:id is the platform owner's. The hosted platform
  * makes the page with the business owner's own token, found the owner's
  * membership, and could not name it, so every page it made was owned by the
  * literal "owner" and the real owner's synced calendar never blocked a slot.
@@ -637,12 +637,12 @@ test_tenant_booking_owner_by_account(TenantFixture *f, gconstpointer data)
 	JsonArray *records;
 	(void)data;
 	g_assert_no_error(error);
-	service_secret = tenant_user_token(f, f->administrator.user_id, "Lightsite service", &service_token);
+	service_secret = tenant_user_token(f, f->administrator.user_id, "Hosted service", &service_token);
 	service.user_id = f->administrator.user_id; service.token_id = service_token;
-	service.role = VENTURE_USER_ROLE_EDITOR; service.name = (gchar *)"Lightsite service";
+	service.role = VENTURE_USER_ROLE_EDITOR; service.name = (gchar *)"Hosted service";
 	service.authenticated = TRUE; service.provider_token = FALSE;
-	business = tenant_lightsite_business(f, &service, "fixture-roofing", "dana@roofing.test", "Fixture Roofing", &owner_id);
-	other_business = tenant_lightsite_business(f, &service, "fixture-plumbing", "sam@plumbing.test", "Fixture Plumbing", &other_owner_id);
+	business = tenant_hosted_business(f, &service, "fixture-roofing", "dana@roofing.test", "Fixture Roofing", &owner_id);
+	other_business = tenant_hosted_business(f, &service, "fixture-plumbing", "sam@plumbing.test", "Fixture Plumbing", &other_owner_id);
 	owner = venture_database_get(f->database, VENTURE_TYPE_USER, owner_id, &error); g_assert_no_error(error);
 	g_object_get(owner, "username", &owner_username, NULL);
 	g_assert_false(venture_string_is_empty(owner_username));

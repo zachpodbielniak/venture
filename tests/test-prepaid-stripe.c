@@ -143,8 +143,8 @@ static void prepaid_setup(Fixture *f, gconstpointer data)
 	json_object_set_string_member(json_node_get_object(settings), "api_version", "2024-06-20");
 	if (!strcmp(scenario, "single"))
 	{
-		json_object_set_string_member(json_node_get_object(settings), "statement_descriptor_suffix", "LIGHTSITE");
-		fixture->expected_suffix = "LIGHTSITE";
+		json_object_set_string_member(json_node_get_object(settings), "statement_descriptor_suffix", "HOSTED");
+		fixture->expected_suffix = "HOSTED";
 	}
 	json_object_set_boolean_member(json_node_get_object(settings), "ach_enabled", TRUE);
 	g_assert_true(venture_integration_service_set_key(venture_integration_service_get(f->database), key, &error));

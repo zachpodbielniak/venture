@@ -295,7 +295,7 @@ fail:
 }
 
 JsonNode *
-venture_lightsite_billing_switch(VentureDatabase *database, gint64 billing_organization_id, gint64 organization_id,
+venture_hosted_billing_switch(VentureDatabase *database, gint64 billing_organization_id, gint64 organization_id,
 	gint64 plan_price_id, gboolean confirm, gboolean *created, GError **error)
 {
 	g_autoptr(GError) local = NULL;

@@ -7,7 +7,7 @@ built =venturectl= and prints its JSON. Its disposable loopback instance disable
 authentication only for transport verification. The separate authority case
 uses real organization membership, and the full =test-auth= suite verifies the
 settings routes refuse anonymous callers. No external visitor, customer,
-Lightsite deployment or model provider is contacted.
+the hosted platform deployment or model provider is contacted.
 
 Reproduce with =make DEBUG=1= and
 =make DEBUG=1 build/debug/tests/test-attribution=, then run the exact commands
@@ -160,7 +160,7 @@ ok 1 /attribution/nested-withdrawal
 1..1
 #+end_example
 
-* Verified Lightsite intake and independent email permission
+* Verified hosted intake and independent email permission
 
 #+begin_example
 $ build/debug/tests/test-attribution -p /attribution/signed-capture
@@ -726,12 +726,12 @@ private visitor links retained in audit/export output, reentrant withdrawal
 reporting a merely nested commit, stale browser consent responses, and expired
 withdrawal capabilities blocking new explicit consent. Report options now
 survive CLI/API/UI/assistant transport; invalid option types are refused.
-Settings disconnect verifies the current Lightsite provider identity before
+Settings disconnect verifies the current hosted provider identity before
 calling the shared integration service. The documentation renderer also caught
 and repaired the earlier marketing demonstration's missing navigation link.
 A second review of the repaired paths found no remaining local blocker.
 
-The provider boundary remains explicit: no Lightsite installation was modified,
+The provider boundary remains explicit: no hosted installation was modified,
 deployed or provisioned. The signed intake tests verify Venture's contract with
 synthetic paired credentials. Production pairing still needs its documented
 signed submission smoke test. The parent epic's combined build, hosted-route

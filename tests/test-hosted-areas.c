@@ -89,7 +89,7 @@ static void setup(Fixture *f, gconstpointer unused)
 	(void)unused;
 	f->db = venture_test_accounting_database(&error); g_assert_no_error(error);
 	f->config = venture_config_new();
-	f->directory = g_dir_make_tmp("venture-lightsite-areas-XXXXXX", &error); g_assert_no_error(error);
+	f->directory = g_dir_make_tmp("venture-hosted-areas-XXXXXX", &error); g_assert_no_error(error);
 	g_object_set(f->config, "hosted-enabled", TRUE, "hosted-workspace-id", "8f062b79-1d2b-4d7f-99e5-bd3bf588e05a",
 		"hosted-origin", "https://example.test", "security-password-iterations", (gint64)2000,
 		"state-dir", f->directory, "server-bind-address", bind, "server-port", (gint64)0, NULL);

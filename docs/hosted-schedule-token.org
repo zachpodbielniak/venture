@@ -1,8 +1,8 @@
-#+title: Lightsite schedule tokens
+#+title: Hosted schedule tokens
 
 * Purpose
 
-Venture gives Lightsite one schedule token for each new business.
+Venture gives the hosted platform one schedule token for each new business.
 The token belongs to the business owner.
 Its membership snapshot contains only that business.
 The token permits these two POST routes:
@@ -38,5 +38,5 @@ To stop schedule access, send =POST /api/v1/hosted/schedule-tokens/<organization
 Venture revokes the schedule tokens and returns ={"organization_id":N,"revoked":true}=.
 The administrator can also revoke a token at =/account/tokens=.
 
-Both API actions require a business that a Lightsite sign-up created.
+Both API actions require a business that a hosted sign-up created.
 Both responses use =Cache-Control: no-store=.

@@ -184,7 +184,7 @@ the sign-up was given (empty on receipts written before those columns).
 `GET /api/v1/hosted/owner` reads the earliest receipt for an issuer and
 subject; the business name and email come from the live records. It is
 service-managed evidence; do not create or edit receipts through generic
-CRUD. See `docs/lightsite-accounts.org`.
+CRUD. See `docs/hosted-accounts.org`.
 
 `tenant_identity` binds a verified issuer/subject to a local workspace member.
 Trusted sign-up or authenticated account linking writes it; an email claim

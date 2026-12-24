@@ -1484,10 +1484,10 @@ without JavaScript and keeps a copied snippet from deduplicating unrelated
 visitors. Files remain private upload claims until final acceptance. Prefer the
 loader or hosted page to avoid this confirmation step.
 
-* Native Lightsite forms and signed daemon relay
+* Native hosted forms and signed daemon relay
 
 Contact forms, quote requests and lead-capture questions belong to Venture.
-Libresite may render their published contract in a site's own style; Lightsite's
+Libresite may render their published contract in a site's own style; the hosted platform's
 daemon receives the browser POST and signs its stored submission for Venture.
 This does not create a quote/invoice automatically: =create_lead= and each
 question's =maps_to= retain their ordinary form meanings.
@@ -1502,7 +1502,7 @@ bounds as =/pub/form/TOKEN/schema=. Draft question edits are excluded. It adds
 this definition can use the complete-response relay; false means use the hosted
 workflow instead. Internal mapping, ticket keys, personal
 answers and browser submission capabilities are excluded. The response is
-=no-store, private=. Read credentials stay in Lightsite's daemon, never in the
+=no-store, private=. Read credentials stay in the hosted platform's daemon, never in the
 rendered site. Definitions do not grant submission permission.
 
 Libresite must render the advertised kind/constraints (and stable choice IDs),
