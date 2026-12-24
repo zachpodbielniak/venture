@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include <venture.h>
 #include "venture-sequence-service-private.h"
+#include "venture-sequence-tracking-private.h"
 
 #define STATE_KEY "venture-sequence-mail"
 typedef struct {
@@ -349,7 +350,8 @@ VentureMailMessage *venture_sequence_mail_build(VentureDatabase *database, Ventu
 		url = g_strdup_printf("%s/sequences/u/%s", base, token);
 		footer_text = g_strdup_printf("%s\n\nStop these emails: %s", private_text != NULL ? private_text : text != NULL ? text : "", url);
 		escaped_url = g_markup_escape_text(url, -1);
-		html = private_body != NULL ? g_strdup(private_body) : markup ? g_strdup(body) : g_markup_escape_text(text != NULL ? text : "", -1);
+		html = private_body != NULL ? g_strdup(private_body) : markup ? g_strdup(body) :
+			venture_sequence_text_to_html(text != NULL ? text : "", TRUE, NULL, NULL, NULL);
 		private_html = g_strdup_printf("%s<p><a href=\"%s\">Stop these emails</a></p>", html, escaped_url);
 	}
 	return g_object_new(VENTURE_TYPE_MAIL_MESSAGE, "organization-id", org,

@@ -1160,7 +1160,11 @@ execute_step(VentureSequenceService *self, VentureEntity *row, VentureEntity *se
 				token = venture_sequence_tracking_token(error);
 				if (token == NULL)
 					return FALSE;
-				wrapped = venture_sequence_tracking_wrap(body, self->base_url, token, urls);
+				/* Tracking makes the body HTML, so plain words become
+				 * HTML first or their line breaks are lost. */
+				wrapped = strchr(body, '<') != NULL ? venture_sequence_tracking_links(body, self->base_url, token, urls) :
+					venture_sequence_text_to_html(body, TRUE, self->base_url, token, urls);
+				venture_sequence_tracking_append_pixel(&wrapped, self->base_url, token);
 				g_object_set(delivery, "body", wrapped, "tracking-token", token, NULL);
 			}
 		}
@@ -1169,8 +1173,10 @@ execute_step(VentureSequenceService *self, VentureEntity *row, VentureEntity *se
 	{
 		g_autofree gchar *public_body = string(delivery, "body");
 		g_autofree gchar *escaped = g_markup_escape_text(personal_form_url, -1);
+		g_autofree gchar *markup = public_body == NULL || strchr(public_body, '<') != NULL ? g_strdup(public_body) :
+			venture_sequence_text_to_html(public_body, TRUE, NULL, NULL, NULL);
 		g_autofree gchar *private_body = g_strdup_printf("%s<p><a href=\"%s\">Your personal form</a></p>",
-			public_body != NULL ? public_body : "", escaped);
+			markup != NULL ? markup : "", escaped);
 		/* Do not track this URL into the ordinary sequence_link records.
 		 * The adapter reads the private body only when actually sending. */
 		g_object_set(delivery, "private-body", private_body, NULL);
@@ -1524,7 +1530,8 @@ venture_sequence_service_record_click_full(VentureSequenceService *self, const g
 	}
 	if (link != NULL)
 	{
-		url = string(link, "url");
+		g_autofree gchar *stored = string(link, "url");
+		url = venture_sequence_tracking_destination(stored);
 		ok = record_hit(self, delivery, 1, position, url, user_agent, now, actor, error);
 	}
 	self->busy = FALSE;

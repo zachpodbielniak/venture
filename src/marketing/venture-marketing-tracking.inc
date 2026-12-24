@@ -96,7 +96,7 @@ gchar *venture_marketing_service_record_click(VentureMarketingService *self, con
 	if (!JSON_NODE_HOLDS_ARRAY(parsed)) { refuse(error, "Invalid retained tracking destinations"); goto fail; }
 	array = json_node_get_array(parsed);
 	if (position < 1 || (guint64)position > json_array_get_length(array)) { refuse(error, "Unknown tracked destination"); goto fail; }
-	url = g_strdup(json_array_get_string_element(array, position - 1));
+	url = venture_sequence_tracking_destination(json_array_get_string_element(array, position - 1));
 	if (!url || (!g_str_has_prefix(url, "https://") && !g_str_has_prefix(url, "http://"))) { refuse(error, "Invalid tracked web destination"); goto fail; }
 	if (!observe(self, recipient, "click", position, user_agent, now, error)) goto fail;
 	if (!venture_database_commit(self->database, error)) return NULL;

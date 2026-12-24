@@ -221,6 +221,8 @@ generic output and audit diffs, although the stored body naturally carries
 it inside the wrapped links. Untracked deliveries keep their body as
 rendered and have no token.
 
+Nothing else in an HTML body is touched: an image, a stylesheet or an address written as text loads or reads as it was, so a mail client fetching a picture is not a click. Character references in an =href= (=&amp;=) are decoded once, and the retained destination is the real address. Links mailed before this was so were retained still encoded; they are decoded when clicked, so they go to the right place too. A plain-text body becomes HTML when tracked, each line break kept as =<br>=; an untracked one gets the same treatment in its HTML part.
+
 =GET /t/o/<token>.gif= records an open at most once per delivery per UTC
 day and returns the pixel. =GET /t/c/<token>/<n>= records every click and
 answers 302 to the original URL. Both are public, need no session, are 404
