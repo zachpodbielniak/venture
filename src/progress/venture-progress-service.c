@@ -187,11 +187,46 @@ add_money(VentureMoney **sum, VentureMoney *value, GError **error)
 	return TRUE;
 }
 
+/*
+ * The slices of @quote that count against its contract value: those whose
+ * invoice stands. A slice row is kept as evidence when its invoice is
+ * voided, and bills nothing. @voided says whether any was left out.
+ */
+static GPtrArray *
+standing_slices(VentureProgressService *self, VentureEntity *quote, gboolean *voided, GError **error)
+{
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_PROGRESS_BILLING);
+	g_autoptr(GPtrArray) rows = NULL;
+	VentureSettlementService *settlement = venture_settlement_service_get(self->database);
+	guint i;
+	*voided = FALSE;
+	venture_query_set_organization(query, venture_entity_get_organization_id(quote));
+	venture_query_set_limit(query, 0);
+	if (!venture_query_add_filter_int(query, "quote-id", VENTURE_FILTER_OP_EQ, venture_entity_get_id(quote), error))
+		return NULL;
+	rows = venture_database_find(self->database, query, error);
+	if (rows == NULL)
+		return NULL;
+	for (i = rows->len; i > 0; i--)
+	{
+		gboolean is_void = FALSE;
+		gint64 invoice_id = 0;
+		g_object_get(g_ptr_array_index(rows, i - 1), "invoice-id", &invoice_id, NULL);
+		if (!venture_settlement_service_invoice_is_void(settlement, invoice_id, &is_void, error))
+			return NULL;
+		if (!is_void)
+			continue;
+		*voided = TRUE;
+		g_ptr_array_remove_index(rows, i - 1);
+	}
+	return g_steal_pointer(&rows);
+}
+
 VentureMoney *
 venture_progress_service_remaining(VentureProgressService *self, VentureQuote *quote, GError **error)
 {
-	g_autoptr(VentureQuery) query = NULL;
 	g_autoptr(GPtrArray) rows = NULL;
+	gboolean voided = FALSE;
 	g_autoptr(VentureMoney) total = NULL;
 	g_autoptr(VentureMoney) billed = NULL;
 	guint i;
@@ -201,11 +236,7 @@ venture_progress_service_remaining(VentureProgressService *self, VentureQuote *q
 	if (total == NULL)
 		return refuse(error, "quote has no total"), NULL;
 	billed = venture_money_new_zero(venture_money_get_currency(total));
-	query = venture_query_new(VENTURE_TYPE_PROGRESS_BILLING);
-	venture_query_set_organization(query, venture_entity_get_organization_id(VENTURE_ENTITY(quote)));
-	venture_query_set_limit(query, 0);
-	venture_query_add_filter_int(query, "quote-id", VENTURE_FILTER_OP_EQ, venture_entity_get_id(VENTURE_ENTITY(quote)), NULL);
-	rows = venture_database_find(self->database, query, error);
+	rows = standing_slices(self, VENTURE_ENTITY(quote), &voided, error);
 	if (rows == NULL)
 		return NULL;
 	for (i = 0; i < rows->len; i++)
@@ -324,6 +355,125 @@ shares_through(GArray *shares, const VentureMoney *total, gint64 billed, GError 
 }
 
 /*
+ * A percentage of @total as money, such that instalments add up to it. Each
+ * is what brings the percentages billed so far to their share of the total,
+ * less what they billed, so a rounding is made good by the next instalment
+ * and 100% bills the total to the minor unit: rounding each on its own
+ * refused the last half of 100.03 and stranded a cent of 100.01. Slices of a
+ * named amount count in @remaining only; a percentage within a minor unit
+ * of all that remains takes all of it.
+ */
+static VentureMoney *
+percent_slice(VentureProgressService *self, VentureEntity *quote, const VentureMoney *total,
+	const VentureMoney *remaining, gint64 percent, GError **error)
+{
+	g_autoptr(GPtrArray) rows = NULL;
+	g_autoptr(VentureMoney) billed = venture_money_new_zero(venture_money_get_currency(total));
+	g_autoptr(VentureMoney) through = NULL;
+	g_autoptr(VentureMoney) slice = NULL;
+	gint64 whole = venture_money_get_amount(total), left = venture_money_get_amount(remaining), before = 0;
+	gboolean voided = FALSE;
+	guint i;
+	rows = standing_slices(self, quote, &voided, error);
+	if (rows == NULL)
+		return NULL;
+	for (i = 0; i < rows->len; i++)
+	{
+		g_autoptr(VentureMoney) amount = NULL;
+		gint64 share = 0;
+		g_object_get(g_ptr_array_index(rows, i), "percent", &share, "amount", &amount, NULL);
+		if (share <= 0 || amount == NULL)
+			continue;
+		before += share;
+		if (!add_money(&billed, amount, error))
+			return NULL;
+	}
+	through = venture_money_multiply_rational(total, before + percent, 100, error);
+	if (through == NULL)
+		return NULL;
+	slice = venture_money_subtract(through, billed, error);
+	if (slice == NULL)
+		return NULL;
+	if (venture_money_get_amount(slice) > 0 && whole > 0 && whole <= G_MAXINT64 / 100 &&
+		left > 0 && left <= whole && ABS(whole * percent - left * 100) < 100)
+		return venture_money_copy(remaining);
+	return g_steal_pointer(&slice);
+}
+
+/*
+ * What the standing invoices of @quote billed of each share, from their own
+ * lines. With no slice voided this is shares_through() of what is billed; a
+ * voided one leaves a gap that a running total cannot place, and the next
+ * slice would repeat a rounding rather than make it good. NULL without an
+ * error when the lines do not say, as those of invoices from before lines
+ * kept their share: the running total is then the best there is.
+ */
+static GArray *
+shares_standing(VentureProgressService *self, VentureEntity *quote, GArray *shares, gint64 billed,
+	gboolean *voided, GError **error)
+{
+	g_autoptr(GArray) out = g_array_new(FALSE, TRUE, sizeof(TaxShare));
+	g_autoptr(GPtrArray) rows = standing_slices(self, quote, voided, error);
+	gint64 sum = 0;
+	guint i, j, k;
+	if (rows == NULL || !*voided)
+		return NULL;
+	for (i = 0; i < shares->len; i++)
+	{
+		TaxShare share = g_array_index(shares, TaxShare, i);
+		share.net = 0;
+		share.tax = 0;
+		g_array_append_val(out, share);
+	}
+	for (i = 0; i < rows->len; i++)
+	{
+		g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_INVOICE_LINE);
+		g_autoptr(GPtrArray) lines = NULL;
+		gint64 invoice_id = 0;
+		g_object_get(g_ptr_array_index(rows, i), "invoice-id", &invoice_id, NULL);
+		venture_query_set_limit(query, 0);
+		if (!venture_query_add_filter_int(query, "invoice-id", VENTURE_FILTER_OP_EQ, invoice_id, error))
+			return NULL;
+		lines = venture_database_find(self->database, query, error);
+		if (lines == NULL)
+			return NULL;
+		for (j = 0; j < lines->len; j++)
+		{
+			g_autoptr(VentureMoney) net = NULL;
+			g_autoptr(VentureMoney) tax = NULL;
+			TaxShare share = { 0 };
+			g_object_get(g_ptr_array_index(lines, j), "income-amount", &net, "tax-amount", &tax,
+				"tax-jurisdiction-id", &share.jurisdiction, "tax-rate-scaled", &share.rate,
+				"tax-exempt", &share.exempt, NULL);
+			for (k = 0; k < out->len; k++)
+			{
+				TaxShare *seen = &g_array_index(out, TaxShare, k);
+				if (seen->jurisdiction == share.jurisdiction && seen->rate == share.rate && seen->exempt == share.exempt)
+					break;
+			}
+			if (k == out->len || net == NULL || tax == NULL)
+				return NULL;
+			g_array_index(out, TaxShare, k).net += venture_money_get_amount(net);
+			g_array_index(out, TaxShare, k).tax += venture_money_get_amount(tax);
+			sum += venture_money_get_amount(net) + venture_money_get_amount(tax);
+		}
+	}
+	return sum == billed ? g_steal_pointer(&out) : NULL;
+}
+
+/* Whether some share would be billed backwards from @before to @after. */
+static gboolean
+shares_shrink(GArray *before, GArray *after)
+{
+	guint i;
+	for (i = 0; i < before->len; i++)
+		if (g_array_index(after, TaxShare, i).net < g_array_index(before, TaxShare, i).net ||
+			g_array_index(after, TaxShare, i).tax < g_array_index(before, TaxShare, i).tax)
+			return TRUE;
+	return FALSE;
+}
+
+/*
  * The lines of one slice. The slice is part of an accepted total that already
  * holds its tax, so each line carries its share of that tax rather than letting
  * issue add the address rate on top of it.
@@ -336,6 +486,9 @@ add_slice_lines(VentureProgressService *self, VentureEntity *quote, VentureEntit
 	g_autoptr(GArray) shares = tax_shares(self, quote, total, error);
 	g_autoptr(GArray) before = NULL;
 	g_autoptr(GArray) after = NULL;
+	g_autoptr(GArray) standing = NULL;
+	g_autoptr(GError) cause = NULL;
+	gboolean voided = FALSE;
 	gint64 billed = venture_money_get_amount(total) - venture_money_get_amount(remaining);
 	gint64 position = 0;
 	guint i;
@@ -347,6 +500,17 @@ add_slice_lines(VentureProgressService *self, VentureEntity *quote, VentureEntit
 	after = shares_through(shares, total, billed + venture_money_get_amount(slice), error);
 	if (after == NULL)
 		return FALSE;
+	standing = shares_standing(self, quote, shares, billed, &voided, &cause);
+	if (cause != NULL)
+	{
+		g_propagate_error(error, g_steal_pointer(&cause));
+		return FALSE;
+	}
+	if (standing != NULL && !shares_shrink(standing, after))
+	{
+		g_array_unref(before);
+		before = g_steal_pointer(&standing);
+	}
 	for (i = 0; i < shares->len; i++)
 	{
 		TaxShare *from = &g_array_index(before, TaxShare, i);
@@ -406,7 +570,7 @@ venture_progress_service_invoice_impl(VentureProgressService *self, VentureQuote
 			refuse(error, "progress percent must be 1..100");
 			return NULL;
 		}
-		slice = venture_money_multiply_rational(total, percent, 100, error);
+		slice = percent_slice(self, VENTURE_ENTITY(quote), total, remaining, percent, error);
 	}
 	if (slice == NULL)
 		return NULL;
@@ -445,7 +609,7 @@ venture_progress_service_invoice_impl(VentureProgressService *self, VentureQuote
 	venture_entity_set_organization_id(VENTURE_ENTITY(billing), org);
 	g_object_set(billing, "quote-id", venture_entity_get_id(VENTURE_ENTITY(quote)),
 		"invoice-id", venture_entity_get_id(VENTURE_ENTITY(invoice)), "kind", "progress",
-		"percent", percent, "amount", slice, "billed-at", now, NULL);
+		"percent", amount != NULL ? (gint64)0 : percent, "amount", slice, "billed-at", now, NULL);
 	if (!save_owned(self, VENTURE_ENTITY(billing), actor, error))
 		goto fail;
 	if (!venture_project_service_record_progress(venture_project_service_get(self->database),

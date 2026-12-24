@@ -507,6 +507,41 @@ test_project_actions(Fixture *f, gconstpointer data)
 	g_assert_cmpint(venture_entity_get_organization_id(result), ==, f->org);
 }
 
+/* A voided project invoice leaves its time billable, once, and off the
+ * margin; the allocation it made stays as evidence. */
+static void
+test_void_frees_work(Fixture *f, gconstpointer data)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureEntity) project = new_project(f, "Void");
+	g_autoptr(VentureEntity) rate = new_rate(f, project, 15000, 10000);
+	g_autoptr(VentureEntity) time = new_time(f, project, rate, 60);
+	g_autoptr(VentureEntity) invoice = NULL;
+	g_autoptr(VentureEntity) again = NULL;
+	g_autoptr(VentureMoney) balance = NULL;
+	g_autoptr(GDateTime) date = g_date_time_new_utc(2026, 1, 12, 0, 0, 0);
+	g_autoptr(GDateTime) voided = g_date_time_new_utc(2026, 2, 3, 0, 0, 0);
+	VentureProjectService *service = venture_project_service_get(f->db);
+	(void)data;
+	g_assert_true(venture_project_service_approve_time(service, time, NULL, &error));
+	invoice = venture_project_service_bill(service, venture_entity_get_id(project), date, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_true(venture_settlement_service_transition(venture_settlement_service_get(f->db),
+		VENTURE_INVOICE(invoice), "void", voided, NULL, &error));
+	g_assert_no_error(error);
+	again = venture_project_service_bill(service, venture_entity_get_id(project), voided, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(again);
+	balance = venture_settlement_service_invoice_balance(venture_settlement_service_get(f->db),
+		venture_entity_get_id(again), NULL, &error);
+	g_assert_cmpint(venture_money_get_amount(balance), ==, 15000);
+	g_assert_cmpint(count_type(f, VENTURE_TYPE_PROJECT_BILLING), ==, 2);
+	g_clear_object(&again);
+	again = venture_project_service_bill(service, venture_entity_get_id(project), voided, NULL, &error);
+	g_assert_null(again);
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -520,5 +555,6 @@ main(int argc, char **argv)
 	g_test_add("/projects/approval-rounding", Fixture, NULL, setup, test_approval_rounding, teardown);
 	g_test_add("/projects/cost-and-organization", Fixture, NULL, setup, test_cost_and_organization, teardown);
 	g_test_add("/projects/actions", Fixture, NULL, setup, test_project_actions, teardown);
+	g_test_add("/projects/void-frees-work", Fixture, NULL, setup, test_void_frees_work, teardown);
 	return g_test_run();
 }

@@ -106,6 +106,8 @@ unknown even if today's rate is populated. Its known-cost subtotal can be
 shown, but total actual cost and profit stay null. This is a management-data
 gap to investigate, never a zero-cost assumption.
 
+Voiding a project's invoice makes its time and costs billable again. The =project_billing= rows are kept, and count only while their invoice stands, so the next bill allocates the same work anew. A delivery whose invoice is void can be invoiced, or linked to another invoice, again. In the profitability report the void takes the billed amount back on its own date: a January invoice voided in February shows in January as billed and in February as a negative.
+
 * Verification
 
 =test-projects= covers retained exact cost, rate changes, cross-project and

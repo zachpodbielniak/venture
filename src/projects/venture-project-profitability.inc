@@ -216,7 +216,7 @@ venture_projects_check_write(VentureDatabase *database, VentureEntity *record, g
 		if (previous == NULL) return FALSE;
 	}
 	self = venture_project_service_get(database);
-	billed = already_billed(self, venture_entity_get_organization_id(previous != NULL ? previous : record),
+	billed = ever_billed(self, venture_entity_get_organization_id(previous != NULL ? previous : record),
 		venture_entity_get_entity_name(record), venture_entity_get_id(record), error);
 	if (error != NULL && *error != NULL) return FALSE;
 	if ((G_TYPE_CHECK_INSTANCE_TYPE(record, VENTURE_TYPE_PROJECT_TIME) &&
@@ -262,6 +262,44 @@ project_source(GString *sources, VentureEntity *record)
 	if (sources->len > 0) g_string_append(sources, ", ");
 	g_string_append_printf(sources, "%s:%" G_GINT64_FORMAT,
 		venture_entity_get_entity_name(record), venture_entity_get_id(record));
+}
+
+/* When @invoice was voided, NULL when it stands. */
+static gboolean
+project_voided_at(VentureDatabase *db, VentureEntity *invoice, GDateTime **voided, GError **error)
+{
+	g_autoptr(VentureQuery) query = NULL;
+	g_autoptr(VentureEntity) event = NULL;
+	g_autoptr(GError) cause = NULL;
+	gint status;
+	*voided = NULL;
+	g_object_get(invoice, "status", &status, NULL);
+	if (status != VENTURE_INVOICE_STATUS_VOID) return TRUE;
+	query = venture_query_new(VENTURE_TYPE_INVOICE_EVENT);
+	if (!venture_query_add_filter_int(query, "invoice-id", VENTURE_FILTER_OP_EQ, venture_entity_get_id(invoice), error) ||
+		!venture_query_add_filter_string(query, "kind", VENTURE_FILTER_OP_EQ, "void", error)) return FALSE;
+	event = venture_database_find_one(db, query, &cause);
+	if (cause != NULL)
+	{
+		g_propagate_error(error, g_steal_pointer(&cause));
+		return FALSE;
+	}
+	if (event != NULL) g_object_get(event, "date", voided, NULL);
+	/* Without a dated event the void is as old as the invoice: it never
+	 * billed anything a report can show. */
+	if (*voided == NULL) g_object_get(invoice, "issued-at", voided, NULL);
+	return TRUE;
+}
+
+/* Whether an invoice of these dates bills its sources at the end of @period,
+ * or now without one. */
+static gboolean
+project_billed_at(GDateTime *issued, GDateTime *voided, VentureDateRange *period)
+{
+	GDateTime *end = period != NULL ? venture_date_range_get_end(period) : NULL;
+	if (period != NULL && issued == NULL) return FALSE;
+	if (end != NULL && g_date_time_compare(issued, end) >= 0) return FALSE;
+	return voided == NULL || (end != NULL && g_date_time_compare(voided, end) >= 0);
 }
 
 static VentureReportResult *
@@ -330,6 +368,7 @@ project_margin_report(VentureContext *context, VentureDateRange *period, JsonObj
 			g_autoptr(VentureMoney) amount = NULL;
 			g_autofree gchar *type = NULL;
 			g_autoptr(GDateTime) issued = NULL;
+			g_autoptr(GDateTime) voided = NULL;
 			if (invoice == NULL) return NULL;
 			if (venture_entity_get_organization_id(invoice) != org)
 			{
@@ -338,10 +377,19 @@ project_margin_report(VentureContext *context, VentureDateRange *period, JsonObj
 			}
 			g_object_get(row, "amount", &amount, "source-type", &type, NULL);
 			g_object_get(invoice, "issued-at", &issued, NULL);
-			/* A later invoice cannot erase work that was unbilled at this cutoff. */
-			if (period == NULL || (issued != NULL && (venture_date_range_get_end(period) == NULL ||
-				g_date_time_compare(issued, venture_date_range_get_end(period)) < 0)))
+			if (!project_voided_at(db, invoice, &voided, error)) return NULL;
+			/* A later invoice cannot erase work that was unbilled at this cutoff,
+			 * nor a later void work that was billed at it. */
+			if (project_billed_at(issued, voided, period))
 				g_hash_table_add(billed_sources, g_strdup_printf("%s:%" G_GINT64_FORMAT, type, number(row, "source-id")));
+			/* A void takes the revenue back on its own date, as it does in the
+			 * ledger; both in one period come to nothing. */
+			if (voided != NULL && (period == NULL || venture_date_range_contains(period, voided)))
+			{
+				g_autoptr(VentureMoney) back = amount != NULL ? venture_money_negate(amount) : NULL;
+				if (!project_add(&billed, back, error)) return NULL;
+				if (!project_in_period(invoice, "issued-at", period)) project_source(sources, row);
+			}
 			if (!project_in_period(invoice, "issued-at", period))
 			{
 				if (issued == NULL) undated++;
@@ -391,10 +439,11 @@ project_margin_report(VentureContext *context, VentureDateRange *period, JsonObj
 			{
 				g_autoptr(VentureEntity) invoice = venture_database_get(db, VENTURE_TYPE_INVOICE, number(row, "invoice-id"), error);
 				g_autoptr(GDateTime) issued = NULL;
+				g_autoptr(GDateTime) voided = NULL;
 				if (invoice == NULL) return NULL;
 				g_object_get(invoice, "issued-at", &issued, NULL);
-				invoiced = period == NULL || (issued != NULL && (venture_date_range_get_end(period) == NULL ||
-					g_date_time_compare(issued, venture_date_range_get_end(period)) < 0));
+				if (!project_voided_at(db, invoice, &voided, error)) return NULL;
+				invoiced = project_billed_at(issued, voided, period);
 			}
 			/* Only a quote-created project invoices its accepted slices; a
 			 * time-and-materials project's unbilled work is its approved time. */

@@ -158,8 +158,39 @@ out:
 	return ok;
 }
 
+/* Whether a standing invoice bills this source. An allocation is kept when
+ * its invoice is voided, but then bills nothing. */
 static gboolean
 already_billed(VentureProjectService *self, gint64 org, const gchar *type, gint64 id, GError **error)
+{
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_PROJECT_BILLING);
+	g_autoptr(GPtrArray) rows = NULL;
+	guint i;
+	venture_query_set_organization(query, org);
+	venture_query_set_limit(query, 0);
+	if (!venture_query_add_filter_string(query, "source-type", VENTURE_FILTER_OP_EQ, type, error) ||
+		!venture_query_add_filter_int(query, "source-id", VENTURE_FILTER_OP_EQ, id, error))
+		return TRUE;
+	rows = venture_database_find(self->database, query, error);
+	if (rows == NULL)
+		return TRUE;
+	for (i = 0; i < rows->len; i++)
+	{
+		gboolean is_void = FALSE;
+		if (!venture_settlement_service_invoice_is_void(venture_settlement_service_get(self->database),
+			number(g_ptr_array_index(rows, i), "invoice-id"), &is_void, error))
+			return TRUE;
+		if (!is_void)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/* Whether this source was ever allocated, voided or not. Evidence an
+ * allocation names is retained, and a progress slice, which belongs to one
+ * invoice for good, is allocated once. */
+static gboolean
+ever_billed(VentureProjectService *self, gint64 org, const gchar *type, gint64 id, GError **error)
 {
 	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_PROJECT_BILLING);
 	venture_query_set_organization(query, org);

@@ -166,7 +166,7 @@ venture_project_service_record_progress(VentureProjectService *self, VentureEnti
 		ok = venture_database_commit(self->database, error);
 		goto out;
 	}
-	if (already_billed(self, org, "progress_billing", venture_entity_get_id(stored), error))
+	if (ever_billed(self, org, "progress_billing", venture_entity_get_id(stored), error))
 	{
 		if (error != NULL && *error != NULL) goto out;
 		ok = venture_database_commit(self->database, error);
@@ -421,6 +421,19 @@ delivery_accept(VentureAction *action, VentureEntity *deliverable, GHashTable *p
 	return g_object_ref(deliverable);
 }
 
+/* Whether a delivery names an invoice that stands. One whose invoice was
+ * voided is accepted work to bill again; it keeps the name until then. */
+static gboolean
+delivery_standing(VentureProjectService *self, VentureEntity *deliverable, gboolean *standing, GError **error)
+{
+	gint64 id = number(deliverable, "invoice-id");
+	gboolean is_void = FALSE;
+	if (!venture_settlement_service_invoice_is_void(venture_settlement_service_get(self->database), id, &is_void, error))
+		return FALSE;
+	*standing = id > 0 && !is_void;
+	return TRUE;
+}
+
 static VentureEntity *
 delivery_bill(VentureAction *action, VentureEntity *deliverable, GHashTable *params,
 	const VentureActor *actor, GError **error)
@@ -433,9 +446,11 @@ delivery_bill(VentureAction *action, VentureEntity *deliverable, GHashTable *par
 	g_autoptr(VentureMoney) amount = NULL;
 	g_autoptr(GDateTime) accepted = NULL;
 	g_autofree gchar *mode = NULL;
+	gboolean billed = FALSE;
 	gint64 org = venture_entity_get_organization_id(deliverable);
 	(void)params;
-	if (number(deliverable, "invoice-id") > 0)
+	if (!delivery_standing(self, deliverable, &billed, error)) return NULL;
+	if (billed)
 		return delivery_ref(self, VENTURE_TYPE_INVOICE, number(deliverable, "invoice-id"), org, error);
 	if (venture_entity_registry_lookup(venture_entity_registry_get_default(), "progress_billing") == G_TYPE_INVALID)
 		return refuse(error, "progress invoicing is disabled"), NULL;
@@ -474,10 +489,13 @@ delivery_link_invoice(VentureAction *action, VentureEntity *deliverable, GHashTa
 	gint64 org = venture_entity_get_organization_id(deliverable);
 	gint64 id = delivery_id(params, "invoice_id");
 	gint64 count;
+	gboolean standing = FALSE;
+	gboolean is_void = FALSE;
 	if (venture_entity_registry_lookup(venture_entity_registry_get_default(), "progress_billing") == G_TYPE_INVALID)
 		return refuse(error, "quotes module is disabled"), NULL;
 	if (id <= 0) return refuse(error, "select a persisted progress invoice"), NULL;
-	if (number(deliverable, "invoice-id") > 0)
+	if (!delivery_standing(self, deliverable, &standing, error)) return NULL;
+	if (standing)
 	{
 		if (number(deliverable, "invoice-id") != id)
 			return refuse(error, "delivery already has a different invoice"), NULL;
@@ -490,6 +508,8 @@ delivery_link_invoice(VentureAction *action, VentureEntity *deliverable, GHashTa
 	if (scope == NULL) return NULL;
 	invoice = delivery_ref(self, VENTURE_TYPE_INVOICE, id, org, error);
 	if (invoice == NULL) return NULL;
+	if (!venture_settlement_service_invoice_is_void(venture_settlement_service_get(self->database), id, &is_void, error)) return NULL;
+	if (is_void) return refuse(error, "a void invoice bills nothing; invoice the delivery again"), NULL;
 	query = venture_query_new(VENTURE_TYPE_PROGRESS_BILLING);
 	venture_query_set_organization(query, org);
 	if (!venture_query_add_filter_int(query, "invoice-id", VENTURE_FILTER_OP_EQ, id, error) ||
