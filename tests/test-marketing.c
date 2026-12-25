@@ -266,6 +266,31 @@ static void test_observations(Fixture *f, gconstpointer data)
 		"0000000000000000000000000000000000000000000000000000000000000000", NULL, now, &error));
 	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND);
 }
+/* Only links are tracked: a picture's address went through the click link
+ * too, so a mail client loading it was a click, and "&amp;" in an address
+ * was recorded as written. */
+static void test_tracked_links(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureMarketingConsent) consent = permission_for(f, f->contact, "links-permission");
+	g_autoptr(GPtrArray) rows = NULL;
+	g_autoptr(GDateTime) now = venture_time_now();
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *html = NULL, *token = NULL, *destination = NULL;
+	const gchar *pixel;
+	(void)data;
+	enable_tracking(f);
+	g_object_set(f->send, "html-body", "<p><img src=\"https://example.test/logo.png\"><a href=\"https://example.test/buy?a=1&amp;b=2\">Buy</a></p>", NULL);
+	persist(f, f->send);
+	preview(f); approve(f); g_assert_cmpint(run(f), ==, 1);
+	g_assert_cmpint(venture_mail_outbox_deliver_due(f->outbox, 1, 1, NULL, NULL, &error), ==, 1); g_assert_no_error(error);
+	rows = recipients(f); g_object_get(g_ptr_array_index(rows, 0), "private-html-body", &html, NULL);
+	g_assert_nonnull(strstr(html, "<img src=\"https://example.test/logo.png\">"));
+	g_assert_null(strstr(html, "https://example.test/buy"));
+	pixel = strstr(html, "/marketing/t/o/"); g_assert_nonnull(pixel);
+	token = g_strndup(pixel + strlen("/marketing/t/o/"), 64);
+	destination = venture_marketing_service_record_click(f->service, token, 1, NULL, now, &error); g_assert_no_error(error);
+	g_assert_cmpstr(destination, ==, "https://example.test/buy?a=1&b=2");
+}
 /* Only explicit hard evidence suppresses: retryable mail errors are not bounces. */
 static void test_feedback(Fixture *f, gconstpointer data)
 {
@@ -983,6 +1008,7 @@ int main(int argc, char **argv)
 	g_test_add_func("/marketing/records", test_records);
 	g_test_add_func("/marketing/evidence-guard", test_evidence_guard);
 	g_test_add("/marketing/personal-survey", Fixture, NULL, setup, test_personal_survey, teardown);
+	g_test_add("/marketing/tracked-links", Fixture, NULL, setup, test_tracked_links, teardown);
 	g_test_add("/marketing/snapshot", Fixture, NULL, setup, test_snapshot, teardown);
 	g_test_add("/marketing/unsubscribe", Fixture, NULL, setup, test_unsubscribe, teardown);
 	g_test_add("/marketing/unsubscribe-deleted-subject", Fixture, GINT_TO_POINTER(1), setup, test_unsubscribe, teardown);

@@ -1590,9 +1590,8 @@ venture_forms_answers_from_json(JsonObject *object, GError **error)
 			break;
 		case G_TYPE_DOUBLE:
 			{
-				gchar text[G_ASCII_DTOSTR_BUF_SIZE];
+				g_autofree gchar *text = venture_double_to_decimal(json_node_get_double(node));
 
-				g_ascii_dtostr(text, sizeof text, json_node_get_double(node));
 				venture_forms_answers_add(answers, name, text);
 			}
 			break;
@@ -1999,7 +1998,7 @@ forms_check_field(VentureDatabase *database, VentureEntity *form, GDateTime *now
 	case VENTURE_FORM_FIELD_NUMBER:
 		{
 			gdouble number;
-			gchar shown[G_ASCII_DTOSTR_BUF_SIZE];
+			g_autofree gchar *shown = NULL;
 
 			if (!forms_number_parse(text, &number))
 			{
@@ -2021,7 +2020,8 @@ forms_check_field(VentureDatabase *database, VentureEntity *form, GDateTime *now
 				return;
 			}
 			json_object_set_double_member(answers, key, number);
-			g_string_append_printf(summary, "%s: %s\n", label, g_ascii_dtostr(shown, sizeof shown, number));
+			shown = venture_double_to_decimal(number);
+			g_string_append_printf(summary, "%s: %s\n", label, shown);
 			return;
 		}
 	case VENTURE_FORM_FIELD_RATING:

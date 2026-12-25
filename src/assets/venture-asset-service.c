@@ -835,6 +835,33 @@ fail:
 	return -1;
 }
 
+/* Ends @asset's schedule of @type: whatever has not run yet never will.
+ * The rows stay, as evidence of what was planned. */
+static gboolean
+skip_scheduled(VentureAssetService *self, VentureDatabase *db, GType type, VentureEntity *asset,
+	const VentureActor *actor, GError **error)
+{
+	g_autoptr(VentureQuery) query = venture_query_new(type);
+	g_autoptr(GPtrArray) rows = NULL;
+	guint i;
+	venture_query_set_organization(query, venture_entity_get_organization_id(asset));
+	venture_query_set_limit(query, 0);
+	if (!venture_query_add_filter_int(query, "asset-id", VENTURE_FILTER_OP_EQ, venture_entity_get_id(asset), error) ||
+		!venture_query_add_filter_int(query, "state", VENTURE_FILTER_OP_EQ, VENTURE_SCHEDULE_STATE_SCHEDULED, error))
+		return FALSE;
+	rows = venture_database_find(db, query, error);
+	if (rows == NULL)
+		return FALSE;
+	for (i = 0; i < rows->len; i++)
+	{
+		VentureEntity *row = g_ptr_array_index(rows, i);
+		g_object_set(row, "state", VENTURE_SCHEDULE_STATE_SKIPPED, NULL);
+		if (!save_internal(self, db, row, actor, error))
+			return FALSE;
+	}
+	return TRUE;
+}
+
 static gint
 venture_asset_service_run_tax_period_impl(VentureAssetService *self, const gchar *period,
 	gint64 org, gboolean dry_run, const VentureActor *actor, GError **error)
@@ -873,6 +900,21 @@ venture_asset_service_run_tax_period_impl(VentureAssetService *self, const gchar
 			goto fail;
 		g_object_get(parent, "status", &state, "depreciation-expense-account-id", &debit,
 			"accumulated-depreciation-account-id", &credit, NULL);
+		/* An asset disposed of before disposal ended its tax schedule left
+		 * rows behind, and one of them must not stop every other asset's
+		 * tax run for good. The asset is gone, so the row is over too. */
+		if (venture_entity_get_organization_id(parent) == org &&
+			(state == VENTURE_ASSET_STATUS_DISPOSED || state == VENTURE_ASSET_STATUS_WRITTEN_OFF))
+		{
+			if (dry_run)
+				continue;
+			g_message("Tax depreciation entry %" G_GINT64_FORMAT " skipped: asset %" G_GINT64_FORMAT
+				" is no longer in service", venture_entity_get_id(row), parent_id);
+			g_object_set(row, "state", VENTURE_SCHEDULE_STATE_SKIPPED, NULL);
+			if (!save_internal(self, db, row, actor, error))
+				goto fail;
+			continue;
+		}
 		if (venture_entity_get_organization_id(parent) != org || amount == NULL || amount->amount < 0 ||
 			state != VENTURE_ASSET_STATUS_IN_SERVICE)
 		{
@@ -1029,18 +1071,10 @@ venture_asset_service_dispose_impl(VentureAssetService *self, VentureEntity *ass
 	if (!transition(G_OBJECT(self), current, write_off ? "write-off" : "dispose", error) ||
 		!venture_posting_service_post_entries(venture_database_get_posting_service(db), entries, NULL, actor, error))
 		goto fail;
-	for (i = 0; i < rows->len; i++)
-	{
-		VentureEntity *row = g_ptr_array_index(rows, i);
-		gint entry_state;
-		g_object_get(row, "state", &entry_state, NULL);
-		if (entry_state == VENTURE_SCHEDULE_STATE_SCHEDULED)
-		{
-			g_object_set(row, "state", VENTURE_SCHEDULE_STATE_SKIPPED, NULL);
-			if (!save_internal(self, db, row, actor, error))
-				goto fail;
-		}
-	}
+	/* Both books' schedules end with the asset. */
+	if (!skip_scheduled(self, db, VENTURE_TYPE_DEPRECIATION_ENTRY, current, actor, error) ||
+		!skip_scheduled(self, db, VENTURE_TYPE_TAX_DEPRECIATION_ENTRY, current, actor, error))
+		goto fail;
 	g_object_set(current, "status", write_off ? VENTURE_ASSET_STATUS_WRITTEN_OFF : VENTURE_ASSET_STATUS_DISPOSED,
 		"disposed-at", date, "disposal-proceeds", proceeds, NULL);
 	if (!save_internal(self, db, current, actor, error) || !venture_database_commit(db, error))

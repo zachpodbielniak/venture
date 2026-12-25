@@ -319,7 +319,7 @@ venture_billing_web_cancel(VentureWebServer *self, GString *html, VentureEntity 
 			"<input type=\"hidden\" name=\"billing_action\" value=\"cancel\">"
 			"<input type=\"hidden\" name=\"at-period-end\" value=\"true\">"
 			"<button class=\"btn\" type=\"submit\">Cancel at renewal: no further base charges</button></form>", id);
-	g_string_append(html, "<p>Any final metered usage is billed when the subscription ends.</p></div></section>");
+	g_string_append(html, "<p>Any final metered usage, and any difference still owed for a change of plan or seats, is billed when the subscription ends.</p></div></section>");
 }
 
 /*
@@ -442,7 +442,7 @@ venture_billing_web_buttons(VentureWebServer *self, GString *html, VentureEntity
 	{
 		g_string_append(html, "Ends on <strong>");
 		venture_html_escape_append(html, renews);
-		g_string_append(html, "</strong>. No further invoice will be issued.");
+		g_string_append(html, "</strong>. No further period will be invoiced.");
 	}
 	else if (renews != NULL)
 	{
@@ -475,7 +475,12 @@ venture_billing_web_buttons(VentureWebServer *self, GString *html, VentureEntity
 		g_autofree gchar *text = venture_money_to_display_string(adjustment, TRUE);
 		g_string_append(html, "<p>");
 		venture_html_escape_append(html, text);
-		g_string_append(html, venture_money_get_amount(adjustment) > 0
+		if (cancel_at_end)
+			g_string_append(html, venture_money_get_amount(adjustment) > 0
+				? " is billed when it ends, for a change made part-way through this period.</p>"
+				: " is carried from this period; the part from a change of plan or seats is credited when it ends.</p>");
+		else
+			g_string_append(html, venture_money_get_amount(adjustment) > 0
 			? " is added to the next invoice for a change made part-way through this period.</p>"
 			: " is credited against the next invoice for a change made part-way through this period.</p>");
 	}

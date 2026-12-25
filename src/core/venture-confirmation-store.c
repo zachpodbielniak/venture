@@ -198,10 +198,15 @@ venture_confirmation_to_json_with_names(
 ){
 	g_autoptr(JsonBuilder) builder = NULL;
 	g_autoptr(VentureActorNames) own_names = NULL;
+	g_autoptr(VentureConfirmation) held = NULL;
 	const gchar *username;
 	gboolean token_origin;
 
 	g_return_val_if_fail(VENTURE_IS_CONFIRMATION(self), NULL);
+
+	/* The lookup below reads the database and may yield, and whoever runs
+	 * then may decide this card, which drops it from the queue. */
+	held = g_object_ref(self);
 
 	/*
 	 * Whose token asked, for the reader of the current scope. A caller
@@ -560,6 +565,61 @@ venture_confirmation_summarise(
 	                       venture_entity_get_entity_name(record), label);
 }
 
+/*
+ * Records on the card who is asking: the actor the change will be audited
+ * under, the prompt behind it and the account the access policy judges.
+ */
+static void
+venture_confirmation_set_origin(
+	VentureConfirmationStore	*self,
+	VentureConfirmation		*confirmation,
+	const VentureActor		*origin
+){
+	const VentureAuthPrincipal *principal;
+
+	principal = venture_access_policy_get_actor(
+		venture_database_get_access_policy(self->database));
+
+	if (NULL != principal)
+	{
+		confirmation->proposer_user_id = principal->user_id;
+		confirmation->proposer_token_id = principal->token_id;
+	}
+
+	if (NULL != origin)
+	{
+		confirmation->origin_kind = origin->kind;
+		g_free(confirmation->origin);
+		confirmation->origin = g_strdup(origin->name);
+		g_free(confirmation->prompt);
+		confirmation->prompt = g_strdup(origin->prompt);
+	}
+}
+
+/*
+ * Whether @existing already holds an @action on the record @staged is: the
+ * type and the id say which record, never the summary. The summary carries
+ * the display name, which two records can share -- keyed on it, a change to
+ * one John Smith replaced the waiting change to the other -- and which an
+ * edit of the name itself changes, so a retry of one got a second card.
+ *
+ * An action or a composition is a request of its own and never takes a
+ * plain write.
+ */
+static gboolean
+venture_confirmation_is_for_record(
+	VentureConfirmation	*existing,
+	VentureAuditAction	 action,
+	VentureEntity		*staged
+){
+	if ((NULL != existing->record_action) || (NULL != existing->compose))
+		return FALSE;
+
+	return (existing->action == action) &&
+	       (G_OBJECT_TYPE(existing->staged) == G_OBJECT_TYPE(staged)) &&
+	       (venture_entity_get_id(existing->staged) == venture_entity_get_id(staged));
+}
+
 static VentureConfirmation *
 venture_confirmation_store_stage_full(
 	VentureConfirmationStore	 *self,
@@ -592,6 +652,8 @@ venture_confirmation_store_stage_full(
 
 	/* Validate before staging, so nobody is ever asked to approve
 	 * something that would fail anyway. */
+	venture_custom_fields_derive_key(staged);
+
 	if ((VENTURE_AUDIT_ACTION_DELETE != action) &&
 	    !venture_entity_validate(staged, error))
 		return NULL;
@@ -656,9 +718,9 @@ venture_confirmation_store_stage_full(
 	 *
 	 * What "the same change" means depends on the action:
 	 *
-	 *  - UPDATE and DELETE: the summary names the record, so the same
-	 *    action, summary and origin is the same record asked for again.
-	 *    The newest attempt replaces the waiting one and keeps its card.
+	 *  - UPDATE and DELETE: the same action on the same record -- its type
+	 *    and id -- from the same origin. The newest attempt replaces the
+	 *    waiting one, whole, and keeps its card.
 	 *  - CREATE: there is no record yet, so the summary cannot tell two
 	 *    different creates apart -- a ticket comment is "Ticket comment
 	 *    #0" whatever it says, and two comments from one token would
@@ -684,10 +746,9 @@ venture_confirmation_store_stage_full(
 		if (existing->applying)
 			continue;
 
-		if ((existing->action != action) ||
+		if (!venture_confirmation_is_for_record(existing, action, staged) ||
 		    ((VENTURE_IS_QUOTE_ACTION(staged) || VENTURE_IS_QUOTE_ACTION(existing->staged)) &&
 		     g_strcmp0(existing->via, via) != 0) ||
-		    (0 != g_strcmp0(existing->summary, summary)) ||
 		    (0 != g_strcmp0(existing->origin, origin ? origin->name : NULL)))
 			continue;
 
@@ -712,11 +773,22 @@ venture_confirmation_store_stage_full(
 		 * Same update or delete from the same asker. Replace the staged
 		 * object so the newest attempt wins -- a retry usually carries
 		 * more of the fields, not fewer -- but keep the one card.
+		 *
+		 * Everything goes with it, the operation too: what approval runs
+		 * is what the card now shows. A card that kept its deal move or
+		 * its activity completion showed the new edit and, approved,
+		 * made the old move and dropped the edit. A move, a completion
+		 * or a transition says so again after this returns.
 		 */
 		existing->restaged = TRUE;
-		/* What approval runs is the newest attempt's; a transition
-		 * says so again after this returns. */
+		existing->activity_completion = FALSE;
+		existing->deal_stage_id = 0;
+		g_clear_pointer(&existing->deal_move_note, g_free);
 		g_clear_pointer(&existing->sequence_action, g_free);
+		g_clear_pointer(&existing->sequence_reason, g_free);
+		venture_confirmation_set_origin(self, existing, origin);
+		g_free(existing->summary);
+		existing->summary = g_steal_pointer(&summary);
 		g_set_object(&existing->staged, staged);
 		g_set_object(&existing->original, original);
 		g_free(existing->via);
@@ -754,18 +826,7 @@ venture_confirmation_store_stage_full(
 	confirmation->staged = g_object_ref(staged);
 	confirmation->original = (NULL != original) ? g_object_ref(original) : NULL;
 	confirmation->via = g_strdup(via);
-	if (NULL != venture_access_policy_get_actor(venture_database_get_access_policy(self->database)))
-	{
-		confirmation->proposer_user_id = venture_access_policy_get_actor(venture_database_get_access_policy(self->database))->user_id;
-		confirmation->proposer_token_id = venture_access_policy_get_actor(venture_database_get_access_policy(self->database))->token_id;
-	}
-
-	if (NULL != origin)
-	{
-		confirmation->origin_kind = origin->kind;
-		confirmation->origin = g_strdup(origin->name);
-		confirmation->prompt = g_strdup(origin->prompt);
-	}
+	venture_confirmation_set_origin(self, confirmation, origin);
 
 	now = venture_time_now();
 	confirmation->created_at = g_date_time_ref(now);
@@ -947,23 +1008,71 @@ venture_confirmation_compare_created(
 	return g_date_time_compare(first->created_at, second->created_at);
 }
 
+/*
+ * Whether the current scope may see @confirmation. The policy reads the
+ * database and a request's read yields, so another request can restage or
+ * decide the card meanwhile: the caller holds the card, and this holds what
+ * a restage would replace.
+ */
+static gboolean
+venture_confirmation_store_can_see(
+	VentureConfirmationStore	*self,
+	VentureConfirmation		*confirmation
+){
+	g_autoptr(VentureEntity) staged = NULL;
+	g_autofree gchar *via = NULL;
+
+	staged = g_object_ref(confirmation->staged);
+	via = g_strdup(confirmation->via);
+
+	return venture_orgaccess_confirmation_visible(self->database, staged,
+	                                              confirmation->proposer_user_id, via);
+}
+
 GPtrArray *
 venture_confirmation_store_list_pending(VentureConfirmationStore *self)
 {
+	g_autoptr(GPtrArray) waiting = NULL;
 	GPtrArray *pending;
 	GHashTableIter iter;
 	gpointer value;
+	guint i;
 
 	g_return_val_if_fail(VENTURE_IS_CONFIRMATION_STORE(self), NULL);
 
 	venture_confirmation_store_sweep(self);
 
-	pending = g_ptr_array_new();
+	/*
+	 * Snapshot first, ask afterwards. Asking who may see a card can yield,
+	 * and the request that runs meanwhile may decide one or stage another:
+	 * that invalidates an iterator over the queue and, without a
+	 * reference, frees the card. The list holds its cards for the same
+	 * reason -- whoever renders them reads the database between two.
+	 */
+	waiting = g_ptr_array_new_with_free_func(g_object_unref);
+	pending = g_ptr_array_new_with_free_func(g_object_unref);
 
 	g_hash_table_iter_init(&iter, self->pending);
 
 	while (g_hash_table_iter_next(&iter, NULL, &value))
-		if (venture_orgaccess_confirmation_visible(self->database, ((VentureConfirmation *)value)->staged, ((VentureConfirmation *)value)->proposer_user_id, ((VentureConfirmation *)value)->via)) g_ptr_array_add(pending, value);
+		g_ptr_array_add(waiting, g_object_ref(value));
+
+	for (i = 0; i < waiting->len; i++)
+	{
+		VentureConfirmation *confirmation = g_ptr_array_index(waiting, i);
+
+		if (venture_confirmation_store_can_see(self, confirmation))
+			g_ptr_array_add(pending, g_object_ref(confirmation));
+	}
+
+	/* One decided while the others were asked about is no longer waiting. */
+	for (i = pending->len; i > 0; i--)
+	{
+		VentureConfirmation *confirmation = g_ptr_array_index(pending, i - 1);
+
+		if (g_hash_table_lookup(self->pending, confirmation->id) != confirmation)
+			g_ptr_array_remove_index(pending, i - 1);
+	}
 
 	/* A hash table has no order, and a decision queue that reshuffles
 	 * itself between two reads is one nobody can work through. */
@@ -977,6 +1086,9 @@ venture_confirmation_store_find(
 	VentureConfirmationStore	*self,
 	const gchar			*confirmation_id
 ){
+	g_autoptr(VentureConfirmation) held = NULL;
+	VentureConfirmation *confirmation;
+
 	g_return_val_if_fail(VENTURE_IS_CONFIRMATION_STORE(self), NULL);
 
 	if (NULL == confirmation_id)
@@ -984,10 +1096,22 @@ venture_confirmation_store_find(
 
 	venture_confirmation_store_sweep(self);
 
-	{
-		VentureConfirmation *confirmation = g_hash_table_lookup(self->pending, confirmation_id);
-		return NULL != confirmation && venture_orgaccess_confirmation_visible(self->database, confirmation->staged, confirmation->proposer_user_id, confirmation->via) ? confirmation : NULL;
-	}
+	confirmation = g_hash_table_lookup(self->pending, confirmation_id);
+
+	if (NULL == confirmation)
+		return NULL;
+
+	held = g_object_ref(confirmation);
+
+	if (!venture_confirmation_store_can_see(self, confirmation))
+		return NULL;
+
+	/* Decided while the policy was asked: the queue let go of it, and
+	 * what is returned here belongs to the queue. */
+	if (g_hash_table_lookup(self->pending, confirmation_id) != confirmation)
+		return NULL;
+
+	return confirmation;
 }
 
 /*
@@ -1331,6 +1455,7 @@ venture_confirmation_store_reject_with_reason(
 	GError				**error
 ){
 	g_autoptr(VentureAuditEntry) entry = NULL;
+	g_autoptr(VentureConfirmation) claimed = NULL;
 	VentureConfirmation *confirmation;
 
 	g_return_val_if_fail(VENTURE_IS_CONFIRMATION_STORE(self), FALSE);
@@ -1359,6 +1484,12 @@ venture_confirmation_store_reject_with_reason(
 		return FALSE;
 	}
 
+	/* The same claim an approval takes, for the same reason: recording the
+	 * refusal can yield, and an approval let in meanwhile would write what
+	 * is being refused. */
+	claimed = g_object_ref(confirmation);
+	claimed->applying = TRUE;
+
 	if (confirmation->via != NULL && g_str_has_prefix(confirmation->via, "quote-discount:"))
 	{
 		VentureActor actor;
@@ -1368,7 +1499,11 @@ venture_confirmation_store_reject_with_reason(
 		actor.request_id = confirmation->id;
 		actor.approved_by = approver;
 		if (!venture_quote_service_decide_discount(venture_database_get_quote_service(self->database),
-			confirmation->staged, confirmation->proposer_user_id, FALSE, reason, &actor, error)) return FALSE;
+			confirmation->staged, confirmation->proposer_user_id, FALSE, reason, &actor, error))
+		{
+			claimed->applying = FALSE;
+			return FALSE;
+		}
 	}
 
 	confirmation->state = VENTURE_CONFIRMATION_STATE_REJECTED;
@@ -1390,6 +1525,7 @@ venture_confirmation_store_reject_with_reason(
 	venture_database_save(self->database, VENTURE_ENTITY(entry), NULL, NULL);
 
 	g_hash_table_remove(self->pending, confirmation_id);
+	claimed->applying = FALSE;
 
 	return TRUE;
 }

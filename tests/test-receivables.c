@@ -2161,6 +2161,127 @@ test_foreign_partial_leaves_balance(Fixture *f, gconstpointer data)
 	}
 }
 
+/* An issued "100 EUR" invoice, valued at 1.10 in USD books. */
+static VentureEntity *
+euro_invoice(Fixture *f, const gchar *number)
+{
+	VentureEntity *invoice = record_new(f, "invoice");
+	g_autoptr(VentureEntity) line = record_new(f, "invoice_line");
+
+	g_object_set(invoice, "number", number, "company-id", f->customer_id, NULL);
+	money_field(invoice, "issued-at", "2026-01-10");
+	save(f, invoice);
+	g_object_set(line, "invoice-id", venture_entity_get_id(invoice),
+		"description", "Work", "quantity", 1.0, NULL);
+	money_field(line, "unit-price", "100 EUR");
+	save(f, line);
+	g_object_set(invoice, "status", VENTURE_INVOICE_STATUS_SENT, NULL);
+	save(f, invoice);
+	return invoice;
+}
+
+/* Book-currency cash that settled a foreign invoice comes back as the cash
+ * it was, whether it settled exactly or left some over, in parts or whole:
+ * the receivable stands at its issued value again and no exchange
+ * difference is left behind. */
+static void
+test_foreign_refund(Fixture *f, gconstpointer data)
+{
+	static const struct { const gchar *cash; gint64 left_over; } cases[] = {
+		{ "105 USD", 0 }, { "112 USD", 700 } };
+	static const gchar *const parts[] = { "33.33 EUR", "33.33 EUR", "33.34 EUR" };
+	guint c, i;
+
+	(void)data;
+	save_rate(f, "EUR", "USD", 110, 100, "2026-01-10");
+	save_rate(f, "EUR", "USD", 105, 100, "2026-02-01");
+	/* A later rate must not enter the refund. */
+	save_rate(f, "EUR", "USD", 150, 100, "2026-02-10");
+	for (c = 0; c < G_N_ELEMENTS(cases); c++)
+	{
+		g_autofree gchar *number = g_strdup_printf("EUR-R%u", c);
+		gint64 cash = account_balance_amount(f, account_id_for_code(f, "1000"), "2026-03-31T23:59:59Z");
+		gint64 owed = account_balance_amount(f, account_id_for_code(f, "1100"), "2026-03-31T23:59:59Z");
+		g_autoptr(VentureEntity) invoice = euro_invoice(f, number);
+		g_autoptr(VentureEntity) payment = payment_new(f, venture_entity_get_id(invoice), cases[c].cash, "2026-02-01");
+		g_autoptr(GPtrArray) allocations = NULL;
+		g_autoptr(GPtrArray) sales = NULL;
+		gint64 allocation, gross = 0;
+
+		save(f, payment);
+		assert_status(f, invoice, "paid");
+		allocations = rows(f, "payment_allocation");
+		g_assert_cmpuint(allocations->len, ==, c + 1);
+		allocation = venture_entity_get_id(g_ptr_array_index(allocations, 0));
+		for (i = 0; i < allocations->len; i++)
+			allocation = MAX(allocation, venture_entity_get_id(g_ptr_array_index(allocations, i)));
+		for (i = 0; i < G_N_ELEMENTS(parts); i++)
+		{
+			g_autoptr(VentureEntity) refund = record_new(f, "refund");
+
+			g_object_set(refund, "customer-id", f->customer_id, "allocation-id", allocation, NULL);
+			money_field(refund, "amount", parts[i]);
+			money_field(refund, "date", "2026-02-15");
+			save(f, refund);
+			assert_status(f, invoice, i + 1 < G_N_ELEMENTS(parts) ? "partially_paid" : "sent");
+		}
+		g_assert_cmpint(account_balance_amount(f, account_id_for_code(f, "1000"), "2026-03-31T23:59:59Z"),
+			==, cash + cases[c].left_over);
+		g_assert_cmpint(account_balance_amount(f, account_id_for_code(f, "1100"), "2026-03-31T23:59:59Z"),
+			==, owed + 11000 - cases[c].left_over);
+		g_assert_cmpint(account_balance_amount(f, account_id_for_code(f, "7600"), "2026-03-31T23:59:59Z"), ==, 0);
+		sales = rows(f, "sale");
+		for (i = 0; i < sales->len; i++)
+			gross += amount_field(g_ptr_array_index(sales, i), "gross");
+		g_assert_cmpint(gross, ==, 0);
+		/* Nothing is left of it to refund, and it can be paid again. */
+		{
+			g_autoptr(VentureEntity) more = record_new(f, "refund");
+			g_autoptr(VentureEntity) again = payment_new(f, venture_entity_get_id(invoice), "55 USD", "2026-02-16");
+			g_autoptr(VentureEntity) rest = payment_new(f, venture_entity_get_id(invoice), "95 USD", "2026-02-17");
+			g_autoptr(GError) error = NULL;
+
+			g_object_set(more, "customer-id", f->customer_id, "allocation-id", allocation, NULL);
+			money_field(more, "amount", "0.01 EUR");
+			money_field(more, "date", "2026-02-15");
+			g_assert_false(venture_database_save(f->database, more, NULL, &error));
+			g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
+			if (c + 1 < G_N_ELEMENTS(cases))
+				continue;
+			save(f, again);
+			save(f, rest);
+			assert_status(f, invoice, "paid");
+			/* 150 USD came for a 110 USD receivable; the first is unpaid. */
+			g_assert_cmpint(account_balance_amount(f, account_id_for_code(f, "7600"), "2026-03-31T23:59:59Z"), ==, -4000);
+			g_assert_cmpint(account_balance_amount(f, account_id_for_code(f, "1100"), "2026-03-31T23:59:59Z"),
+				==, 11000 - cases[c].left_over);
+		}
+	}
+	venture_test_accounting_roundtrip(f->database, f->organization_id);
+}
+
+/* A payment that came before the invoice was emailed again is entered on its
+ * own date; one that would precede other money on the invoice still is not. */
+static void
+test_payment_before_mail(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureEntity) invoice = invoice_new(f, "MAILED", "2026-01-10", "100 USD");
+	g_autoptr(VentureEntity) payment = NULL;
+	g_autoptr(VentureEntity) earlier = NULL;
+	g_autoptr(GError) error = NULL;
+
+	(void)data;
+	g_assert_true(venture_settlement_service_record_mail(venture_settlement_service_get(f->database),
+		VENTURE_INVOICE(invoice), NULL, &error));
+	g_assert_no_error(error);
+	payment = payment_new(f, venture_entity_get_id(invoice), "40 USD", "2026-01-20");
+	save(f, payment);
+	assert_status(f, invoice, "partially_paid");
+	earlier = payment_new(f, venture_entity_get_id(invoice), "10 USD", "2026-01-15");
+	g_assert_false(venture_database_save(f->database, earlier, NULL, &error));
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
+}
+
 static void
 test_deferred_mixed_terms(Fixture *f, gconstpointer data)
 {
@@ -2841,6 +2962,15 @@ test_transactions_report(Fixture *f, gconstpointer data)
 	g_assert_no_error(error);
 	g_assert_cmpuint(venture_report_result_get_row_count(searched), ==, 1);
 
+	/* "all" is no date filter: the rows an open list has. */
+	{
+		g_autoptr(VentureDateRange) range = venture_date_range_new_all_time();
+		g_autoptr(VentureReportResult) every = venture_report_generate(venture_report_registry_lookup(
+			venture_context_get_report_registry(f->context), "transactions"), f->context, range, NULL, &error);
+		g_assert_no_error(error);
+		g_assert_cmpuint(venture_report_result_get_row_count(every), ==, 3);
+	}
+
 	g_assert_null(transactions_run(f, "{\"kind\": \"wire\"}", &error));
 	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT);
 }
@@ -2864,6 +2994,8 @@ main(int argc, char **argv)
 	ADD("tax-correction-skips-void", test_tax_correction_skips_void);
 	ADD("tax-code-liability", test_tax_code_liability);
 	ADD("foreign-currency-fx", test_foreign_currency_fx);
+	ADD("foreign-refund", test_foreign_refund);
+	ADD("payment-before-mail", test_payment_before_mail);
 	ADD("foreign-partial", test_foreign_partial_leaves_balance);
 	ADD("deferred-mixed-terms", test_deferred_mixed_terms);
 	ADD("write-off-remaining", test_write_off_remaining);

@@ -103,12 +103,19 @@ static gboolean pushable(VentureEntity *activity)
 	g_object_get(activity, "kind", &kind, "starts-at", &starts, "due-at", &due, NULL);
 	return (kind == VENTURE_ACTIVITY_KIND_CALL || kind == VENTURE_ACTIVITY_KIND_MEETING) && (starts || due);
 }
+/* The end an activity can hold. A calendar may write an event with no
+ * length, or one ending before it starts; an activity's end follows its
+ * start, so such an event is a moment: a start and no end. */
+static GDateTime *event_end(const VentureICalEvent *event)
+{
+	return event->ends && event->starts && g_date_time_compare(event->ends, event->starts) > 0 ? event->ends : NULL;
+}
 static void apply_event(VentureEntity *activity, const VentureICalEvent *event)
 {
 	gint status;
 	g_object_get(activity, "status", &status, NULL);
 	g_object_set(activity, "subject", event->summary && *event->summary ? event->summary : "(untitled)", "body", event->description,
-		"starts-at", event->starts, "ends-at", event->ends, "due-at", event->starts, NULL);
+		"starts-at", event->starts, "ends-at", event_end(event), "due-at", event->starts, NULL);
 	/* A done activity keeps its completion; planned and cancelled follow the calendar. */
 	if (status != VENTURE_ACTIVITY_STATUS_DONE)
 		g_object_set(activity, "status", !g_strcmp0(event->status, "CANCELLED") ? VENTURE_ACTIVITY_STATUS_CANCELLED : VENTURE_ACTIVITY_STATUS_PLANNED, NULL);
@@ -170,6 +177,8 @@ typedef struct {
 	GPtrArray *links;
 	GHashTable *seen; /* link id -> present on the server this pass */
 	gint changes;
+	guint skipped; /* items refused this pass */
+	gchar *first_skipped; /* why the first of them was */
 } Pass;
 static VentureEntity *link_by(Pass *pass, const gchar *field, const gchar *value)
 {
@@ -356,6 +365,7 @@ fail:
 /* The owner's planner events: every one they organize, deleted ones too so
  * a linked copy is cancelled once; each pushed when it changed since the
  * link last recorded it. Only while the planner's types are registered. */
+static gboolean pass_over_record(Pass *pass, const gchar *noun, VentureEntity *record, GError *failure, GError **error);
 static gboolean push_planner_events(Pass *pass, GError **error)
 {
 	VentureDatabase *db = pass->self->database;
@@ -394,6 +404,7 @@ static gboolean push_planner_events(Pass *pass, GError **error)
 		VentureEntity *event = g_ptr_array_index(events, i);
 		VentureEntity *link = NULL;
 		gint64 local_version = -1;
+		GError *failure = NULL;
 		gint status = 0;
 		for (j = 0; j < links->len && !link; j++)
 			if (planner_link_event(g_ptr_array_index(links, j)) == venture_entity_get_id(event)) link = g_ptr_array_index(links, j);
@@ -405,10 +416,13 @@ static gboolean push_planner_events(Pass *pass, GError **error)
 			/* Removed on the server and changed here since: it comes back,
 			 * as a new copy -- the old etag names nothing any more. */
 			if (venture_entity_is_deleted(event) || status == VENTURE_EVENT_STATUS_CANCELLED) continue;
-			if (!venture_database_restore(db, link, pass->actor, error)) return FALSE;
+			if (!venture_database_restore(db, link, pass->actor, &failure)) {
+				if (!pass_over_record(pass, "event", event, failure, error)) return FALSE;
+				continue;
+			}
 			g_object_set(link, "etag", NULL, NULL);
 		}
-		if (!push_planner(pass, event, link, error)) return FALSE;
+		if (!push_planner(pass, event, link, &failure) && !pass_over_record(pass, "event", event, failure, error)) return FALSE;
 	}
 	return TRUE;
 }
@@ -585,6 +599,33 @@ fail:
 }
 
 /* --- The pass ------------------------------------------------------------- */
+/* Whether the pass may go on after one item failed. What is wrong with that
+ * item alone -- a value refused, an event changed or gone since it was
+ * listed -- is counted and named on the account, and the rest still sync.
+ * A server that does not answer, a refused credential, a database failure or
+ * a connector revoked meanwhile stops the pass. Consumes @failure. */
+static gboolean pass_over(Pass *pass, const gchar *what, GError *failure, GError **error)
+{
+	if (failure && (failure->domain != VENTURE_ERROR || (failure->code != VENTURE_ERROR_VALIDATION &&
+	    failure->code != VENTURE_ERROR_NOT_FOUND && failure->code != VENTURE_ERROR_CONFLICT))) {
+		g_propagate_error(error, failure);
+		return FALSE;
+	}
+	if (!venture_connector_session_validate(pass->connector, error)) { g_clear_error(&failure); return FALSE; }
+	if (pass->skipped++ == 0)
+		pass->first_skipped = g_strdup_printf("%s: %s", what, failure ? failure->message : "the record it belongs to is gone");
+	g_message("Calendar account %" G_GINT64_FORMAT " skipped %s: %s", venture_entity_get_id(pass->account), what,
+		failure ? failure->message : "the record it belongs to is gone");
+	g_clear_error(&failure);
+	return TRUE;
+}
+static gboolean pass_over_record(Pass *pass, const gchar *noun, VentureEntity *record, GError *failure, GError **error)
+{
+	g_autofree gchar *name = venture_entity_get_display_name(record);
+	g_autofree gchar *what = g_strdup_printf("%s %" G_GINT64_FORMAT " (%s)", noun,
+		venture_entity_get_id(record), name ? name : "");
+	return pass_over(pass, what, failure, error);
+}
 static gboolean run_pass(Pass *pass, gchar **token_out, GError **error)
 {
 	VentureDatabase *db = pass->self->database;
@@ -596,13 +637,17 @@ static gboolean run_pass(Pass *pass, gchar **token_out, GError **error)
 	if (!token || !venture_connector_session_validate(pass->connector, error)) return FALSE;
 	items = venture_caldav_client_list(pass->self->client, pass->path, NULL, error);
 	if (!items || !venture_connector_session_validate(pass->connector, error)) return FALSE;
-	for (i = 0; i < items->len; i++)
-		if (!pull_event(pass, g_ptr_array_index(items, i), error)) return FALSE;
+	for (i = 0; i < items->len; i++) {
+		const VentureCalDavItem *item = g_ptr_array_index(items, i);
+		GError *failure = NULL;
+		if (!pull_event(pass, item, &failure) && !pass_over(pass, item->href, failure, error)) return FALSE;
+	}
 	/* Links whose event is gone from the server. Iterate a copy: cancelling removes nothing from the array, but be explicit. */
 	for (i = 0; i < pass->links->len; i++) {
 		VentureEntity *link = g_ptr_array_index(pass->links, i);
+		GError *failure = NULL;
 		if (venture_entity_is_deleted(link) || g_hash_table_contains(pass->seen, GINT_TO_POINTER((gint)venture_entity_get_id(link)))) continue;
-		if (!cancel_missing(pass, link, error)) return FALSE;
+		if (!cancel_missing(pass, link, &failure) && !pass_over_record(pass, "calendar copy", link, failure, error)) return FALSE;
 	}
 	if (pass->private_owner > 0) { *token_out = g_steal_pointer(&token); return TRUE; }
 	/* Push: the owner's dated calls and meetings, and any linked activity that changed or was deleted here. */
@@ -619,6 +664,7 @@ static gboolean run_pass(Pass *pass, gchar **token_out, GError **error)
 		VentureEntity *activity = g_ptr_array_index(activities, i);
 		VentureEntity *link = link_by_activity(pass, venture_entity_get_id(activity));
 		gint64 local_version = -1;
+		GError *failure = NULL;
 		gint status;
 		if (!pushable(activity)) continue;
 		g_object_get(activity, "status", &status, NULL);
@@ -626,20 +672,21 @@ static gboolean run_pass(Pass *pass, gchar **token_out, GError **error)
 		if (link && venture_entity_is_deleted(link)) continue;
 		if (!link && status == VENTURE_ACTIVITY_STATUS_CANCELLED) continue; /* nothing on the calendar to cancel */
 		if (link && local_version == venture_entity_get_version(activity)) continue;
-		if (!push_activity(pass, activity, link, NULL, error)) return FALSE;
+		if (!push_activity(pass, activity, link, NULL, &failure) && !pass_over_record(pass, "activity", activity, failure, error)) return FALSE;
 	}
 	/* Deleted here while linked: the calendar copy becomes CANCELLED once. */
 	for (i = 0; i < pass->links->len; i++) {
 		VentureEntity *link = g_ptr_array_index(pass->links, i);
 		g_autoptr(VentureEntity) activity = NULL;
 		gint64 activity_id = 0, local_version = 0;
+		GError *failure = NULL;
 		if (venture_entity_is_deleted(link)) continue;
 		if (planner_link_event(link) > 0) continue;
 		g_object_get(link, "activity-id", &activity_id, "local-version", &local_version, NULL);
 		activity = venture_database_get(db, VENTURE_TYPE_ACTIVITY, activity_id, NULL);
 		if (!activity || !venture_entity_is_deleted(activity)) continue;
 		if (local_version == venture_entity_get_version(activity)) continue;
-		if (!push_activity(pass, activity, link, NULL, error)) return FALSE;
+		if (!push_activity(pass, activity, link, NULL, &failure) && !pass_over_record(pass, "activity", activity, failure, error)) return FALSE;
 	}
 	if (!push_planner_events(pass, error)) return FALSE;
 	*token_out = g_steal_pointer(&token);
@@ -655,6 +702,7 @@ gint venture_calendar_sync_service_sync(VentureCalendarSyncService *self, Ventur
 	g_autoptr(GDateTime) now = NULL;
 	g_autoptr(GPtrArray) links = NULL;
 	g_autoptr(GHashTable) seen = NULL;
+	g_autofree gchar *skipped = NULL;
 	const gchar *secret;
 	Pass pass;
 	g_return_val_if_fail(VENTURE_IS_CALENDAR_SYNC_SERVICE(self), -1);
@@ -694,10 +742,13 @@ gint venture_calendar_sync_service_sync(VentureCalendarSyncService *self, Ventur
 	}
 	self->busy = FALSE;
 	now = venture_time_now();
+	if (pass.skipped)
+		skipped = g_strdup_printf("%u calendar item%s could not be synced. %s", pass.skipped, pass.skipped == 1 ? "" : "s", pass.first_skipped);
+	g_clear_pointer(&pass.first_skipped, g_free);
 	/* The outcome is recorded on the account either way, so the list shows a failing calendar. */
 	{
 		g_autoptr(GError) note_error = NULL;
-		g_object_set(account, "last-synced-at", now, "last-error", local ? local->message : NULL, NULL);
+		g_object_set(account, "last-synced-at", now, "last-error", local ? local->message : skipped, NULL);
 		if (token) g_object_set(account, "sync-token", token, NULL);
 		if (!venture_database_save(self->database, account, actor, &note_error) && !local) { g_propagate_error(error, g_steal_pointer(&note_error)); return -1; }
 	}
@@ -726,14 +777,20 @@ JsonNode *venture_calendar_sync_service_sweep(VentureCalendarSyncService *self, 
 	json_builder_begin_array(builder);
 	for (i = 0; i < accounts->len && synced < limit; i++) {
 		g_autoptr(GError) local = NULL;
+		g_autofree gchar *skipped = NULL;
 		gint n = venture_calendar_sync_service_sync(self, g_ptr_array_index(accounts, i), actor, &local);
 		synced++;
-		if (n < 0) {
+		if (n >= 0) {
+			changes += n;
+			g_object_get(g_ptr_array_index(accounts, i), "last-error", &skipped, NULL);
+		}
+		/* An account that synced around a bad item is reported too. */
+		if (n < 0 || !venture_string_is_empty(skipped)) {
 			json_builder_begin_object(builder);
 			json_builder_set_member_name(builder, "account"); json_builder_add_int_value(builder, venture_entity_get_id(g_ptr_array_index(accounts, i)));
-			json_builder_set_member_name(builder, "error"); json_builder_add_string_value(builder, local ? local->message : "unknown");
+			json_builder_set_member_name(builder, "error"); json_builder_add_string_value(builder, local ? local->message : skipped ? skipped : "unknown");
 			json_builder_end_object(builder);
-		} else changes += n;
+		}
 	}
 	json_builder_end_array(builder);
 	json_builder_set_member_name(builder, "accounts"); json_builder_add_int_value(builder, synced);

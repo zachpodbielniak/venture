@@ -180,7 +180,12 @@ test_automatic_authorization(Fixture *f, gconstpointer data)
 		g_autoptr(GDateTime) today = venture_time_now(), began = g_date_time_add_days(today, -13);
 		g_object_set(action, "at", began, "defer-days", (gint64)14, NULL);
 	}
-	else if (data && !g_strcmp0(data, "renewal-collection"))
+	else if (data && !g_strcmp0(data, "payment-plan"))
+	{
+		g_autoptr(GDateTime) today = venture_time_now(), began = g_date_time_add_days(today, -20);
+		g_object_set(action, "at", began, NULL);
+	}
+	else if (data && (!g_strcmp0(data, "renewal-collection") || !g_strcmp0(data, "manual-collect")))
 	{
 		/* One period ended a day ago, so exactly one renewal is due now. */
 		g_autoptr(GDateTime) today = venture_time_now();
@@ -609,6 +614,64 @@ test_automatic_authorization(Fixture *f, gconstpointer data)
 			venture_web_server_stop(server); venture_test_remove_tree(directory);
 			g_test_message("Renewal invoice %" G_GINT64_FORMAT " collected automatically; provider payment requests=%u",
 				renewal_invoice, ((FakeTransport *)transport)->payment_calls);
+		}
+		if (data && !g_strcmp0(data, "payment-plan"))
+		{
+			/* 50.00 in five parts of 10.00, four of them due by now. Each is
+			 * charged once, on its own day: never the whole balance, never a
+			 * part that is not due, and more parts than one part has
+			 * attempts. */
+			g_autoptr(GDateTime) now = venture_time_now(), first = g_date_time_add_days(now, -36);
+			g_autoptr(VentureEntity) invoice = NULL;
+			g_autoptr(VentureStripeCheckout) early = NULL;
+			g_autoptr(VentureMoney) balance = NULL;
+			g_autoptr(GPtrArray) parts = NULL, payments = NULL;
+			gint64 invoice_id;
+			guint i;
+			g_object_get(action, "invoice-id", &invoice_id, NULL);
+			invoice = venture_database_get(f->database, VENTURE_TYPE_INVOICE, invoice_id, &error);
+			parts = venture_payment_plan_create(f->database, invoice, 5, first, 10, NULL, &error);
+			g_assert_no_error(error); g_assert_nonnull(parts);
+			((FakeTransport *)transport)->reservation_database = f->database;
+			for (i = 0; i < 6; i++)
+			{
+				g_autoptr(GDateTime) at = g_date_time_add_minutes(now, 2 * i);
+				g_autofree gchar *event = g_strdup_printf("evt_part_%u", i);
+				g_assert_cmpint(venture_stripe_service_collect_due(service, at, 1, NULL, &error), ==, 1);
+				g_assert_no_error(error);
+				g_assert_cmpuint(((FakeTransport *)transport)->payment_calls, ==, MIN(i + 1, 4));
+				if (i >= 4) continue;
+				g_assert_cmpint(fake_invoice_latest((FakeTransport *)transport)->amount, ==, 1000);
+				g_assert_true(automatic_fixture_event(service, (FakeTransport *)transport, event, TRUE, &error));
+				g_assert_no_error(error);
+			}
+			payments = rows(f, "payment"); g_assert_cmpuint(payments->len, ==, 4);
+			balance = venture_settlement_service_invoice_balance(venture_settlement_service_get(f->database), invoice_id, NULL, &error);
+			g_assert_cmpint(venture_money_get_amount(balance), ==, 1000);
+			early = venture_stripe_service_collect_invoice(service, invoice_id, NULL, &error);
+			g_assert_null(early); g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION); g_clear_error(&error);
+			g_assert_cmpuint(((FakeTransport *)transport)->payment_calls, ==, 4);
+		}
+		if (data && !g_strcmp0(data, "manual-collect"))
+		{
+			/* One receipt recorded by hand with the billing action leaves the
+			 * next period to the card. */
+			g_autoptr(GDateTime) now = venture_time_now(), received = g_date_time_add_minutes(now, -2);
+			g_autoptr(VentureEntity) manual = record_new(f, "customer_payment_method"), collect = record_new(f, "billing_request");
+			g_autoptr(GPtrArray) attempts = NULL;
+			gint64 first = 0, collected = 0;
+			g_object_set(manual, "company-id", f->customer_id, "method", "manual", "authorized", TRUE, NULL);
+			save(f, manual);
+			g_object_set(collect, "action", "collect", "subscription-id", subscription_id, "at", received, NULL);
+			save(f, collect);
+			g_object_get(action, "invoice-id", &first, NULL);
+			((FakeTransport *)transport)->reservation_database = f->database;
+			g_assert_cmpint(venture_stripe_service_collect_due(service, now, 1, NULL, &error), ==, 1);
+			g_assert_no_error(error);
+			g_assert_cmpuint(((FakeTransport *)transport)->payment_calls, ==, 1);
+			attempts = rows(f, "stripe_checkout"); g_assert_cmpuint(attempts->len, ==, 1);
+			g_object_get(g_ptr_array_index(attempts, 0), "invoice-id", &collected, NULL);
+			g_assert_cmpint(collected, !=, first);
 		}
 		if (data && !g_strcmp0(data, "reconcile"))
 		{

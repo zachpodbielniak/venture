@@ -337,6 +337,12 @@ static gboolean booking_reschedule(VentureBookingService *self, VentureEntity *p
 		resource = json_array_get_string_element(old_names, 0);
 	busy = load_busy(self, venture_entity_get_organization_id(fresh), &shape, reference, error);
 	if (busy == NULL) { page_clear(&shape); return FALSE; }
+	/* The offered slot has the page's length today. The booking may keep a
+	 * longer one, and what follows the slot can already be taken. A page
+	 * with named resources is checked for the real window as they are
+	 * assigned. */
+	if ((shape.resources == NULL || json_array_get_length(shape.resources) == 0) && !is_free(busy, when, ends, &shape))
+	{ page_clear(&shape); return refuse(error, VENTURE_ERROR_CONFLICT, "That time is not available for the booking's length; choose another slot"); }
 	names = booking_allocate(busy, when, ends, &shape, resource, MAX(booking_int(reservation, "group-size"), 1), error);
 	if (names == NULL) { page_clear(&shape); return FALSE; }
 	booking_replace_resources(activity, names);

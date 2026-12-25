@@ -58,6 +58,8 @@ example =Mon-Fri 09:00-17:00; Sat 10:00-14:00=. The first active rule that
 applies answers, at most once per person per rule in 12 hours. A rule with
 its own words works even without AI.
 
+A rule answers only a message that is news. One older than six hours by its own date, dated more than an hour ahead, or received before its mailbox was connected gets no rule reply, sent or drafted: connecting a mailbox with history, a reset folder or a long outage must not answer last month's mail. The same holds for a missed call logged late. It is still read, routed and offered a draft like any other message. Whether it came in outside business hours is judged by when it was written; quiet hours, by when the answer would be sent.
+
 * Approving
 
 Drafts wait at the top of the card, with why they were made, the intent
@@ -140,7 +142,7 @@ Migration =000954_ai_messages_drafts_rules_and_routes= checks the three new
 tables and the organization's =ai_messages_off= and =business_hours=; all
 start empty. =test-ai-messages= covers reading and extraction from the
 message only, routing, after-hours and missed-call rules with auto-send
-off and on, summaries with and without a transcript, the grounding
+off and on, old messages left alone, summaries with and without a transcript, the grounding
 refusal, approval, consent and quiet hours on AI sends, the log, the
 switch, organization isolation and the pages; =test-auth= the sign-in and
 role refusals of every route. No test calls a real AI.

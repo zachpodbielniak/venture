@@ -415,6 +415,38 @@ test_payment_plan_late(Fixture *f, gconstpointer unused)
 	g_assert_cmpint(total, ==, 10000);
 }
 
+/* A plan made once a fee stands is for the invoice itself: nothing of it is
+ * paid until something is, and the fee is what is left after its last part. */
+static void
+test_payment_plan_after_fee(Fixture *f, gconstpointer unused)
+{
+	static const gint64 asked[] = { 33333, 33333, 33334 };
+	g_autoptr(GPtrArray) parts = NULL;
+	g_autoptr(GError) error = NULL;
+	guint i;
+	(void)unused;
+	enable(f, schedule(f, "Residential", FLAT_15, 0, NULL, NULL), TRUE);
+	days(f, 1, 16);
+	g_assert_cmpint(balance(f, f->invoice), ==, 102500);
+	make_plan(f, f->invoice, 3, "2026-02-10");
+	parts = venture_payment_plan_parts(f->db, f->invoice, &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(parts->len, ==, G_N_ELEMENTS(asked));
+	for (i = 0; i < parts->len; i++)
+	{
+		VenturePaymentPlanPart *part = g_ptr_array_index(parts, i);
+		g_assert_cmpint(part->amount->amount, ==, asked[i]);
+		g_assert_cmpint(part->paid->amount, ==, 0);
+	}
+	pay_part(f, f->invoice, "1000 USD", "2026-01-28");
+	{
+		g_autoptr(VentureMoney) left = venture_money_new(2500, "USD", 2);
+		g_autoptr(VentureMoney) now = venture_payment_plan_payable_now(f->db, f->invoice, left);
+		g_assert_cmpint(balance(f, f->invoice), ==, 2500);
+		g_assert_cmpint(now->amount, ==, 2500);
+	}
+}
+
 /* Off by default: a schedule alone charges nothing and says nothing. */
 static void
 test_off_by_default(Fixture *f, gconstpointer unused)
@@ -1713,6 +1745,7 @@ main(int argc, char **argv)
 #define ADD(path, fn) g_test_add(path, Fixture, NULL, setup, fn, teardown)
 	ADD("/late-fees/payment-plan", test_payment_plan);
 	ADD("/late-fees/payment-plan-late", test_payment_plan_late);
+	ADD("/late-fees/payment-plan-after-fee", test_payment_plan_after_fee);
 	ADD("/late-fees/off-by-default", test_off_by_default);
 	ADD("/late-fees/grace-notice-approval", test_grace_notice_approval);
 	ADD("/late-fees/approve-adds-adjustment", test_approve_adds_adjustment);

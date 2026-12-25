@@ -336,14 +336,173 @@ within_tolerance(const VentureMoney *expected, const VentureMoney *actual, gint6
 	return gap <= limit;
 }
 
+/* A bill quantity in thousandths of a unit, rounded up so a finer fraction
+ * can never pass as less than it is. -1 when it is no number we can hold. */
+static gint64
+billed_milli(VentureEntity *line)
+{
+	g_autofree gchar *text = NULL;
+	const gchar *p;
+	gint64 milli = 0;
+	guint decimals = 0;
+	gboolean point = FALSE, digit = FALSE, finer = FALSE;
+	g_object_get(line, "quantity", &text, NULL);
+	for (p = text != NULL ? text : ""; *p != '\0'; p++)
+	{
+		if (*p == '.' && !point)
+		{
+			point = TRUE;
+			continue;
+		}
+		if (!g_ascii_isdigit(*p))
+			return -1;
+		digit = TRUE;
+		if (point && decimals == 3)
+		{
+			finer = finer || *p != '0';
+			continue;
+		}
+		if (milli > (G_MAXINT64 - (*p - '0')) / 10)
+			return -1;
+		milli = milli * 10 + (*p - '0');
+		if (point)
+			decimals++;
+	}
+	if (!digit)
+		return -1;
+	for (; decimals < 3; decimals++)
+	{
+		if (milli > G_MAXINT64 / 10)
+			return -1;
+		milli *= 10;
+	}
+	if (finer && milli == G_MAXINT64)
+		return -1;
+	return finer ? milli + 1 : milli;
+}
+
+static gboolean
+add_to(VentureMoney **total, const VentureMoney *amount, GError **error)
+{
+	VentureMoney *next = *total == NULL ? venture_money_copy(amount) : venture_money_add(*total, amount, error);
+	if (next == NULL)
+		return FALSE;
+	venture_money_free(*total);
+	*total = next;
+	return TRUE;
+}
+
+/* One order line and what has been claimed against it so far. */
+typedef struct
+{
+	gint64 id;
+	gint64 received_milli;
+	gint64 billed_milli;	/* by every live bill, this one included */
+	VentureMoney *unit;
+} OrderLine;
+
+static void
+order_line_free(gpointer data)
+{
+	OrderLine *line = data;
+	venture_money_free(line->unit);
+	g_free(line);
+}
+
+static OrderLine *
+order_line(GPtrArray *lines, gint64 id)
+{
+	guint i;
+	for (i = 0; i < lines->len; i++)
+		if (((OrderLine *)g_ptr_array_index(lines, i))->id == id)
+			return g_ptr_array_index(lines, i);
+	return NULL;
+}
+
+/* Counts @milli against @line; FALSE once more is billed than was received. */
+static gboolean
+claim_quantity(OrderLine *line, gint64 milli)
+{
+	if (milli < 0 || line->billed_milli > G_MAXINT64 - milli)
+		return FALSE;
+	line->billed_milli += milli;
+	return line->billed_milli <= line->received_milli;
+}
+
+/* The other bills that have a claim on @po: those that name it, and those
+ * whose lines name its lines without having been matched yet. A void bill
+ * claims nothing; a draft does, or two copies of one invoice would each
+ * look right until both had been paid. */
+static GHashTable *
+other_bills(VenturePurchasingService *self, VentureEntity *po, GPtrArray *lines, gint64 bill_id, GError **error)
+{
+	g_autoptr(GHashTable) bills = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free, g_object_unref);
+	g_autoptr(GPtrArray) named = find_rows(self, VENTURE_TYPE_VENDOR_BILL, "purchase-order-id",
+		venture_entity_get_id(po), error);
+	guint i, j;
+	if (named == NULL)
+		return NULL;
+	for (i = 0; i < lines->len; i++)
+	{
+		g_autoptr(GPtrArray) rows = find_rows(self, VENTURE_TYPE_VENDOR_BILL_LINE, "purchase-order-line-id",
+			((OrderLine *)g_ptr_array_index(lines, i))->id, error);
+		if (rows == NULL)
+			return NULL;
+		for (j = 0; j < rows->len; j++)
+		{
+			g_autoptr(GError) local = NULL;
+			VentureEntity *found = venture_database_get(self->database, VENTURE_TYPE_VENDOR_BILL,
+				get_id(g_ptr_array_index(rows, j), "bill-id"), &local);
+			if (local != NULL)
+			{
+				g_propagate_error(error, g_steal_pointer(&local));
+				return NULL;
+			}
+			if (found != NULL)
+				g_ptr_array_add(named, found);
+		}
+	}
+	for (i = 0; i < named->len; i++)
+	{
+		VentureEntity *bill = g_ptr_array_index(named, i);
+		g_autofree gchar *status = NULL;
+		gint64 id = venture_entity_get_id(bill);
+		g_object_get(bill, "status", &status, NULL);
+		if (id == bill_id || venture_entity_is_deleted(bill) || g_strcmp0(status, "void") == 0)
+			continue;
+		g_hash_table_insert(bills, g_memdup2(&id, sizeof id), g_object_ref(bill));
+	}
+	return g_steal_pointer(&bills);
+}
+
+/*
+ * The three-way match of @bill against everything @po has received, less
+ * what its other bills already claim:
+ *
+ *  - no order line may be billed for more than was received of it;
+ *  - what is billed in all may not exceed the received value, beyond the
+ *    tolerance;
+ *  - this bill's order lines must be at the ordered price, within the
+ *    tolerance. Part of a delivery is a fair bill, so the price is judged
+ *    on the quantity billed, not on everything received;
+ *  - a bill with no order lines cannot show which goods it is for, so it
+ *    must bring the total billed to the received value.
+ */
 static gboolean
 match_result(VenturePurchasingService *self, VentureEntity *po, VentureEntity *bill,
 	gboolean *matched, GError **error)
 {
 	g_autoptr(GPtrArray) po_lines = NULL;
 	g_autoptr(GPtrArray) bill_lines = NULL;
+	g_autoptr(GPtrArray) lines = g_ptr_array_new_with_free_func(order_line_free);
+	g_autoptr(GHashTable) others = NULL;
 	g_autoptr(VentureMoney) received_value = NULL;
 	g_autoptr(VentureMoney) billed_value = NULL;
+	g_autoptr(VentureMoney) linked_value = NULL;
+	g_autoptr(VentureMoney) ordered_value = NULL;
+	g_autoptr(GError) local = NULL;
+	GHashTableIter iter;
+	gpointer value;
 	gint64 tolerance;
 	guint i;
 	*matched = FALSE;
@@ -352,108 +511,107 @@ match_result(VenturePurchasingService *self, VentureEntity *po, VentureEntity *b
 		tolerance = 0;
 	po_lines = find_rows(self, VENTURE_TYPE_PURCHASE_ORDER_LINE, "purchase-order-id",
 		venture_entity_get_id(po), error);
+	if (po_lines == NULL)
+		return FALSE;
 	bill_lines = find_rows(self, VENTURE_TYPE_VENDOR_BILL_LINE, "bill-id",
 		venture_entity_get_id(bill), error);
-	if (po_lines == NULL || bill_lines == NULL)
+	if (bill_lines == NULL)
 		return FALSE;
 	for (i = 0; i < po_lines->len; i++)
 	{
-		g_autoptr(VentureMoney) unit = NULL;
 		g_autoptr(VentureMoney) slice = NULL;
-		gint64 received = received_for_line(self, venture_entity_get_id(g_ptr_array_index(po_lines, i)), error);
-		if (error != NULL && *error != NULL)
-			return FALSE;
-		g_object_get(g_ptr_array_index(po_lines, i), "unit-price", &unit, NULL);
-		if (unit == NULL || received < 0)
-			return refuse(error, "three-way match needs received quantity and price");
-		slice = venture_money_multiply_int(unit, received, error);
-		if (slice == NULL)
-			return FALSE;
-		if (received_value == NULL)
-			received_value = venture_money_copy(slice);
-		else
+		OrderLine *line = g_new0(OrderLine, 1);
+		gint64 received;
+		g_ptr_array_add(lines, line);
+		line->id = venture_entity_get_id(g_ptr_array_index(po_lines, i));
+		received = received_for_line(self, line->id, &local);
+		if (local != NULL)
 		{
-			VentureMoney *next = venture_money_add(received_value, slice, error);
-			if (next == NULL)
+			g_propagate_error(error, g_steal_pointer(&local));
+			return FALSE;
+		}
+		g_object_get(g_ptr_array_index(po_lines, i), "unit-price", &line->unit, NULL);
+		if (line->unit == NULL || received < 0 || received > G_MAXINT64 / 1000)
+			return refuse(error, "three-way match needs received quantity and price");
+		line->received_milli = received * 1000;
+		slice = venture_money_multiply_int(line->unit, received, error);
+		if (slice == NULL || !add_to(&received_value, slice, error))
+			return FALSE;
+	}
+	others = other_bills(self, po, lines, venture_entity_get_id(bill), error);
+	if (others == NULL)
+		return FALSE;
+	g_hash_table_iter_init(&iter, others);
+	while (g_hash_table_iter_next(&iter, NULL, &value))
+	{
+		g_autoptr(GPtrArray) rows = find_rows(self, VENTURE_TYPE_VENDOR_BILL_LINE, "bill-id",
+			venture_entity_get_id(value), error);
+		gboolean ours = get_id(value, "purchase-order-id") == venture_entity_get_id(po);
+		if (rows == NULL)
+			return FALSE;
+		for (i = 0; i < rows->len; i++)
+		{
+			VentureEntity *row = g_ptr_array_index(rows, i);
+			gint64 line_id = get_id(row, "purchase-order-line-id");
+			OrderLine *line = order_line(lines, line_id);
+			g_autoptr(VentureMoney) amount = NULL;
+			/* A bill may cover several orders: only its lines for this
+			 * one count, and lines naming no order when the bill does. */
+			if (line == NULL && (line_id != 0 || !ours))
+				continue;
+			/* A quantity we cannot read leaves nothing certain to bill. */
+			if (line != NULL)
+			{
+				gint64 milli = billed_milli(row);
+				line->billed_milli = milli < 0 || line->billed_milli > G_MAXINT64 - milli ?
+					G_MAXINT64 : line->billed_milli + milli;
+			}
+			amount = venture_vendor_bill_line_get_amount(VENTURE_VENDOR_BILL_LINE(row), error);
+			if (amount == NULL || !add_to(&billed_value, amount, error))
 				return FALSE;
-			venture_money_free(received_value);
-			received_value = next;
 		}
 	}
 	for (i = 0; i < bill_lines->len; i++)
 	{
-		g_autoptr(VentureMoney) amount = venture_vendor_bill_line_get_amount(
-			g_ptr_array_index(bill_lines, i), error);
-		gint64 po_line_id = 0;
-		if (amount == NULL)
+		VentureEntity *row = g_ptr_array_index(bill_lines, i);
+		gint64 line_id = get_id(row, "purchase-order-line-id");
+		OrderLine *line = order_line(lines, line_id);
+		g_autoptr(VentureMoney) amount = venture_vendor_bill_line_get_amount(VENTURE_VENDOR_BILL_LINE(row), error);
+		g_autoptr(VentureMoney) expected = NULL;
+		gint64 milli;
+		if (amount == NULL || !add_to(&billed_value, amount, error))
 			return FALSE;
-		if (g_object_class_find_property(G_OBJECT_GET_CLASS(g_ptr_array_index(bill_lines, i)),
-			"purchase-order-line-id") != NULL)
-			po_line_id = get_id(g_ptr_array_index(bill_lines, i), "purchase-order-line-id");
-		if (po_line_id != 0)
-		{
-			gint64 received = received_for_line(self, po_line_id, error);
-			g_autofree gchar *qty = NULL;
-			gint64 billed_milli = 0;
-			const gchar *p;
-			gint64 numerator = 0;
-			gint64 denominator = 1;
-			guint decimals = 0;
-			gboolean point = FALSE;
-			gboolean digit = FALSE;
-			g_object_get(g_ptr_array_index(bill_lines, i), "quantity", &qty, NULL);
-			for (p = qty != NULL ? qty : ""; *p != '\0'; p++)
-			{
-				if (*p == '.' && !point)
-				{
-					point = TRUE;
-					continue;
-				}
-				if (!g_ascii_isdigit(*p) || numerator > (G_MAXINT64 - (*p - '0')) / 10)
-				{
-					digit = FALSE;
-					break;
-				}
-				digit = TRUE;
-				numerator = numerator * 10 + (*p - '0');
-				if (point)
-				{
-					if (++decimals > 3)
-					{
-						digit = FALSE;
-						break;
-					}
-					denominator *= 10;
-				}
-			}
-			if (digit && denominator > 0 && 1000 % denominator == 0)
-				billed_milli = numerator * (1000 / denominator);
-			if (billed_milli > received * 1000)
-				return TRUE;
-		}
-		if (billed_value == NULL)
-			billed_value = g_steal_pointer(&amount);
-		else
-		{
-			VentureMoney *next = venture_money_add(billed_value, amount, error);
-			if (next == NULL)
-				return FALSE;
-			venture_money_free(billed_value);
-			billed_value = next;
-		}
+		if (line_id == 0)
+			continue;
+		/* A line for goods another order bought cannot be matched here. */
+		if (line == NULL)
+			return TRUE;
+		milli = billed_milli(row);
+		if (!claim_quantity(line, milli))
+			return TRUE;
+		expected = venture_money_multiply_rational(line->unit, milli, 1000, error);
+		if (expected == NULL || !add_to(&ordered_value, expected, error) || !add_to(&linked_value, amount, error))
+			return FALSE;
 	}
 	if (received_value == NULL || billed_value == NULL)
 		return TRUE;
-	if (error != NULL && *error != NULL)
-		return FALSE;
-	if (!within_tolerance(received_value, billed_value, tolerance, error))
+	if (linked_value != NULL && !within_tolerance(ordered_value, linked_value, tolerance, &local))
+		goto out;
+	/* Less than the received value is part of the delivery; more never is. */
 	{
-		if (error != NULL && *error != NULL)
+		g_autoptr(VentureMoney) left = venture_money_subtract(received_value, billed_value, error);
+		if (left == NULL)
 			return FALSE;
-		*matched = FALSE;
-		return TRUE;
+		*matched = (linked_value != NULL && venture_money_get_amount(left) >= 0) ||
+			within_tolerance(received_value, billed_value, tolerance, &local);
 	}
-	*matched = TRUE;
+out:
+	if (local != NULL)
+	{
+		*matched = FALSE;
+		g_propagate_error(error, g_steal_pointer(&local));
+		return FALSE;
+	}
 	return TRUE;
 }
 
@@ -602,10 +760,22 @@ venture_purchasing_check_bill_approval(VentureDatabase *database, VentureEntity 
 	if (po == NULL)
 		return error != NULL && *error != NULL ? FALSE : TRUE;
 	g_object_get(po, "match-status", &match, "match-exception", &exception, NULL);
-	if (g_strcmp0(match, "matched") == 0)
-		return TRUE;
+	/* The order remembers one result, that of the bill matched last. It
+	 * says nothing about any other bill, however good it was. */
+	if (get_id(po, "vendor-bill-id") != 0 && get_id(po, "vendor-bill-id") != venture_entity_get_id(bill))
+		return refuse(error, "match the supplier bill to the purchase order before approval; its last match was for another bill");
 	if (g_strcmp0(match, "exception") == 0 && exception)
 		return TRUE;
+	if (g_strcmp0(match, "matched") == 0)
+	{
+		VenturePurchasingService *self = venture_purchasing_service_get(database);
+		gboolean matched = FALSE;
+		/* Goods may have gone back, and other bills may have come in,
+		 * since the match: approval is what makes the money owed. */
+		if (!match_result(self, po, bill, &matched, error))
+			return FALSE;
+		return matched ? TRUE : refuse(error, "three-way match no longer holds; match the bill again");
+	}
 	if (g_strcmp0(match, "mismatch") == 0)
 		return refuse(error, "three-way match failed; approve a match exception first");
 	return refuse(error, "match the supplier bill to the purchase order before approval");

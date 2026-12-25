@@ -79,22 +79,25 @@ teardown(Fixture *f, gconstpointer data)
 }
 
 static VentureEntity *
-accepted_quote_mode(Fixture *f, const gchar *mode)
+accepted_quote_priced(Fixture *f, const gchar *mode, const gchar *price)
 {
 	g_autoptr(VentureEntity) quote = VENTURE_ENTITY(venture_quote_new());
 	g_autoptr(VentureEntity) line = VENTURE_ENTITY(venture_quote_line_new());
 	g_autoptr(VentureEntity) action = VENTURE_ENTITY(venture_quote_action_new());
 	g_autoptr(GError) error = NULL;
+	g_autofree gchar *number = NULL;
 	VentureActor actor;
 	actor_init(&actor);
+	/* One database may hold several contracts. */
+	number = g_strdup_printf("Q-%s", price);
 	venture_entity_set_organization_id(quote, f->org);
-	g_object_set(quote, "number", "Q-1", "company-id", f->company, "currency", "USD",
+	g_object_set(quote, "number", number, "company-id", f->company, "currency", "USD",
 		"billing-mode", mode, NULL);
 	save(f, quote);
 	venture_entity_set_organization_id(line, f->org);
 	g_object_set(line, "quote-id", venture_entity_get_id(quote), "description", "Contract",
 		"quantity", (gint64)1, NULL);
-	g_assert_true(venture_entity_set_field_from_string(line, "unit-price", "1000 USD", NULL));
+	g_assert_true(venture_entity_set_field_from_string(line, "unit-price", price, NULL));
 	save(f, line);
 	{
 		gint64 qid = venture_entity_get_id(quote);
@@ -118,6 +121,12 @@ accepted_quote_mode(Fixture *f, const gchar *mode)
 		action, "manual", NULL, &actor, &error));
 	g_assert_no_error(error);
 	return venture_database_get(f->db, VENTURE_TYPE_QUOTE, venture_entity_get_id(quote), NULL);
+}
+
+static VentureEntity *
+accepted_quote_mode(Fixture *f, const gchar *mode)
+{
+	return accepted_quote_priced(f, mode, "1000 USD");
 }
 
 static VentureEntity *
@@ -438,6 +447,92 @@ test_invoice_calendar_zone(Fixture *f, gconstpointer data)
 	g_assert_no_error(error); g_assert_nonnull(balance); g_assert_true(venture_money_is_zero(balance));
 }
 
+static gint64
+bill_percent(Fixture *f, VentureEntity *quote, gint64 percent, gint64 *invoice_id)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureEntity) invoice = NULL;
+	g_autoptr(VentureMoney) balance = NULL;
+	VentureActor actor;
+	actor_init(&actor);
+	invoice = venture_progress_service_invoice(venture_progress_service_get(f->db), VENTURE_QUOTE(quote), percent, NULL, &actor, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(invoice);
+	balance = venture_settlement_service_invoice_balance(venture_settlement_service_get(f->db),
+		venture_entity_get_id(invoice), NULL, &error);
+	g_assert_no_error(error);
+	if (invoice_id != NULL)
+		*invoice_id = venture_entity_get_id(invoice);
+	return venture_money_get_amount(balance);
+}
+
+static gint64
+unbilled(Fixture *f, VentureEntity *quote)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureMoney) remaining = venture_progress_service_remaining(venture_progress_service_get(f->db),
+		VENTURE_QUOTE(quote), &error);
+	g_assert_no_error(error);
+	return venture_money_get_amount(remaining);
+}
+
+static void
+void_invoice(Fixture *f, gint64 id)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GDateTime) now = g_date_time_new_now_utc();
+	g_autoptr(VentureEntity) invoice = venture_database_get(f->db, VENTURE_TYPE_INVOICE, id, NULL);
+	g_assert_true(venture_settlement_service_transition(venture_settlement_service_get(f->db),
+		VENTURE_INVOICE(invoice), "void", now, NULL, &error));
+	g_assert_no_error(error);
+}
+
+/* Percentages that make 100 bill the total to the cent, whichever way the
+ * halves fall: 100.03 refused its second half, 100.01 kept a cent back. */
+static void
+test_percent_sums(Fixture *f, gconstpointer data)
+{
+	const struct
+	{
+		const gchar *price;
+		gint64 total;
+		gint64 parts[5];
+	} cases[] = {
+		{ "100.03 USD", 10003, { 50, 50, 0 } },
+		{ "100.01 USD", 10001, { 50, 50, 0 } },
+		{ "0.05 USD", 5, { 50, 50, 0 } },
+		{ "99.99 USD", 9999, { 33, 33, 34, 0 } },
+		{ "33.33 USD", 3333, { 25, 25, 25, 25, 0 } },
+	};
+	guint i, j;
+	(void)data;
+	for (i = 0; i < G_N_ELEMENTS(cases); i++)
+	{
+		g_autoptr(VentureEntity) quote = accepted_quote_priced(f, "progress", cases[i].price);
+		gint64 sum = 0;
+		for (j = 0; cases[i].parts[j] != 0; j++)
+			sum += bill_percent(f, quote, cases[i].parts[j], NULL);
+		g_assert_cmpint(sum, ==, cases[i].total);
+		g_assert_cmpint(unbilled(f, quote), ==, 0);
+	}
+}
+
+/* A voided slice is contract value to bill again, and its row stays. */
+static void
+test_void_frees_contract(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureEntity) quote = accepted_quote_priced(f, "progress", "100.03 USD");
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_PROGRESS_BILLING);
+	gint64 first = 0;
+	(void)data;
+	bill_percent(f, quote, 50, &first);
+	void_invoice(f, first);
+	g_assert_cmpint(unbilled(f, quote), ==, 10003);
+	g_assert_cmpint(bill_percent(f, quote, 50, NULL) + bill_percent(f, quote, 50, NULL), ==, 10003);
+	g_assert_cmpint(unbilled(f, quote), ==, 0);
+	g_assert_cmpint(venture_database_count(f->db, query, NULL), ==, 3);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -452,5 +547,7 @@ main(int argc, char **argv)
 	g_test_add("/progress/retainer", Fixture, NULL, setup, test_retainer_then_release, teardown);
 	g_test_add("/progress/retention", Fixture, NULL, setup, test_retention_hold_and_release, teardown);
 	g_test_add("/progress/generic-write", Fixture, NULL, setup, test_generic_write_refused, teardown);
+	g_test_add("/progress/percent-sums", Fixture, NULL, setup, test_percent_sums, teardown);
+	g_test_add("/progress/void-frees-contract", Fixture, NULL, setup, test_void_frees_contract, teardown);
 	return g_test_run();
 }

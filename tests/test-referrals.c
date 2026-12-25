@@ -533,6 +533,49 @@ test_referred_once(Fixture *f, gconstpointer data)
 	refused(f, again, "already recorded as referred");
 }
 
+/* Deleting a rewarded referral does not open a second reward for the same
+ * customer, recorded by lead or by hand. A person may still give one. */
+static void
+test_deleted_not_paid_again(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureEntity) p = program(f, VENTURE_REFERRAL_REWARD_CREDIT, "25 USD");
+	g_autoptr(VentureEntity) acme = company(f, "Acme");
+	g_autoptr(VentureEntity) code = code_for(f, acme);
+	g_autofree gchar *raw = text(code, "code");
+	g_autoptr(VentureEntity) referred = lead(f, "Bea Works", "bea@example.com", raw);
+	g_autoptr(VentureEntity) converted = convert(f, referred);
+	guint i;
+	(void)data; (void)p;
+	{
+		g_autoptr(VentureEntity) referral = referral_of(f, referred);
+		g_autoptr(GError) error = NULL;
+		g_assert_true(venture_database_delete(f->db, referral, NULL, &error));
+		g_assert_no_error(error);
+	}
+	for (i = 0; i < 2; i++)
+	{
+		g_autoptr(VentureEntity) again = record(f, "referral");
+		g_autoptr(VentureEntity) reward = NULL;
+		g_autoptr(GPtrArray) credits = NULL;
+		g_autoptr(GError) error = NULL;
+		g_autofree gchar *why = NULL;
+		if (i == 0)
+			g_object_set(again, "code-id", venture_entity_get_id(code), "lead-id", venture_entity_get_id(referred), NULL);
+		else
+			g_object_set(again, "code-id", venture_entity_get_id(code),
+				"company-id", number(converted, "converted-company-id"), "status", VENTURE_REFERRAL_WON, NULL);
+		save(f, again);
+		reward = reward_of(f, again);
+		g_assert_cmpint(choice(reward, "status"), ==, VENTURE_REFERRAL_REWARD_FAILED);
+		why = text(reward, "failure");
+		g_assert_nonnull(strstr(why, "already rewarded"));
+		credits = rows(f, "customer_credit", "customer-id", venture_entity_get_id(acme));
+		g_assert_cmpuint(credits->len, ==, 1);
+		g_assert_true(venture_database_delete(f->db, again, NULL, &error));
+		g_assert_no_error(error);
+	}
+}
+
 /* A reward that cannot be given does not undo winning the customer. It is
  * recorded with the reason, and given once the cause is fixed -- once. */
 static void
@@ -861,6 +904,7 @@ main(int argc, char **argv)
 	g_test_add_data_func("/referrals/upgrade-sqlite", "sqlite", test_upgrade);
 	g_test_add_data_func("/referrals/upgrade-postgresql", "postgresql", test_upgrade);
 #define ADD(path, fn) g_test_add(path, Fixture, NULL, setup, fn, teardown)
+	ADD("/referrals/deleted-not-paid-again", test_deleted_not_paid_again);
 	ADD("/referrals/code", test_code);
 	ADD("/referrals/lead-attributed", test_lead_attributed);
 	ADD("/referrals/status-follows", test_status_follows);

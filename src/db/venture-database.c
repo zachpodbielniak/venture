@@ -4220,6 +4220,7 @@ database_save_unwrapped(VentureDatabase *self, VentureEntity *entity,
 
 	/* Validation happens before anything is written, never after: a
 	 * half-written invalid record is worse than a rejected one. */
+	venture_custom_fields_derive_key(entity);
 	if (!venture_entity_validate(entity, error))
 		return FALSE;
 	if (!venture_custom_fields_validate(self, entity, error))
@@ -4557,6 +4558,40 @@ venture_database_get(
 
 	if (!venture_access_policy_check_read(venture_database_get_access_policy(self), g_ptr_array_index(entities, 0), error)) return NULL;
 	return g_object_ref(g_ptr_array_index(entities, 0));
+}
+
+VentureEntity *
+venture_database_get_existing(
+	VentureDatabase	 *self,
+	GType		  entity_type,
+	gint64		  id,
+	GError		**error
+){
+	g_autoptr(VentureEntity) prototype = NULL;
+	g_autoptr(GError) local_error = NULL;
+	VentureEntity *entity;
+
+	entity = venture_database_get(self, entity_type, id, &local_error);
+
+	if (NULL != entity)
+		return entity;
+
+	/* A read that failed or was refused says so already; only an absent
+	 * row comes back with nothing to say. */
+	if (NULL != local_error)
+	{
+		g_propagate_error(error, g_steal_pointer(&local_error));
+		return NULL;
+	}
+
+	g_return_val_if_fail(g_type_is_a(entity_type, VENTURE_TYPE_ENTITY), NULL);
+
+	prototype = g_object_new(entity_type, NULL);
+	g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND,
+	            "There is no %s with id %" G_GINT64_FORMAT,
+	            venture_entity_get_entity_name(prototype), id);
+
+	return NULL;
 }
 
 VentureEntity *
@@ -4938,6 +4973,7 @@ venture_database_restore(
 	g_object_set(entity, "deleted-at", NULL, NULL);
 
 	expected_version = venture_entity_get_version(entity);
+	venture_database_stamp_actor(entity, actor, FALSE);
 	venture_entity_touch(entity);
 
 	if (!venture_database_update(self, entity, expected_version, error))
@@ -5671,6 +5707,7 @@ venture_database_get_action_registry(VentureDatabase *self)
 		venture_jobs_actions_register(self);
 		venture_close_actions_register(self);
 		venture_tags_actions_register(self);
+		venture_work_actions_register(self);
 	}
 	return self->actions;
 }

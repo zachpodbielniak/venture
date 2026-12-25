@@ -154,6 +154,76 @@ test_page_follows_pick(Fixture *f, gconstpointer data)
 	g_assert_null(strstr(page, "$100.00"));
 }
 
+/* Every module on, the opt-in ones too, so their reports are registered. */
+static void
+set_up_every_module(Fixture *f, gconstpointer data)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureModuleRegistry) modules = venture_module_registry_new();
+	g_auto(GStrv) names = NULL;
+	guint i;
+	(void)data;
+	venture_module_registry_register_builtins(modules);
+	names = venture_module_registry_list_names(modules);
+	f->config = venture_config_new();
+	for (i = 0; names[i] != NULL; i++)
+		venture_config_set_module_enabled(f->config, names[i], TRUE);
+	f->database = venture_database_new("sqlite://:memory:", &error);
+	g_assert_no_error(error);
+	f->context = venture_context_new(f->config, f->database);
+	g_assert_true(venture_database_migrate(f->database, venture_entity_registry_get_default(), &error));
+	g_assert_no_error(error);
+	f->first = venture_context_get_default_organization_id(f->context);
+	sale(f, f->first, "100.00 USD");
+}
+
+static void
+tear_down_every_module(Fixture *f, gconstpointer data)
+{
+	(void)data;
+	g_clear_object(&f->context);
+	g_clear_object(&f->database);
+	g_clear_object(&f->config);
+}
+
+/*
+ * The "all" period has no start and no end. Every registered report must
+ * take it: an answer, or a refusal that says why, never a NULL date handed
+ * to GDateTime (a critical, which GTest makes fatal, and then a report of
+ * nothing). A new report that reads the bounds unguarded fails here.
+ */
+static void
+test_every_report_takes_all(Fixture *f, gconstpointer data)
+{
+	g_autoptr(GPtrArray) reports = venture_report_registry_list(venture_context_get_report_registry(f->context));
+	g_autoptr(VentureDateRange) all = venture_date_range_new_all_time();
+	guint i, answered = 0;
+	(void)data;
+	g_assert_cmpuint(reports->len, >, 50);
+	for (i = 0; i < reports->len; i++)
+	{
+		VentureReport *report = g_ptr_array_index(reports, i);
+		g_autoptr(JsonObject) options = json_object_new();
+		g_autoptr(VentureReportResult) result = NULL;
+		g_autoptr(GError) error = NULL;
+		json_object_set_int_member(options, "organization_id", f->first);
+		result = venture_report_generate(report, f->context, all, options, &error);
+		if (result != NULL)
+		{
+			g_assert_no_error(error);
+			answered++;
+			continue;
+		}
+		/* A report of one record (bank_reconciliation) finds none here. */
+		g_test_message("%s: %s", venture_report_get_name(report), error != NULL ? error->message : "no such record");
+		if (error == NULL)
+			continue;
+		g_assert_true(error->domain == VENTURE_ERROR);
+		g_assert_cmpint(error->code, !=, VENTURE_ERROR_DATABASE);
+	}
+	g_assert_cmpuint(answered, >, 50);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -161,5 +231,6 @@ main(int argc, char **argv)
 	venture_entity_registry_register_builtins(venture_entity_registry_get_default());
 	g_test_add("/report-scope/api-follows-pick", Fixture, NULL, set_up, test_api_follows_pick, tear_down);
 	g_test_add("/report-scope/page-follows-pick", Fixture, NULL, set_up, test_page_follows_pick, tear_down);
+	g_test_add("/report-scope/every-report-takes-all", Fixture, NULL, set_up_every_module, test_every_report_takes_all, tear_down_every_module);
 	return g_test_run();
 }

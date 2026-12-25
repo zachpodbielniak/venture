@@ -186,6 +186,12 @@ order the data flows.
 - **Sensitive fields** (`VENTURE_COLUMN_FLAG_SENSITIVE`) must never reach a
   response, a log line, a form or the AI. A URI carrying a password gets
   `venture_string_redact_uri()` before it is shown anywhere.
+- **A field name a caller typed goes through
+  `venture_query_check_caller_field()`** before it reaches
+  `venture_query_add_filter()`, `_add_order()` or `_set_date_range()`.
+  Those take sensitive fields, because the server finds tokens by hash;
+  a caller's comparison on one reads it a guess at a time. The JSON and
+  query-string parsers call it already.
 - **A request body is wiped, never truncated.** It is where passwords
   arrive. Release a request `SoupMessageBody` with
   `htmx_secret_wipe_message_body()`, not `soup_message_body_truncate()`,
@@ -720,6 +726,12 @@ threads (`server.read_workers`, 4; 0 keeps everything on the main thread).
 `update`, `delete`, `restore`, `describe`, `report`, `health`, with the type
 as an argument. A record type added today already works, and no subcommand
 should ever be added per type.
+
+An argument is either in the request or refused, exit 2 and nothing sent.
+What each command takes -- words, `name=value` pairs, its own flags -- is
+its row in `venture_cli_shapes` (`src/cli/venture-cli-arguments.inc`); a
+command without one does not run, and a loop that skips an argument it does
+not know reports success for a change nobody made.
 
 **The agent-facing guide is the skill in `skills/venture/`, invoked as
 `/venture`, and it is maintained with the code.** `SKILL.md` orients (what
@@ -1520,7 +1532,7 @@ than one that fails.
   There is no retry: a retry that is not idempotent at the far end is
   worse than a gap, and the delivery id is what lets a receiver decide.
 - **`webhook` is owner-only and `webhook_delivery` refuses writes**, via
-  `venture_web_require_for_type()` and `venture_web_type_accepts_writes()`.
+  `venture_web_require_for_type()` and `venture_entity_type_accepts_writes()`.
   The row names the host this install's data is posted to and holds the
   secret; the delivery is evidence. The assistant is given no webhook tool
   at all, exactly as it is given no way to read a forge token.
@@ -1801,6 +1813,9 @@ than one that fails.
   `venture_database_save()` now turns a FALSE with no error into
   `VENTURE_ERROR_FAILED` naming the record, plus a `g_warning` -- fatal in
   tests, so the check that did it is found; `/record-view/save-refusal-says-why`.
+  Where the row must exist and the caller reads `error->message`, call
+  `venture_database_get_existing()`: it sets `VENTURE_ERROR_NOT_FOUND`. Reading
+  the message after a plain `get()` crashed the server on a missing ticket.
 - **"Attention of" is a flag, not a check in a handler.**
   `VENTURE_COLUMN_FLAG_SAME_PARENT` on a reference makes the save refuse a
   target under another parent and the form narrow its options; the parent
@@ -1914,7 +1929,7 @@ than one that fails.
   never edit one. Reading and writing are the record's read; a refusal is
   NOT_FOUND. Viewers comment without a proposal -- `role_proposes()`
   excludes comments, and the generic routes refuse the type (writes via
-  `venture_web_type_accepts_writes()`, reads owner-only via
+  `venture_entity_type_accepts_writes()`, reads owner-only via
   `venture_web_require_for_type()`), because an approved comment would be
   posted under the approver's name. A read-only token stays read-only.
 - **A mention is only somebody who may read the record.**

@@ -78,6 +78,14 @@ An issue, a transfer and a return refuse a unit with no cost layer.
 The exception is an item with =allow_negative=. A craft uses those units last,
 at no cost.
 
+** Stock an invoice's void returns
+
+Issuing an invoice for a stocked product takes the units out on the invoice's own date. The =inventory_txn= row it writes names the invoice (=invoice-id=) and the engine movement (=stock-movement-id=); both are set by the service, and a count typed in by hand cannot carry them.
+
+Voiding the invoice posts one =sale-return= movement for each lot the units came out of. The engine never gives units back to a used lot, so each makes a new lot with the old one's place, expiry, cost and purchase date: first in, first out uses the returned units when it would have used them before, and selling them again costs the same. Among lots bought at the same instant the older lot goes first. The cost of goods sold journals of the issue are reversed exactly. Because the returned lot keeps its purchase date, a valuation as of a day between the sale and the void counts the returned units as well.
+
+Invoices issued before movements carried these names are matched when they are voided, by the transaction that issued them. Invoices voided before this rule existed keep their units out of stock; count the item to correct the quantity.
+
 ** Upgrading a database
 
 Startup brings each inventory item that has no engine item into the

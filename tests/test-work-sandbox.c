@@ -17,6 +17,7 @@
 #include <glib.h>
 #include <glib/gstdio.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "venture-test-util.h"
 
@@ -427,6 +428,126 @@ test_sandbox_tools_confine_their_arguments(
 #undef RUN
 }
 
+/* Puts a file into the workspace, directories and all. */
+static void
+plant(
+	Fixture		*fixture,
+	const gchar	*path
+){
+	g_autofree gchar *full = g_build_filename(fixture->root, path, NULL);
+	g_autofree gchar *parent = g_path_get_dirname(full);
+
+	g_assert_cmpint(g_mkdir_with_parents(parent, 0755), ==, 0);
+	g_assert_true(g_file_set_contents(full, "needle\n", -1, NULL));
+}
+
+/*
+ * A repository's own storage is refused under every name that reaches it.
+ *
+ * What breaks if this regresses: .git/config names programs, and the git
+ * that commits a run's work, or the operator's next `git status`, runs
+ * them. The workspace being writable is the point of it; this part is not.
+ */
+static void
+test_sandbox_refuses_repository_storage(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	static const gchar *const refused[] = {
+		".git", ".git/config", ".GIT/config", ".Git/hooks/pre-commit",
+		"./.git/config", "src/../.git/config", ".git//config",
+		".git/../hello.txt", "src/.git", "src/.git/config",
+		"linked/config", "to-config", "deps/thing/.git",
+		/* A submodule's, a worktree's and a bare repository, none of
+		 * them under a directory called .git. */
+		"store/config", "store/hooks/post-checkout", "store/new",
+		"worktree/config", "bare.git/config", "bare.git",
+		/* And the file that would turn a directory into one. */
+		"almost/HEAD"
+	};
+	static const gchar *const allowed[] = {
+		".gitignore", ".gitattributes", ".github/workflow.yml", "src/git",
+		"almost/objects/list", "refs/HEAD", "src/legit/config"
+	};
+	g_autoptr(AiToolExecutor) executor = NULL;
+	guint i;
+
+	(void)user_data;
+
+	plant(fixture, ".git/config");
+	plant(fixture, ".git/hooks/pre-commit");
+	plant(fixture, "deps/thing/.git");
+	plant(fixture, "store/HEAD");
+	plant(fixture, "store/config");
+	plant(fixture, "store/objects/x");
+	plant(fixture, "store/refs/x");
+	plant(fixture, "store/hooks/x");
+	plant(fixture, "worktree/HEAD");
+	plant(fixture, "worktree/commondir");
+	plant(fixture, "worktree/config");
+	plant(fixture, "bare.git/HEAD");
+	plant(fixture, "bare.git/objects/x");
+	plant(fixture, "bare.git/refs/x");
+	plant(fixture, "almost/objects/list");
+	plant(fixture, "almost/refs/list");
+	plant(fixture, "refs/other");
+	plant(fixture, "src/legit/config");
+	plant(fixture, ".github/workflow.yml");
+	{
+		g_autofree gchar *link = g_build_filename(fixture->root, "linked", NULL);
+		g_autofree gchar *file = g_build_filename(fixture->root, "to-config", NULL);
+
+		g_assert_cmpint(symlink(".git", link), ==, 0);
+		g_assert_cmpint(symlink(".git/config", file), ==, 0);
+	}
+
+	for (i = 0; i < G_N_ELEMENTS(refused); i++)
+	{
+		g_autoptr(GError) error = NULL;
+		g_autofree gchar *path = venture_work_tools_resolve(fixture->root,
+			refused[i], FALSE, &error);
+
+		if (NULL != path)
+			g_error("\"%s\" was allowed, as %s", refused[i], path);
+		g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_PERMISSION_DENIED);
+	}
+	for (i = 0; i < G_N_ELEMENTS(allowed); i++)
+	{
+		g_autoptr(GError) error = NULL;
+		g_autofree gchar *path = venture_work_tools_resolve(fixture->root,
+			allowed[i], FALSE, &error);
+
+		g_assert_no_error(error);
+		g_assert_nonnull(path);
+	}
+
+	/* A workspace that is itself a repository's storage has nothing in it
+	 * for an agent. */
+	{
+		g_autofree gchar *root = g_build_filename(fixture->root, "store", NULL);
+		g_autoptr(GError) error = NULL;
+
+		g_assert_null(venture_work_tools_resolve(root, "config", TRUE, &error));
+		g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_PERMISSION_DENIED);
+	}
+
+	/* The tools that walk do not show what the others refuse. */
+	executor = ai_tool_executor_new_empty();
+	venture_work_tools_register(executor, fixture->root);
+	{
+		g_autoptr(AiToolUse) grep = ai_tool_use_new_from_json_string("1",
+			"grep", "{\"text\":\"needle\"}");
+		g_autofree gchar *found = ai_tool_executor_execute(executor, grep,
+		                                                   NULL, NULL);
+
+		g_assert_nonnull(found);
+		g_assert_nonnull(strstr(found, "src/legit/config"));
+		g_assert_null(strstr(found, ".git/config"));
+		g_assert_null(strstr(found, "store/config"));
+		g_assert_null(strstr(found, "worktree/config"));
+	}
+}
+
 int
 main(
 	int	  argc,
@@ -438,6 +559,8 @@ main(
 	g_test_add(path, Fixture, NULL, fixture_set_up, func, fixture_tear_down)
 
 	ADD("/work-sandbox/allows-paths-inside", test_sandbox_allows_paths_inside);
+	ADD("/work-sandbox/refuses-repository-storage",
+	    test_sandbox_refuses_repository_storage);
 	ADD("/work-sandbox/refuses-paths-outside",
 	    test_sandbox_refuses_paths_outside);
 	ADD("/work-sandbox/refuses-a-sibling-with-a-shared-prefix",

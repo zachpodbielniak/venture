@@ -12,7 +12,7 @@ number(VentureEntity *row, const gchar *field)
 static gboolean
 live_reference(VentureDatabase *db, GType type, gint64 id, gint64 org, GError **error)
 {
-	g_autoptr(VentureEntity) row = venture_database_get(db, type, id, error);
+	g_autoptr(VentureEntity) row = venture_database_get_existing(db, type, id, error);
 	if (NULL == row)
 		return FALSE;
 	if (venture_entity_is_deleted(row) || venture_entity_get_organization_id(row) != org)

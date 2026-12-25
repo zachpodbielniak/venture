@@ -2765,7 +2765,7 @@ venture_factory_deploy_release(
 		return NULL;
 	}
 
-	environment = venture_database_get(database, VENTURE_TYPE_ENVIRONMENT,
+	environment = venture_database_get_existing(database, VENTURE_TYPE_ENVIRONMENT,
 	                                   environment_id, error);
 
 	if (NULL == environment)

@@ -1013,7 +1013,8 @@ venture_sequence_delivery_eligible(VentureDatabase *database, VentureEntity *del
 
 static gboolean
 execute_step(VentureSequenceService *self, VentureEntity *row, VentureEntity *sequence, VentureEntity *step,
-	GDateTime *scheduled, GDateTime *as_of, const VentureActor *actor, gboolean *failed, GError **error)
+	GDateTime *scheduled, GDateTime *as_of, const VentureActor *actor, const gchar *refusal,
+	gboolean *failed, gchar **refused, GError **error)
 {
 	g_autoptr(VentureEntity) delivery = new_delivery(row, step, scheduled, as_of);
 	g_autoptr(GPtrArray) urls = g_ptr_array_new_with_free_func(g_free);
@@ -1033,6 +1034,14 @@ execute_step(VentureSequenceService *self, VentureEntity *row, VentureEntity *se
 	gint64 org = venture_entity_get_organization_id(row);
 	gint channel = choice(step, "channel");
 	*failed = FALSE;
+	if (refusal != NULL)
+	{
+		/* The outbox already refused this message: keep the reason as the
+		 * step's outcome instead of asking again. */
+		*failed = TRUE;
+		g_object_set(delivery, "state", 2, "error", refusal, NULL);
+		return persist(self, delivery, actor, error);
+	}
 	contact = reference(self, VENTURE_TYPE_CONTACT, number(row, "contact-id"), org, error);
 	if (contact == NULL)
 		return FALSE;
@@ -1160,7 +1169,11 @@ execute_step(VentureSequenceService *self, VentureEntity *row, VentureEntity *se
 				token = venture_sequence_tracking_token(error);
 				if (token == NULL)
 					return FALSE;
-				wrapped = venture_sequence_tracking_wrap(body, self->base_url, token, urls);
+				/* Tracking makes the body HTML, so plain words become
+				 * HTML first or their line breaks are lost. */
+				wrapped = strchr(body, '<') != NULL ? venture_sequence_tracking_links(body, self->base_url, token, urls) :
+					venture_sequence_text_to_html(body, TRUE, self->base_url, token, urls);
+				venture_sequence_tracking_append_pixel(&wrapped, self->base_url, token);
 				g_object_set(delivery, "body", wrapped, "tracking-token", token, NULL);
 			}
 		}
@@ -1169,8 +1182,10 @@ execute_step(VentureSequenceService *self, VentureEntity *row, VentureEntity *se
 	{
 		g_autofree gchar *public_body = string(delivery, "body");
 		g_autofree gchar *escaped = g_markup_escape_text(personal_form_url, -1);
+		g_autofree gchar *markup = public_body == NULL || strchr(public_body, '<') != NULL ? g_strdup(public_body) :
+			venture_sequence_text_to_html(public_body, TRUE, NULL, NULL, NULL);
 		g_autofree gchar *private_body = g_strdup_printf("%s<p><a href=\"%s\">Your personal form</a></p>",
-			public_body != NULL ? public_body : "", escaped);
+			markup != NULL ? markup : "", escaped);
 		/* Do not track this URL into the ordinary sequence_link records.
 		 * The adapter reads the private body only when actually sending. */
 		g_object_set(delivery, "private-body", private_body, NULL);
@@ -1189,7 +1204,7 @@ execute_step(VentureSequenceService *self, VentureEntity *row, VentureEntity *se
 				return FALSE;
 		}
 	}
-	return venture_sequence_mail_enqueue(self->database, delivery, actor, error);
+	return venture_sequence_mail_enqueue(self->database, delivery, actor, refused, error);
 }
 
 /* A branch's history row: what it decided, and where the journey went. */
@@ -1206,9 +1221,12 @@ record_branch(VentureSequenceService *self, VentureEntity *row, VentureEntity *s
 	return persist(self, delivery, actor, error);
 }
 
+/* One enrollment's due step. When the outbox refuses the message itself,
+ * -1 comes with the reason in @refused; the transaction is spent by then,
+ * so the caller rolls back and calls again with that reason as @refusal. */
 static gint
 run_one(VentureSequenceService *self, gint64 org, gint64 id, GDateTime *as_of,
-	const VentureActor *actor, GError **error)
+	const VentureActor *actor, const gchar *refusal, gchar **refused, GError **error)
 {
 	g_autoptr(VentureEntity) row = reference(self, VENTURE_TYPE_SEQUENCE_ENROLLMENT, id, org, error);
 	g_autoptr(VentureEntity) sequence = NULL;
@@ -1291,7 +1309,7 @@ run_one(VentureSequenceService *self, gint64 org, gint64 id, GDateTime *as_of,
 	}
 	else
 	{
-		if (!execute_step(self, row, sequence, selected, scheduled, as_of, actor, &failed, error))
+		if (!execute_step(self, row, sequence, selected, scheduled, as_of, actor, refusal, &failed, refused, error))
 			return -1;
 		target = number(selected, "then-position");
 	}
@@ -1320,6 +1338,25 @@ run_one(VentureSequenceService *self, gint64 org, gint64 id, GDateTime *as_of,
 	return persist(self, row, actor, error) ? 1 : -1;
 }
 
+/* run_one() in a transaction of its own. */
+static gint
+run_committed(VentureSequenceService *self, gint64 org, gint64 id, GDateTime *as_of,
+	const VentureActor *actor, const gchar *refusal, gchar **refused, GError **error)
+{
+	gint count;
+	if (!venture_database_begin(self->database, error))
+		return -1;
+	self->busy = TRUE;
+	count = run_one(self, org, id, as_of, actor, refusal, refused, error);
+	self->busy = FALSE;
+	if (count < 0)
+	{
+		venture_database_rollback(self->database);
+		return -1;
+	}
+	return venture_database_commit(self->database, error) ? count : -1;
+}
+
 gint
 venture_sequence_service_run_due(VentureSequenceService *self, gint64 organization_id,
 	GDateTime *as_of, const VentureActor *actor, GError **error)
@@ -1327,6 +1364,7 @@ venture_sequence_service_run_due(VentureSequenceService *self, gint64 organizati
 	g_autoptr(VentureQuery) query = NULL;
 	g_autoptr(GPtrArray) due = NULL;
 	g_autofree gchar *cutoff = NULL;
+	g_autoptr(GError) first = NULL;
 	guint i;
 	gint processed = 0;
 	g_return_val_if_fail(VENTURE_IS_SEQUENCE_SERVICE(self), -1);
@@ -1341,9 +1379,9 @@ venture_sequence_service_run_due(VentureSequenceService *self, gint64 organizati
 	 * feed makes now is due in this same sweep. */
 	if (venture_sequence_service_run_triggers(self, organization_id, as_of, actor, error) < 0)
 		return -1;
-	/* Pick up retained deliveries from installations that had no mail adapter. */
-	if (!venture_sequence_mail_recover(self->database, organization_id, as_of, actor, error))
-		return -1;
+	/* Pick up retained deliveries from installations that had no mail
+	 * adapter. One that cannot be queued holds up nobody else. */
+	(void)venture_sequence_mail_recover(self->database, organization_id, as_of, actor, &first);
 	query = venture_query_new(VENTURE_TYPE_SEQUENCE_ENROLLMENT);
 	venture_query_set_limit(query, 1000);
 	venture_query_add_filter_int(query, "organization-id", VENTURE_FILTER_OP_EQ, organization_id, NULL);
@@ -1357,20 +1395,32 @@ venture_sequence_service_run_due(VentureSequenceService *self, gint64 organizati
 		return -1;
 	for (i = 0; i < due->len; i++)
 	{
-		gint count;
-		if (!venture_database_begin(self->database, error))
-			return -1;
-		self->busy = TRUE;
-		count = run_one(self, organization_id, venture_entity_get_id(g_ptr_array_index(due, i)), as_of, actor, error);
-		self->busy = FALSE;
-		if (count < 0)
+		gint64 id = venture_entity_get_id(g_ptr_array_index(due, i));
+		g_autofree gchar *refusal = NULL;
+		g_autoptr(GError) failure = NULL;
+		gint count = run_committed(self, organization_id, id, as_of, actor, NULL, &refusal, &failure);
+		/* A message the outbox refuses will be refused every time: its
+		 * step fails with the reason and is not tried again. */
+		if (count < 0 && refusal != NULL)
 		{
-			venture_database_rollback(self->database);
-			return -1;
+			g_clear_error(&failure);
+			count = run_committed(self, organization_id, id, as_of, actor, refusal, NULL, &failure);
 		}
-		if (!venture_database_commit(self->database, error))
-			return -1;
-		processed += count;
+		if (count >= 0)
+		{
+			processed += count;
+			continue;
+		}
+		/* Anything else kept nothing and stays due, but the enrollments
+		 * after it are other people's and still run. */
+		g_message("Sequence enrollment %" G_GINT64_FORMAT " could not run: %s", id, failure != NULL ? failure->message : "unknown");
+		if (first == NULL)
+			first = g_steal_pointer(&failure);
+	}
+	if (first != NULL)
+	{
+		g_propagate_error(error, g_steal_pointer(&first));
+		return -1;
 	}
 	return processed;
 }
@@ -1524,7 +1574,8 @@ venture_sequence_service_record_click_full(VentureSequenceService *self, const g
 	}
 	if (link != NULL)
 	{
-		url = string(link, "url");
+		g_autofree gchar *stored = string(link, "url");
+		url = venture_sequence_tracking_destination(stored);
 		ok = record_hit(self, delivery, 1, position, url, user_agent, now, actor, error);
 	}
 	self->busy = FALSE;

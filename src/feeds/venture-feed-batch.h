@@ -620,9 +620,35 @@ venture_feed_batch_add_note(
 );
 
 /**
+ * venture_feed_batch_refuse_row:
+ * @self: a batch
+ * @venue_key: the venue the row was about
+ * @instrument_key: (nullable): the instrument it was about; %NULL when the
+ *   row does not say
+ *
+ * Counts a listing or figure the provider could not use, and says what it was
+ * about, before or after the venue's snapshot begins. A complete snapshot
+ * marks what it leaves out as sold out, and a row nobody could read is not a
+ * sale: what the store holds of @instrument_key stays as it was. With no key
+ * the row could have been about anything, and the snapshot no longer counts
+ * as complete.
+ *
+ * A row that says there are none left (a quantity of zero) is not refused in
+ * this sense: leave it out, and count it with
+ * venture_feed_batch_add_refused() if it is worth counting.
+ */
+void
+venture_feed_batch_refuse_row(
+	VentureFeedBatch	*self,
+	const gchar		*venue_key,
+	const gchar		*instrument_key
+);
+
+/**
  * venture_feed_batch_add_refused:
  * @self: a batch
- * @count: items the provider refused while building the batch
+ * @count: items the provider refused while building the batch, other than
+ *   those told to venture_feed_batch_refuse_row()
  */
 void
 venture_feed_batch_add_refused(

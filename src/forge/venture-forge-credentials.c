@@ -143,7 +143,7 @@ VentureForgeCredentials *venture_forge_credentials_acquire(VentureDatabase *data
 	if (forge == NULL) return NULL;
 	binding = venture_forge_settings_find(database, forge_id, error);
 	if (binding == NULL) return NULL;
-	organization = venture_database_get(database, VENTURE_TYPE_ORGANIZATION, venture_entity_get_organization_id(forge), error);
+	organization = venture_database_get_existing(database, VENTURE_TYPE_ORGANIZATION, venture_entity_get_organization_id(forge), error);
 	if (organization == NULL) return NULL;
 	g_object_get(forge, "base-url", &base, "active", &active, "kind", &kind, NULL);
 	g_object_get(organization, "active", &organization_active, NULL);

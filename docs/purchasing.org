@@ -72,13 +72,16 @@ venturectl report committed_spend all organization_id=2
 
 * Three-way match
 
-=match= links a draft =vendor_bill= to the purchase order and compares
-received value to billed value within =match-tolerance-percent=. Bill
-quantity is an exact decimal (up to three places); billing more than
-was received is a mismatch even when the money is inside the price
-tolerance. A mismatch stamps =match-status=mismatch= and bill approval
-is refused until an exception is approved. A PO-linked bill that has
-not been matched is also refused. A match (or an approved exception)
+=match= links a draft =vendor_bill= to the purchase order and compares it with what the order has received, less what its other bills already claim. Every bill on the order counts but a void or deleted one -- a draft too, or two copies of one invoice would each look right until both were paid -- whether it was linked by a match or only names the order's lines. The match holds when:
+
+- no order line is billed, over all those bills, for more than was received of it (quantities are exact decimals; a fraction finer than a thousandth is rounded up), even when the money is inside the price tolerance;
+- the bill's order lines are at the ordered price for the quantity billed, within =match-tolerance-percent= either way;
+- everything billed on the order stays within the received value, plus the tolerance;
+- a bill with no order lines brings the total billed to the received value, within the tolerance either way: it cannot show which goods it covers, so a part of the delivery needs lines that name the order's.
+
+So a delivery may be billed in parts: ten received can be billed as four and then six, each matched and approved in turn, and a further half unit is a mismatch. A line for another order's goods is a mismatch too.
+
+A mismatch stamps =match-status=mismatch= and bill approval is refused until an exception is approved. A PO-linked bill that has not been matched is also refused. The order keeps one result, for the bill named by its =vendor-bill-id=, and that result approves no other bill: match and approve one bill at a time, and match a bill again if another was matched in between. A plain match is worked out again when the bill is approved, so goods returned or bills entered since then are seen; an approved exception is not. A match (or an approved exception)
 points the bill lines at the mapped GRNI control account (role
 =grni=, else 2010) so =VenturePayablesService= still posts AP and does
 not invent a second payable journal.

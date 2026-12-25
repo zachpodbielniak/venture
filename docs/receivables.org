@@ -123,11 +123,24 @@ Customers and organizations must match. Issued invoice fields and lines,
 receipts, allocations, credits, refunds and events cannot be rewritten or
 deleted to change history. Dates cannot precede their source; invoice
 events must be entered in chronological order, so a later refund cannot
-fund an allocation in an earlier statement.
+fund an allocation in an earlier statement. Emailing the invoice is noted
+as an event too, but moves no money: a payment received before the email
+may still be entered after it.
 
 ** Changing an accepted quote
 
 An accepted quote that has to change goes back to the customer to accept again (VENTURE #661). =quote revise ID= on an accepted quote voids the invoice its acceptance issued and makes a new draft revision (=-R1=, =-R2=...) to edit, send and have accepted; the original is superseded. It is refused once money has been paid on that invoice -- correct that with a credit note -- and for a quote that started a subscription (change the subscription).
+
+** What a void gives back
+
+Voiding an invoice reverses its journal and, in the same transaction, releases everything the invoice consumed. There is one place for it, =release_dependents()= in =venture-settlement-service.c=, called for every void, whether a person asked for it, a quote was revised or an import was rolled back. An invoice carried in by a cutover took nothing here, so rolling it back gives nothing back.
+
+- *Stock.* The units go back to the shelf at exactly what they cost, dated by the void, and the cost of goods sold journals are reversed ([[file:inventory.org][Stock an invoice's void returns]]). Goods a sales order shipped stay shipped.
+- *Sales orders.* The units the invoice billed come off the order lines' =invoiced-qty=, and the order can be invoiced again ([[file:sales-orders.org][Sales orders]]).
+- *Progress billing.* The slice no longer counts against the contract ([[file:progress.org][Progress billing]]).
+- *Projects.* The time, costs and deliveries the invoice billed are unbilled work again ([[file:projects.org][Projects]]).
+
+The void's date must be in an open period: a reversal is never dated into a closed one, and the whole void is refused. A credit note is not a void. It reduces what is owed and returns none of this; goods that come back with one are a stock count or a restore.
 
 ** Every transaction in one list
 
@@ -142,7 +155,7 @@ An accepted quote that has to change goes back to the customer to accept again (
 | =transfer= | between two of the business's accounts, and its fee | moved, fee out |
 | =contribution=, =draw=, =loan_proceed=, =loan_payment= | the owner's equity and loans | in, out, in, out |
 
-Each row says what it is, who (the customer or supplier, an expense's vendor, Stripe, the owner), the amount in its own currency, the account (=A → B= for a transfer), whether a bank line is matched, who recorded it (the audit log's creator, read a batch of ids at a time), and the record it is: the page's /Open/ goes to it, the CSV and JSON carry =record_type=, =record_id= and =record= (=type/id=). Narrow it with =kind=, =account_id=, =company=, =status= (matched or unmatched) and =filter= (words in who or the details). The net is one figure per currency, never added across currencies; past the aggregate row bound the report refuses rather than cut the list. Each kind is one bounded indexed query for the period, so a year of a small business answers in well under a second.
+Each row says what it is, who (the customer or supplier, an expense's vendor, Stripe, the owner), the amount in its own currency, the account (=A → B= for a transfer), whether a bank line is matched, who recorded it (the audit log's creator, read a batch of ids at a time), and the record it is: the page's /Open/ goes to it, the CSV and JSON carry =record_type=, =record_id= and =record= (=type/id=). Narrow it with =kind=, =account_id=, =company=, =status= (matched or unmatched) and =filter= (words in who or the details). The net is one figure per currency, never added across currencies; what moved between two of the business's own accounts is listed but is no part of it (a transfer's fee is), whichever account the list is narrowed to; past the aggregate row bound the report refuses rather than cut the list. Each kind is one bounded indexed query for the period, so a year of a small business answers in well under a second.
 
 ** Payment plans
 
@@ -154,13 +167,13 @@ venturectl list invoice_installment invoice_id=42
 venturectl act invoice_installment 0 remind_due organization_id=1 dry_run=true
 #+end_src
 
-- =payment_plan= splits what is left to pay into equal parts; the last takes the minor units the division leaves, so the parts add up to the balance to the cent. 2 to 24 parts, 1 to 366 days apart, the first on =first_due= (else the invoice's due date). A sent or part-paid invoice only, one plan at a time: delete its parts to make another. Stageable.
+- =payment_plan= splits what is left to pay into equal parts; the last takes the minor units the division leaves, so the parts add up to the balance, late fees left out, to the cent. 2 to 24 parts, 1 to 366 days apart, the first on =first_due= (else the invoice's due date). A sent or part-paid invoice only, one plan at a time: delete its parts to make another. Stageable.
 - Each part is an =invoice_installment= (=position=, =due_at=, =amount= in the invoice's currency). A part made by hand is held to the same rules when written.
 - A plan is a schedule and nothing else. It posts nothing and stores no balance: what each part still owes is worked out from the invoice's balance every time (=venture_payment_plan_parts()=) -- the plan's total less the balance has been paid, and it covers the parts in order. The books, the customer's balance and every report are the invoice's as they always were.
 - =remind_due= (type-level, on =invoice_installment=) emails the invoice's customer for each part still owed that is due within three days or overdue, once per part per day (outbox key =installment:<uuid>:<day>=); a part the payments covered is skipped, and so is a customer with no email address. Run it from a schedule like the dunning sweep, then =mail deliver=. =dry_run= counts without writing.
 - Paying online pays the part due: with a plan, the customer's page lists the parts and what each still owes, and its Pay now opens Checkout for the remainder of the first part still owed rather than the whole balance (=venture_payment_plan_payable_now()=). The completed payment settles as that part; the settlement's "balance changed while the payment was pending" guard compares with what Checkout asked for, so an edit to the invoice meanwhile is still caught. A deposit the owner allows is a plan whose first part is the deposit. The invoice page draws the plan too: each part, its due date, what is paid and what is left.
 - *Late means a part is late* (VENTURE #963). Overdue reminders, late fees and the older collection notices go by the first part still owed (=venture_payment_plan_current()=): its due date, and what it still owes. A customer who pays each part on time hears nothing after the invoice's own due date and is charged no fee; a missed part is chased and charged for itself, and the next part starts its own run of steps. They used to go by the invoice's due date and whole balance, so a customer keeping to the agreement was chased and charged ([[file:dunning.org][Overdue-invoice reminders]], [[file:late-fees.org][Late fees]]).
-- A late fee added to the invoice is not part of the plan: it does not reopen a part already paid, and is owed after the last part.
+- A late fee is not part of the plan, whether it was added before the plan was made or after: it does not reopen a part already paid, and is owed after the last part.
 - The receivables aging and the customer statement still age the invoice by its own due date: they say what the invoice is, not what was agreed about paying it.
 
 Storage: migration =001087_invoice_installments=.
@@ -241,7 +254,7 @@ invoice in a foreign currency is valued into the organization's
 =default-currency= through a stored =exchange_rate= and the posting
 =VentureExchangePolicy=. A book-currency receipt against that invoice
 releases the frozen book AR and posts the difference to Exchange gain/loss
-7600. If no rate exists at issuance, the invoice and its journal stay in document currency; a later book-currency receipt is refused because no book valuation was frozen. Record the rate before issuing an invoice that needs book-currency settlement. Nothing invents a market quote. Same-currency receipts are unchanged. Every journal checks the fiscal calendar at its own
+7600. A refund of that receipt undoes it: its amount is in the invoice's currency, like the allocation it refunds; the cash that leaves is the same share of the money that came in, the receivable returns at its frozen value, and 7600 takes the difference back. No rate of the refund's day enters, and refunds in parts add up to the receipt to the last minor unit. If no rate exists at issuance, the invoice and its journal stay in document currency; a later book-currency receipt is refused because no book valuation was frozen. Record the rate before issuing an invoice that needs book-currency settlement. Nothing invents a market quote. Same-currency receipts are unchanged. Every journal checks the fiscal calendar at its own
 effective date, so a February payment can settle a January invoice after
 January closes without rewriting January.
 

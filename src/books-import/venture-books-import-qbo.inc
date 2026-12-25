@@ -30,7 +30,8 @@
  * QuickBooks sends amounts as JSON numbers. They are turned into minor
  * units once, here, by rounding to the currency's exponent -- the API
  * never carries more places than the currency has -- and everything after
- * is integer arithmetic.
+ * is integer arithmetic. A unit price is not an amount: it can be a
+ * fraction of a cent, and keeps it.
  */
 
 /* The tables a QuickBooks company becomes, and their columns. */
@@ -48,12 +49,12 @@ static const gchar *const qbo_chart_columns[] = {
 static const gchar *const qbo_party_columns[] = {
 	"Contact ID", "Display Name", "Company Name", "First Name", "Last Name", "Primary Contact ID", "EmailID",
 	"Phone", "MobilePhone", "Website", "Billing Address", "Billing City", "Billing State", "Billing Code",
-	"Billing Country", "Notes", "Opening Balance", "Payment Terms Label", NULL
+	"Billing Country", "Notes", "Opening Balance", "Payment Terms Label", "Status", NULL
 };
 static const gchar *const qbo_invoice_columns[] = {
 	"Invoice Date", "Invoice ID", "Invoice Number", "Invoice Status", "Customer ID", "Customer Name", "Due Date",
 	"Currency Code", "Total", "Balance", "Adjustment", "Adjustment Account", "Shipping Charge", "Item Name",
-	"Item Desc", "Quantity", "Item Price", "Item Total", "Item Tax Amount", "Account", "Payment Terms Label",
+	"Item Desc", "Quantity", "Item Price", "Item Gross", "Item Total", "Item Tax Amount", "Account", "Payment Terms Label",
 	"Notes", NULL
 };
 static const gchar *const qbo_payment_columns[] = {
@@ -266,6 +267,22 @@ qbo_amount_text(Qbo *qbo, gint64 minor)
 		magnitude / (guint64)qbo->scale, (gint)qbo->exponent, magnitude % (guint64)qbo->scale);
 }
 
+/* A number member with the places it has, for a unit price: QuickBooks
+ * prices to fractions of a cent (0.0125), and only the line's Amount is
+ * rounded to one. Six places are what VentureMoney holds. */
+static gchar *
+qbo_price_text(JsonObject *object, const gchar *member)
+{
+	JsonNode *node = object != NULL ? json_object_get_member(object, member) : NULL;
+	gdouble value = 0;
+	gchar *text;
+	if (node != NULL && JSON_NODE_HOLDS_VALUE(node))
+		value = json_node_get_value_type(node) == G_TYPE_STRING
+			? g_ascii_strtod(json_node_get_string(node), NULL) : json_node_get_double(node);
+	text = g_malloc(G_ASCII_DTOSTR_BUF_SIZE * 10);
+	return g_ascii_formatd(text, G_ASCII_DTOSTR_BUF_SIZE * 10, "%.6f", value);
+}
+
 /* A quantity in the planner's thousandths text. */
 static gchar *
 qbo_quantity_text(JsonObject *detail)
@@ -352,6 +369,15 @@ qbo_discount(Qbo *qbo, JsonArray *lines, const gchar **account)
 
 /* --- the chart and the people ------------------------------------------ */
 
+/* "Active", or "Inactive" for a list record QuickBooks calls deleted: it
+ * only leaves the pick lists, and its history stays. */
+static const gchar *
+qbo_status(JsonObject *object)
+{
+	return !json_object_has_member(object, "Active") || json_object_get_boolean_member(object, "Active")
+		? "Active" : "Inactive";
+}
+
 static void
 qbo_chart(Qbo *qbo)
 {
@@ -363,8 +389,6 @@ qbo_chart(Qbo *qbo)
 		JsonObject *account = json_array_get_object_element(accounts, i);
 		const gchar *name = *qbo_text(account, "FullyQualifiedName") != '\0'
 			? qbo_text(account, "FullyQualifiedName") : qbo_text(account, "Name");
-		gboolean active = !json_object_has_member(account, "Active") ||
-			json_object_get_boolean_member(account, "Active");
 		g_hash_table_insert(qbo->accounts, g_strdup(qbo_text(account, "Id")), g_strdup(name));
 		if (g_strcmp0(qbo_text(account, "AccountSubType"), "UndepositedFunds") == 0)
 			qbo->undeposited = g_hash_table_lookup(qbo->accounts, qbo_text(account, "Id"));
@@ -375,7 +399,7 @@ qbo_chart(Qbo *qbo)
 			g_hash_table_insert(qbo->roles, g_strdup(qbo_text(account, "Id")), (gpointer)"tax");
 		qbo_row(table, "Account ID", qbo_text(account, "Id"), "Account Name", name,
 			"Account Code", qbo_text(account, "AcctNum"), "Account Type", qbo_text(account, "AccountType"),
-			"Account Status", active ? "Active" : "Inactive", "Currency", qbo->currency, NULL);
+			"Account Status", qbo_status(account), "Currency", qbo->currency, NULL);
 	}
 	/* QuickBooks' account number stays in the chart's Account Code
 	 * column, which the planner does not read: the manifest's "accounts"
@@ -406,7 +430,8 @@ qbo_parties(Qbo *qbo, const gchar *entity, const gchar *file)
 			"Billing Address", qbo_text(address, "Line1"), "Billing City", qbo_text(address, "City"),
 			"Billing State", qbo_text(address, "CountrySubDivisionCode"), "Billing Code", qbo_text(address, "PostalCode"),
 			"Billing Country", qbo_text(address, "Country"), "Notes", qbo_text(party, "Notes"),
-			"Payment Terms Label", qbo_ref(party, customers ? "SalesTermRef" : "TermRef", "name"), NULL);
+			"Payment Terms Label", qbo_ref(party, customers ? "SalesTermRef" : "TermRef", "name"),
+			"Status", qbo_status(party), NULL);
 	}
 }
 
@@ -473,11 +498,11 @@ qbo_sales_document(Qbo *qbo, JsonObject *document, const gchar *id, const gchar 
 		g_autofree gchar *price = NULL;
 		g_autofree gchar *tax_text = qbo_amount_text(qbo, i == 0 ? tax : 0);
 		discount_left -= take;
-		/* The planner prices quantity times rate; QuickBooks' Amount is
-		 * already that, so the rate is derived from it when the line has
-		 * no unit price (or a quantity of one). */
+		/* QuickBooks' Amount is what the line came to and goes along as
+		 * Item Gross; quantity and price only describe it. The price is
+		 * the Amount when the line has none (or a quantity of one). */
 		if (detail != NULL && json_object_has_member(detail, "UnitPrice") && json_object_has_member(detail, "Qty"))
-			price = qbo_amount_text(qbo, qbo_minor(qbo, detail, "UnitPrice"));
+			price = qbo_price_text(detail, "UnitPrice");
 		else
 			price = g_strdup(amount_text);
 		qbo_row(table, "Invoice Date", qbo_text(document, "TxnDate"), "Invoice ID", id, "Invoice Number", number,
@@ -486,7 +511,7 @@ qbo_sales_document(Qbo *qbo, JsonObject *document, const gchar *id, const gchar 
 			"Balance", balance, "Adjustment", "0", "Adjustment Account", "",
 			"Shipping Charge", "0", "Item Name", qbo_ref(detail, "ItemRef", "name"),
 			"Item Desc", qbo_text(line, "Description"), "Quantity", quantity, "Item Price", price,
-			"Item Total", net_text, "Item Tax Amount", tax_text, "Account", qbo_item_account(qbo, detail, TRUE),
+			"Item Gross", amount_text, "Item Total", net_text, "Item Tax Amount", tax_text, "Account", qbo_item_account(qbo, detail, TRUE),
 			"Payment Terms Label", qbo_ref(document, "SalesTermRef", "name"), "Notes", qbo_text(document, "CustomerMemo"),
 			NULL);
 	}

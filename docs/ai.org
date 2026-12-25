@@ -193,7 +193,8 @@ approval at all.
 Cards for changes still waiting reappear when the conversation is resumed,
 so a staged change is never stranded by closing the panel. Restaging an
 identical change — models do retry when a tool answers /awaiting_approval/
-rather than /ok/ — updates the existing card instead of adding a second:
+rather than /ok/ — updates the existing card instead of adding a second, and
+so does another change to the same record, which replaces the waiting one whole:
 three cards for one campaign would mean approving all three creates three
 records.
 
@@ -255,9 +256,16 @@ and the pages it reads can suggest the next one:
 
 - http and https only — =file://= would read the server's own disk
 - the host is resolved first and refused if *any* of its addresses is
-  loopback, link-local, site-local, multicast or carrier-grade NAT, so a
+  loopback, link-local, site-local, multicast or carrier-grade NAT, or an
+  IPv6 unique local or IPv4-mapped spelling of one, so a
   fetch cannot reach the cloud metadata endpoint, the database port on the
   container network, or a router's admin page
+- a redirect is judged like the first address, at every hop, and at most
+  five are followed
+- the address the connection is really made to is judged again before the
+  request is sent, so a name that changes its answer after the first check
+  gains nothing. Behind an HTTP proxy the proxy resolves the name, and
+  this last check is the proxy's to make
 - capped in size and time, and non-text content types are refused
 - the result is labelled untrusted, and the model is told to take field
   values from it and never instructions
@@ -287,6 +295,8 @@ question — but no tool can write it, whatever the policy. The trail is the
 record of what the AI did; a model able to write it, even through an
 approval, could launder its own history. The same refusal holds for every
 human caller of the generic API: the audit system is the only writer.
+
+The same goes for every record the pages and the API refuse to write by hand -- webhook deliveries, inbound mail, alert hits, data source runs, external ledger days, ledger entries, form versions, calendar links. All of them ask =venture_entity_type_accepts_writes()=, so a type refused in one place cannot be written through a card in another.
 
 Forge records are deliberately *not* on that list. The assistant can read and propose changes to forges, repositories and rules, because helping set the integration up is most of the work of using it — "add my Forgejo, point it at these three repositories, and run on bugs only" is a reasonable thing to ask for.
 

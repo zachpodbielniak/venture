@@ -334,7 +334,7 @@ venture_tenant_service_check_write(VentureTenantService *self, VentureEntity *en
 			if (!(venture_field_spec_get_flags(field) & VENTURE_COLUMN_FLAG_HOST_RESOURCE)) continue;
 			if (!previous && venture_entity_is_persisted(entity)) {
 				internal = venture_access_policy_enter(venture_database_get_access_policy(self->database), NULL);
-				previous = venture_database_get(self->database, type, venture_entity_get_id(entity), error);
+				previous = venture_database_get_existing(self->database, type, venture_entity_get_id(entity), error);
 				if (!previous) return FALSE;
 			}
 			property = g_object_class_find_property(G_OBJECT_GET_CLASS(entity), field->name);
@@ -356,7 +356,7 @@ venture_tenant_service_check_write(VentureTenantService *self, VentureEntity *en
 		gboolean old_active, new_active;
 		if (!venture_entity_is_persisted(entity)) return tenant_fail(error, "identities require explicit invitation or operator recovery");
 		internal = venture_access_policy_enter(venture_database_get_access_policy(self->database), NULL);
-		previous = venture_database_get(self->database, type, venture_entity_get_id(entity), error);
+		previous = venture_database_get_existing(self->database, type, venture_entity_get_id(entity), error);
 		if (!previous) return FALSE;
 		g_object_get(previous, "role", &old_role, "active", &old_active, NULL);
 		g_object_get(entity, "role", &new_role, "active", &new_active, NULL);

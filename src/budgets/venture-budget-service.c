@@ -240,8 +240,9 @@ active_lines(VentureBudgetService *self, gint64 organization_id, const gchar *pe
 		g_autoptr(GPtrArray) rows = NULL;
 		g_autofree gchar *status = NULL;
 		g_autofree gchar *budget_period = NULL;
+		g_autofree gchar *plan_dimension = NULL;
 		guint j;
-		g_object_get(plan, "status", &status, "period", &budget_period, NULL);
+		g_object_get(plan, "status", &status, "period", &budget_period, "dimension", &plan_dimension, NULL);
 		if (g_strcmp0(status, "active") != 0)
 			continue;
 		venture_query_set_organization(query, organization_id);
@@ -268,6 +269,14 @@ active_lines(VentureBudgetService *self, gint64 organization_id, const gchar *pe
 			if (envelope) continue;
 			if (!covers(line_period, budget_period, period))
 				continue;
+			/* The plan's dimension is the default of a line that names
+			 * none. Set on this copy only, which is never saved. */
+			if (venture_string_is_empty(line_dimension) && !venture_string_is_empty(plan_dimension))
+			{
+				g_object_set(line, "dimension", plan_dimension, NULL);
+				g_free(line_dimension);
+				line_dimension = g_strdup(plan_dimension);
+			}
 			if (dimension != NULL && dimension[0] != '\0' && g_strcmp0(line_dimension, dimension) != 0)
 				continue;
 			g_ptr_array_add(lines, g_object_ref(line));
@@ -289,6 +298,122 @@ balances_for(VentureBudgetService *self, gint64 organization_id, const gchar *pe
 	return venture_ledger_balances_query(books, organization_id, currency, range, NULL, FALSE, error);
 }
 
+/*
+ * What each of @lines has to answer for: the posted movement of its account
+ * in its dimension, every posting charged to one line only, so that the
+ * actuals add up to what was posted.
+ *
+ * - A line with a dimension takes what was posted to its account there.
+ * - A line without one is the rest of the account: the whole of it less the
+ *   dimensions other lines of that account name.
+ * - Lines for the same account and dimension share one actual: each up to
+ *   its plan, the oldest line first, the last whatever is left.
+ *
+ * Returns money by line index, or NULL with @error.
+ */
+static GPtrArray *
+actuals_for(VentureBudgetService *self, gint64 organization_id, GPtrArray *lines, const gchar *period,
+	const gchar *book_currency, GError **error)
+{
+	g_autoptr(GPtrArray) actuals = g_ptr_array_new_with_free_func((GDestroyNotify)venture_money_free);
+	g_autoptr(GHashTable) cached = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
+	/* "account:currency:dimension" to what no line has taken yet, and to how many
+	 * lines have still to take from it. */
+	g_autoptr(GHashTable) left = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)venture_money_free);
+	g_autoptr(GHashTable) waiting = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	g_autoptr(GPtrArray) keys = g_ptr_array_new_with_free_func(g_free);
+	guint pass, i;
+
+	/* The dimensions first, then the rest of each account less them. */
+	for (pass = 0; pass < 2; pass++)
+		for (i = 0; i < lines->len; i++)
+		{
+			VentureEntity *line = g_ptr_array_index(lines, i);
+			g_autoptr(VentureEntity) account = NULL;
+			g_autoptr(VentureMoney) planned = NULL;
+			g_autoptr(VentureMoney) actual = NULL;
+			g_autofree gchar *dimension = NULL;
+			g_autofree gchar *key = NULL;
+			VentureReportResult *balances;
+			const gchar *scope, *currency;
+			gint64 account_id = 0;
+			gint kind;
+			g_object_get(line, "account-id", &account_id, "amount", &planned, "dimension", &dimension, NULL);
+			scope = dimension != NULL ? dimension : "";
+			currency = planned != NULL ? planned->currency : book_currency;
+			key = g_strdup_printf("%" G_GINT64_FORMAT ":%s:%s", account_id, currency, scope);
+			if (pass == 0)
+			{
+				g_hash_table_insert(waiting, g_strdup(key),
+					GUINT_TO_POINTER(GPOINTER_TO_UINT(g_hash_table_lookup(waiting, key)) + 1));
+				g_ptr_array_add(keys, g_strdup(key));
+			}
+			if ((scope[0] == '\0') != (pass == 1) || g_hash_table_contains(left, key))
+				continue;
+			account = venture_database_get(self->database, VENTURE_TYPE_ACCOUNT, account_id, error);
+			if (account == NULL)
+				return NULL;
+			g_object_get(account, "kind", &kind, NULL);
+			balances = g_hash_table_lookup(cached, scope);
+			if (balances == NULL)
+			{
+				balances = balances_for(self, organization_id, period, book_currency,
+					scope[0] ? scope : NULL, error);
+				if (balances == NULL)
+					return NULL;
+				g_hash_table_insert(cached, g_strdup(scope), balances);
+			}
+			actual = actual_for(balances, account_id, kind, currency, error);
+			if (actual == NULL)
+				return NULL;
+			if (scope[0] == '\0')
+			{
+				g_autofree gchar *prefix = g_strdup_printf("%" G_GINT64_FORMAT ":%s:", account_id, currency);
+				GHashTableIter iter;
+				gpointer taken_key, taken;
+				g_hash_table_iter_init(&iter, left);
+				while (g_hash_table_iter_next(&iter, &taken_key, &taken))
+				{
+					VentureMoney *rest;
+					if (!g_str_has_prefix(taken_key, prefix))
+						continue;
+					rest = venture_money_subtract(actual, taken, error);
+					if (rest == NULL)
+						return NULL;
+					venture_money_free(actual);
+					actual = rest;
+				}
+			}
+			g_hash_table_insert(left, g_steal_pointer(&key), g_steal_pointer(&actual));
+		}
+	/* active_lines() reads newest first. */
+	g_ptr_array_set_size(actuals, (gint)lines->len);
+	for (i = lines->len; i-- > 0;)
+	{
+		const gchar *key = g_ptr_array_index(keys, i);
+		VentureMoney *pool = g_hash_table_lookup(left, key);
+		guint after = GPOINTER_TO_UINT(g_hash_table_lookup(waiting, key)) - 1;
+		g_autoptr(VentureMoney) planned = NULL;
+		VentureMoney *rest;
+		g_object_get(g_ptr_array_index(lines, i), "amount", &planned, NULL);
+		g_hash_table_insert(waiting, g_strdup(key), GUINT_TO_POINTER(after));
+		if (after == 0 || planned == NULL || venture_money_compare(pool, planned) <= 0)
+		{
+			g_ptr_array_index(actuals, i) = venture_money_copy(pool);
+			rest = venture_money_new(0, pool->currency, pool->exponent);
+		}
+		else
+		{
+			rest = venture_money_subtract(pool, planned, error);
+			if (rest == NULL)
+				return NULL;
+			g_ptr_array_index(actuals, i) = venture_money_copy(planned);
+		}
+		g_hash_table_insert(left, g_strdup(key), rest);
+	}
+	return g_steal_pointer(&actuals);
+}
+
 #include "venture-budget-envelopes.inc"
 
 VentureReportResult *
@@ -300,7 +425,7 @@ venture_budget_service_vs_actual(VentureBudgetService *self, gint64 organization
 	g_autoptr(VentureReportResult) result = NULL;
 	g_autoptr(VentureMoney) budget_total = NULL;
 	g_autoptr(VentureMoney) actual_total = NULL;
-	g_autoptr(GHashTable) cached = NULL;
+	g_autoptr(GPtrArray) actuals = NULL;
 	g_autofree gchar *book_currency = NULL;
 	guint i;
 	g_return_val_if_fail(VENTURE_IS_BUDGET_SERVICE(self), NULL);
@@ -316,7 +441,9 @@ venture_budget_service_vs_actual(VentureBudgetService *self, gint64 organization
 	 * none -- never "USD", which anchored a euro install's budget on
 	 * dollars and then refused to add its first euro line. */
 	book_currency = venture_database_get_book_currency(self->database, organization_id);
-	cached = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
+	actuals = actuals_for(self, organization_id, lines, period, book_currency, error);
+	if (actuals == NULL)
+		return NULL;
 	result = venture_report_result_new("Budget vs actual", range);
 	venture_report_result_add_column(result, "key", "Code", VENTURE_REPORT_COLUMN_TEXT);
 	venture_report_result_add_column(result, "name", "Account", VENTURE_REPORT_COLUMN_TEXT);
@@ -331,37 +458,19 @@ venture_budget_service_vs_actual(VentureBudgetService *self, gint64 organization
 		VentureEntity *line = g_ptr_array_index(lines, i);
 		g_autoptr(VentureEntity) account = NULL;
 		g_autoptr(VentureMoney) planned = NULL;
-		g_autoptr(VentureMoney) actual = NULL;
 		g_autoptr(VentureMoney) variance = NULL;
 		g_autoptr(VentureMoney) next_budget = NULL;
 		g_autoptr(VentureMoney) next_actual = NULL;
 		g_autofree gchar *code = NULL;
 		g_autofree gchar *name = NULL;
 		g_autofree gchar *line_dimension = NULL;
-		VentureReportResult *balances;
-		const gchar *scope;
+		const VentureMoney *actual = g_ptr_array_index(actuals, i);
 		gint64 account_id = 0;
-		gint kind;
 		g_object_get(line, "account-id", &account_id, "amount", &planned, "dimension", &line_dimension, NULL);
 		account = venture_database_get(self->database, VENTURE_TYPE_ACCOUNT, account_id, error);
 		if (account == NULL)
 			return NULL;
-		g_object_get(account, "code", &code, "name", &name, "kind", &kind, NULL);
-		scope = (line_dimension != NULL && line_dimension[0] != '\0') ? line_dimension :
-			((dimension != NULL && dimension[0] != '\0') ? dimension : "");
-		balances = g_hash_table_lookup(cached, scope);
-		if (balances == NULL)
-		{
-			balances = balances_for(self, organization_id, period, book_currency,
-				scope[0] ? scope : NULL, error);
-			if (balances == NULL)
-				return NULL;
-			g_hash_table_insert(cached, g_strdup(scope), balances);
-		}
-		actual = actual_for(balances, account_id, kind,
-			planned != NULL ? planned->currency : book_currency, error);
-		if (actual == NULL)
-			return NULL;
+		g_object_get(account, "code", &code, "name", &name, NULL);
 		variance = venture_money_subtract(actual, planned, error);
 		if (variance == NULL)
 			return NULL;
@@ -390,7 +499,7 @@ VentureReportResult *
 venture_budget_service_cash_forecast(VentureBudgetService *self, gint64 organization_id,
 	const gchar *period, GError **error)
 {
-	g_autoptr(VentureReportResult) vs = NULL;
+	g_autoptr(GPtrArray) actuals = NULL;
 	g_autoptr(VentureReportResult) balances = NULL;
 	g_autoptr(VentureDateRange) range = NULL;
 	g_autoptr(VentureReportResult) result = NULL;
@@ -414,11 +523,16 @@ venture_budget_service_cash_forecast(VentureBudgetService *self, gint64 organiza
 	}
 	if (balances == NULL)
 		return NULL;
-	vs = venture_budget_service_vs_actual(self, organization_id, period, NULL, error);
-	if (vs == NULL)
-		return NULL;
 	lines = active_lines(self, organization_id, period, NULL, error);
 	if (lines == NULL)
+		return NULL;
+	/* The actuals budget_vs_actual shows, so the two reports agree on what
+	 * is left of each line. */
+	{
+		g_autofree gchar *currency = venture_database_get_book_currency(self->database, organization_id);
+		actuals = actuals_for(self, organization_id, lines, period, currency, error);
+	}
+	if (actuals == NULL)
 		return NULL;
 	cash_id = venture_setup_resolve_account(self->database, organization_id, "cash", "organization", 0, NULL, error);
 	ar_id = venture_setup_resolve_account(self->database, organization_id, "receivables", "organization", 0, NULL, error);
@@ -437,7 +551,6 @@ venture_budget_service_cash_forecast(VentureBudgetService *self, gint64 organiza
 		VentureEntity *line = g_ptr_array_index(lines, i);
 		g_autoptr(VentureEntity) account = NULL;
 		g_autoptr(VentureMoney) planned = NULL;
-		g_autoptr(VentureMoney) actual = NULL;
 		g_autoptr(VentureMoney) part = NULL;
 		gint64 account_id = 0;
 		gint kind;
@@ -448,10 +561,7 @@ venture_budget_service_cash_forecast(VentureBudgetService *self, gint64 organiza
 		g_object_get(account, "kind", &kind, NULL);
 		/* What is left of the plan: checked and exponent-aware, where it
 		 * was a raw gint64 subtraction. */
-		actual = actual_for(balances, account_id, kind, planned->currency, error);
-		if (actual == NULL)
-			return NULL;
-		part = venture_money_subtract(planned, actual, error);
+		part = venture_money_subtract(planned, g_ptr_array_index(actuals, i), error);
 		if (part == NULL)
 			return NULL;
 		if (kind == VENTURE_ACCOUNT_KIND_INCOME)
@@ -510,12 +620,22 @@ venture_budget_service_cash_forecast(VentureBudgetService *self, gint64 organiza
 }
 
 static gchar *
-report_period(VentureDateRange *period)
+report_period(VentureDateRange *period, GError **error)
 {
 	g_autoptr(GDateTime) now = period == NULL ? venture_time_now() : NULL;
 	GDateTime *start = period != NULL ? venture_date_range_get_start(period) : now;
-	g_autoptr(GDateTime) next_year = g_date_time_add_years(start, 1);
-	gboolean annual = period != NULL && g_date_time_get_month(start) == 1 &&
+	g_autoptr(GDateTime) next_year = NULL;
+	gboolean annual;
+
+	/* A budget belongs to a month or a year; "all" names neither. */
+	if (start == NULL || (period != NULL && venture_date_range_get_end(period) == NULL))
+	{
+		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,
+			"Budget reports need a month or a year, for example 2026-07 or 2026");
+		return NULL;
+	}
+	next_year = g_date_time_add_years(start, 1);
+	annual = period != NULL && g_date_time_get_month(start) == 1 &&
 		g_date_time_get_day_of_month(start) == 1 && next_year != NULL &&
 		g_date_time_compare(next_year, venture_date_range_get_end(period)) == 0;
 	/* Labels may say "this_month"; calendar bounds are the reporting contract. */
@@ -525,9 +645,11 @@ report_period(VentureDateRange *period)
 static VentureReportResult *
 report_vs(VentureContext *context, VentureDateRange *period, JsonObject *options, GError **error)
 {
-	g_autofree gchar *label = report_period(period);
+	g_autofree gchar *label = report_period(period, error);
 	gint64 org = options != NULL ? venture_json_object_get_int(options, "organization_id", 0) : 0;
 	const gchar *dimension = options != NULL ? venture_json_object_get_string(options, "dimension", NULL) : NULL;
+	if (label == NULL)
+		return NULL;
 	if (org == 0)
 		org = venture_context_get_default_organization_id(context);
 	return venture_budget_service_vs_actual(venture_budget_service_get(venture_context_get_database(context)),
@@ -537,8 +659,10 @@ report_vs(VentureContext *context, VentureDateRange *period, JsonObject *options
 static VentureReportResult *
 report_forecast(VentureContext *context, VentureDateRange *period, JsonObject *options, GError **error)
 {
-	g_autofree gchar *label = report_period(period);
+	g_autofree gchar *label = report_period(period, error);
 	gint64 org = options != NULL ? venture_json_object_get_int(options, "organization_id", 0) : 0;
+	if (label == NULL)
+		return NULL;
 	if (org == 0)
 		org = venture_context_get_default_organization_id(context);
 	return venture_budget_service_cash_forecast(venture_budget_service_get(venture_context_get_database(context)),
@@ -548,8 +672,10 @@ report_forecast(VentureContext *context, VentureDateRange *period, JsonObject *o
 static VentureReportResult *
 report_envelopes(VentureContext *context, VentureDateRange *period, JsonObject *options, GError **error)
 {
-	g_autofree gchar *label = report_period(period);
+	g_autofree gchar *label = report_period(period, error);
 	gint64 org = options != NULL ? venture_json_object_get_int(options, "organization_id", 0) : 0;
+	if (label == NULL)
+		return NULL;
 	if (org == 0) org = venture_context_get_default_organization_id(context);
 	return venture_budget_service_envelopes(venture_budget_service_get(venture_context_get_database(context)),
 		org, label, error);

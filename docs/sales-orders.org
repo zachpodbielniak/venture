@@ -24,3 +24,9 @@ venturectl sales-order invoice 1
 #+end_src
 
 The =/sales-orders= workbench posts =allocate=, =ship= (line and quantity) and =invoice=.
+
+** Voiding an order's invoice
+
+Each line of an order's invoice names the order line it bills (=sales-order-line-id=, set by the service only). When the invoice is voided, its units come off those lines' =invoiced-qty=, the order's status is worked out anew and the order can be invoiced again. An order billed by several invoices loses only what the voided one billed. Goods that were shipped stay shipped: a void does not say that the customer sent them back.
+
+An invoice from before its lines carried that name is matched by the order that still points to it, on product, description, price and quantity. An earlier partial invoice, which the order no longer points to, cannot be matched, and its units stay counted as invoiced.

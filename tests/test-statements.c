@@ -1355,6 +1355,64 @@ test_savings_shortfall(Fixture *f, gconstpointer data)
 	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT);
 }
 
+/*
+ * "all" is every entry up to now: its figures are those of a range that
+ * spans the books, on either basis. Its missing bounds used to reach
+ * GDateTime as NULL, and every statement came back empty.
+ */
+static void
+test_all_period(Fixture *f, gconstpointer data)
+{
+	static const gchar *const refused[][2] = { { "all", "2026-07" }, { "2026-08", "all" }, { "all", "all" } };
+	g_autoptr(VentureReportResult) sheet = NULL;
+	g_autoptr(VentureReportResult) income = NULL;
+	g_autoptr(VentureReportResult) balances = NULL;
+	g_autoptr(VentureReportResult) cash = NULL;
+	g_autoptr(VentureReportResult) worth = NULL;
+	g_autoptr(VentureReportResult) empty = NULL;
+	guint i;
+	(void)data;
+	empty = report(f, "net_worth", "all", "USD", NULL);
+	post(f, "2025-02-10T00:00:00Z", "USD", "1000", "4000", 10000);
+	post(f, "2025-04-12T00:00:00Z", "USD", "6400", "1000", 3000);
+	sheet = report(f, "balance_sheet", "all", "USD", NULL);
+	g_assert_cmpint(cell(sheet, "assets", "current"), ==, 7000);
+	g_assert_cmpint(cell(sheet, "net_income", "current"), ==, 7000);
+	g_assert_cmpint(cell(sheet, "difference", "current"), ==, 0);
+	income = report(f, "income_statement", "all", "USD", NULL);
+	g_assert_cmpint(cell(income, "income", "current"), ==, 10000);
+	g_assert_cmpint(cell(income, "expenses", "current"), ==, 3000);
+	/* Movements, not an opening balance. */
+	balances = report(f, "account_balances", "all", "USD", NULL);
+	g_assert_cmpint(cell(balances, "1000", "opening"), ==, 0);
+	g_assert_cmpint(cell(balances, "1000", "debits"), ==, 10000);
+	g_assert_cmpint(cell(balances, "1000", "credits"), ==, 3000);
+	g_assert_cmpint(cell(balances, "1000", "closing"), ==, 7000);
+	cash = report(f, "cash_flow", "all", "USD", NULL);
+	g_assert_cmpint(cell(cash, "cash_start", "current"), ==, 0);
+	g_assert_cmpint(cell(cash, "cash_end", "current"), ==, 7000);
+	g_assert_cmpint(cell(cash, "difference", "current"), ==, 0);
+	/* Month by month from the first entry's month. */
+	worth = report(f, "net_worth", "all", "USD", NULL);
+	g_assert_cmpstr(g_value_get_string(venture_report_result_get_cell(worth, 0, "key")), ==, "2025-02");
+	g_assert_cmpint(cell(worth, "2025-02", "net_worth"), ==, 10000);
+	g_assert_cmpint(cell(worth, "2025-04", "net_worth"), ==, 7000);
+	/* "all" comes before no period and after none. */
+	for (i = 0; i < G_N_ELEMENTS(refused); i++)
+	{
+		g_autoptr(JsonObject) options = json_object_new();
+		g_autoptr(VentureDateRange) range = NULL;
+		g_autoptr(GError) error = NULL;
+		VentureReport *registered = venture_report_registry_lookup(venture_context_get_report_registry(f->context), "balance_sheet");
+		range = venture_context_parse_period(f->context, refused[i][0], &error);
+		g_assert_no_error(error);
+		json_object_set_int_member(options, "organization_id", f->org);
+		json_object_set_string_member(options, "compare_to", refused[i][1]);
+		g_assert_null(venture_report_generate(registered, f->context, range, options, &error));
+		g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT);
+	}
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1384,6 +1442,7 @@ main(int argc, char **argv)
 		path = g_strdup_printf("/statements/amounts/%s", names[i]);
 		g_test_add(path, Fixture, names[i], setup, test_statement, teardown);
 	}
+	g_test_add("/statements/all-period", Fixture, NULL, setup, test_all_period, teardown);
 	g_test_add("/statements/balances", Fixture, NULL, setup, test_balances, teardown);
 	g_test_add("/statements/snapshots", Fixture, NULL, setup, test_snapshots, teardown);
 	g_test_add("/statements/surfaces", Fixture, NULL, setup, test_surfaces, teardown);

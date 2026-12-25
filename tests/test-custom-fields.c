@@ -372,6 +372,106 @@ test_legacy_secret_redaction(void)
 	g_assert_null(strstr(json, "legacy-synthetic-secret"));
 }
 
+/*
+ * What `venturectl fields define` and `fields layout` send: the names, and
+ * not the key made of them, which is the server's to work out. A required
+ * column, it was asked for before it was derived, and the documented
+ * command was refused with "Field key: is required".
+ */
+static void
+test_generic_create_derives_the_key(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureEntity) field = VENTURE_ENTITY(venture_accounting_custom_field_new());
+	g_autoptr(VentureEntity) layout = VENTURE_ENTITY(venture_accounting_layout_new());
+	g_autoptr(VentureEntity) nameless = VENTURE_ENTITY(venture_accounting_custom_field_new());
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *field_key = NULL;
+	g_autofree gchar *layout_key = NULL;
+	VentureActor actor;
+	(void)data;
+	actor_init(&actor);
+	g_object_set(field, "record-type", "company", "name", "shelf", "kind", "string", "organization-id", f->org, NULL);
+	g_assert_true(venture_database_save(f->db, field, &actor, &error));
+	g_assert_no_error(error);
+	g_object_get(field, "field-key", &field_key, NULL);
+	g_assert_cmpstr(field_key, ==, "company:shelf");
+	g_object_set(layout, "record-type", "company", "field-order", "[\"shelf\"]", "organization-id", f->org, NULL);
+	g_assert_true(venture_database_save(f->db, layout, &actor, &error));
+	g_assert_no_error(error);
+	g_object_get(layout, "layout-key", &layout_key, NULL);
+	g_assert_cmpstr(layout_key, ==, "company");
+	/* What is really missing is still what the refusal names. */
+	g_object_set(nameless, "record-type", "company", "kind", "string", "organization-id", f->org, NULL);
+	g_assert_false(venture_database_save(f->db, nameless, &actor, &error));
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
+	g_assert_nonnull(strstr(error->message, "Name"));
+}
+
+/*
+ * What breaks if this regresses: a deleted definition or layout keeps its
+ * key, so the field can never be defined again -- not from the settings page,
+ * and not through the generic create the CLI and REST use.
+ */
+static void
+test_define_after_delete(Fixture *f, gconstpointer data)
+{
+	VentureCustomFieldsService *service = venture_custom_fields_service_get(f->db);
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureEntity) field = NULL;
+	g_autoptr(VentureEntity) again = NULL;
+	g_autoptr(VentureEntity) layout = NULL;
+	g_autoptr(VentureEntity) relaid = NULL;
+	g_autoptr(VentureEntity) generic = NULL;
+	g_autoptr(VentureEntity) stored = NULL;
+	g_autoptr(VentureEntity) second = NULL;
+	g_autofree gchar *kind = NULL;
+	gboolean required = TRUE;
+	VentureActor actor;
+	(void)data;
+	actor_init(&actor);
+	field = venture_custom_fields_service_define(service, f->org, "company", "po_number", "string",
+		TRUE, NULL, &actor, &error);
+	g_assert_no_error(error);
+	g_assert_true(venture_database_delete(f->db, field, &actor, &error));
+	again = venture_custom_fields_service_define(service, f->org, "company", "po_number", "integer",
+		FALSE, NULL, &actor, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(again);
+	g_assert_cmpint(venture_entity_get_id(again), ==, venture_entity_get_id(field));
+
+	g_assert_true(venture_database_delete(f->db, again, &actor, &error));
+	generic = VENTURE_ENTITY(venture_accounting_custom_field_new());
+	g_object_set(generic, "record-type", "company", "name", "po_number", "kind", "double",
+		"field-key", "company:po_number", NULL);
+	venture_entity_set_organization_id(generic, f->org);
+	g_assert_true(venture_database_save(f->db, generic, &actor, &error));
+	g_assert_no_error(error);
+	stored = venture_database_get(f->db, VENTURE_TYPE_ACCOUNTING_CUSTOM_FIELD,
+		venture_entity_get_id(generic), &error);
+	g_assert_nonnull(stored);
+	g_assert_false(venture_entity_is_deleted(stored));
+	g_object_get(stored, "kind", &kind, "required", &required, NULL);
+	g_assert_cmpstr(kind, ==, "double");
+	g_assert_false(required);
+
+	/* A live one is still one of a kind. */
+	second = VENTURE_ENTITY(venture_accounting_custom_field_new());
+	g_object_set(second, "record-type", "company", "name", "po_number", "kind", "string",
+		"field-key", "company:po_number", NULL);
+	venture_entity_set_organization_id(second, f->org);
+	g_assert_false(venture_database_save(f->db, second, &actor, &error));
+	g_assert_nonnull(error);
+	g_clear_error(&error);
+
+	layout = venture_custom_fields_service_set_layout(service, f->org, "company", "[\"name\"]", &actor, &error);
+	g_assert_no_error(error);
+	g_assert_true(venture_database_delete(f->db, layout, &actor, &error));
+	relaid = venture_custom_fields_service_set_layout(service, f->org, "company", "[\"po_number\"]", &actor, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(relaid);
+	g_assert_false(venture_entity_is_deleted(relaid));
+}
+
 int
 main(int argc, char **argv)
 {
@@ -389,6 +489,8 @@ main(int argc, char **argv)
 	g_test_add("/custom-fields/reserved-names", Fixture, NULL, setup, test_reserved_names, teardown);
 	g_test_add("/custom-fields/clear-overflow", Fixture, NULL, setup, test_clear_and_overflow, teardown);
 	g_test_add("/custom-fields/optional-clear-direct", Fixture, NULL, setup, test_optional_clear_and_direct_write, teardown);
+	g_test_add("/custom-fields/generic-create-derives-the-key", Fixture, NULL, setup, test_generic_create_derives_the_key, teardown);
+	g_test_add("/custom-fields/define-after-delete", Fixture, NULL, setup, test_define_after_delete, teardown);
 	g_test_add_func("/custom-fields/legacy-secret-redaction", test_legacy_secret_redaction);
 	return g_test_run();
 }

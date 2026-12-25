@@ -908,6 +908,32 @@ finish_row(Run *run, VentureEntity *row, const gchar *status, const gchar *excep
 	return save_owned(run->self, row, run->actor, error);
 }
 
+/*
+ * Where an imported record is now. A company or contact merged into
+ * another since the import that made it is deleted, and nothing may
+ * reference a deleted record: the survivor stands for it, as it does for a
+ * link to the old id. -1 on error.
+ */
+static gint64
+surviving_record(Run *run, const gchar *record_type, gint64 record_id, GError **error)
+{
+	GType type = blank(record_type) ? G_TYPE_INVALID
+		: venture_entity_registry_lookup(venture_entity_registry_get_default(), record_type);
+	g_autoptr(VentureEntity) record = NULL;
+	g_autoptr(GError) local = NULL;
+	gint64 survivor;
+	if (type != VENTURE_TYPE_COMPANY && type != VENTURE_TYPE_CONTACT)
+		return record_id;
+	record = venture_database_get(run->self->database, type, record_id, &local);
+	if (local != NULL)
+	{
+		g_propagate_error(error, g_steal_pointer(&local));
+		return -1;
+	}
+	survivor = venture_dedupe_merged_into(run->self->database, record);
+	return survivor > 0 ? survivor : record_id;
+}
+
 /* A record already imported for this source id from the same vendor, in
  * this batch or an earlier one that was not rolled back. Zero when none,
  * -1 on error. Two vendors may reuse an id, so the vendor is part of the
@@ -933,13 +959,15 @@ imported_record(Run *run, const gchar *object, const gchar *source_id, gchar **r
 	for (i = 0; i < rows->len; i++)
 	{
 		g_autofree gchar *status = NULL;
+		g_autofree gchar *kind = NULL;
 		gint64 record_id = 0;
-		g_object_get(g_ptr_array_index(rows, i), "status", &status, "record-id", &record_id, NULL);
+		g_object_get(g_ptr_array_index(rows, i), "status", &status, "record-id", &record_id, "record-type", &kind, NULL);
 		if (record_id > 0 && g_strcmp0(status, "rolled_back") != 0 && g_strcmp0(status, "preview") != 0)
 		{
+			gint64 now = surviving_record(run, kind, record_id, error);
 			if (record_type != NULL)
-				g_object_get(g_ptr_array_index(rows, i), "record-type", record_type, NULL);
-			return record_id;
+				*record_type = g_steal_pointer(&kind);
+			return now;
 		}
 	}
 	return 0;

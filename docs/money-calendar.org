@@ -98,7 +98,8 @@ the filter form (=kind=, =company_id=, =venture_id=, =currency=) is
 hx-boosted so a change re-renders in place. Month and week are a grid of
 Monday-to-Sunday rows with each day's events and net, and the ISO week's
 net closing each row; the agenda lists days under their week with both
-nets. Every event links to its record at =/e/TYPE/ID=. There is no drag:
+nets. =period=all= has no first day to draw a grid from, so it is always the
+agenda. Every event links to its record at =/e/TYPE/ID=. There is no drag:
 a due date is a fact on a record.
 
 * The feed

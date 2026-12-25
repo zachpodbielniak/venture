@@ -173,6 +173,8 @@ parse_amount(const gchar *text, guint exponent, gint64 *out)
 		guint i;
 		for (i = 0; i < exponent; i++)
 			scale *= 10;
+		if (whole > (G_MAXINT64 - fraction) / scale)
+			return FALSE;
 		*out = whole * scale + fraction;
 	}
 	if (negative)
@@ -185,6 +187,18 @@ static gboolean
 parse_thousandths(const gchar *text, gint64 *out)
 {
 	return parse_amount(text, 3, out);
+}
+
+/* A unit price as the source prints it: 0.0125 is a price, though it is no
+ * amount of cents. It takes as many places as it needs, up to the six
+ * VentureMoney holds; @places says how many. */
+static gboolean
+parse_price(const gchar *text, guint exponent, gint64 *out, guint *places)
+{
+	for (*places = exponent; *places < VENTURE_MONEY_MAX_EXPONENT; (*places)++)
+		if (parse_amount(text, *places, out))
+			return TRUE;
+	return parse_amount(text, *places, out);
 }
 
 /* Zoho dates are "YYYY-MM-DD", sometimes with a time. A date is midnight
@@ -219,6 +233,7 @@ typedef struct
 	gchar *code;		/* manifest mapping, or NULL */
 	gint64 id;		/* resolved at import and reconcile */
 	gboolean create;	/* preview: will be created */
+	gboolean opened;	/* active for the replay only; retire_accounts() */
 } Account;
 
 static void
@@ -236,6 +251,7 @@ typedef struct
 	gchar *source_id;	/* Zoho contact id */
 	gchar *name;
 	gboolean vendor;
+	gboolean active;
 	gchar *email, *phone, *website, *address, *notes, *terms;
 	gint64 id;		/* resolved company */
 } Party;
@@ -614,6 +630,7 @@ plan_parties(Plan *plan, const gchar *file, gboolean vendor)
 		party->source_id = g_strdup(id);
 		party->name = g_strdup(name);
 		party->vendor = vendor;
+		party->active = g_ascii_strcasecmp(cell(table, i, "Status"), "Inactive") != 0;
 		party->email = g_strdup(cell(table, i, "EmailID"));
 		party->phone = g_strdup(*cell(table, i, "Phone") != '\0' ? cell(table, i, "Phone") : cell(table, i, "MobilePhone"));
 		party->website = g_strdup(cell(table, i, "Website"));
@@ -809,6 +826,51 @@ is_status(const gchar *status, const gchar *name)
 	return g_ascii_strcasecmp(status, name) == 0;
 }
 
+/* One line of a sales document, as both the plan and the replay read it. */
+typedef struct
+{
+	gint64 quantity;	/* thousandths */
+	gint64 price;		/* at 10^-places */
+	guint places;
+	gint64 gross;		/* minor units, before the line's discount */
+	gint64 total;		/* minor units, after it, before tax */
+	gint64 tax;
+	gboolean exact;		/* quantity times price makes gross with nothing to round */
+	gboolean product;	/* quantity times price makes gross, to the cent */
+} SalesLine;
+
+/*
+ * Reads a line's figures. What the line sold for before its discount is what
+ * the source says it is (Item Gross) when it says so, else quantity times
+ * price rounded once, to the cent and away from zero. Rounding the price
+ * first, or believing a product the source did not print, made a difference
+ * to the line's total that was then taken for a discount.
+ */
+static void
+sales_line(Plan *plan, Table *table, guint row, SalesLine *line)
+{
+	const gchar *stated = cell(table, row, "Item Gross");
+	__int128 product, scale = 1000;
+	gint64 made;
+	guint i;
+	memset(line, 0, sizeof *line);
+	line->total = amount_at(plan, table, row, "Item Total");
+	line->tax = amount_at(plan, table, row, "Item Tax Amount");
+	if (!parse_thousandths(cell(table, row, "Quantity"), &line->quantity) || line->quantity <= 0)
+		plan_problem(plan, table->file, row, "Quantity \"%s\" must be positive, up to three decimals",
+			cell(table, row, "Quantity"));
+	if (!parse_price(cell(table, row, "Item Price"), plan->exponent, &line->price, &line->places))
+		plan_problem(plan, table->file, row, "Item Price \"%s\" is not a price of up to %u decimals",
+			cell(table, row, "Item Price"), (guint)VENTURE_MONEY_MAX_EXPONENT);
+	for (i = plan->exponent; i < line->places; i++)
+		scale *= 10;
+	product = (__int128)line->quantity * line->price;
+	made = (gint64)((product + (product >= 0 ? scale / 2 : -(scale / 2))) / scale);
+	line->gross = *stated != '\0' ? amount_at(plan, table, row, "Item Gross") : made;
+	line->product = made == line->gross;
+	line->exact = line->product && product % scale == 0;
+}
+
 static void
 plan_invoices(Plan *plan)
 {
@@ -844,23 +906,17 @@ plan_invoices(Plan *plan)
 		for (l = 0; l < rows->len; l++)
 		{
 			guint row = g_array_index(rows, guint, l);
-			gint64 quantity = 0, price = 0, line_total = amount_at(plan, table, row, "Item Total");
-			gint64 tax = amount_at(plan, table, row, "Item Tax Amount");
-			if (!parse_thousandths(cell(table, row, "Quantity"), &quantity) || quantity <= 0)
-				plan_problem(plan, table->file, row, "Quantity \"%s\" must be positive, up to three decimals",
-					cell(table, row, "Quantity"));
-			price = amount_at(plan, table, row, "Item Price");
-			lines_total += line_total + tax;
+			SalesLine line;
+			sales_line(plan, table, row, &line);
+			lines_total += line.total + line.tax;
 			if (!need_account(plan, table, row, cell(table, row, "Account")))
 				continue;
 			if (event->posts)
 			{
-				/* Quantity times rate, to the cent the way Zoho rounds it. */
-				gint64 gross = (gint64)(((__int128)quantity * price + (quantity * price >= 0 ? 500 : -500)) / 1000);
-				expect(plan, event->date, cell(table, row, "Account"), -gross);
-				if (gross != line_total)
-					expect(plan, event->date, plan->discount_account, gross - line_total);
-				expect(plan, event->date, "@tax", -tax);
+				expect(plan, event->date, cell(table, row, "Account"), -line.gross);
+				if (line.gross != line.total)
+					expect(plan, event->date, plan->discount_account, line.gross - line.total);
+				expect(plan, event->date, "@tax", -line.tax);
 			}
 		}
 		if (adjustment != 0 && (*cell(table, head, "Adjustment Account") == '\0'

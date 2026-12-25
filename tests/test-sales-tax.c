@@ -896,6 +896,16 @@ test_csv_export(Fixture *f, gconstpointer unused)
 		f->context, period, options, &error);
 	g_assert_no_error(error);
 	g_assert_cmpstr(filtered, ==, csv);
+
+	/* "all" has no bounds to print: blank cells, the same figures. */
+	{
+		g_autoptr(VentureDateRange) all = venture_date_range_new_all_time();
+		g_autofree gchar *every = venture_sales_tax_service_export_csv(venture_sales_tax_service_get(f->db),
+			f->context, all, NULL, &error);
+		g_assert_no_error(error);
+		g_assert_nonnull(strstr(every, "\"sales_tax_return\",\"\",\"\",\"US-NY-NYC\""));
+		g_assert_nonnull(strstr(every, "\"7.10 USD\""));
+	}
 }
 
 /* With the module off the records vanish, the report is gone, and issuing

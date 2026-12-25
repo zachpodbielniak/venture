@@ -32,11 +32,11 @@ Five habits that settle most problems before a theory is needed:
 | minted a token at `/account/tokens`, no secret shown (`?reveal=` in the URL) | a server from before the mint form was `data-no-inline`: the handle was spent unseen. Revoke it and mint again on a fixed build | [api.md](api.md) |
 | 403 on `user`, `api_token`, `webhook`, `comment`, `notification`, or writing a `forge` | owner-only types (a forge is readable by members); `forge_rule`, `plugin_config` and `currency` writes are admin | [system.md](system.md) |
 | 404 for a whole type or route | `venturectl modules` -- the module is off | [system.md](system.md) |
+| `is not name=value` or `does not take "..."`, exit 2 | an argument the verb does not read, often an unquoted value with spaces; nothing was sent | [cli.md](cli.md) |
 | 404 for a record that exists | another organization, or not readable by your role (never 403) | [system.md](system.md) |
 | editor member refused on invoices/journals | financial types need organization finance/admin/owner | [system.md](system.md) |
 | `--session-file` refused | origin mismatch, file not 600/single-link, combined with a token | [cli.md](cli.md) |
 | `--stage` refused by a verb | only some verbs read it; elsewhere it would be ignored | [cli.md](cli.md) |
-| `--dry-run` refused for `assets run-period` | use `dry_run=true` | [ledger-operations.md](ledger-operations.md) |
 | non-ASCII text refused in argv | pass it on stdin (`-`) or use a UTF-8 locale | [cli.md](cli.md) |
 
 ## Writes that do not do what you meant

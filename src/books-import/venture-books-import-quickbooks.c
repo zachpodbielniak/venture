@@ -150,6 +150,18 @@ qb_exchange(SoupSession *session, const gchar *method, const gchar *url, const g
 	return json_node_copy(json_parser_get_root(parser));
 }
 
+/* Intuit answers a query on a list -- the chart, the people, the items --
+ * with its active records only, unless Active is asked for. A retired
+ * account still has its balance and its postings, so without it documents
+ * name an account the import never saw. Transactions have no such field
+ * and refuse a query that names it. */
+static gboolean
+qb_is_list(const gchar *entity)
+{
+	static const gchar *const lists[] = { "Account", "Customer", "Vendor", "Item", NULL };
+	return g_strv_contains(lists, entity);
+}
+
 /* Every row of one entity, a page at a time, onto @into. */
 static gboolean
 qb_query_all(SoupSession *session, const VentureQuickbooksRequest *request, const gchar *bearer, const gchar *entity,
@@ -158,8 +170,8 @@ qb_query_all(SoupSession *session, const VentureQuickbooksRequest *request, cons
 	guint start = 1;
 	for (;;)
 	{
-		g_autofree gchar *query = g_strdup_printf("select * from %s startposition %u maxresults %u", entity, start,
-			(guint)VENTURE_QUICKBOOKS_PAGE);
+		g_autofree gchar *query = g_strdup_printf("select * from %s%s startposition %u maxresults %u", entity,
+			qb_is_list(entity) ? " where Active in (true, false)" : "", start, (guint)VENTURE_QUICKBOOKS_PAGE);
 		g_autofree gchar *escaped = g_uri_escape_string(query, NULL, FALSE);
 		g_autofree gchar *url = g_strdup_printf("%s/v3/company/%s/query?query=%s&minorversion=" QB_MINOR_VERSION,
 			request->api_base, request->realm, escaped);

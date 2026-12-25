@@ -572,6 +572,76 @@ venture_custom_fields_form_specs(VentureDatabase *database, gint64 organization_
 	return specs;
 }
 
+/*
+ * A new definition or layout whose key a deleted one still holds takes that
+ * row over. The key is unique per organization and a deleted row keeps it,
+ * so without this a field once deleted could never be defined again. Here
+ * rather than in the service, because the CLI, REST and a staged create come
+ * through the generic save.
+ *
+ * Only the identity is taken: the columns are what the caller asked for, and
+ * with no deleted-at the one update that follows also brings the row back.
+ */
+static gboolean
+adopt_deleted(VentureDatabase *database, VentureEntity *record, const gchar *key_property, GError **error)
+{
+	g_autoptr(VentureQuery) query = NULL;
+	g_autoptr(VentureEntity) deleted = NULL;
+	g_autoptr(GDateTime) created = NULL;
+	g_autoptr(GError) local = NULL;
+	g_autofree gchar *key = NULL;
+	g_autofree gchar *uuid = NULL;
+	g_autofree gchar *recorded_by = NULL;
+	if (venture_entity_is_persisted(record))
+		return TRUE;
+	g_object_get(record, key_property, &key, NULL);
+	query = venture_query_new(G_OBJECT_TYPE(record));
+	venture_query_set_include_deleted(query, TRUE);
+	if (!venture_query_add_filter_int(query, "organization-id", VENTURE_FILTER_OP_EQ,
+			venture_entity_get_organization_id(record), error) ||
+		!venture_query_add_filter_string(query, key_property, VENTURE_FILTER_OP_EQ, key, error))
+		return FALSE;
+	deleted = venture_database_find_one(database, query, &local);
+	if (local != NULL)
+	{
+		g_propagate_error(error, g_steal_pointer(&local));
+		return FALSE;
+	}
+	/* A live one is the unique index's to refuse. */
+	if (deleted == NULL || !venture_entity_is_deleted(deleted))
+		return TRUE;
+	g_object_get(deleted, "uuid", &uuid, "created-at", &created, "recorded-by", &recorded_by, NULL);
+	venture_entity_set_id(record, venture_entity_get_id(deleted));
+	g_object_set(record, "uuid", uuid, "created-at", created, "recorded-by", recorded_by,
+		"version", venture_entity_get_version(deleted), NULL);
+	return TRUE;
+}
+
+void
+venture_custom_fields_derive_key(VentureEntity *record)
+{
+	g_autofree gchar *record_type = NULL;
+	g_autofree gchar *name = NULL;
+	g_autofree gchar *key = NULL;
+	if (record == NULL || (!VENTURE_IS_ACCOUNTING_CUSTOM_FIELD(record) && !VENTURE_IS_ACCOUNTING_LAYOUT(record)))
+		return;
+	/* A missing part is left for validation to name: "Record type is
+	 * required" helps where a key of half the parts would not. */
+	g_object_get(record, "record-type", &record_type, NULL);
+	if (venture_string_is_empty(record_type))
+		return;
+	if (VENTURE_IS_ACCOUNTING_LAYOUT(record))
+	{
+		g_object_set(record, "layout-key", record_type, NULL);
+		return;
+	}
+	g_object_get(record, "name", &name, NULL);
+	if (venture_string_is_empty(name))
+		return;
+	key = field_key(record_type, name);
+	g_object_set(record, "field-key", key, NULL);
+}
+
 gboolean
 venture_custom_fields_validate(VentureDatabase *database, VentureEntity *record, GError **error)
 {
@@ -588,9 +658,11 @@ venture_custom_fields_validate(VentureDatabase *database, VentureEntity *record,
 	if (own_type(record))
 	{
 		if (VENTURE_IS_ACCOUNTING_CUSTOM_FIELD(record))
-			return prepare_definition(record, error);
+			return prepare_definition(record, error) &&
+				adopt_deleted(database, record, "field-key", error);
 		if (VENTURE_IS_ACCOUNTING_LAYOUT(record))
-			return prepare_layout(record, error);
+			return prepare_layout(record, error) &&
+				adopt_deleted(database, record, "layout-key", error);
 		if (self->writing != record)
 			return refuse(error, "custom values are derived; update attributes on the owning record");
 		return prepare_value(record, error);

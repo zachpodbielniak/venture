@@ -979,6 +979,32 @@ test_feeds_exact_conversions(void)
 }
 
 /*
+ * A double is spelt as the decimal it was read from, without an exponent.
+ *
+ * What breaks if this regresses: every reader of JSON numbers that counts
+ * decimal places -- prices, percents, amounts -- refuses most of them.
+ */
+static void
+test_feeds_double_to_decimal(void)
+{
+	static const struct { gdouble value; const gchar *text; } want[] = {
+		{ 19.99, "19.99" }, { 2.3, "2.3" }, { 0.07, "0.07" }, { -4.35, "-4.35" },
+		{ 0.0, "0" }, { 100.0, "100" }, { 0.00001, "0.00001" }, { 1.5e-7, "0.00000015" },
+		{ 1e16, "10000000000000000" }, { 1.25e20, "125000000000000000000" },
+		{ -3e17, "-300000000000000000" }, { 0.1 + 0.2, "0.30000000000000004" }
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(want); i++)
+	{
+		g_autofree gchar *text = venture_double_to_decimal(want[i].value);
+
+		g_assert_cmpstr(text, ==, want[i].text);
+		g_assert_true(g_ascii_strtod(text, NULL) == want[i].value);
+	}
+}
+
+/*
  * PCRE's "$" matches not only at the end of a subject but also just
  * before a single trailing newline, so a validator written as
  * "^...$" with the default compile options accepts "widget\n" as
@@ -3565,6 +3591,449 @@ test_feeds_refused_rows_keep_their_state(
 	g_assert_cmpstr(((VentureSeriesInboundRow *)g_ptr_array_index(rows, 0))->key, ==, "mail-b1");
 }
 
+/* --- What a source gets wrong ------------------------------------------------------ */
+
+/* The current row of @instrument at @venue in a source's store, or NULL. */
+static VentureSeriesRow *
+stored_row(
+	Fixture		*fixture,
+	gint64		 source_id,
+	const gchar	*venue,
+	const gchar	*instrument
+){
+	g_autoptr(VentureSeriesStore) reader = NULL;
+	g_autoptr(GError) error = NULL;
+	VentureSeriesRow *row = NULL;
+
+	reader = venture_feeds_service_open_reader(service_of(fixture), source_id, &error);
+	g_assert_no_error(error);
+	g_assert_true(venture_series_store_get_current(reader, venue, instrument, &row, &error));
+	g_assert_no_error(error);
+
+	return row;
+}
+
+/*
+ * A price sent as a JSON number is the price that was written: 19.99 is
+ * 1999 cents, not a double's seventeen digits with too many places.
+ *
+ * What breaks if this regresses: most prices of an API that sends numbers
+ * are refused, in a run that says OK.
+ */
+static void
+test_feeds_json_number_prices(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	static const struct { const gchar *key; gint64 price; } want[] = {
+		{ "a", 1999 }, { "b", 435 }, { "c", 7 }, { "d", 113 }, { "e", 123456789 },
+		{ "f", 5000 }, { "g", 1234 }
+	};
+	g_autoptr(VentureEntity) run = NULL;
+	g_autofree gchar *settings = NULL;
+	gint64 id;
+	guint i;
+
+	(void)user_data;
+
+	scripted_add(&fixture->http, "/numbers.json", 200,
+		"{\"auctions\":["
+		"{\"id\":1,\"item\":{\"id\":\"a\"},\"buyout\":19.99},"
+		"{\"id\":2,\"item\":{\"id\":\"b\"},\"buyout\":4.35},"
+		"{\"id\":3,\"item\":{\"id\":\"c\"},\"buyout\":0.07},"
+		"{\"id\":4,\"item\":{\"id\":\"d\"},\"buyout\":1.13},"
+		"{\"id\":5,\"item\":{\"id\":\"e\"},\"buyout\":1234567.89},"
+		"{\"id\":6,\"item\":{\"id\":\"f\"},\"buyout\":5e1},"
+		"{\"id\":7,\"item\":{\"id\":\"g\"},\"buyout\":12.340},"
+		"{\"id\":8,\"item\":{\"id\":\"h\"},\"buyout\":19.999}]}");
+	settings = http_settings(fixture, "/numbers.json", "units: [realm]\n");
+	id = create_source(fixture, "Numbers", "http_json", settings, "manual");
+	run = sync_and_wait(fixture, id);
+
+	/* Only the one that really has a place too many. */
+	g_assert_cmpint(run_int(run, "refused"), ==, 1);
+
+	for (i = 0; i < G_N_ELEMENTS(want); i++)
+	{
+		g_autoptr(VentureSeriesRow) row = stored_row(fixture, id, "realm", want[i].key);
+
+		g_assert_nonnull(row);
+		g_assert_cmpint(row->min_price, ==, want[i].price);
+	}
+}
+
+/*
+ * One snapshot, one currency, whichever door it came in by: an item in
+ * another currency than its venue's snapshot is refused, not filed under
+ * the first item's.
+ *
+ * What breaks if this regresses: 10 EUR is stored, charted and compared as
+ * 10 USD.
+ */
+static void
+test_feeds_one_snapshot_one_currency(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(VentureEntity) run = NULL;
+	g_autoptr(VentureSeriesRow) first = NULL;
+	g_autoptr(VentureSeriesRow) other = NULL;
+	g_autoptr(VentureSeriesRow) same = NULL;
+	g_autoptr(VentureSeriesRow) stat = NULL;
+	g_autofree gchar *settings = NULL;
+	g_autofree gchar *notes = NULL;
+	gint64 id;
+
+	(void)user_data;
+
+	scripted_add(&fixture->http, "/mixed.json", 200,
+		"{\"auctions\":["
+		"{\"id\":1,\"item\":{\"id\":\"a\"},\"buyout\":\"10.00\",\"cur\":\"USD\"},"
+		"{\"id\":2,\"item\":{\"id\":\"b\"},\"buyout\":\"10.00\",\"cur\":\"EUR\"},"
+		"{\"id\":3,\"item\":{\"id\":\"c\"},\"buyout\":\"11.00\",\"cur\":\"usd\"}]}");
+	settings = http_settings(fixture, "/mixed.json", "  currency: cur\nunits: [shop]\n");
+	id = create_source(fixture, "Mixed", "http_json", settings, "manual");
+	run = sync_and_wait(fixture, id);
+	g_assert_cmpint(run_int(run, "refused"), ==, 1);
+	notes = run_text(run, "notes");
+	g_assert_nonnull(strstr(notes, "one snapshot, one currency"));
+
+	first = stored_row(fixture, id, "shop", "a");
+	other = stored_row(fixture, id, "shop", "b");
+	same = stored_row(fixture, id, "shop", "c");
+	g_assert_nonnull(first);
+	g_assert_null(other);
+	g_assert_nonnull(same);
+	g_assert_cmpstr(first->currency, ==, "USD");
+	g_clear_object(&run);
+
+	/* A figure in the JSON lines is held to it like a listing. */
+	id = create_push_source(fixture, "Figures", "USD");
+	run = push_and_wait(fixture, id,
+		"{\"type\":\"snapshot\",\"venue\":\"v\",\"currency\":\"USD\","
+		"\"taken_at\":\"2026-10-04T18:00:00Z\"}\n"
+		"{\"type\":\"stat\",\"venue\":\"v\",\"instrument\":\"i\",\"market\":\"3.00\","
+		"\"currency\":\"EUR\"}\n");
+	g_assert_cmpint(run_int(run, "refused"), ==, 1);
+	stat = stored_row(fixture, id, "v", "i");
+	g_assert_null(stat);
+}
+
+/*
+ * An item the batch could not read is still on sale: a complete snapshot
+ * that refused its row leaves what is stored of it alone and counts nothing
+ * as sold. An item it leaves out, or says there are none of, has sold out as
+ * before; and a row that does not say what it is about stops the snapshot
+ * from calling anything missing.
+ *
+ * What breaks if this regresses: one malformed price empties an item's stock
+ * and prices, books its whole stock as sales, and fires a back-in-stock
+ * alert at the next good fetch.
+ */
+static void
+test_feeds_refused_row_is_not_sold_out(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(VentureEntity) run = NULL;
+	g_autoptr(VentureSeriesRow) kept = NULL;
+	g_autoptr(VentureSeriesRow) gone = NULL;
+	g_autoptr(VentureSeriesRow) none = NULL;
+	g_autoptr(VentureSeriesRow) still = NULL;
+	g_autoptr(VentureSeriesStore) reader = NULL;
+	g_autoptr(GArray) days = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *settings = NULL;
+	g_autofree gchar *notes = NULL;
+	gint64 id;
+	gint64 push;
+	guint i;
+
+	(void)user_data;
+
+	settings = http_settings(fixture, "/stock.json", "units: [realm]\n");
+	scripted_add(&fixture->http, "/stock.json", 200,
+		"{\"auctions\":["
+		"{\"id\":1,\"item\":{\"id\":\"bad\"},\"buyout\":\"2.00\",\"quantity\":5},"
+		"{\"id\":2,\"item\":{\"id\":\"gone\"},\"buyout\":\"3.00\",\"quantity\":6},"
+		"{\"id\":3,\"item\":{\"id\":\"none\"},\"buyout\":\"4.00\",\"quantity\":7},"
+		"{\"id\":4,\"item\":{\"id\":\"good\"},\"buyout\":\"5.00\",\"quantity\":8}]}")
+		->last_modified = g_strdup("Sat, 03 Oct 2026 12:00:00 GMT");
+	id = create_source(fixture, "Stock", "http_json", settings, "manual");
+	run = sync_and_wait(fixture, id);
+	g_assert_cmpint(run_int(run, "refused"), ==, 0);
+	g_clear_object(&run);
+
+	/* The refused row comes first, before the venue's snapshot began. */
+	scripted_add(&fixture->http, "/stock.json", 200,
+		"{\"auctions\":["
+		"{\"id\":1,\"item\":{\"id\":\"bad\"},\"buyout\":\"2.001\",\"quantity\":5},"
+		"{\"id\":3,\"item\":{\"id\":\"none\"},\"buyout\":\"4.00\",\"quantity\":0},"
+		"{\"id\":4,\"item\":{\"id\":\"good\"},\"buyout\":\"5.00\",\"quantity\":8}]}")
+		->last_modified = g_strdup("Sat, 03 Oct 2026 13:00:00 GMT");
+	run = sync_and_wait(fixture, id);
+	g_assert_cmpint(run_int(run, "refused"), ==, 2);
+	notes = run_text(run, "notes");
+	g_assert_nonnull(strstr(notes, "1 instruments had a refused row"));
+
+	kept = stored_row(fixture, id, "realm", "bad");
+	g_assert_nonnull(kept);
+	g_assert_cmpint(kept->quantity, ==, 5);
+	g_assert_cmpint(kept->min_price, ==, 200);
+	gone = stored_row(fixture, id, "realm", "gone");
+	g_assert_cmpint(gone->quantity, ==, 0);
+	none = stored_row(fixture, id, "realm", "none");
+	g_assert_cmpint(none->quantity, ==, 0);
+
+	reader = venture_feeds_service_open_reader(service_of(fixture), id, &error);
+	g_assert_no_error(error);
+	days = venture_series_store_daily(reader, "realm", "bad", 0, &error);
+	g_assert_no_error(error);
+
+	for (i = 0; i < days->len; i++)
+		g_assert_cmpint(g_array_index(days, VentureSeriesDay, i).sold_estimate, ==, 0);
+
+	g_clear_object(&run);
+	g_clear_pointer(&notes, g_free);
+
+	/* A row about nobody knows what: nothing is called missing. */
+	scripted_add(&fixture->http, "/stock.json", 200,
+		"{\"auctions\":["
+		"{\"id\":9,\"item\":{},\"buyout\":\"2.00\",\"quantity\":5},"
+		"{\"id\":10,\"item\":{\"id\":\"new\"},\"buyout\":\"5.00\",\"quantity\":8}]}")
+		->last_modified = g_strdup("Sat, 03 Oct 2026 14:00:00 GMT");
+	run = sync_and_wait(fixture, id);
+	notes = run_text(run, "notes");
+	g_assert_nonnull(strstr(notes, "did not say what it was about"));
+	still = stored_row(fixture, id, "realm", "good");
+	g_assert_cmpint(still->quantity, ==, 8);
+	g_clear_pointer(&still, venture_series_row_free);
+	g_clear_object(&run);
+
+	/* The JSON lines keep the same promise. */
+	push = create_push_source(fixture, "Lines", "USD");
+	run = push_and_wait(fixture, push,
+		"{\"type\":\"snapshot\",\"venue\":\"v\",\"complete\":true,"
+		"\"taken_at\":\"2026-10-04T18:00:00Z\"}\n"
+		"{\"type\":\"listing\",\"venue\":\"v\",\"instrument\":\"i\",\"price\":\"1.00\",\"quantity\":4}\n");
+	g_clear_object(&run);
+	run = push_and_wait(fixture, push,
+		"{\"type\":\"snapshot\",\"venue\":\"v\",\"complete\":true,"
+		"\"taken_at\":\"2026-10-04T19:00:00Z\"}\n"
+		"{\"type\":\"listing\",\"venue\":\"v\",\"instrument\":\"i\",\"price\":\"1.001\",\"quantity\":4}\n");
+	g_assert_cmpint(run_int(run, "refused"), ==, 1);
+	still = stored_row(fixture, push, "v", "i");
+	g_assert_cmpint(still->quantity, ==, 4);
+	g_assert_cmpint(still->min_price, ==, 100);
+}
+
+/*
+ * A snapshot dated in the future was dated by a wrong clock: it is filed
+ * under the time of its fetch, the run says so, and the next honest one
+ * moves the prices.
+ *
+ * What breaks if this regresses: one timestamp from a producer with the
+ * wrong year or zone, and every snapshot until that date is "late" -- the
+ * venue's prices stand still while its runs say OK.
+ */
+static void
+test_feeds_future_time_does_not_freeze(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(VentureEntity) run = NULL;
+	g_autoptr(VentureSeriesRow) row = NULL;
+	g_autoptr(VentureSeriesStore) reader = NULL;
+	g_autoptr(VentureSeriesAccountRow) account = NULL;
+	g_autoptr(GPtrArray) quotes = NULL;
+	g_autoptr(GDateTime) later = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *notes = NULL;
+	g_autofree gchar *when = NULL;
+	g_autofree gchar *body = NULL;
+	gint64 before;
+	gint64 id;
+
+	(void)user_data;
+
+	before = g_get_real_time() / G_USEC_PER_SEC;
+	id = create_push_source(fixture, "Clock", "USD");
+	run = push_and_wait(fixture, id,
+		"{\"type\":\"snapshot\",\"venue\":\"v\",\"complete\":true,"
+		"\"taken_at\":\"2199-01-01T00:00:00Z\"}\n"
+		"{\"type\":\"listing\",\"venue\":\"v\",\"instrument\":\"i\",\"price\":\"1.00\"}\n"
+		"{\"type\":\"quote\",\"venue\":\"b\",\"instrument\":\"m\",\"odds\":\"2.10\","
+		"\"taken_at\":\"2199-01-01T00:00:00Z\"}\n"
+		"{\"type\":\"account_snapshot\",\"account\":\"a\",\"at\":\"2199-01-01T00:00:00Z\","
+		"\"covers\":[\"balances\"]}\n"
+		"{\"type\":\"balance\",\"account\":\"a\",\"currency\":\"USD\",\"amount\":\"5.00\"}\n");
+	notes = run_text(run, "notes");
+	g_assert_nonnull(strstr(notes, "clock or time zone is wrong"));
+	g_clear_object(&run);
+
+	row = stored_row(fixture, id, "v", "i");
+	g_assert_cmpint(row->taken_at, >=, before);
+	g_assert_cmpint(row->taken_at, <=, g_get_real_time() / G_USEC_PER_SEC);
+	g_clear_pointer(&row, venture_series_row_free);
+
+	/* A minute ahead of us is two clocks that differ, and is believed. */
+	later = g_date_time_new_from_unix_utc(g_get_real_time() / G_USEC_PER_SEC + 60);
+	when = g_date_time_format_iso8601(later);
+	body = g_strdup_printf(
+		"{\"type\":\"snapshot\",\"venue\":\"v\",\"complete\":true,\"taken_at\":\"%s\"}\n"
+		"{\"type\":\"listing\",\"venue\":\"v\",\"instrument\":\"i\",\"price\":\"2.00\"}\n"
+		"{\"type\":\"quote\",\"venue\":\"b\",\"instrument\":\"m\",\"odds\":\"3.10\","
+		"\"taken_at\":\"%s\"}\n"
+		"{\"type\":\"account_snapshot\",\"account\":\"a\",\"at\":\"%s\","
+		"\"covers\":[\"balances\"]}\n"
+		"{\"type\":\"balance\",\"account\":\"a\",\"currency\":\"USD\",\"amount\":\"6.00\"}\n",
+		when, when, when);
+	run = push_and_wait(fixture, id, body);
+	row = stored_row(fixture, id, "v", "i");
+	g_assert_cmpint(row->min_price, ==, 200);
+	g_assert_cmpint(row->taken_at, ==, g_date_time_to_unix(later));
+
+	reader = venture_feeds_service_open_reader(service_of(fixture), id, &error);
+	g_assert_no_error(error);
+	quotes = venture_series_store_list_quotes(reader, "m", NULL, &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(quotes->len, ==, 1);
+	g_assert_cmpint(((VentureSeriesQuoteRow *)g_ptr_array_index(quotes, 0))->value, ==, 3100000);
+	g_assert_true(venture_series_store_get_account(reader, "a", 0, &account, &error));
+	g_assert_cmpint(g_array_index(account->balances, VentureSeriesAmount, 0).amount, ==, 600);
+}
+
+/* Where the worker keeps a source's store. */
+static gchar *
+source_store_dir(
+	Fixture	*fixture,
+	gint64	 source_id
+){
+	g_autoptr(VentureEntity) source = get_source(fixture, source_id);
+
+	return venture_feeds_store_dir(fixture->config, venture_entity_get_uuid(source));
+}
+
+/* Runs the main loop until @source_id has @count runs, or @seconds pass. */
+static gboolean
+wait_for_runs(
+	Fixture	*fixture,
+	gint64	 source_id,
+	gint64	 count,
+	guint	 seconds
+){
+	gint64 deadline = g_get_monotonic_time() + (gint64)seconds * G_TIME_SPAN_SECOND;
+
+	while (g_get_monotonic_time() < deadline)
+	{
+		/* One dispatch at a time: a worker gone wild would keep the
+		 * loop busy past any deadline. */
+		if (!g_main_context_iteration(NULL, FALSE))
+			g_usleep(10000);
+
+		if (count_runs(fixture, source_id) >= count)
+			return TRUE;
+	}
+
+	return FALSE;
+}
+
+/*
+ * A scheduled source whose store will not open waits its schedule out like
+ * any other failure.
+ *
+ * What breaks if this regresses: a full disk or a corrupt store turns the
+ * worker into a spin that writes a failed run into the main database a
+ * hundred times a second, for as long as it lasts.
+ */
+static void
+test_feeds_closed_store_waits_its_turn(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(VentureEntity) run = NULL;
+	g_autofree gchar *dir = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *settings = NULL;
+	gint64 id;
+
+	(void)user_data;
+
+	scripted_add(&fixture->http, "/ok.json", 200, auction_body);
+	settings = http_settings(fixture, "/ok.json", "units: [realm]\n");
+	id = create_source(fixture, "Shut", "http_json", settings, "hourly");
+
+	/* A store that is somebody else's file is refused before anything. */
+	dir = source_store_dir(fixture, id);
+	g_assert_cmpint(g_mkdir_with_parents(dir, 0700), ==, 0);
+	path = g_build_filename(dir, "store.db", NULL);
+	g_assert_true(g_file_set_contents(path, "this is not a database, whatever its name says", -1, NULL));
+
+	venture_feeds_service_refresh(service_of(fixture));
+	g_assert_true(wait_for_runs(fixture, id, 1, 20));
+	run = latest_run(fixture, id);
+	g_assert_cmpint(run_status(run), ==, VENTURE_DATA_SOURCE_RUN_STATUS_FAILED);
+
+	/* A second is long enough for a hundred of them. */
+	g_assert_false(wait_for_runs(fixture, id, 2, 1));
+	g_assert_cmpint(scripted_hits(&fixture->http, "/ok.json"), ==, 0);
+}
+
+/*
+ * A unit a cron source could not afford runs when the budget's window opens,
+ * not at the schedule's next match.
+ *
+ * What breaks if this regresses: the units past the budget of a source on a
+ * daily schedule are fetched a day late, every day.
+ */
+static void
+test_feeds_cron_deferral_catches_up(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(VentureEntity) run = NULL;
+	g_autoptr(GDateTime) today = g_date_time_new_now_utc();
+	g_autofree gchar *schedule = NULL;
+	g_autofree gchar *settings = NULL;
+	gint64 id;
+
+	(void)user_data;
+
+	/* Half a year from now: no minute of this test matches. */
+	schedule = g_strdup_printf("0 0 1 %d *", (g_date_time_get_month(today) + 5) % 12 + 1);
+	scripted_add(&fixture->http, "/c/a.json", 200, auction_body);
+	settings = http_settings(fixture, "/c/{unit}.json", "units: [a]\nrequests_per_hour: 1\n");
+	id = create_source(fixture, "Daily", "http_json", settings, schedule);
+
+	/* An hour's budget spent an hour ago, but for three seconds. */
+	{
+		g_autoptr(VentureSeriesStore) store = NULL;
+		g_autoptr(GError) error = NULL;
+		g_autofree gchar *dir = source_store_dir(fixture, id);
+		g_autofree gchar *window = g_strdup_printf("%" G_GINT64_FORMAT,
+		                                           g_get_real_time() / G_USEC_PER_SEC - 3600 + 3);
+
+		store = venture_series_store_open(dir, &error);
+		g_assert_no_error(error);
+		g_assert_true(venture_series_store_set_meta(store, "quota_window", window, &error));
+		g_assert_true(venture_series_store_set_meta(store, "quota_spent", "1", &error));
+		g_assert_no_error(error);
+	}
+
+	run = sync_and_wait(fixture, id);
+	g_assert_cmpint(run_status(run), ==, VENTURE_DATA_SOURCE_RUN_STATUS_DEFERRED);
+	g_assert_cmpint(scripted_hits(&fixture->http, "/c/a.json"), ==, 0);
+	g_clear_object(&run);
+
+	g_assert_true(wait_for_runs(fixture, id, 2, 20));
+	run = latest_run(fixture, id);
+	g_assert_cmpint(run_status(run), ==, VENTURE_DATA_SOURCE_RUN_STATUS_OK);
+	g_assert_cmpint(scripted_hits(&fixture->http, "/c/a.json"), ==, 1);
+
+	/* Owed one run, not a new schedule. */
+	g_assert_false(wait_for_runs(fixture, id, 3, 1));
+}
+
 /*
  * A source has at most VENTURE_FEEDS_PUSHES_IN_FLIGHT pushes with the
  * worker whose runs have not come back; the next is refused as a
@@ -4056,6 +4525,7 @@ main(
 
 	g_test_add_func("/feeds/module-is-opt-in", test_feeds_module_is_opt_in);
 	g_test_add_func("/feeds/exact-conversions", test_feeds_exact_conversions);
+	g_test_add_func("/feeds/double-to-decimal", test_feeds_double_to_decimal);
 	g_test_add_func("/feeds/dollar-anchor-rejects-trailing-newline",
 	                test_feeds_dollar_anchor_rejects_trailing_newline);
 	g_test_add_func("/feeds/listing-expiry-in-the-protocol", test_feeds_listing_expiry_in_the_protocol);
@@ -4071,6 +4541,18 @@ main(
 	           test_feeds_account_lines_the_batch_refuses, fixture_tear_down);
 	g_test_add("/feeds/refused-rows-keep-their-state", Fixture, NULL, fixture_set_up,
 	           test_feeds_refused_rows_keep_their_state, fixture_tear_down);
+	g_test_add("/feeds/json-number-prices", Fixture, NULL, fixture_set_up,
+	           test_feeds_json_number_prices, fixture_tear_down);
+	g_test_add("/feeds/one-snapshot-one-currency", Fixture, NULL, fixture_set_up,
+	           test_feeds_one_snapshot_one_currency, fixture_tear_down);
+	g_test_add("/feeds/refused-row-is-not-sold-out", Fixture, NULL, fixture_set_up,
+	           test_feeds_refused_row_is_not_sold_out, fixture_tear_down);
+	g_test_add("/feeds/future-time-does-not-freeze", Fixture, NULL, fixture_set_up,
+	           test_feeds_future_time_does_not_freeze, fixture_tear_down);
+	g_test_add("/feeds/closed-store-waits-its-turn", Fixture, NULL, fixture_set_up,
+	           test_feeds_closed_store_waits_its_turn, fixture_tear_down);
+	g_test_add("/feeds/cron-deferral-catches-up", Fixture, NULL, fixture_set_up,
+	           test_feeds_cron_deferral_catches_up, fixture_tear_down);
 	g_test_add("/feeds/pushes-in-flight-are-bounded", Fixture, NULL, fixture_set_up,
 	           test_feeds_pushes_in_flight_are_bounded, fixture_tear_down);
 	g_test_add("/feeds/push-waiters-are-bounded", Fixture, NULL, fixture_set_up,

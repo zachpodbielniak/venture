@@ -209,9 +209,7 @@ snapshot_vs_live(VentureContext *context, VentureDateRange *range, JsonObject *o
 		if (NULL == period)
 			return NULL;
 		period_dates = period_range(period);
-		if ((NULL != range) &&
-			((g_date_time_compare(venture_date_range_get_start(period_dates), venture_date_range_get_end(range)) >= 0) ||
-			 (g_date_time_compare(venture_date_range_get_end(period_dates), venture_date_range_get_start(range)) <= 0)))
+		if ((NULL != range) && !venture_date_range_overlaps(period_dates, range))
 			continue;
 		report = venture_report_registry_lookup(venture_context_get_report_registry(context), report_name);
 		if (NULL == report)

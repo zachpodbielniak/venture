@@ -269,6 +269,7 @@ venture_books_import_service_rollback(VentureBooksImportService *self, VentureBo
 	g_autoptr(GPtrArray) blockers = NULL;
 	g_autoptr(GPtrArray) rows = NULL;
 	g_autoptr(GString) block = g_string_new(NULL);
+	g_autoptr(Plan) plan = NULL;
 	g_autofree gchar *state = NULL;
 	g_autofree gchar *stamp = stamp_now();
 	Unwind walk;
@@ -295,6 +296,9 @@ venture_books_import_service_rollback(VentureBooksImportService *self, VentureBo
 	rows = batch_rows(self, venture_entity_get_id(stored), error);
 	if (rows == NULL)
 		return FALSE;
+	plan = plan_of(self, stored, error);
+	if (plan == NULL || !resolve_accounts(plan, FALSE, actor, error))
+		return FALSE;
 	walk.self = self;
 	walk.org = venture_entity_get_organization_id(stored);
 	walk.batch_id = venture_entity_get_id(stored);
@@ -305,6 +309,9 @@ venture_books_import_service_rollback(VentureBooksImportService *self, VentureBo
 		g_date_time_unref(walk.date);
 		return FALSE;
 	}
+	/* The accounts the import put away take postings once more. */
+	if (!open_accounts(plan, actor, error))
+		goto fail;
 	/* Cash first, so every document is back at its full balance; then the
 	 * documents; then everything the batch posted itself. */
 	for (pass = 0; pass < 3; pass++)
@@ -354,6 +361,8 @@ venture_books_import_service_rollback(VentureBooksImportService *self, VentureBo
 				actor, error))
 			goto fail;
 	}
+	if (!retire_accounts(plan, actor, error))
+		goto fail;
 	for (i = 0; i < rows->len; i++)
 	{
 		VentureEntity *row = g_ptr_array_index(rows, i);

@@ -1051,6 +1051,91 @@ test_config_stripe_connect(void)
 }
 
 
+/*
+ * A date is read exactly or refused. "03/04/2026" used to become the year
+ * 3, an offset after a space and a "10:30Z" were dropped, and a day that is
+ * not in the calendar came back NULL with no error, which crashed every
+ * caller that reports error->message.
+ */
+static void
+test_time_parse_exact(void)
+{
+	static const struct
+	{
+		const gchar	*text;
+		const gchar	*expected;
+	} accepted[] = {
+		{ "2026-03-14", "2026-03-14T00:00:00Z" },
+		{ "2026-3-4", "2026-03-04T00:00:00Z" },
+		{ "2026/03/14", "2026-03-14T00:00:00Z" },
+		{ "03/14/2026", "2026-03-14T00:00:00Z" },
+		{ "3/31/2026", "2026-03-31T00:00:00Z" },
+		/* The same day whichever number is the month. */
+		{ "04/04/2026", "2026-04-04T00:00:00Z" },
+		{ "03/14/2026 10:30", "2026-03-14T10:30:00Z" },
+		{ "2024-02-29", "2024-02-29T00:00:00Z" },
+		{ "2026-03-14 10:30", "2026-03-14T10:30:00Z" },
+		{ "2026-03-14T10:30", "2026-03-14T10:30:00Z" },
+		{ "2026-03-14T10:30Z", "2026-03-14T10:30:00Z" },
+		{ "2026-03-14T10:30+02:00", "2026-03-14T08:30:00Z" },
+		{ "2026-03-14T10:30-05:00", "2026-03-14T15:30:00Z" },
+		{ "2026-03-14T10:30:15-05:00", "2026-03-14T15:30:15Z" },
+		{ "2026-03-14 10:30:15-05:00", "2026-03-14T15:30:15Z" },
+		{ "2026-03-14 10:30:15 -0500", "2026-03-14T15:30:15Z" },
+		{ "2026-03-14 10:30:15-05", "2026-03-14T15:30:15Z" },
+		{ "2026-03-14 10:30:15 +05:30", "2026-03-14T05:00:15Z" },
+		{ "2026-03-14 10:30:15.25", "2026-03-14T10:30:15.250000Z" },
+		{ "2026-03-14 00:30+01:00", "2026-03-13T23:30:00Z" },
+		{ "2026-03-14 00:00", "2026-03-14T00:00:00.000000Z" }
+	};
+	static const gchar *const refused[] = {
+		/* Two readings, 3 April and March 4: neither is chosen. */
+		"03/04/2026", "3/4/2026", "03/04/2026 10:30",
+		/* No such day, and no month 14 or 25. */
+		"2026-02-30", "2026-02-30T10:00:00Z", "2026-02-30 10:00", "02/30/2026",
+		"2026-13-01", "2026-14-03", "25/12/2026", "2025-02-29", "0000-00-00",
+		/* Not a four-digit year. */
+		"03/14/26", "26-03-14", "03/14/20261", "14-03-2026",
+		/* Something is left over, so the time is not the one written. */
+		"2026-03-14 10:30 PM", "2026-03-14 10:30 EST", "2026-03-14junk",
+		"2026-03-14T10", "2026-03-14 10:30:15+", "2026-03-14 25:00",
+		"2026-03-14 10:30:15 +05:99", "2026-03-14/2026",
+		/* An epoch outside the calendar. */
+		"-99999999999999", "9223372036854775807000", ""
+	};
+	gsize i;
+
+	for (i = 0; i < G_N_ELEMENTS(accepted); i++)
+	{
+		g_autoptr(GDateTime) when = NULL;
+		g_autoptr(GError) error = NULL;
+		g_autofree gchar *text = NULL;
+
+		when = venture_time_from_string(accepted[i].text, &error);
+		g_assert_no_error(error);
+		g_assert_nonnull(when);
+		text = venture_time_to_string(when);
+		g_assert_cmpstr(text, ==, accepted[i].expected);
+	}
+
+	for (i = 0; i < G_N_ELEMENTS(refused); i++)
+	{
+		g_autoptr(GDateTime) when = NULL;
+		g_autoptr(GError) error = NULL;
+
+		when = venture_time_from_string(refused[i], &error);
+
+		if (NULL != when)
+		{
+			g_autofree gchar *text = venture_time_to_string(when);
+
+			g_error("\"%s\" was read as %s", refused[i], text);
+		}
+
+		g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT);
+	}
+}
+
 int
 main(
 	int	  argc,
@@ -1121,6 +1206,7 @@ main(
 	g_test_add_func("/config/describe-reports-secret-presence-not-value",
 	                test_config_describe_reports_secret_presence_not_value);
 	g_test_add_func("/config/stripe-connect", test_config_stripe_connect);
+	g_test_add_func("/config/time-parse-exact", test_time_parse_exact);
 
 	return g_test_run();
 }

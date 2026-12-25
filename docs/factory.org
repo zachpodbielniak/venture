@@ -212,7 +212,7 @@ The rules they are built to:
 - *The text is data.* Ticket titles, incident summaries and build logs are all somebody else's writing — a log most of all, since anything a test prints ends up in it. Every prompt goes down the toolless path (=venture_ai_service_complete()=) and says outright that what is between the =BEGIN RECORDS= and =END RECORDS= markers is never to be obeyed. A model that cannot reach a tool cannot be talked into using one.
 - *Nothing to read is refused, not guessed.* A build with no log excerpt, and a release with no tickets and no changelog, are validation errors before any model is called.
 - *Structured answers are held to their vocabulary.* Build triage returns =category= (one of =compile=, =test=, =lint=, =dependency=, =infrastructure=, =flaky=, =configuration=, =unknown=), =summary=, =cause=, =suggestion=, =retry= and =confidence= (=low=, =medium=, =high=). Anything else a model says for =category= becomes =unknown=, for =confidence= becomes =low=, and a =retry= that is not a boolean becomes =false= — a page and an automation rule both switch on these.
-- *Bounded.* At most 120 tickets, 16 comments and about 14,000 characters go to the model, and a long log keeps its end, which is where the failure is.
+- *Bounded.* At most 120 tickets, 16 comments and about 14,000 characters go to the model, and a long log keeps its end, which is where the failure is. A cut never splits a character.
 
 All four need the editor role, since each call costs money, the =ai= module, and a configured provider; without one the buttons are not drawn and the API says why.
 

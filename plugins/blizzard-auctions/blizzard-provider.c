@@ -1614,8 +1614,14 @@ blizzard_add_auctions(
 		key = (NULL != item) ? blizzard_item_key(item, frozen->settings, &item_id, &variant) : NULL;
 		quantity = blizzard_int(auction, "quantity", 1);
 
+		/*
+		 * The snapshot is complete, so what it leaves out has sold out.
+		 * An auction that could not be read is still up: the batch is
+		 * told whose it was, or that nobody can say.
+		 */
 		if ((NULL == key) || (quantity < 1))
 		{
+			venture_feed_batch_refuse_row(batch, venue_key, key);
 			refused++;
 			continue;
 		}
@@ -1641,6 +1647,7 @@ blizzard_add_auctions(
 
 		if (price < 0)
 		{
+			venture_feed_batch_refuse_row(batch, venue_key, key);
 			refused++;
 			continue;
 		}
@@ -1654,6 +1661,7 @@ blizzard_add_auctions(
 		                                            auction, "time_left", NULL)),
 		                                    NULL))
 		{
+			venture_feed_batch_refuse_row(batch, venue_key, key);
 			refused++;
 			continue;
 		}
@@ -1667,8 +1675,6 @@ blizzard_add_auctions(
 			g_hash_table_insert(seen, g_steal_pointer(&key), entry);
 		}
 	}
-
-	venture_feed_batch_add_refused(batch, refused);
 
 	if (refused > 0)
 	{

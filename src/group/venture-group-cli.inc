@@ -5,7 +5,9 @@ venture_cli_command_group(VentureCli *cli, gchar **args, GError **error)
 	g_autoptr(JsonNode) node = NULL;
 	g_autofree gchar *path = NULL;
 	const gchar *period = args[2] != NULL ? args[2] : "this_month";
-	if (args[1] == NULL)
+	/* A name it does not know used to be answered with the income
+	 * statement. */
+	if (g_strcmp0(args[1], "income") != 0 && g_strcmp0(args[1], "balance") != 0 && g_strcmp0(args[1], "trial") != 0)
 	{
 		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,
 			"usage: venturectl group income|balance|trial [PERIOD]");

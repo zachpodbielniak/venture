@@ -41,6 +41,7 @@ stripe_collect_authorization(VentureStripeService *self, VentureEntity *authoriz
 		g_autoptr(VentureMoney) balance = NULL;
 		g_autoptr(GPtrArray) attempts = NULL;
 		g_autoptr(VentureStripeCheckout) collected = NULL;
+		gboolean due;
 		guint j;
 		/* A cancelled subscription can collect only its terminal usage bill;
 		 * it cannot reuse consent for ordinary invoices after termination. */
@@ -72,6 +73,9 @@ stripe_collect_authorization(VentureStripeService *self, VentureEntity *authoriz
 			}
 			if (!g_strcmp0(phase, "requires_action") || !g_strcmp0(phase, "exhausted")) return TRUE;
 		}
+		/* The card is charged for a part on its agreed day, not before. */
+		if (!stripe_part_due(self, invoice_id, now, &due, error)) return FALSE;
+		if (!due) continue;
 		collected = venture_stripe_service_collect_invoice(self, invoice_id, actor, error);
 		return collected != NULL;
 	}

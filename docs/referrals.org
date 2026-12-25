@@ -116,7 +116,10 @@ A referral that becomes =won= in a program with a reward gets exactly one
 contact, the contact's company) and the customer won
 (=referred_company_id=), so it appears on both records, and the referral it
 was for. The organization-scoped unique index on =referral_id=, counting
-deleted rows, is what makes it once only.
+deleted rows, is what makes it once only. Deleting a rewarded referral and
+recording the same lead, customer or contact again does not pay a second
+time: the new reward is saved as =failed= and names the deleted referral,
+and its =apply= action gives it if a person decides so.
 
 - =credit= writes a =customer_credit= of kind =credit_note= for
   =reward_amount= to the referrer, through receivables' ordinary posting and
@@ -178,5 +181,5 @@ value under =reward_value= and every other currency's under
 choose a shorter period.
 
 #+begin_src sh
-venturectl report referrals --period this-year
+venturectl report referrals this_year
 #+end_src

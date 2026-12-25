@@ -99,6 +99,14 @@ G_BEGIN_DECLS
 #define VENTURE_SERIES_INTERVAL_CAP (7200)
 
 /**
+ * VENTURE_SERIES_CLOCK_SKEW:
+ *
+ * How far ahead of this machine's clock, in seconds, a source may date what
+ * it sends before its clock is taken to be wrong.
+ */
+#define VENTURE_SERIES_CLOCK_SKEW (300)
+
+/**
  * VENTURE_SERIES_DEAL_MIN_VENUES:
  *
  * From this many venues listing an instrument, its deal price is the

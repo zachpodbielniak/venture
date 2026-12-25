@@ -728,6 +728,9 @@ venture_cli_request_bytes(
  * declares a required one refuses a venture created without it -- so it has
  * to be writable in the same request that creates the record, not patched
  * on afterwards. It is generic: any record's attribute bag, no per-type verb.
+ *
+ * Only pairs get here: venture_cli_check_args() has refused anything else
+ * before the command ran, so there is nothing to report.
  */
 static JsonNode *
 venture_cli_values_from_args(
@@ -778,6 +781,7 @@ venture_cli_values_from_args(
 	return root;
 }
 
+#include "cli/venture-cli-arguments.inc"
 #include "payables/venture-payables-cli.inc"
 #include "goods/venture-goods-cli.inc"
 #include "portal/venture-supplier-portal-cli.inc"
@@ -998,6 +1002,15 @@ venture_cli_command_update(
 	{
 		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,
 		                    "Usage: venturectl update <type> <id> field=value ...");
+		return -1;
+	}
+
+	/* An update of nothing is answered with the record as it was, which
+	 * reads like a change that took. */
+	if (NULL == args[3])
+	{
+		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,
+		                    "No field to change. Usage: venturectl update <type> <id> field=value ...");
 		return -1;
 	}
 
@@ -1719,10 +1732,8 @@ venture_cli_command_kb(
 		g_string_append(url, escaped);
 
 		/*
-		 * Flags are read off the tail rather than through GOption:
-		 * the option parser has already run and consumed the global
-		 * flags, and re-running it here would take --format, which
-		 * means something else at this level.
+		 * Flags are read off the tail, where main() puts the ones
+		 * GOption took (venture_cli_append_flag()).
 		 */
 		for (i = 3; NULL != args[i]; i++)
 		{
@@ -1737,7 +1748,10 @@ venture_cli_command_kb(
 			else if ((0 == g_strcmp0(args[i], "--limit")) &&
 			         (NULL != args[i + 1]))
 			{
-				g_string_append_printf(url, "&limit=%s", args[i + 1]);
+				g_autofree gchar *value = NULL;
+
+				value = g_uri_escape_string(args[i + 1], NULL, TRUE);
+				g_string_append_printf(url, "&limit=%s", value);
 				i++;
 			}
 		}
@@ -1762,7 +1776,8 @@ venture_cli_command_kb(
 		const gchar *id;
 		gsize i;
 
-		id = (NULL != args[2]) ? args[2] : "0";
+		/* The id may be left out before --force: every base. */
+		id = ((NULL != args[2]) && !g_str_has_prefix(args[2], "--")) ? args[2] : "0";
 
 		if ((0 == g_strcmp0(action, "sync")) &&
 		    (0 == g_strcmp0(id, "0")))
@@ -1776,7 +1791,7 @@ venture_cli_command_kb(
 		url = g_string_new(NULL);
 		g_string_append_printf(url, "/api/v1/kb/%s/%s", id, action);
 
-		for (i = 3; NULL != args[i]; i++)
+		for (i = 2; NULL != args[i]; i++)
 		{
 			if (0 == g_strcmp0(args[i], "--force"))
 				g_string_append(url, "?force=true");
@@ -1899,6 +1914,14 @@ venture_cli_command_kb(
 				format = args[i + 1];
 				i++;
 			}
+		}
+
+		if ((0 != g_strcmp0(format, "zip")) && (0 != g_strcmp0(format, "tar.gz")))
+		{
+			g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,
+			            "kb export writes an archive: --format zip or tar.gz, not \"%s\"",
+			            format);
+			return -1;
 		}
 
 		url = g_string_new(NULL);
@@ -2754,13 +2777,12 @@ venture_cli_command_release(
 
 /* Asset actions use the same service endpoints as the web controls. */
 static gint
-venture_cli_command_assets(VentureCli *cli, gchar **args, GError **error)
+venture_cli_command_assets(VentureCli *cli, gchar **args, gboolean dry_run, GError **error)
 {
 	g_autoptr(JsonNode) body = NULL;
 	g_autoptr(JsonNode) result = NULL;
 	g_autofree gchar *path = NULL;
 	const gchar *verb;
-	gint i;
 	if (args[1] == NULL || args[2] == NULL)
 	{
 		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,
@@ -2772,9 +2794,8 @@ venture_cli_command_assets(VentureCli *cli, gchar **args, GError **error)
 	{
 		path = g_strdup(g_str_equal(args[1], "run-tax-period") ? "/api/v1/assets/run-tax-period" : "/api/v1/assets/run-period");
 		json_object_set_string_member(json_node_get_object(body), "period", args[2]);
-		for (i = 3; args[i] != NULL; i++)
-			if (g_str_equal(args[i], "--dry-run"))
-				json_object_set_boolean_member(json_node_get_object(body), "dry_run", TRUE);
+		if (dry_run || g_strv_contains((const gchar *const *)args, "--dry-run"))
+			json_object_set_boolean_member(json_node_get_object(body), "dry_run", TRUE);
 	}
 	else if (g_str_equal(args[0], "asset") &&
 		(g_str_equal(args[1], "place") || g_str_equal(args[1], "dispose") || g_str_equal(args[1], "write-off")))
@@ -2862,9 +2883,9 @@ venture_cli_command_settings(
 
 	if ((0 == g_strcmp0(verb, "list")) && (words->len <= 1))
 		path = g_strdup_printf("/api/v1/workflow-settings%s", (NULL != query) ? query : "");
-	else if ((words->len >= 2) &&
-	         ((0 == g_strcmp0(verb, "get")) || (0 == g_strcmp0(verb, "reset")) ||
-	          ((0 == g_strcmp0(verb, "set")) && (words->len == 3))))
+	else if (((words->len == 2) &&
+	          ((0 == g_strcmp0(verb, "get")) || (0 == g_strcmp0(verb, "reset")))) ||
+	         ((words->len == 3) && (0 == g_strcmp0(verb, "set"))))
 	{
 		escaped = g_uri_escape_string(g_ptr_array_index(words, 1), NULL, FALSE);
 		path = g_strdup_printf("/api/v1/workflow-settings/%s%s", escaped, (NULL != query) ? query : "");
@@ -3036,13 +3057,15 @@ venture_cli_command_runs(
 	JsonObject *totals;
 	JsonArray *rows;
 	const gchar *state = "all";
+	g_autofree gchar *escaped = NULL;
 	guint i;
 
 	if ((NULL != args[1]) && (0 == g_strcmp0(args[1], "--state")) &&
 	    (NULL != args[2]))
 		state = args[2];
 
-	path = g_strdup_printf("/api/v1/runs?state=%s", state);
+	escaped = g_uri_escape_string(state, NULL, FALSE);
+	path = g_strdup_printf("/api/v1/runs?state=%s", escaped);
 	node = venture_cli_request(cli, "GET", path, NULL, error);
 
 	if (NULL == node)
@@ -4097,6 +4120,14 @@ venture_cli_command_bulk(
 	json_builder_begin_object(builder);
 	json_builder_set_member_name(builder, "ids");
 	json_builder_begin_array(builder);
+	/* Removing and changing at once: one of the two was not meant. */
+	if ((0 == g_strcmp0(args[3], "--delete")) && (NULL != args[4]))
+	{
+		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,
+		                    "bulk takes --delete or field=value, not both");
+		return -1;
+	}
+
 	ids = g_strsplit(args[2], ",", -1);
 
 	for (i = 0; NULL != ids[i]; i++)
@@ -4913,7 +4944,15 @@ main(
 	g_autofree gchar *session_file = NULL, *session_cookie = NULL;
 	g_autofree gchar *format = NULL;
 	g_autofree gchar *mail_html = NULL;
-	g_autofree gchar *mail_limit = NULL;
+	g_autofree gchar *limit = NULL;
+	g_autofree gchar *kb = NULL;
+	g_autofree gchar *run_state = NULL;
+	gboolean kb_force = FALSE;
+	gboolean inbox_all = FALSE;
+	gboolean triage_apply = FALSE;
+	gboolean bulk_delete = FALSE;
+	const VentureCliShape *shape;
+	guint i;
 	g_autofree gchar *sequence_as_of = NULL;
 	g_autofree gchar *span_from = NULL;
 	g_autofree gchar *span_to = NULL;
@@ -4927,7 +4966,7 @@ main(
 	gboolean stage = FALSE;
 	gboolean comment_internal = FALSE;
 	g_autofree gchar *reconciliation_matcher = NULL;
-	gint reconciliation_threshold = 80;
+	gint reconciliation_threshold = G_MININT;	/* not given */
 	gboolean dry_run = FALSE;
 	gboolean release_replace = FALSE;
 	gboolean release_prerelease = FALSE;
@@ -4944,7 +4983,7 @@ main(
 		{ "token", 't', 0, G_OPTION_ARG_STRING, &token,
 		  "API token; also read from VENTURE_TOKEN", "TOKEN" },
 		{ "format", 'f', 0, G_OPTION_ARG_STRING, &format,
-		  "Output as table, json, yaml or csv", "FORMAT" },
+		  "Output as table, json, yaml or csv (kb export: zip or tar.gz)", "FORMAT" },
 		{ "quiet", 'q', 0, G_OPTION_ARG_NONE, &quiet,
 		  "Print only the data", NULL },
 		{ "apply-writes", 0, 0, G_OPTION_ARG_NONE, &apply_writes,
@@ -4967,7 +5006,20 @@ main(
 		{ "matcher", 0, 0, G_OPTION_ARG_STRING, &reconciliation_matcher, "reconcile: matcher name", "NAME" },
 		{ "threshold", 0, 0, G_OPTION_ARG_INT, &reconciliation_threshold, "reconcile: staging threshold", "N" },
 		{ "html", 0, 0, G_OPTION_ARG_FILENAME, &mail_html, "mail send: HTML body file", "FILE" },
-		{ "limit", 0, 0, G_OPTION_ARG_STRING, &mail_limit, "mail deliver: maximum attempts", "N" },
+		{ "limit", 0, 0, G_OPTION_ARG_STRING, &limit,
+		  "mail deliver: maximum attempts; kb search: most answers", "N" },
+		{ "kb", 0, 0, G_OPTION_ARG_STRING, &kb,
+		  "kb search: one base only, by slug; kb article: the base to file it in, by id", "KB" },
+		{ "force", 0, 0, G_OPTION_ARG_NONE, &kb_force,
+		  "kb reindex: re-embed every article, changed or not", NULL },
+		{ "all", 0, 0, G_OPTION_ARG_NONE, &inbox_all,
+		  "inbox: what has been read as well", NULL },
+		{ "state", 0, 0, G_OPTION_ARG_STRING, &run_state,
+		  "runs: only the coding runs in this state", "STATE" },
+		{ "apply", 0, 0, G_OPTION_ARG_NONE, &triage_apply,
+		  "ticket ID triage: keep what the assistant proposes", NULL },
+		{ "delete", 0, 0, G_OPTION_ARG_NONE, &bulk_delete,
+		  "bulk TYPE IDS: remove the records instead of changing them", NULL },
 		{ "as-of", 0, 0, G_OPTION_ARG_STRING, &sequence_as_of,
 		  "sequence run or billing: effective cutoff", "TIMESTAMP" },
 		{ G_OPTION_REMAINING, 0, 0, G_OPTION_ARG_STRING_ARRAY, &args,
@@ -4979,7 +5031,7 @@ main(
 		{ "wait", 0, 0, G_OPTION_ARG_NONE, &feeds_wait,
 		  "feeds sync, feeds push: wait for the run and print it; feeds upkeep: for its result", NULL },
 		{ "dry-run", 0, 0, G_OPTION_ARG_NONE, &dry_run,
-		  "post backfill, billing or market alerts evaluate: validate without retaining writes", NULL },
+		  "post backfill, billing, recurring, batch, assets run-period or market alerts evaluate: validate without retaining writes", NULL },
 		{ "stake", 0, 0, G_OPTION_ARG_STRING, &arbitrage_stake,
 		  "arbitrage calc: the total or back stake, e.g. \"100.00 USD\"", "AMOUNT" },
 		{ "output", 'o', 0, G_OPTION_ARG_FILENAME, &export_output,
@@ -5342,6 +5394,74 @@ main(
 		return venture_error_to_exit_code(VENTURE_ERROR_INVALID_ARGUMENT);
 	}
 
+	shape = venture_cli_shape_of(args);
+
+	/*
+	 * What the command does not read is refused here, before anything is
+	 * sent: its arguments, and the flags that belong to one command. The
+	 * flags older than the table with rules of their own -- --stage,
+	 * --wait, --dry-run, --as-of -- are held to them below.
+	 */
+	if (NULL != shape)
+	{
+		const struct { const gchar *flag; gboolean given; } owned[] = {
+			{ "kb", NULL != kb }, { "limit", NULL != limit }, { "force", kb_force },
+			{ "all", inbox_all }, { "state", NULL != run_state },
+			{ "apply", triage_apply }, { "delete", bulk_delete },
+			{ "html", NULL != mail_html }, { "matcher", NULL != reconciliation_matcher },
+			{ "threshold", G_MININT != reconciliation_threshold },
+			{ "from", NULL != span_from }, { "to", NULL != span_to },
+			{ "kind", NULL != calendar_kind }, { "sort", NULL != support_sort }
+		};
+
+		for (i = 0; i < G_N_ELEMENTS(owned); i++)
+		{
+			if (owned[i].given && !venture_cli_check_flag(shape, owned[i].flag, &error))
+				break;
+		}
+
+		if ((NULL != error) || !venture_cli_check_args(shape, args, &error))
+		{
+			venture_cli_print_error(error);
+			return venture_error_to_exit_code(VENTURE_ERROR_INVALID_ARGUMENT);
+		}
+	}
+
+	if (G_MININT == reconciliation_threshold)
+		reconciliation_threshold = 80;
+
+	/* mail takes its own two as parameters; the rest read them here. */
+	if (0 == g_strcmp0(args[0], "kb"))
+	{
+		if (NULL != kb)
+			venture_cli_append_flag(&args, "kb", kb);
+
+		if (NULL != limit)
+			venture_cli_append_flag(&args, "limit", limit);
+
+		if (kb_force)
+			venture_cli_append_flag(&args, "force", NULL);
+
+		/* Here --format names the archive, not how to print rows. */
+		if ((NULL != format) && venture_cli_shape_has_flag(shape, "format", NULL))
+		{
+			venture_cli_append_flag(&args, "format", format);
+			g_clear_pointer(&format, g_free);
+		}
+	}
+
+	if (inbox_all)
+		venture_cli_append_flag(&args, "all", NULL);
+
+	if (NULL != run_state)
+		venture_cli_append_flag(&args, "state", run_state);
+
+	if (triage_apply)
+		venture_cli_append_flag(&args, "apply", NULL);
+
+	if (bulk_delete)
+		venture_cli_append_flag(&args, "delete", NULL);
+
 	if (feeds_wait && (0 != g_strcmp0(args[0], "feeds")))
 	{
 		g_printerr("venturectl: --wait belongs to feeds sync, feeds push and feeds upkeep\n");
@@ -5362,9 +5482,9 @@ main(
 		return 2;
 	}
 
-	if (dry_run && g_strcmp0(args[0], "billing") != 0 && g_strcmp0(args[0], "recurring") != 0 && g_strcmp0(args[0], "batch") != 0 && g_strcmp0(args[0], "market") != 0 && (g_strcmp0(args[0], "post") != 0 || g_strcmp0(args[1], "backfill") != 0))
+	if (dry_run && g_strcmp0(args[0], "billing") != 0 && g_strcmp0(args[0], "recurring") != 0 && g_strcmp0(args[0], "batch") != 0 && g_strcmp0(args[0], "market") != 0 && !(g_strcmp0(args[0], "assets") == 0 && g_strv_length(args) > 1 && g_str_has_prefix(args[1], "run-")) && (g_strcmp0(args[0], "post") != 0 || g_strcmp0(args[1], "backfill") != 0))
 	{
-		g_printerr("venturectl: --dry-run requires post backfill, billing, recurring, batch or market alerts evaluate\n");
+		g_printerr("venturectl: --dry-run requires post backfill, billing, recurring, batch, assets run-period or market alerts evaluate\n");
 		return venture_error_to_exit_code(VENTURE_ERROR_INVALID_ARGUMENT);
 	}
 
@@ -5489,7 +5609,14 @@ main(
 
 	cli.session = soup_session_new();
 
-	if (0 == g_strcmp0(args[0], "list"))
+	if (NULL == shape)
+	{
+		/* No row in venture_cli_shapes: not a command. */
+		result = -1;
+		g_set_error(&error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,
+		            "\"%s\" is not a command. Try --help.", args[0]);
+	}
+	else if (0 == g_strcmp0(args[0], "list"))
 		result = venture_cli_command_list(&cli, args, &error);
 	else if (0 == g_strcmp0(args[0], "get"))
 		result = venture_cli_command_get(&cli, args, &error);
@@ -5532,11 +5659,11 @@ main(
 	else if (0 == g_strcmp0(args[0], "invoice"))
 		result = venture_cli_command_invoice(&cli, args, &error);
 	else if (0 == g_strcmp0(args[0], "asset") || 0 == g_strcmp0(args[0], "assets"))
-		result = venture_cli_command_assets(&cli, args, &error);
+		result = venture_cli_command_assets(&cli, args, dry_run, &error);
 	else if (0 == g_strcmp0(args[0], "journal"))
 		result = venture_cli_command_journal(&cli, args, &error);
 	else if (0 == g_strcmp0(args[0], "mail"))
-		result = venture_cli_command_mail(&cli, args, mail_html, mail_limit, &error);
+		result = venture_cli_command_mail(&cli, args, mail_html, limit, &error);
 	else if (0 == g_strcmp0(args[0], "calendar"))
 		result = venture_cli_command_calendar(&cli, args, &error);
 	else if (0 == g_strcmp0(args[0], "roadmap"))

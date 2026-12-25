@@ -289,6 +289,33 @@ venture_query_set_date_range(
 );
 
 /**
+ * venture_query_check_caller_field:
+ * @self: a #VentureQuery
+ * @field: a field name somebody outside the server supplied
+ * @error: (out) (optional): return location for a #GError
+ *
+ * Refuses a field flagged %VENTURE_COLUMN_FLAG_SENSITIVE. Filtering or
+ * sorting on a value reads it, one comparison at a time, although no
+ * response carries it.
+ *
+ * This is the boundary between a caller's query and the server's own:
+ * venture_query_apply_json() and venture_query_apply_query_string() call it
+ * for every field they read. venture_query_add_filter() and
+ * venture_query_add_order() do not, because the server looks tokens up by
+ * their hash; code that hands those a name from a request, a saved widget or
+ * anything else a person typed calls this first. An unknown name passes, for
+ * the add functions to refuse.
+ *
+ * Returns: %TRUE if a caller may name @field
+ */
+gboolean
+venture_query_check_caller_field(
+	VentureQuery	 *self,
+	const gchar	 *field,
+	GError		**error
+);
+
+/**
  * venture_query_set_search:
  * @self: a #VentureQuery
  * @text: (nullable): free text to match

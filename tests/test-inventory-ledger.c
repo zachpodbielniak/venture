@@ -1,6 +1,8 @@
 /* Copyright (C) 2026 Zach Podbielniak
  * SPDX-License-Identifier: AGPL-3.0-or-later */
 #include <venture.h>
+
+#include "goods/venture-stock-engine.h"
 #include <string.h>
 #include "venture-test-util.h"
 
@@ -289,6 +291,195 @@ test_autojournal_no_double(Fixture *f, gconstpointer unused)
 	g_assert_cmpint(balance(f, "1200"), ==, 400);
 }
 
+/* An issued invoice for @quantity widgets at 20.00, dated @date. */
+static VentureEntity *
+invoice_goods(Fixture *f, const gchar *number, gint64 quantity, const gchar *date)
+{
+	g_autoptr(VentureEntity) invoice = record(f, "invoice");
+	g_autoptr(VentureEntity) line = record(f, "invoice_line");
+
+	g_object_set(invoice, "number", number, "company-id", f->vendor, NULL);
+	field(invoice, "issued-at", date);
+	field(invoice, "due-at", date);
+	save(f, invoice);
+	g_object_set(line, "invoice-id", venture_entity_get_id(invoice), "product-id", f->product,
+		"description", "Widget", "quantity", (gdouble)quantity, NULL);
+	field(line, "unit-price", "20 USD");
+	save(f, line);
+	g_object_set(invoice, "status", VENTURE_INVOICE_STATUS_SENT, NULL);
+	save(f, invoice);
+	return g_steal_pointer(&invoice);
+}
+
+static gboolean
+void_on(Fixture *f, VentureEntity *invoice, const gchar *date, GError **error)
+{
+	g_autoptr(GDateTime) when = venture_time_from_string(date, NULL);
+	g_autoptr(VentureEntity) stored = venture_database_get(f->db, VENTURE_TYPE_INVOICE,
+		venture_entity_get_id(invoice), NULL);
+
+	return venture_settlement_service_transition(venture_settlement_service_get(f->db),
+		VENTURE_INVOICE(stored), "void", when, NULL, error);
+}
+
+/* The stock ledger rows of @kind, oldest first. */
+static GPtrArray *
+txns_of(Fixture *f, gint kind)
+{
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_INVENTORY_TXN);
+	g_autoptr(GPtrArray) all = NULL;
+	GPtrArray *found = g_ptr_array_new_with_free_func(g_object_unref);
+	guint i;
+
+	venture_query_set_limit(query, 0);
+	venture_query_add_order(query, "id", VENTURE_SORT_ASCENDING, NULL);
+	all = venture_database_find(f->db, query, NULL);
+	g_assert_nonnull(all);
+	for (i = 0; i < all->len; i++)
+	{
+		gint got = 0;
+		g_object_get(g_ptr_array_index(all, i), "kind", &got, NULL);
+		if (got == kind)
+			g_ptr_array_add(found, g_object_ref(g_ptr_array_index(all, i)));
+	}
+	return found;
+}
+
+/* Two receipts at different costs: 2 at 10.00, and a day later 3 at 12.00. */
+static void
+receive_two(Fixture *f)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GDateTime) date = venture_time_from_string("2026-04-01", NULL);
+	g_autoptr(GDateTime) later = venture_time_from_string("2026-04-02", NULL);
+	gint64 first = po_line(f, 2, "PO-V1", "10 USD");
+	gint64 second = po_line(f, 3, "PO-V2", "12 USD");
+
+	g_assert_true(venture_purchasing_service_receive_line(venture_purchasing_service_get(f->db),
+		first, 2, date, NULL, &error));
+	g_assert_no_error(error);
+	g_assert_true(venture_purchasing_service_receive_line(venture_purchasing_service_get(f->db),
+		second, 3, later, NULL, &error));
+	g_assert_no_error(error);
+}
+
+static void
+check_mirror(Fixture *f)
+{
+	g_autoptr(GError) error = NULL;
+
+	g_assert_true(venture_stock_engine_check_mirror(f->db, f->item, &error));
+	g_assert_no_error(error);
+}
+
+/* A void returns the units and their cost, exactly, on its own date, to
+ * lots that are used in the order they were before. */
+static void
+test_void_returns_stock(Fixture *f, gconstpointer unused)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureEntity) invoice = NULL;
+	g_autoptr(VentureEntity) again = NULL;
+	g_autoptr(GPtrArray) returned = NULL;
+	g_autoptr(GDateTime) voided = venture_time_from_string("2026-04-05", NULL);
+	guint i;
+	(void)unused;
+
+	receive_two(f);
+	invoice = invoice_goods(f, "INV-V1", 3, "2026-04-03");
+	g_assert_cmpint(balance(f, "5000"), ==, 2000 + 1200);
+	g_assert_cmpint(venture_inventory_service_on_hand(venture_inventory_service_get(f->db), f->item, NULL, NULL), ==, 2);
+
+	g_assert_true(void_on(f, invoice, "2026-04-05", &error));
+	g_assert_no_error(error);
+	g_assert_cmpint(venture_inventory_service_on_hand(venture_inventory_service_get(f->db), f->item, NULL, NULL), ==, 5);
+	g_assert_cmpint(balance(f, "5000"), ==, 0);
+	g_assert_cmpint(balance(f, "1200"), ==, 2 * 1000 + 3 * 1200);
+	check_mirror(f);
+	/* One row for each lot the units came out of, dated by the void. */
+	returned = txns_of(f, VENTURE_INVENTORY_TXN_KIND_RETURN);
+	g_assert_cmpuint(returned->len, ==, 2);
+	for (i = 0; i < returned->len; i++)
+	{
+		g_autoptr(GDateTime) when = NULL;
+		gint64 invoice_id = 0;
+		g_object_get(g_ptr_array_index(returned, i), "occurred-at", &when, "invoice-id", &invoice_id, NULL);
+		g_assert_cmpint(invoice_id, ==, venture_entity_get_id(invoice));
+		g_assert_true(g_date_time_equal(when, voided));
+	}
+	/* Returning once more returns nothing. */
+	g_assert_true(venture_inventory_service_return_invoice(venture_inventory_service_get(f->db), invoice,
+		voided, NULL, &error));
+	g_assert_no_error(error);
+	g_assert_cmpint(venture_inventory_service_on_hand(venture_inventory_service_get(f->db), f->item, NULL, NULL), ==, 5);
+
+	/* The cheap units are first in, first out again: the same sale costs
+	 * the same, as when a quote is revised and accepted anew. */
+	again = invoice_goods(f, "INV-V2", 3, "2026-04-06");
+	g_assert_cmpint(balance(f, "5000"), ==, 2000 + 1200);
+	check_mirror(f);
+}
+
+/* The day of the void may be the day of the issue. */
+static void
+test_void_same_day(Fixture *f, gconstpointer unused)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureEntity) invoice = NULL;
+	(void)unused;
+
+	receive_two(f);
+	invoice = invoice_goods(f, "INV-S1", 3, "2026-04-03");
+	g_assert_true(void_on(f, invoice, "2026-04-03", &error));
+	g_assert_no_error(error);
+	g_assert_cmpint(balance(f, "5000"), ==, 0);
+	g_assert_cmpint(venture_inventory_service_on_hand(venture_inventory_service_get(f->db), f->item, NULL, NULL), ==, 5);
+}
+
+/* An invoice issued before movements named their invoice: its own stock
+ * comes back, and not that of the invoice issued after it. */
+static void
+test_void_older_issue(Fixture *f, gconstpointer unused)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureEntity) first = NULL;
+	g_autoptr(VentureEntity) second = NULL;
+	(void)unused;
+
+	receive_two(f);
+	first = invoice_goods(f, "INV-O1", 2, "2026-04-03");
+	second = invoice_goods(f, "INV-O2", 2, "2026-04-03");
+	g_assert_cmpint(balance(f, "5000"), ==, 2000 + 2400);
+	g_assert_true(venture_database_execute(f->db,
+		"UPDATE inventory_txns SET invoice_id = 0, stock_movement_id = 0", NULL, &error));
+	g_assert_no_error(error);
+	g_assert_true(void_on(f, first, "2026-04-05", &error));
+	g_assert_no_error(error);
+	g_assert_cmpint(balance(f, "5000"), ==, 2400);
+	g_assert_cmpint(balance(f, "1200"), ==, 2 * 1000 + 1200);
+	g_assert_cmpint(venture_inventory_service_on_hand(venture_inventory_service_get(f->db), f->item, NULL, NULL), ==, 3);
+	g_assert_true(void_on(f, second, "2026-04-05", &error));
+	g_assert_no_error(error);
+	g_assert_cmpint(balance(f, "5000"), ==, 0);
+	g_assert_cmpint(balance(f, "1200"), ==, 2 * 1000 + 3 * 1200);
+	check_mirror(f);
+}
+
+/* What a void returns names its invoice; nobody types that. */
+static void
+test_void_link_is_owned(Fixture *f, gconstpointer unused)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureEntity) txn = record(f, "inventory_txn");
+	(void)unused;
+
+	g_object_set(txn, "inventory-item-id", f->item, "kind", VENTURE_INVENTORY_TXN_KIND_ADJUSTMENT,
+		"quantity", (gint64)3, "invoice-id", (gint64)1, NULL);
+	field(txn, "occurred-at", "2026-04-02");
+	g_assert_false(venture_database_save(f->db, txn, NULL, &error));
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -298,5 +489,9 @@ main(int argc, char **argv)
 	g_test_add("/inventory-ledger/transfer-reorder", Fixture, NULL, setup, test_transfer_and_reorder, teardown);
 	g_test_add("/inventory-ledger/autojournal", Fixture, NULL, setup, test_autojournal_no_double, teardown);
 	g_test_add("/inventory-ledger/restore-without-receipt", Fixture, NULL, setup, test_restore_without_receipt, teardown);
+	g_test_add("/inventory-ledger/void-returns-stock", Fixture, NULL, setup, test_void_returns_stock, teardown);
+	g_test_add("/inventory-ledger/void-same-day", Fixture, NULL, setup, test_void_same_day, teardown);
+	g_test_add("/inventory-ledger/void-older-issue", Fixture, NULL, setup, test_void_older_issue, teardown);
+	g_test_add("/inventory-ledger/void-link-owned", Fixture, NULL, setup, test_void_link_is_owned, teardown);
 	return g_test_run();
 }

@@ -6,6 +6,7 @@
  */
 
 #include "venture.h"
+#include "ai/venture-ai-fetch-private.h"
 
 #include <ai-glib.h>
 
@@ -205,7 +206,7 @@ venture_ai_type_is_readable(GType entity_type)
 }
 
 /*
- * Whether the model may stage a change to a record type. Everything
+ * Whether the model may touch a record type at all. Everything
  * unreadable, plus the audit log: the trail is the record of what the AI
  * did, so an AI able to write it -- even through an approval -- could
  * launder its own history. The audit system is the only writer. Run records
@@ -225,7 +226,7 @@ venture_ai_type_is_readable(GType entity_type)
  * not this list.
  */
 static gboolean
-venture_ai_type_is_writable(GType entity_type)
+venture_ai_type_may_act_on(GType entity_type)
 {
 	return (VENTURE_TYPE_FEDERATION_REPLICA != entity_type) &&
 	       venture_ai_type_is_readable(entity_type) &&
@@ -246,6 +247,21 @@ venture_ai_type_is_writable(GType entity_type)
 	        * discussion but does not join it.
 	        */
 	       (VENTURE_TYPE_COMMENT != entity_type);
+}
+
+/*
+ * Whether the model may stage a create, an update or a delete of a record
+ * type. Never more than a person may write by hand: approving a card
+ * applies it, so a delivery, an inbound mail or an alert hit staged here
+ * would be written although the pages and the API refuse it. A declared
+ * action asks venture_ai_type_may_act_on() alone -- the service behind it
+ * is the writer those records do have.
+ */
+static gboolean
+venture_ai_type_is_writable(GType entity_type)
+{
+	return venture_ai_type_may_act_on(entity_type) &&
+	       venture_entity_type_accepts_writes(entity_type, NULL);
 }
 
 static gchar *
@@ -1151,157 +1167,6 @@ venture_ai_tool_search(
 /* Enough of a product page to describe it; not enough to blow the context. */
 #define VENTURE_AI_FETCH_MAX_BYTES  (2 * 1024 * 1024)
 #define VENTURE_AI_FETCH_MAX_TEXT   (24000)
-#define VENTURE_AI_FETCH_TIMEOUT    (20)
-
-/*
- * Whether an address is one the server can reach but the operator did not
- * mean to expose.
- *
- * This is the heart of the fetch tool's safety. The model chooses the URL,
- * and a model can be talked into choosing one by anything it reads --
- * including the page it was just asked to summarise. Without this check,
- * "fetch this listing" reaches the cloud metadata endpoint, the PostgreSQL
- * port on the container network, or a router's admin page, and the reply
- * hands the contents straight back to whoever planted the link.
- *
- * Returns: %TRUE if the address must not be fetched
- */
-static gboolean
-venture_ai_address_is_private(GInetAddress *address)
-{
-	if (g_inet_address_get_is_loopback(address) ||
-	    g_inet_address_get_is_link_local(address) ||
-	    g_inet_address_get_is_site_local(address) ||
-	    g_inet_address_get_is_any(address) ||
-	    g_inet_address_get_is_multicast(address) ||
-	    g_inet_address_get_is_mc_global(address) ||
-	    g_inet_address_get_is_mc_link_local(address) ||
-	    g_inet_address_get_is_mc_node_local(address) ||
-	    g_inet_address_get_is_mc_org_local(address) ||
-	    g_inet_address_get_is_mc_site_local(address))
-		return TRUE;
-
-	/*
-	 * 169.254.169.254 is site-local and therefore already refused, but
-	 * the carrier-grade NAT range 100.64.0.0/10 is not covered by any
-	 * GLib predicate and is routable inside plenty of hosting networks.
-	 */
-	if (G_SOCKET_FAMILY_IPV4 == g_inet_address_get_family(address))
-	{
-		const guint8 *bytes;
-
-		bytes = g_inet_address_to_bytes(address);
-
-		if ((100 == bytes[0]) && (bytes[1] >= 64) && (bytes[1] <= 127))
-			return TRUE;
-	}
-
-	return FALSE;
-}
-
-/*
- * Resolves @host and refuses it if any address it answers to is private.
- *
- * Every address, not just the first: a name that resolves to both a public
- * and a private address would otherwise be fetchable by retrying until the
- * resolver returns the one that works.
- *
- * Returns: %TRUE if the host may be fetched
- */
-static gboolean
-venture_ai_host_is_public(
-	const gchar	 *host,
-	GError		**error
-){
-	g_autoptr(GResolver) resolver = NULL;
-	g_autoptr(GError) local_error = NULL;
-	GList *addresses;
-	GList *l;
-	gboolean allowed;
-
-	resolver = g_resolver_get_default();
-	addresses = g_resolver_lookup_by_name(resolver, host, NULL, &local_error);
-
-	if (NULL == addresses)
-	{
-		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_NETWORK,
-		            "Cannot resolve \"%s\": %s", host,
-		            (NULL != local_error) ? local_error->message
-		                                  : "unknown failure");
-		return FALSE;
-	}
-
-	allowed = TRUE;
-
-	for (l = addresses; NULL != l; l = l->next)
-	{
-		if (venture_ai_address_is_private(l->data))
-		{
-			allowed = FALSE;
-			break;
-		}
-	}
-
-	g_resolver_free_addresses(addresses);
-
-	if (!allowed)
-		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_PERMISSION_DENIED,
-		            "\"%s\" resolves to a private address. Only public "
-		            "web addresses can be fetched.", host);
-
-	return allowed;
-}
-
-gboolean
-venture_ai_url_is_fetchable(
-	const gchar	 *url,
-	GError		**error
-){
-	g_autoptr(GUri) uri = NULL;
-	const gchar *scheme;
-	const gchar *host;
-
-	if (venture_string_is_empty(url))
-	{
-		g_set_error_literal(error, VENTURE_ERROR,
-		                    VENTURE_ERROR_INVALID_ARGUMENT,
-		                    "A url is required");
-		return FALSE;
-	}
-
-	uri = g_uri_parse(url, G_URI_FLAGS_NONE, NULL);
-
-	if (NULL == uri)
-	{
-		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,
-		            "\"%s\" is not a valid URL", url);
-		return FALSE;
-	}
-
-	/* http and https only: file://, gopher:// and friends are not the
-	 * web, and one of them reads the server's own disk. */
-	scheme = g_uri_get_scheme(uri);
-
-	if ((0 != g_strcmp0(scheme, "http")) && (0 != g_strcmp0(scheme, "https")))
-	{
-		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_PERMISSION_DENIED,
-		            "Only http and https addresses can be fetched, not "
-		            "\"%s\"", scheme);
-		return FALSE;
-	}
-
-	host = g_uri_get_host(uri);
-
-	if (venture_string_is_empty(host))
-	{
-		g_set_error_literal(error, VENTURE_ERROR,
-		                    VENTURE_ERROR_INVALID_ARGUMENT,
-		                    "That URL has no host");
-		return FALSE;
-	}
-
-	return venture_ai_host_is_public(host, error);
-}
 
 static gchar *
 venture_ai_tool_fetch_url(
@@ -1310,7 +1175,6 @@ venture_ai_tool_fetch_url(
 	GError		**error,
 	gpointer	  user_data
 ){
-	g_autoptr(SoupSession) session = NULL;
 	g_autoptr(SoupMessage) message = NULL;
 	g_autoptr(GBytes) body = NULL;
 	g_autoptr(JsonBuilder) builder = NULL;
@@ -1333,32 +1197,13 @@ venture_ai_tool_fetch_url(
 	if (venture_string_is_empty(url))
 		return venture_ai_tool_error("A \"url\" is required");
 
-	if (!venture_ai_url_is_fetchable(url, &local_error))
-		return venture_ai_tool_error("%s", local_error->message);
-
-	session = soup_session_new();
-	soup_session_set_timeout(session, VENTURE_AI_FETCH_TIMEOUT);
-
-	/*
-	 * A real user agent. Some retailers serve a bot challenge to anything
-	 * that looks automated, and a page of challenge HTML described as a
-	 * product is worse than an honest failure.
-	 */
-	soup_session_set_user_agent(session,
-		"Mozilla/5.0 (X11; Linux x86_64) VENTURE/1.0 ");
-
-	message = soup_message_new(SOUP_METHOD_GET, url);
-
-	if (NULL == message)
-		return venture_ai_tool_error("Cannot request \"%s\"", url);
-
-	body = soup_session_send_and_read(session, message, cancellable,
-	                                  &local_error);
+	/* Checks the address and every one it redirects to. */
+	body = venture_ai_fetch_page(url, NULL, NULL, cancellable, &message,
+	                             &local_error);
 
 	if (NULL == body)
 		return venture_ai_tool_error("Could not fetch that page: %s",
-			(NULL != local_error) ? local_error->message
-			                      : "unknown failure");
+			local_error->message);
 
 	if (SOUP_STATUS_OK != soup_message_get_status(message))
 		return venture_ai_tool_error("That page answered %u %s",
@@ -1796,7 +1641,7 @@ venture_ai_tool_factory(
 		g_autoptr(VentureEntity) milestone = NULL;
 		g_autoptr(JsonNode) node = NULL;
 
-		milestone = venture_database_get(
+		milestone = venture_database_get_existing(
 			venture_context_get_database(self->context),
 			VENTURE_TYPE_MILESTONE, id, &local_error);
 
@@ -1816,7 +1661,7 @@ venture_ai_tool_factory(
 	{
 		g_autoptr(JsonNode) node = NULL;
 
-		release = venture_database_get(
+		release = venture_database_get_existing(
 			venture_context_get_database(self->context), VENTURE_TYPE_RELEASE,
 			id, &local_error);
 
@@ -1859,7 +1704,7 @@ venture_ai_tool_factory(
 			                             action,
 			                             rollback ? "environment" : "build");
 
-		subject = venture_database_get(
+		subject = venture_database_get_existing(
 			venture_context_get_database(self->context),
 			rollback ? VENTURE_TYPE_ENVIRONMENT : VENTURE_TYPE_BUILD, id,
 			&local_error);
@@ -2361,7 +2206,7 @@ venture_ai_tool_desk(
 	{
 		g_autoptr(VentureEntity) sprint = NULL;
 
-		sprint = venture_database_get(venture_context_get_database(self->context),
+		sprint = venture_database_get_existing(venture_context_get_database(self->context),
 		                              VENTURE_TYPE_SPRINT, id, &local_error);
 
 		if (NULL == sprint)
@@ -2376,7 +2221,7 @@ venture_ai_tool_desk(
 		g_autoptr(VentureEntity) ticket = NULL;
 		VentureSlaStatus status;
 
-		ticket = venture_database_get(venture_context_get_database(self->context),
+		ticket = venture_database_get_existing(venture_context_get_database(self->context),
 		                              VENTURE_TYPE_TICKET, id, &local_error);
 
 		if (NULL == ticket)
@@ -2401,7 +2246,7 @@ venture_ai_tool_desk(
 	{
 		g_autoptr(VentureEntity) ticket = NULL;
 
-		ticket = venture_database_get(venture_context_get_database(self->context),
+		ticket = venture_database_get_existing(venture_context_get_database(self->context),
 		                              VENTURE_TYPE_TICKET, id, &local_error);
 
 		if (NULL == ticket)
@@ -2499,7 +2344,7 @@ venture_ai_tool_desk(
 			return venture_ai_tool_error("Logged time must be more than zero "
 			                             "hours");
 
-		ticket = venture_database_get(venture_context_get_database(self->context),
+		ticket = venture_database_get_existing(venture_context_get_database(self->context),
 		                              VENTURE_TYPE_TICKET, id, &local_error);
 
 		if (NULL == ticket)
@@ -2535,7 +2380,7 @@ venture_ai_tool_desk(
 		const gchar *name;
 
 		name = venture_json_object_get_string(input, "macro", NULL);
-		ticket = venture_database_get(venture_context_get_database(self->context),
+		ticket = venture_database_get_existing(venture_context_get_database(self->context),
 		                              VENTURE_TYPE_TICKET, id, &local_error);
 
 		if (NULL == ticket)
@@ -2560,7 +2405,7 @@ venture_ai_tool_desk(
 		g_autoptr(VentureEntity) incident = NULL;
 		g_autoptr(VentureEntity) ticket = NULL;
 
-		incident = venture_database_get(
+		incident = venture_database_get_existing(
 			venture_context_get_database(self->context), VENTURE_TYPE_INCIDENT,
 			id, &local_error);
 

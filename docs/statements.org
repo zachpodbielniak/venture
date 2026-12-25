@@ -54,6 +54,8 @@ cutoff: an ISO date includes that UTC day, and an ISO timestamp includes that
 instant. Entries after the earlier of that cutoff and period end are excluded.
 As-of dates do not undo subsequent edits to account descriptions or hierarchy.
 
+=all= has neither bound: it is every entry up to now (as the trial balance reads it), its start the first entry, so an account's opening balance is zero and net worth runs from the first entry's month. A journal dated in the future is not in it. The consolidated statements in [[file:group.org][group.org]] read it the same way. Nothing ends before =all= starts, so =all= is refused with =compare_to=, on either side.
+
 Every report accepts =compare_to= with a prior period label. It must end at or
 before the current period starts. =prior= and =delta= compare the row's primary
 amount: the statement value, account closing balance, reconciliation difference,

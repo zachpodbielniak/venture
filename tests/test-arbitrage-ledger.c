@@ -1353,6 +1353,7 @@ test_expected_profit(Fixture *f, gconstpointer data)
 	g_autoptr(GPtrArray) named = NULL;
 	g_autoptr(GPtrArray) listed = NULL;
 	g_autoptr(GPtrArray) object = NULL;
+	g_autoptr(GPtrArray) inexact = NULL;
 	g_autofree gchar *text = NULL;
 
 	(void)f;
@@ -1374,6 +1375,13 @@ test_expected_profit(Fixture *f, gconstpointer data)
 	g_assert_cmpuint(object->len, ==, 1);
 	text = venture_money_to_string(g_ptr_array_index(object, 0));
 	g_assert_cmpstr(text, ==, "12.7500 GOLD");
+
+	/* One no double holds exactly is still the figure that was written. */
+	inexact = venture_arbitrage_expected_profit("{\"profit\":{\"USD\":19.99}}");
+	g_assert_cmpuint(inexact->len, ==, 1);
+	g_clear_pointer(&text, g_free);
+	text = venture_money_to_string(g_ptr_array_index(inexact, 0));
+	g_assert_cmpstr(text, ==, "19.99 USD");
 }
 
 /*

@@ -15,6 +15,17 @@ G_DECLARE_FINAL_TYPE(VentureCustomFieldsService, venture_custom_fields_service, 
  */
 VentureCustomFieldsService *venture_custom_fields_service_get(VentureDatabase *database);
 /**
+ * venture_custom_fields_derive_key:
+ * @record: any record
+ *
+ * Fills in the unique key of a field definition or a layout from the names
+ * it is made of. The key is the server's to work out, yet it is a required
+ * column: without this, a definition that did not spell out its own key was
+ * refused by venture_entity_validate() before anything derived it. Call it
+ * before validating. Any other record is left alone.
+ */
+void venture_custom_fields_derive_key(VentureEntity *record);
+/**
  * venture_custom_fields_validate:
  * @database: database owning the records
  * @record: candidate record

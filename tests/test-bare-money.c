@@ -332,6 +332,31 @@ test_document_currency(Fixture *f, gconstpointer data)
 	assert_money(line, "unit-price", 2500, "USD");
 }
 
+/*
+ * A decimal inside the object form is refused at the door and nothing is
+ * saved. It used to answer 201 with a line worth 0.00.
+ */
+static void
+test_decimal_object(Fixture *f, gconstpointer data)
+{
+	static const gchar *const amounts[] = { "{\"amount\":\"12.50\"}", "{\"amount\":12.5}" };
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_INVOICE_LINE);
+	guint i;
+
+	(void)data;
+	for (i = 0; i < G_N_ELEMENTS(amounts); i++)
+	{
+		g_autofree gchar *body = NULL;
+		g_autofree gchar *reply = NULL;
+
+		body = g_strdup_printf("{\"invoice_id\":%" G_GINT64_FORMAT ",\"description\":\"Hours\","
+			"\"quantity\":1,\"unit_price\":%s}", f->invoice, amounts[i]);
+		g_assert_cmpuint(send(f, "POST", "/api/v1/invoice_lines", "application/json", body, &reply), ==, 400);
+		g_assert_nonnull(strstr(reply, "minor units"));
+	}
+	g_assert_cmpint(venture_database_count(f->database, query, NULL), ==, 0);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -341,5 +366,6 @@ main(int argc, char **argv)
 	g_test_add("/bare-money/form", Fixture, NULL, set_up, test_form, tear_down);
 	g_test_add("/bare-money/document-currency", Fixture, NULL, set_up, test_document_currency, tear_down);
 	g_test_add("/bare-money/set-field", Fixture, NULL, set_up, test_set_field, tear_down);
+	g_test_add("/bare-money/decimal-object", Fixture, NULL, set_up, test_decimal_object, tear_down);
 	return g_test_run();
 }

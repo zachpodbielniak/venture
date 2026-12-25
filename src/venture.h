@@ -280,6 +280,7 @@
 #include "core/venture-factory.h"
 #include "core/venture-notify.h"
 #include "core/venture-sla.h"
+#include "core/venture-write-rule.h"
 #include "core/venture-desk.h"
 #include "core/venture-webhook.h"
 #include "core/venture-business-events.h"

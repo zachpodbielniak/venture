@@ -282,7 +282,7 @@ forge:
 
   # Seconds a run may take before it is abandoned, and turns it may take
   # before it is cut off. A rule can lower both; neither can be raised past
-  # what is set here.
+  # what is set here. 0 is the default, not no limit.
   run_timeout: 1800
   run_max_turns: 40
 
@@ -299,7 +299,7 @@ forge:
   keep_failed_workspaces: true
 
   # The git executable, and how long any single invocation may take. A
-  # clone of a large repository is the one that matters.
+  # clone of a large repository is the one that matters. 0 is the default.
   git_path: "git"
   git_timeout: 600
 

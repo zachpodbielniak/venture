@@ -169,8 +169,10 @@ venture_stripe_service_resolve_payment_link(VentureDatabase *database,
 	 * the organization has when it is clicked. A bound one needs its own. */
 	if (connection_id)
 	{
-		connection = venture_database_get(database, VENTURE_TYPE_INTEGRATION_CONNECTION, connection_id, error);
-		if (!connection) return NULL;
+		g_autoptr(GError) failed = NULL;
+		connection = venture_database_get(database, VENTURE_TYPE_INTEGRATION_CONNECTION, connection_id, &failed);
+		if (failed) { g_propagate_error(error, g_steal_pointer(&failed)); return NULL; }
+		if (!connection) goto unavailable;
 		g_object_get(connection, "enabled", &connected, "provider", &provider, NULL);
 		if (!connected || g_strcmp0(provider, "stripe") || venture_entity_is_deleted(connection) ||
 			venture_entity_get_organization_id(connection) != organization) goto unavailable;

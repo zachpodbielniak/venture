@@ -198,6 +198,8 @@ sequence switch and of anonymous website analytics. The existing sequence
 random-token, link wrapping and transparent-pixel helpers are reused with
 explicit marketing routes and retained marketing destinations. Plain-text
 URLs remain unwrapped; HTML links and the pixel carry the observations.
+Only the =href= of an anchor is a link here: images are left alone, and
+=&amp;= in an address is decoded before the destination is kept.
 The unsubscribe link is appended after wrapping and is never tracked.
 
 =GET /marketing/t/o/<token>.gif= records an open; =GET

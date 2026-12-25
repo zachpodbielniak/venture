@@ -90,7 +90,7 @@ ledger_balance(Plan *plan, gint64 account, const gchar *date, GError **error)
  * each account at each month end rereads every journal each time, which
  * on a two-year history is thousands of full scans. The same rules decide
  * what counts -- posted or reversed journals in the book currency, dated
- * at or before the instant -- and the last date is checked against the
+ * at or before the instant, never the tax book's -- and the last date is checked against the
  * posting service itself. */
 typedef struct
 {
@@ -120,8 +120,10 @@ ledger_load(Plan *plan, GError **error)
 		g_autoptr(VentureQuery) lines_query = venture_query_new(VENTURE_TYPE_JOURNAL_LINE);
 		g_autoptr(GPtrArray) lines = NULL;
 		VentureJournalState state;
-		g_object_get(journal, "state", &state, "occurred-at", &when, "currency", &currency, NULL);
-		if ((state != VENTURE_JOURNAL_POSTED && state != VENTURE_JOURNAL_REVERSED) || when == NULL ||
+		gboolean tax_book = FALSE;
+		g_object_get(journal, "state", &state, "occurred-at", &when, "currency", &currency,
+			"tax-book", &tax_book, NULL);
+		if (tax_book || (state != VENTURE_JOURNAL_POSTED && state != VENTURE_JOURNAL_REVERSED) || when == NULL ||
 			g_strcmp0(currency, plan->currency) != 0)
 			continue;
 		venture_query_set_limit(lines_query, 0);

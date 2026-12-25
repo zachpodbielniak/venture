@@ -9,6 +9,10 @@ Retention is held as a liability against AR and released the same way.
 
 Equal-percentage instalments receive distinct invoice numbers. Explicit progress amounts must use the contract currency, and failed currency arithmetic rolls back releases.
 
+A percentage is worked out from the running total: each slice is what brings the percentages billed so far to their share of the contract, rounded half to even, less what they billed. So the instalments add up to the contract to the minor unit, whatever it divides into: 50% of 100.03 twice bills 50.02 and 50.01. Slices of a named amount count only towards what remains.
+
+Voiding a progress invoice frees its slice: the =progress_billing= row stays as evidence, and no longer counts against the contract, which can then be billed again. This also holds for invoices voided before the rule existed.
+
 * Customer retainers through the shared action forms
 
 A company's =Collect customer retainer= action records cash already received

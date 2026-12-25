@@ -72,9 +72,11 @@ JsonNode *venture_reconciliation_service_suggest(VentureReconciliationService *s
  * each unmatched bank line. One clear answer at or above @auto_threshold is
  * applied through the banking service as "matched automatically" (undone
  * with unmatch); one from @review_threshold is put on the "check these"
- * list with its suggested record; the rest are skipped.
+ * list with its suggested record; the rest are skipped. A line that fails
+ * is logged and listed under failed, and the sweep goes on; it is an error
+ * only when every line fails.
  *
- * Returns: (transfer full) (nullable): {applied, check, skipped, dry_run, note}
+ * Returns: (transfer full) (nullable): {applied, check, failed, skipped, dry_run, note}
  */
 JsonNode *venture_reconciliation_service_auto(VentureReconciliationService *self, gint64 organization_id,
 	gint auto_threshold, gint review_threshold, guint limit, gboolean dry_run, const VentureActor *actor,

@@ -856,7 +856,7 @@ marketdata_existing(
 			return FALSE;
 
 		g_clear_object(&existing);
-		existing = venture_database_get(database, type, id, error);
+		existing = venture_database_get_existing(database, type, id, error);
 
 		if (NULL == existing)
 			return FALSE;

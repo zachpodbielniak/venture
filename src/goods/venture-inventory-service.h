@@ -283,6 +283,25 @@ gboolean venture_inventory_service_issue_sale(VentureInventoryService *self, Ven
 gboolean venture_inventory_service_issue_invoice(VentureInventoryService *self, VentureEntity *invoice,
 	const VentureActor *actor, GError **error);
 /**
+ * venture_inventory_service_return_invoice:
+ * @self: the inventory service
+ * @invoice: the invoice being voided
+ * @date: the date of the void
+ * @actor: (nullable): audit actor; NULL for internal service work
+ * @error: (out) (optional): return location for an error
+ *
+ * Gives back what venture_inventory_service_issue_invoice() took for the
+ * invoice: each lot's units at exactly what they cost, standing in first
+ * in, first out where they stood, and the cost of goods sold journals
+ * reversed at their own valuation. Everything is dated @date, or the issue's
+ * own time when that is later. An invoice that took nothing, as one a sales
+ * order issued, and one whose stock came back already change nothing.
+ *
+ * Returns: TRUE on success, FALSE on failure
+ */
+gboolean venture_inventory_service_return_invoice(VentureInventoryService *self, VentureEntity *invoice,
+	GDateTime *date, const VentureActor *actor, GError **error);
+/**
  * venture_goods_check_write:
  * @database: database owning the records
  * @record: candidate record

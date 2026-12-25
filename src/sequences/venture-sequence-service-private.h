@@ -30,8 +30,13 @@ gchar *venture_sequence_attachments_merge(VentureDatabase *database, gint64 orga
 /* The message the outbox would store for an email delivery; writes nothing.
  * The enqueue path and the mail preview both build through it. */
 VentureMailMessage *venture_sequence_mail_build(VentureDatabase *database, VentureEntity *delivery, GError **error);
+/* @refused gets the reason when the outbox refuses the message itself (a
+ * document that cannot be sent, a malformed address), which no retry
+ * changes; every other failure leaves it alone. */
 gboolean venture_sequence_mail_enqueue(VentureDatabase *database, VentureEntity *delivery,
-	const VentureActor *actor, GError **error);
+	const VentureActor *actor, gchar **refused, GError **error);
+/* Queues every retained delivery it can: one the outbox refuses becomes a
+ * failed delivery, any other failure is the first one reported at the end. */
 gboolean venture_sequence_mail_recover(VentureDatabase *database, gint64 organization, GDateTime *now,
 	const VentureActor *actor, GError **error);
 gboolean venture_sequence_mail_unsubscribe(VentureDatabase *database, const gchar *token, GError **error);

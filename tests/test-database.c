@@ -1406,6 +1406,113 @@ test_database_query_json_rejects_bad_operator(
 	g_assert_nonnull(g_strstr_len(error->message, -1, "between"));
 }
 
+/*
+ * What breaks if this regresses: a caller reads a value no response shows by
+ * filtering or sorting on it, one guess at a time. The two caller-written
+ * forms of a query refuse, saying the same thing whatever is stored; the
+ * server's own filter, which finds a token by its hash, goes on working.
+ */
+static void
+test_database_query_refuses_sensitive_fields(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	static const gchar *const bodies[] = {
+		"{\"filters\": [{\"field\": \"token\", \"op\": \"like\", \"value\": \"a\"}]}",
+		"{\"filters\": [{\"field\": \"webhook-secret\", \"op\": \"in\", \"values\": [\"a\"]}]}",
+		"{\"filters\": [{\"field\": \"webhook_secret\", \"op\": \"is_null\"}]}",
+		"{\"order\": [{\"field\": \"token\", \"direction\": \"asc\"}]}",
+		"{\"period\": \"this_year\", \"period_field\": \"token\"}"
+	};
+	static const gchar *const strings[][2] = {
+		{ "token", "a" },
+		{ "token__like", "a" },
+		{ "webhook_secret__like", "a" },
+		{ "order", "token" },
+		{ "order", "-webhook-secret" }
+	};
+	g_autoptr(VentureQuery) own = NULL;
+	guint i;
+
+	(void)fixture;
+	(void)user_data;
+
+	for (i = 0; i < G_N_ELEMENTS(bodies); i++)
+	{
+		g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_FORGE);
+		g_autoptr(JsonNode) node = venture_json_parse(bodies[i], NULL);
+		g_autoptr(GError) error = NULL;
+
+		g_assert_nonnull(node);
+		g_assert_false(venture_query_apply_json(query, node, &error));
+		g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_PERMISSION_DENIED);
+	}
+
+	for (i = 0; i < G_N_ELEMENTS(strings); i++)
+	{
+		g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_FORGE);
+		g_autoptr(GHashTable) params = NULL;
+		g_autoptr(GError) error = NULL;
+
+		params = g_hash_table_new(g_str_hash, g_str_equal);
+		g_hash_table_insert(params, (gpointer)strings[i][0],
+		                    (gpointer)strings[i][1]);
+		g_assert_false(venture_query_apply_query_string(query, params, &error));
+		g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_PERMISSION_DENIED);
+	}
+
+	own = venture_query_new(VENTURE_TYPE_FORGE);
+	g_assert_true(venture_query_add_filter_string(own, "token",
+		VENTURE_FILTER_OP_EQ, "a", NULL));
+}
+
+/*
+ * What breaks if this regresses: "values" kept a string's JSON quotes, so
+ * "one of these" over text matched nothing and said so as an empty answer.
+ */
+static void
+test_database_query_json_string_values(
+	Fixture		*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(VentureQuery) query = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	g_autoptr(GPtrArray) results = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureVenture) one = NULL;
+	g_autoptr(VentureVenture) two = NULL;
+	g_autoptr(VentureVenture) three = NULL;
+	g_autofree gchar *text = NULL;
+
+	(void)user_data;
+
+	one = create_venture(fixture, "one");
+	two = create_venture(fixture, "two");
+	three = create_venture(fixture, "three");
+
+	node = venture_json_parse(
+		"{\"filters\": [{\"field\": \"name\", \"op\": \"in\","
+		" \"values\": [\"one\", \"two\"]}]}", &error);
+	g_assert_no_error(error);
+	query = venture_query_new(VENTURE_TYPE_VENTURE);
+	g_assert_true(venture_query_apply_json(query, node, &error));
+	results = venture_database_find(fixture->database, query, NULL);
+	g_assert_cmpuint(results->len, ==, 2);
+
+	/* Numbers in the array are still numbers. */
+	g_clear_pointer(&results, g_ptr_array_unref);
+	g_clear_pointer(&node, json_node_unref);
+	g_clear_object(&query);
+	text = g_strdup_printf("{\"filters\": [{\"field\": \"id\", \"op\": \"in\","
+	                       " \"values\": [%" G_GINT64_FORMAT "]}]}",
+	                       venture_entity_get_id(VENTURE_ENTITY(three)));
+	node = venture_json_parse(text, NULL);
+	query = venture_query_new(VENTURE_TYPE_VENTURE);
+	g_assert_true(venture_query_apply_json(query, node, &error));
+	results = venture_database_find(fixture->database, query, NULL);
+	g_assert_cmpuint(results->len, ==, 1);
+}
+
 /* --- Deletion ------------------------------------------------------------ */
 
 static void
@@ -1444,6 +1551,8 @@ test_database_restore(
 	gconstpointer	 user_data
 ){
 	g_autoptr(VentureVenture) venture = NULL;
+	g_autofree gchar *changed_by = NULL;
+	VentureActor restorer = { VENTURE_ACTOR_KIND_USER, "restorer", NULL, NULL, NULL };
 	g_autoptr(VentureQuery) visible = NULL;
 
 	venture = create_venture(fixture, "books");
@@ -1451,7 +1560,11 @@ test_database_restore(
 	g_assert_true(venture_database_delete(fixture->database,
 	                                      VENTURE_ENTITY(venture), NULL, NULL));
 	g_assert_true(venture_database_restore(fixture->database,
-	                                       VENTURE_ENTITY(venture), NULL, NULL));
+	                                       VENTURE_ENTITY(venture), &restorer, NULL));
+
+	/* Whoever restored it is who last changed it. */
+	g_object_get(venture, "changed-by", &changed_by, NULL);
+	g_assert_cmpstr(changed_by, ==, "restorer");
 
 	g_assert_false(venture_entity_is_deleted(VENTURE_ENTITY(venture)));
 
@@ -2791,6 +2904,8 @@ main(
 	    test_database_query_date_range_is_half_open);
 	ADD("/database/query-date-range-counts-fractions",
 	    test_database_query_date_range_counts_fractions);
+	ADD("/database/query-refuses-sensitive-fields", test_database_query_refuses_sensitive_fields);
+	ADD("/database/query-json-string-values", test_database_query_json_string_values);
 	ADD("/database/query-from-json", test_database_query_from_json);
 	ADD("/database/query-json-rejects-bad-operator",
 	    test_database_query_json_rejects_bad_operator);

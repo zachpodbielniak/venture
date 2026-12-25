@@ -33,7 +33,11 @@ Elimination rows use ordinary debit and credit signs: a debit reduces income and
 Balance sheet shows only asset, liability and equity legs; P&L legs
 roll into retained earnings so the sheet still ties. They do not rewrite
 either entity's posted book. An elimination is included when its
-=period= equals the report label or overlaps the report range.
+=period= equals the report label or overlaps the report range, and one
+with no period always is. That is the rule for flows: a quarter's income
+statement takes off each of its months' eliminations.
+
+A balance is not a flow. On the balance sheet and the trial balance an elimination with an asset, liability or equity leg is included only when its period contains the report's closing instant (now, for =all=), because it corrects what stands on that date. Give each period's elimination the balance outstanding at that period's end. With a receivable of 100 outstanding at the end of July, 150 at the end of August and 150 at the end of September, each eliminated in its own month, the =2026-Q3= sheet takes off 150, the same as the =2026-09= sheet does; it used to take off 400. An elimination that stands from one period to the next, such as an investment against the subsidiary's equity, has no period: leave =period= blank, or it leaves the sheet when its period ends.
 
 #+begin_src sh
 venturectl group income 2026-08

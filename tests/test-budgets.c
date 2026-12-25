@@ -307,6 +307,88 @@ test_dimension_actuals(Fixture *f, gconstpointer data)
 	g_assert_cmpint(cell(ops, "6900", "actual"), ==, 4000);
 }
 
+/* A line of the August plan @budget. */
+static void
+plan_line(Fixture *f, VentureEntity *budget, const gchar *code, gint64 amount, const gchar *dimension)
+{
+	g_autoptr(VentureEntity) line = VENTURE_ENTITY(venture_budget_line_new());
+	g_autoptr(VentureMoney) planned = venture_money_new_for_currency(amount, "USD");
+	g_object_set(line, "organization-id", f->org, "budget-id", venture_entity_get_id(budget),
+		"account-id", account(f, code), "period", "2026-08", "amount", planned, "dimension", dimension, NULL);
+	save(f, line);
+}
+
+static gint64
+row_money(VentureReportResult *r, guint row, const gchar *column)
+{
+	return ((const VentureMoney *)g_value_get_boxed(venture_report_result_get_cell(r, row, column)))->amount;
+}
+
+/*
+ * A posting is charged to one line. Two dimensions and a line for the rest
+ * of the same account each take their own postings, the total is what was
+ * posted, and the forecast takes the same actuals off each plan. Breaks if
+ * the undimensioned line answers for the whole account again, or the
+ * forecast charges every line with it.
+ */
+static void
+test_actuals_once(Fixture *f, gconstpointer data)
+{
+	VentureBudgetService *service = venture_budget_service_get(f->db);
+	g_autoptr(VentureEntity) budget = VENTURE_ENTITY(venture_budget_new());
+	g_autoptr(VentureReportResult) result = NULL;
+	g_autoptr(VentureReportResult) forecast = NULL;
+	g_autoptr(GError) error = NULL;
+	(void)data;
+	g_object_set(budget, "organization-id", f->org, "name", "August plan", "period", "2026-08",
+		"currency", "USD", "status", "active", NULL);
+	save(f, budget);
+	plan_line(f, budget, "6900", 10000, NULL);
+	plan_line(f, budget, "6900", 10000, "ops");
+	plan_line(f, budget, "6900", 10000, "sales");
+	/* The same account and dimension twice: 3000 of plan, then 10000. */
+	plan_line(f, budget, "4000", 3000, NULL);
+	plan_line(f, budget, "4000", 10000, NULL);
+	post_dim(f, "2026-08-10T00:00:00Z", "6900", "1000", 4000, "ops");
+	post_dim(f, "2026-08-11T00:00:00Z", "6900", "1000", 2500, "sales");
+	post(f, "2026-08-12T00:00:00Z", "6900", "1000", 700);
+	post(f, "2026-08-13T00:00:00Z", "1000", "4000", 5000);
+	result = venture_budget_service_vs_actual(service, f->org, "2026-08", NULL, &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(venture_report_result_get_row_count(result), ==, 5);
+	/* Newest line first. */
+	g_assert_cmpint(row_money(result, 0, "actual"), ==, 2000);
+	g_assert_cmpint(row_money(result, 1, "actual"), ==, 3000);
+	g_assert_cmpint(row_money(result, 2, "actual"), ==, 2500);
+	g_assert_cmpint(row_money(result, 3, "actual"), ==, 4000);
+	g_assert_cmpint(row_money(result, 4, "actual"), ==, 700);
+	g_assert_cmpint(metric_money(result, "actual"), ==, 7200 + 5000);
+	forecast = venture_budget_service_cash_forecast(service, f->org, "2026-08", &error);
+	g_assert_no_error(error);
+	g_assert_cmpint(metric_money(forecast, "budget_out"), ==, 30000 - 7200);
+	g_assert_cmpint(metric_money(forecast, "budget_in"), ==, 13000 - 5000);
+}
+
+/* A line that names no dimension has its plan's. */
+static void
+test_plan_dimension(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureEntity) budget = VENTURE_ENTITY(venture_budget_new());
+	g_autoptr(VentureReportResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	(void)data;
+	g_object_set(budget, "organization-id", f->org, "name", "Ops plan", "period", "2026-08",
+		"currency", "USD", "status", "active", "dimension", "ops", NULL);
+	save(f, budget);
+	plan_line(f, budget, "6900", 10000, NULL);
+	post_dim(f, "2026-08-10T00:00:00Z", "6900", "1000", 4000, "ops");
+	post_dim(f, "2026-08-11T00:00:00Z", "6900", "1000", 2500, "sales");
+	result = venture_budget_service_vs_actual(venture_budget_service_get(f->db), f->org, "2026-08", "ops", &error);
+	g_assert_no_error(error);
+	g_assert_cmpint(cell(result, "6900", "actual"), ==, 4000);
+	g_assert_cmpstr(g_value_get_string(venture_report_result_get_cell(result, 0, "dimension")), ==, "ops");
+}
+
 static void
 test_invalid_period(Fixture *f, gconstpointer data)
 {
@@ -546,6 +628,8 @@ main(int argc, char **argv)
 	g_test_add("/budgets/cash-forecast", Fixture, NULL, setup, test_cash_forecast, teardown);
 	g_test_add("/budgets/module-off", Fixture, NULL, setup, test_module_off, teardown);
 	g_test_add("/budgets/dimension-actuals", Fixture, NULL, setup, test_dimension_actuals, teardown);
+	g_test_add("/budgets/actuals-once", Fixture, NULL, setup, test_actuals_once, teardown);
+	g_test_add("/budgets/plan-dimension", Fixture, NULL, setup, test_plan_dimension, teardown);
 	g_test_add("/budgets/invalid-period", Fixture, NULL, setup, test_invalid_period, teardown);
 	return g_test_run();
 }

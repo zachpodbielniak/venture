@@ -465,6 +465,40 @@ test_import_reconcile(Fixture *f, gconstpointer data)
 	g_assert_null(strstr(text, "FAIL"));
 }
 
+/*
+ * A discount that is no whole percent of its line keeps both sides of the
+ * source's entry: the income account the full price, the discount account
+ * the discount, whatever the cents. A price finer than a cent is a price.
+ * Breaks if the discount is priced into the line again, which fails the
+ * batch's own reconciliation, or the price is read as an amount.
+ */
+static void
+test_import_uneven_discount(Fixture *f, gconstpointer data)
+{
+	const gchar *line = "2.00,150.00,300.00,0.00,Sales,Net 15";
+	const gchar *at = strstr(INVOICES, line);
+	g_autofree gchar *invoices = g_strdup_printf("%.*s%s,300.00,0.00,Sales,Net 15%s",
+		(gint)(at - INVOICES), INVOICES, (const gchar *)data, at + strlen(line));
+	g_autoptr(JsonObject) m = manifest_with(invoices);
+	g_autoptr(VentureEntity) batch = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *text = NULL;
+	batch = venture_books_import_service_preview(service(f), f->org, m, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(batch);
+	import(f, VENTURE_BOOKS_IMPORT(batch));
+	/* 333.33 less 33.33; 1066.64 x 0.3125 is 333.325, which is that too. */
+	g_assert_cmpint(balance(f, "Sales"), ==, -130000 - 3333);
+	g_assert_cmpint(balance(f, "Discount"), ==, 20000 + 3333);
+	g_assert_cmpint(balance_at(f, account_coded(f, "1100"), "2025-03-31T23:59:59Z"), ==, 40500);
+	(void)venture_books_import_service_reconcile(service(f), VENTURE_BOOKS_IMPORT(batch), NULL, &error);
+	text = report(VENTURE_BOOKS_IMPORT(batch));
+	g_test_message("%s", text);
+	g_assert_no_error(error);
+	g_assert_nonnull(strstr(text, "Result: reconciled"));
+	g_assert_null(strstr(text, "FAIL"));
+}
+
 /* A second import of an imported batch changes nothing. */
 static void
 test_import_idempotent(Fixture *f, gconstpointer data)
@@ -620,6 +654,8 @@ main(int argc, char **argv)
 	g_test_add("/books-import/preview-refusals", Fixture, NULL, setup, test_preview_refusals, teardown);
 	g_test_add("/books-import/located-problem", Fixture, NULL, setup, test_located_problem, teardown);
 	g_test_add("/books-import/import-reconcile", Fixture, NULL, setup, test_import_reconcile, teardown);
+	g_test_add("/books-import/uneven-discount", Fixture, "1.00,333.33", setup, test_import_uneven_discount, teardown);
+	g_test_add("/books-import/uneven-discount-fine-price", Fixture, "1066.64,0.3125", setup, test_import_uneven_discount, teardown);
 	g_test_add("/books-import/import-idempotent", Fixture, NULL, setup, test_import_idempotent, teardown);
 	g_test_add("/books-import/topup-people", Fixture, NULL, setup, test_topup_people, teardown);
 	g_test_add("/books-import/reconcile-drift", Fixture, NULL, setup, test_reconcile_drift, teardown);

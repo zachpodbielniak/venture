@@ -1136,7 +1136,7 @@ venture_quotes_check_removal(VentureDatabase *db, VentureEntity *r, GError **err
 		if (stored == NULL) return refuse(error, VENTURE_ERROR_NOT_FOUND, "record not found");
 		if (VENTURE_IS_QUOTE_LINE(r) && integer(r, "quote-id") != integer(stored, "quote-id"))
 			return refuse(error, VENTURE_ERROR_VALIDATION, "a removal cannot move a line");
-		q = venture_database_get(db, VENTURE_TYPE_QUOTE,
+		q = venture_database_get_existing(db, VENTURE_TYPE_QUOTE,
 			VENTURE_IS_QUOTE(stored) ? venture_entity_get_id(stored) : integer(stored, "quote-id"), error);
 		if (q == NULL) return FALSE;
 		if (state(q) != VENTURE_QUOTE_DRAFT)

@@ -5,7 +5,11 @@
 #
 #   cp compose.env.example compose.env
 #   $EDITOR compose.env                     # set the two secrets
-#   podman-compose -f compose.deploy.yaml up -d
+#   podman-compose --env-file compose.env -f compose.deploy.yaml up -d
+#
+# Every podman-compose command on this file needs --env-file: compose reads
+# .env by itself and nothing else, so without it the secrets below are unset
+# and it refuses to start.
 #
 # An example, not a turnkey production system. It is a real, working shape --
 # PostgreSQL, a published image, secrets from the environment, named volumes,
@@ -71,7 +75,7 @@ services:
   venture:
     # Pinned. `latest` on a server means the next restart is an upgrade you
     # did not schedule, at a time you did not pick.
-    image: quay.io/zachpodbielniak/venture:0.16.6
+    image: quay.io/zachpodbielniak/venture:0.17.0
     container_name: venture
 
     # glycin (GdkPixbuf's image decoder on Fedora) starts each codec in a
@@ -135,6 +139,12 @@ services:
       VENTURE_PLUGINS_VENTURE_TYPE_PATHS: /srv/venture-types
 
       VENTURE_AUTOMATION_ENABLED: "true"
+
+      # The forge switches of compose.env. A setting written there does
+      # nothing unless it is handed on here. The fallbacks are the server's
+      # own defaults.
+      VENTURE_FORGE_RUNS_ENABLED: ${VENTURE_FORGE_RUNS_ENABLED:-false}
+      VENTURE_FORGE_WEBHOOKS_ENABLED: ${VENTURE_FORGE_WEBHOOKS_ENABLED:-true}
 
       VENTURE_LOGGING_LEVEL: ${VENTURE_LOG_LEVEL:-info}
       VENTURE_LOGGING_FORMAT: json

@@ -9,7 +9,7 @@
  * Both are field tables and nothing else -- what the data source's
  * settings must look like is a save validator in venture-feeds-service.c,
  * because it needs the provider registry, and what a run says is written
- * by the service alone (venture_web_type_accepts_writes() refuses the
+ * by the service alone (venture_entity_type_accepts_writes() refuses the
  * rest). The data itself never comes here: it lives in the series store,
  * one SQLite file per source (docs/market-data.org).
  */

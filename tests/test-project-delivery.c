@@ -236,7 +236,7 @@ test_milestone(Fixture *f, gconstpointer data)
 	g_assert_no_error(error);
 	g_assert_nonnull(replay);
 	assert_profitability(f, 0, 40000);
-	if (data != NULL)
+	if (data == GINT_TO_POINTER(1))
 	{
 		g_autoptr(VentureEntity) other_quote = accepted_quote(f, "Q-unrelated");
 		g_autoptr(VentureEntity) other_invoice = NULL;
@@ -271,6 +271,29 @@ test_milestone(Fixture *f, gconstpointer data)
 	g_assert_no_error(error);
 	g_assert_cmpint(venture_entity_get_id(replay), ==, venture_entity_get_id(invoice));
 	assert_profitability(f, 40000, 0);
+	if (data == GINT_TO_POINTER(2))
+	{
+		/* Voided, the accepted work is unbilled and is billed anew. */
+		g_autoptr(GDateTime) now = g_date_time_new_now_utc();
+		g_autoptr(VentureEntity) stored = venture_database_get(f->db, VENTURE_TYPE_INVOICE, venture_entity_get_id(invoice), NULL);
+		g_autoptr(VentureEntity) current = NULL;
+		g_autofree gchar *link_params = g_strdup_printf("{\"invoice_id\":%" G_GINT64_FORMAT "}", venture_entity_get_id(invoice));
+		g_assert_true(venture_settlement_service_transition(venture_settlement_service_get(f->db),
+			VENTURE_INVOICE(stored), "void", now, NULL, &error));
+		g_assert_no_error(error);
+		assert_profitability(f, 0, 40000);
+		current = venture_database_get(f->db, VENTURE_TYPE_PROJECT_DELIVERABLE, venture_entity_get_id(deliverable), NULL);
+		g_clear_object(&replay);
+		replay = perform(f, current, "link_invoice", link_params, &error);
+		g_assert_null(replay);
+		g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
+		g_clear_error(&error);
+		replay = perform(f, current, "bill", "{}", &error);
+		g_assert_no_error(error);
+		g_assert_cmpint(venture_entity_get_id(replay), !=, venture_entity_get_id(invoice));
+		g_set_object(&invoice, replay);
+		assert_profitability(f, 40000, 0);
+	}
 	/* Delivery creates an ordinary receivable: collecting it must neither
 	 * bill the project again nor change the retained billed allocation. */
 	{
@@ -635,6 +658,27 @@ test_billing_model(Fixture *f, gconstpointer data)
 	g_assert_nonnull(strstr(error->message, "fixed-price projects bill accepted delivery"));
 }
 
+/* A delivery whose invoice was voided is unbilled work again. */
+static void
+test_void_off_margin(Fixture *f, gconstpointer data)
+{
+	g_autoptr(VentureEntity) quote = accepted_quote(f, "Q-void");
+	g_autoptr(VentureEntity) project = NULL;
+	g_autoptr(VentureEntity) invoice = NULL;
+	g_autoptr(GDateTime) now = g_date_time_new_now_utc();
+	g_autoptr(GError) error = NULL;
+	(void)data;
+	invoice = venture_progress_service_invoice(venture_progress_service_get(f->db), VENTURE_QUOTE(quote), 25, NULL, NULL, &error);
+	g_assert_no_error(error);
+	project = perform(f, quote, "handoff", "{\"name\":\"Website\",\"owner\":\"biller\",\"scope\":\"Launch\"}", &error);
+	g_assert_no_error(error);
+	assert_profitability(f, 25000, 0);
+	g_assert_true(venture_settlement_service_transition(venture_settlement_service_get(f->db),
+		VENTURE_INVOICE(invoice), "void", now, NULL, &error));
+	g_assert_no_error(error);
+	assert_profitability(f, 0, 0);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -642,6 +686,7 @@ main(int argc, char **argv)
 	venture_entity_registry_register_builtins(venture_entity_registry_get_default());
 	g_test_add("/project-delivery/quote", Fixture, NULL, setup, test_quote_delivery, teardown);
 	g_test_add("/project-delivery/milestone", Fixture, NULL, setup, test_milestone, teardown);
+	g_test_add("/project-delivery/void-rebill", Fixture, GINT_TO_POINTER(2), setup, test_milestone, teardown);
 	g_test_add("/project-delivery/link-invoice", Fixture, GINT_TO_POINTER(1), setup, test_milestone, teardown);
 	g_test_add("/project-delivery/change", Fixture, NULL, setup, test_change, teardown);
 	g_test_add("/project-delivery/direct-progress", Fixture, NULL, setup, test_direct_progress, teardown);
@@ -652,5 +697,6 @@ main(int argc, char **argv)
 	g_test_add("/project-delivery/deal-identity", Fixture, NULL, setup, test_deal_identity, teardown);
 	g_test_add("/project-delivery/staged-decision", Fixture, NULL, setup, test_staged_decision, teardown);
 	g_test_add("/project-delivery/billing-model", Fixture, NULL, setup, test_billing_model, teardown);
+	g_test_add("/project-delivery/void-off-margin", Fixture, NULL, setup, test_void_off_margin, teardown);
 	return g_test_run();
 }

@@ -231,6 +231,26 @@ venture_string_list_contains_ci(
 );
 
 /**
+ * venture_double_to_decimal:
+ * @value: the number to spell
+ *
+ * Spells a double as the shortest plain decimal that reads back as the same
+ * double: 19.99 is "19.99", where g_ascii_dtostr() writes
+ * "19.989999999999998". Use it wherever a number that arrived as a double (a
+ * JSON number, a double property) goes to a person or to a parser that counts
+ * decimal places. Any decimal of fifteen significant digits or fewer comes
+ * back digit for digit, less its trailing zeros; a longer one was already
+ * rounded when it became a double.
+ *
+ * Magnitudes from 1e-30 up to 1e30 are written without an exponent.
+ *
+ * Returns: (transfer full): the decimal; "nan", "inf" or "-inf" for a value
+ *   that is no number
+ */
+gchar *
+venture_double_to_decimal(gdouble value);
+
+/**
  * venture_csv_parse:
  * @text: CSV text
  * @error: (out) (optional): return location for an error

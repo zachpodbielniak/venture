@@ -519,12 +519,89 @@ test_surfaces(Fixture *f, gconstpointer unused)
 	venture_test_remove_tree(state);
 }
 
+static void
+step_body(Fixture *f, const gchar *body)
+{
+	g_object_set(f->step, "body", body, NULL);
+	save(f, f->step);
+}
+
+/* Every quoted address in an HTML body was sent through the click link, so
+ * a mail client loading a picture counted as the reader clicking, and an
+ * address written with "&amp;", as HTML requires, was recorded with it. */
+static void
+test_html_links(Fixture *f, gconstpointer unused)
+{
+	g_autoptr(VentureEntity) delivery = NULL;
+	g_autoptr(GPtrArray) links = NULL;
+	g_autoptr(GDateTime) now = g_date_time_new_from_iso8601("2026-09-14T12:00:00Z", NULL);
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *body = NULL, *token = NULL, *link = NULL, *went = NULL, *literal = NULL;
+	(void)unused;
+	step_body(f, "<p>Logo <img src=\"https://example.com/logo.png\" alt=\"\"></p>"
+		"<!-- <a href=\"https://example.com/hidden\">no</a> -->"
+		"<p><a class=\"b\" href=\"https://shop.example/buy?a=1&amp;b=2\">Buy</a> at https://shop.example/</p>"
+		"<a href='https://shop.example/q?x=&amp;amp;y'>Odd</a><a href=\"mailto:a@example.com\">Write</a>");
+	delivery = tracked_delivery(f);
+	token = token_of(delivery);
+	links = rows(f, VENTURE_TYPE_SEQUENCE_LINK);
+	g_assert_cmpuint(links->len, ==, 2);
+	g_object_get(delivery, "body", &body, NULL);
+	g_assert_nonnull(strstr(body, "<img src=\"https://example.com/logo.png\" alt=\"\">"));
+	g_assert_nonnull(strstr(body, "href=\"https://example.com/hidden\""));
+	g_assert_nonnull(strstr(body, "href=\"mailto:a@example.com\""));
+	g_assert_nonnull(strstr(body, "at https://shop.example/</p>"));
+	link = g_strdup_printf("<a class=\"b\" href=\"https://venture.example.test/t/c/%s/1\">Buy</a>", token);
+	g_assert_nonnull(strstr(body, link));
+	went = venture_sequence_service_record_click(venture_sequence_service_get(f->db), token, 1, now, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(went, ==, "https://shop.example/buy?a=1&b=2");
+	/* Decoded once and only once: this address does contain "&amp;". */
+	literal = venture_sequence_service_record_click(venture_sequence_service_get(f->db), token, 2, now, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(literal, ==, "https://shop.example/q?x=&amp%3By");
+}
+
+/* A link mailed before that was put right still goes where it was meant to. */
+static void
+test_already_sent(Fixture *f, gconstpointer unused)
+{
+	g_autoptr(VentureEntity) delivery = tracked_delivery(f);
+	g_autofree gchar *token = token_of(delivery), *went = NULL;
+	g_autoptr(GDateTime) now = g_date_time_new_from_iso8601("2026-09-14T12:00:00Z", NULL);
+	g_autoptr(GError) error = NULL;
+	(void)unused;
+	g_assert_true(venture_database_execute(f->db,
+		"UPDATE sequence_links SET url = 'https://shop.example/buy?a=1&amp;b=2' WHERE position = 1", NULL, &error));
+	g_assert_no_error(error);
+	went = venture_sequence_service_record_click(venture_sequence_service_get(f->db), token, 1, now, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(went, ==, "https://shop.example/buy?a=1&b=2");
+}
+
+/* Tracking turns plain words into HTML; the lines stay lines. */
+static void
+test_plain_lines(Fixture *f, gconstpointer unused)
+{
+	g_autoptr(VentureEntity) delivery = NULL;
+	g_autofree gchar *body = NULL;
+	(void)unused;
+	step_body(f, "Hi & welcome\nSee https://example.com/a?b=1&c=2\nBye");
+	delivery = tracked_delivery(f);
+	g_object_get(delivery, "body", &body, NULL);
+	g_assert_nonnull(strstr(body, "Hi &amp; welcome<br>\nSee <a href=\"https://venture.example.test/t/c/"));
+	g_assert_nonnull(strstr(body, "</a><br>\nBye"));
+}
+
 int
 main(int argc, char **argv)
 {
 	g_test_init(&argc, &argv, NULL);
 	g_test_add("/sequence-tracking/records", Fixture, NULL, setup, test_records, teardown);
 	g_test_add("/sequence-tracking/wrapped", Fixture, NULL, setup, test_wrapped, teardown);
+	g_test_add("/sequence-tracking/html-links", Fixture, NULL, setup, test_html_links, teardown);
+	g_test_add("/sequence-tracking/already-sent", Fixture, NULL, setup, test_already_sent, teardown);
+	g_test_add("/sequence-tracking/plain-lines", Fixture, NULL, setup, test_plain_lines, teardown);
 	g_test_add("/sequence-tracking/privacy_default", Fixture, NULL, setup, test_privacy_default, teardown);
 	g_test_add("/sequence-tracking/sequence_off", Fixture, NULL, setup, test_sequence_off, teardown);
 	g_test_add("/sequence-tracking/open", Fixture, NULL, setup, test_open, teardown);

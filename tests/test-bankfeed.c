@@ -1130,6 +1130,119 @@ test_scheduled_sync_async(Fixture *f, gconstpointer data)
 	g_object_unref(transport);
 }
 
+/* A connection's status, read back. */
+static gchar *
+status_of(Fixture *f, VentureBankConnection *connection)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureEntity) stored = venture_database_get(f->db, VENTURE_TYPE_BANK_CONNECTION,
+		venture_entity_get_id(VENTURE_ENTITY(connection)), &error);
+	gchar *status = NULL;
+	g_assert_no_error(error);
+	g_object_get(stored, "status", &status, NULL);
+	return status;
+}
+
+/*
+ * The bank reports a transaction dated in a period already reconciled. That
+ * line alone is held back, said so on the connection and in the log, and the
+ * lines beside it are imported; reopening the period lets it in.
+ */
+static void
+test_late_line(Fixture *f, gconstpointer data)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureBankFeedService) service = NULL;
+	g_autoptr(VentureBankConnection) connection = NULL;
+	g_autoptr(GDateTime) from = g_date_time_new_from_iso8601("2026-01-01T00:00:00Z", NULL);
+	g_autoptr(GDateTime) to = g_date_time_new_from_iso8601("2026-02-28T00:00:00Z", NULL);
+	g_autoptr(JsonNode) args = NULL;
+	g_autoptr(VentureEntity) statement = NULL, result = NULL;
+	g_autofree gchar *late = NULL, *clean = NULL;
+	VentureBankMatchService *banking = venture_database_get_bank_match_service(f->db);
+	FakeFeed *feed;
+	guint i;
+	(void)data;
+	args = venture_json_parse("{\"format\":\"ofx\",\"period_start\":\"2026-01-01\",\"period_end\":\"2026-01-31\","
+		"\"opening_balance\":\"0 USD\",\"closing_balance\":\"0 USD\",\"reason\":\"bank error\",\"data\":\"<OFX>"
+		"<STMTTRN><DTPOSTED>20260105<TRNAMT>-6<FITID>j1</STMTTRN>"
+		"<STMTTRN><DTPOSTED>20260105<TRNAMT>6<FITID>j2</STMTTRN></OFX>\"}", &error);
+	g_assert_no_error(error);
+	statement = venture_bank_match_service_execute(banking, "import", f->bank_id, json_node_get_object(args), NULL, &error);
+	g_assert_no_error(error);
+	for (i = 1; i <= 2; i++)
+	{
+		g_autoptr(VentureEntity) excluded = venture_bank_match_service_execute(banking, "exclude", i,
+			json_node_get_object(args), NULL, &error);
+		g_assert_no_error(error);
+	}
+	result = venture_bank_match_service_execute(banking, "reconcile", venture_entity_get_id(statement), NULL, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(result);
+	g_clear_object(&result);
+
+	service = venture_bankfeed_service_new(f->db, f->org, NULL, &error);
+	g_assert_no_error(error);
+	feed = g_object_new(fake_feed_get_type(), NULL);
+	g_ptr_array_add(feed->items, txn("late", "2026-01-30", "-3.00", "Late"));
+	g_ptr_array_add(feed->items, txn("on_time", "2026-02-03", "-4.00", "On time"));
+	venture_bank_feed_registry_add(venture_bankfeed_service_get_registry(service), VENTURE_BANK_FEED(feed));
+	connection = link_account(f, "fake", "acc_late");
+	g_test_expect_message("Venture", G_LOG_LEVEL_WARNING, "*2026-01-30*reconciled period*not imported*");
+	g_assert_cmpint(venture_bankfeed_service_sync(service, venture_entity_get_id(VENTURE_ENTITY(connection)),
+		from, to, NULL, &error), ==, 1);
+	g_test_assert_expected_messages();
+	g_assert_no_error(error);
+	g_assert_cmpuint(count_txns(f), ==, 3);
+	late = status_of(f, connection);
+	g_assert_true(g_str_has_prefix(late, "error: 1 transaction"));
+
+	result = venture_bank_match_service_execute(banking, "reopen", venture_entity_get_id(statement),
+		json_node_get_object(args), NULL, &error);
+	g_assert_no_error(error);
+	g_assert_cmpint(venture_bankfeed_service_sync(service, venture_entity_get_id(VENTURE_ENTITY(connection)),
+		from, to, NULL, &error), ==, 1);
+	g_assert_no_error(error);
+	g_assert_cmpuint(count_txns(f), ==, 4);
+	clean = status_of(f, connection);
+	g_assert_cmpstr(clean, ==, "linked");
+}
+
+/* The first bank is unreachable: the scheduled import still brings in the
+ * second's rows, and says which one failed and why. */
+static void
+test_scheduled_sync_continues(Fixture *f, gconstpointer data)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureBankFeedService) service = NULL;
+	g_autoptr(VentureBankConnection) broken = NULL, working = NULL;
+	g_autoptr(GDateTime) now = venture_time_now();
+	g_autofree gchar *day = g_date_time_format(now, "%Y-%m-%d");
+	g_autofree gchar *first = NULL, *second = NULL;
+	FakeFeed *feed;
+	gint imported;
+	(void)data;
+	service = venture_bankfeed_service_new(f->db, f->org, NULL, &error);
+	g_assert_no_error(error);
+	feed = g_object_new(fake_feed_get_type(), NULL);
+	g_ptr_array_add(feed->items, txn("txn_c", day, "1.00", "Sweep"));
+	venture_bank_feed_registry_add(venture_bankfeed_service_get_registry(service), VENTURE_BANK_FEED(feed));
+	broken = link_account(f, "nowhere", "acc_1");
+	working = link_account(f, "fake", "acc_2");
+	g_test_expect_message("Venture", G_LOG_LEVEL_WARNING, "*did not sync*nowhere*");
+	imported = venture_bankfeed_service_sync_due(service, f->org, NULL, &error);
+	g_test_assert_expected_messages();
+	g_assert_cmpint(imported, ==, -1);
+	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND);
+	g_assert_nonnull(strstr(error->message, "1 of 2"));
+	g_assert_nonnull(strstr(error->message, "nowhere"));
+	g_assert_cmpuint(count_txns(f), ==, 1);
+	first = status_of(f, broken);
+	second = status_of(f, working);
+	g_assert_true(g_str_has_prefix(first, "error: "));
+	g_assert_cmpstr(second, ==, "linked");
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1141,6 +1254,8 @@ main(int argc, char **argv)
 	g_test_add("/bankfeed/failure-rollback", Fixture, NULL, setup, test_failure_rolls_back, teardown);
 	g_test_add("/bankfeed/teller-transport", Fixture, NULL, setup, test_teller_uses_transport, teardown);
 	g_test_add("/bankfeed/scheduled-sync", Fixture, NULL, setup, test_scheduled_sync, teardown);
+	g_test_add("/bankfeed/late-line", Fixture, NULL, setup, test_late_line, teardown);
+	g_test_add("/bankfeed/scheduled-sync-continues", Fixture, NULL, setup, test_scheduled_sync_continues, teardown);
 	g_test_add("/bankfeed/scheduled-sync-event", Fixture, NULL, setup, test_scheduled_sync_event, teardown);
 	g_test_add("/bankfeed/async-health", Fixture, NULL, setup, test_async_health_stays_responsive, teardown);
 	g_test_add("/bankfeed/held/sync-route", Fixture, NULL, setup_file, test_sync_route_leaves_reads_free, teardown);
