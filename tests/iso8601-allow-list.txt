@@ -19,6 +19,7 @@ src/goods/venture-inventory-service.c	venture_inventory_service_receive_from	1	a
 src/goods/venture-inventory-service.c	venture_inventory_service_issue_to	1	accounting-consent signature for inventory-issue-to, not JSON output
 src/goods/venture-inventory-service.c	venture_inventory_service_restore	1	accounting-consent signature for inventory-restore, not JSON output
 src/goods/venture-inventory-service.c	venture_inventory_service_transfer	1	accounting-consent signature for inventory-transfer, not JSON output
+src/goods/venture-inventory-service.c	venture_inventory_service_return_invoice	1	accounting-consent signature for inventory-return-invoice, not JSON output
 src/goods/venture-purchasing-service.c	venture_purchasing_service_receive_line	1	accounting-consent signature for purchasing-receive-line, not JSON output
 src/goods/venture-purchasing-service.c	venture_purchasing_service_return_line	1	accounting-consent signature for purchasing-return-line, not JSON output
 src/goods/venture-sales-order-service.c	venture_sales_order_service_ship_line	1	accounting-consent signature for sales-order-ship-line, not JSON output
