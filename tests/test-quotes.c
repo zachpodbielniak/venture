@@ -4,6 +4,7 @@
 #include <string.h>
 #include <libsoup/soup.h>
 #include "venture-test-util.h"
+#include "db/venture-database-test-private.h"
 
 typedef struct {
 	VentureDatabase *db;
@@ -1193,6 +1194,233 @@ test_http(Fixture *f, gconstpointer data)
 	venture_test_remove_tree(dir);
 }
 
+/* A sent quote and the server its customer opens it on. */
+typedef struct {
+	VentureEntity *quote;
+	VentureEntity *line;
+	VentureWebServer *server;
+	SoupSession *session;
+	gchar *dir;
+	gchar *url;
+} CustomerPage;
+
+static void
+customer_page_open(CustomerPage *page, Fixture *f)
+{
+	g_autoptr(VentureEntity) sent = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *token = NULL;
+	page->quote = quote(f, "Customer-page");
+	page->line = line(f, page->quote);
+	action(f, page->quote, "send");
+	sent = fresh(f, "quote", venture_entity_get_id(page->quote));
+	g_object_get(sent, "acceptance-token", &token, NULL);
+	page->dir = g_dir_make_tmp("venture-quotes-customer-XXXXXX", &error);
+	g_assert_no_error(error);
+	g_object_set(f->config, "server-bind-address", "127.0.0.1", "server-port", (gint64)0,
+		"security-require-auth", FALSE, "state-dir", page->dir, NULL);
+	page->server = venture_web_server_new(f->context, &error);
+	g_assert_no_error(error);
+	g_assert_true(venture_web_server_start(page->server, &error));
+	g_assert_no_error(error);
+	page->url = g_strdup_printf("http://127.0.0.1:%u/q/%s", venture_web_server_get_port(page->server), token);
+	page->session = soup_session_new_with_options("timeout", 60, NULL);
+}
+
+static void
+customer_page_close(CustomerPage *page)
+{
+	venture_web_server_stop(page->server);
+	g_clear_object(&page->server);
+	g_clear_object(&page->session);
+	g_clear_object(&page->line);
+	g_clear_object(&page->quote);
+	venture_test_remove_tree(page->dir);
+	g_free(page->dir);
+	g_free(page->url);
+}
+
+/* One press of the page's Accept button. */
+typedef struct {
+	SoupMessage *message;
+	HttpResult result;
+	gchar *page;
+} Press;
+
+static void
+press_accept(CustomerPage *page, Press *press, const gchar *by)
+{
+	g_autofree gchar *form = soup_form_encode("accepted_by", by, NULL);
+	press->message = soup_message_new_from_encoded_form("POST", page->url, g_steal_pointer(&form));
+	soup_session_send_and_read_async(page->session, press->message, G_PRIORITY_DEFAULT, NULL, http_done, &press->result);
+}
+
+static guint
+press_answered(Press *press)
+{
+	while (!press->result.done) g_main_context_iteration(NULL, TRUE);
+	g_assert_no_error(press->result.error);
+	press->page = g_strndup(g_bytes_get_data(press->result.body, NULL), g_bytes_get_size(press->result.body));
+	return soup_message_get_status(press->message);
+}
+
+static void
+press_clear(Press *press)
+{
+	g_clear_object(&press->message);
+	g_clear_pointer(&press->result.body, g_bytes_unref);
+	g_clear_pointer(&press->page, g_free);
+}
+
+/* One acceptance is one action, one event under @by and one invoice. */
+static void
+assert_accepted_once(Fixture *f, VentureEntity *q, const gchar *by)
+{
+	g_autoptr(GPtrArray) actions = rows(f, "quote_action");
+	g_autoptr(GPtrArray) events = rows(f, "quote_event");
+	g_autoptr(GPtrArray) invoices = rows(f, "invoice");
+	g_autofree gchar *recorded = NULL;
+	status(f, q, "accepted");
+	/* The send, then the acceptance. */
+	g_assert_cmpuint(actions->len, ==, 2);
+	g_assert_cmpuint(events->len, ==, 2);
+	g_assert_cmpuint(invoices->len, ==, 1);
+	g_object_get(g_ptr_array_index(events, 1), "accepted-by", &recorded, NULL);
+	g_assert_cmpstr(recorded, ==, by);
+}
+
+/* Breaks if a customer who presses Accept again, or reloads the answer, is
+ * told that the quote they accepted cannot be accepted. */
+static void
+test_accept_twice(Fixture *f, gconstpointer data)
+{
+	CustomerPage page = { NULL };
+	Press first = { NULL }, second = { NULL };
+	g_autoptr(VentureEntity) before = NULL;
+	g_autoptr(VentureEntity) after = NULL;
+	customer_page_open(&page, f);
+	press_accept(&page, &first, "Alex Buyer");
+	g_assert_cmpuint(press_answered(&first), ==, 200);
+	g_assert_nonnull(strstr(first.page, "Quote accepted"));
+	before = fresh(f, "quote", venture_entity_get_id(page.quote));
+	press_accept(&page, &second, "Somebody Else");
+	g_assert_cmpuint(press_answered(&second), ==, 200);
+	g_assert_cmpstr(second.page, ==, first.page);
+	after = fresh(f, "quote", venture_entity_get_id(page.quote));
+	g_assert_cmpint(venture_entity_get_version(after), ==, venture_entity_get_version(before));
+	assert_accepted_once(f, page.quote, "Alex Buyer");
+	press_clear(&first);
+	press_clear(&second);
+	customer_page_close(&page);
+}
+
+/* Holds the first acceptance at its commit until the second press is sent. */
+typedef struct {
+	GMutex lock;
+	GCond cond;
+	gboolean second_sent;
+	gboolean held;
+	gboolean overlapped;
+} DoublePress;
+
+static void
+second_press_sent(SoupMessage *message, gpointer data)
+{
+	DoublePress *race = data;
+	g_mutex_lock(&race->lock);
+	race->second_sent = TRUE;
+	g_cond_signal(&race->cond);
+	g_mutex_unlock(&race->lock);
+}
+
+static void
+hold_first_commit(VentureDatabase *database, const gchar *sql, gpointer data)
+{
+	DoublePress *race = data;
+	g_mutex_lock(&race->lock);
+	if (!race->held && g_str_equal(sql, "COMMIT"))
+	{
+		gint64 deadline = g_get_monotonic_time() + 20 * G_TIME_SPAN_SECOND;
+		race->held = TRUE;
+		while (!race->second_sent)
+			if (!g_cond_wait_until(&race->cond, &race->lock, deadline)) break;
+		race->overlapped = race->second_sent;
+	}
+	g_mutex_unlock(&race->lock);
+}
+
+/* Breaks if the second of two quick presses, sent before the first is
+ * recorded, is told that the quote cannot be accepted. */
+static void
+test_accept_at_once(Fixture *f, gconstpointer data)
+{
+	CustomerPage page = { NULL };
+	Press first = { NULL }, second = { NULL };
+	DoublePress race = { 0 };
+	g_mutex_init(&race.lock);
+	g_cond_init(&race.cond);
+	customer_page_open(&page, f);
+	venture_database_set_statement_hook(f->db, hold_first_commit, &race);
+	press_accept(&page, &first, "Alex Buyer");
+	press_accept(&page, &second, "Alex Buyer");
+	g_signal_connect(second.message, "wrote-body", G_CALLBACK(second_press_sent), &race);
+	g_assert_cmpuint(press_answered(&first), ==, 200);
+	g_assert_cmpuint(press_answered(&second), ==, 200);
+	venture_database_set_statement_hook(f->db, NULL, NULL);
+	g_assert_true(race.overlapped);
+	g_assert_nonnull(strstr(first.page, "Quote accepted"));
+	g_assert_cmpstr(second.page, ==, first.page);
+	assert_accepted_once(f, page.quote, "Alex Buyer");
+	press_clear(&first);
+	press_clear(&second);
+	customer_page_close(&page);
+	g_mutex_clear(&race.lock);
+	g_cond_clear(&race.cond);
+}
+
+/* The quote's validity has run out, whether or not the sweep has said so. */
+static void
+let_validity_run_out(Fixture *f, VentureEntity *q)
+{
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *sql = g_strdup_printf("UPDATE quotes SET valid_until = '2020-01-01T00:00:00Z' WHERE id = %" G_GINT64_FORMAT,
+		venture_entity_get_id(q));
+	g_assert_true(venture_database_execute(f->db, sql, NULL, &error));
+	g_assert_no_error(error);
+}
+
+/* Breaks if a quote that nobody accepted is answered as accepted. @data is
+ * the state it is in when the customer presses Accept. */
+static void
+test_accept_refused(Fixture *f, gconstpointer data)
+{
+	const gchar *state = data;
+	const gchar *expected = state;
+	CustomerPage page = { NULL };
+	Press press = { NULL };
+	g_autoptr(GPtrArray) invoices = NULL;
+	customer_page_open(&page, f);
+	if (g_str_equal(state, "declined"))
+		action(f, page.quote, "decline");
+	else if (g_str_equal(state, "superseded"))
+		action(f, page.quote, "revise");
+	else
+	{
+		let_validity_run_out(f, page.quote);
+		if (g_str_equal(state, "expired")) action(f, page.quote, "expire");
+		else expected = "sent";
+	}
+	status(f, page.quote, expected);
+	press_accept(&page, &press, "Alex Buyer");
+	g_assert_cmpuint(press_answered(&press), ==, 400);
+	g_assert_nonnull(strstr(press.page, "This quote cannot be accepted"));
+	status(f, page.quote, expected);
+	invoices = rows(f, "invoice");
+	g_assert_cmpuint(invoices->len, ==, 0);
+	press_clear(&press);
+	customer_page_close(&page);
+}
+
 static void
 test_report(Fixture *f, gconstpointer data)
 {
@@ -1825,6 +2053,12 @@ main(int argc, char **argv)
 	g_test_add("/quotes/scope", Fixture, NULL, setup, test_scope, teardown);
 	g_test_add("/quotes/stale", Fixture, NULL, setup, test_stale, teardown);
 	g_test_add("/quotes/http", Fixture, NULL, setup, test_http, teardown);
+	g_test_add("/quotes/accept-twice", Fixture, NULL, setup, test_accept_twice, teardown);
+	g_test_add("/quotes/accept-at-once", Fixture, NULL, setup, test_accept_at_once, teardown);
+	g_test_add("/quotes/accept-refused/declined", Fixture, "declined", setup, test_accept_refused, teardown);
+	g_test_add("/quotes/accept-refused/superseded", Fixture, "superseded", setup, test_accept_refused, teardown);
+	g_test_add("/quotes/accept-refused/expired", Fixture, "expired", setup, test_accept_refused, teardown);
+	g_test_add("/quotes/accept-refused/run-out", Fixture, "run-out", setup, test_accept_refused, teardown);
 	g_test_add("/quotes/report", Fixture, NULL, setup, test_report, teardown);
 	g_test_add("/quotes/staged", Fixture, NULL, setup, test_staged, teardown);
 	g_test_add("/quotes/expiry", Fixture, NULL, setup, test_expiry, teardown);

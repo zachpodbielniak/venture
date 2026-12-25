@@ -167,6 +167,9 @@ notes, customer records or navigation links. =POST /q/:token/accept= accepts
 =accepted_by= as JSON or form data. The no-script form can also post to the
 same document URL. Acceptance records the real socket peer address and
 =method=web=; a manual action cannot claim that method through generic fields.
+Accepting a quote that is already accepted -- a second press, a reload of the
+answer -- shows the same page and records nothing; an expired, declined or
+superseded quote is refused.
 
 Tokens contain 256 bits from the operating system's secure random source.
 Unknown tokens return 404. Public requests share a per-peer token bucket of
