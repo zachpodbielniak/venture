@@ -581,7 +581,10 @@ pod-modules: $(OUTDIR)/$(LIB_STATIC) $(POD_MODULE_SOS)
 #
 # test-prep makes the run's TMPDIR and records its path in the results
 # directory, because every per-binary recipe is its own shell and must find
-# the same one. Each binary writes pass or fail to its .result file and its
+# the same one. In it, ready-databases/ holds the migrated databases that the
+# binaries copy instead of migrating (tests/venture-test-ready-database.h):
+# one directory for each run, so an image never meets a later build.
+# Each binary writes pass or fail to its .result file and its
 # TAP and stderr to its .log; FORCE reruns every binary on every `make test`
 # and overwrites both. A failure does not stop make, so one red binary never
 # hides the rest. The `test` recipe then reads the results, prints the log of
@@ -613,6 +616,7 @@ test-prep:
 	@echo "Running test suite ($(BUILD_TYPE))..."
 	@mkdir -p $(TEST_RESULTS_DIR)
 	@TMPDIR=$$(mktemp -d /tmp/venture-run-XXXXXX); export TMPDIR; \
+	mkdir "$$TMPDIR/ready-databases"; \
 	echo "$$TMPDIR" > $(TEST_RESULTS_DIR)/tmpdir; \
 	bash $(TOOLSDIR)/venture-test-litter.sh snapshot $(OUTDIR)/test-litter
 
@@ -620,7 +624,8 @@ $(TEST_RESULTS_DIR)/%.result: $(OUTDIR)/tests/% plugins test-prep FORCE
 	@TMPDIR=$$(cat $(TEST_RESULTS_DIR)/tmpdir); export TMPDIR; \
 	lock=; \
 	case " $(TEST_SERIAL) " in *" $* "*) lock="flock $(TEST_RESULTS_DIR)/postgres.lock";; esac; \
-	if $(TEST_ENV) $$lock $< --tap > $(TEST_RESULTS_DIR)/$*.log 2>&1; then \
+	if $(TEST_ENV) VENTURE_TEST_READY_DIRECTORY="$$TMPDIR/ready-databases" \
+		$$lock $< --tap > $(TEST_RESULTS_DIR)/$*.log 2>&1; then \
 		echo "  PASS $*"; echo pass > $@; \
 	else \
 		echo "  FAIL $*"; echo fail > $@; \
@@ -628,6 +633,7 @@ $(TEST_RESULTS_DIR)/%.result: $(OUTDIR)/tests/% plugins test-prep FORCE
 
 test: $(TEST_RESULTS)
 	@TMPDIR=$$(cat $(TEST_RESULTS_DIR)/tmpdir); export TMPDIR; \
+	rm -rf "$$TMPDIR/ready-databases"; \
 	total=$$(cat $(TEST_RESULTS) | wc -l); \
 	failed=$$(grep -l '^fail$$' $(TEST_RESULTS) || true); \
 	echo ""; \
