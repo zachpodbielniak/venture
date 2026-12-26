@@ -4,6 +4,7 @@
 #include <glib/gstdio.h>
 #include "venture-test-util.h"
 #include "venture-test-accounting.h"
+#include "venture-test-ready-database.h"
 
 typedef struct {
 	VentureDatabase *db;
@@ -51,7 +52,7 @@ static void setup(Fixture *f, gconstpointer data)
 	g_object_set(f->config, "imap-allowed-endpoints", "imap.venture.test:993", "connectors-allow-plaintext-loopback", TRUE, NULL);
 	f->db = venture_test_accounting_database(&error);
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(f->db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(f->db, &error));
 	g_assert_no_error(error);
 	{
 		g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_ORGANIZATION);

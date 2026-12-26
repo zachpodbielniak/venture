@@ -3,6 +3,7 @@
 #include <glib/gstdio.h>
 #include <string.h>
 #include "venture-test-util.h"
+#include "venture-test-ready-database.h"
 
 static gchar *server_path;
 
@@ -78,7 +79,7 @@ test_hosted_key_maintenance(void)
 	g_assert_cmpint(g_chmod(key_path, 0600), ==, 0);
 	g_assert_no_error(error);
 	database = venture_database_new(uri, &error); g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(database, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(database, &error));
 	g_object_set(organization, "name", "Maintenance fixture", NULL);
 	g_assert_true(venture_database_save(database, VENTURE_ENTITY(organization), NULL, &error));
 	g_assert_no_error(error);

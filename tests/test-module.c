@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include "venture-test-util.h"
+#include "venture-test-ready-database.h"
 
 /* --- The registry on its own -------------------------------------------- */
 
@@ -686,8 +687,7 @@ fixture_set_up(
 
 	/* Migrated after the context, because the context is what masks the
 	 * registry: a disabled module's tables are not created. */
-	g_assert_true(venture_database_migrate(fixture->database,
-		venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(fixture->database, &error));
 	g_assert_no_error(error);
 }
 
@@ -1103,8 +1103,7 @@ server_fixture_set_up(
 
 	fixture->context = venture_context_new(fixture->config, fixture->database);
 
-	g_assert_true(venture_database_migrate(fixture->database,
-		venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(fixture->database, &error));
 	g_assert_no_error(error);
 
 	fixture->server = venture_web_server_new(fixture->context, &error);

@@ -3,6 +3,7 @@
 #include <libsoup/soup.h>
 #include <string.h>
 #include "venture-test-util.h"
+#include "venture-test-ready-database.h"
 
 /* A real socket must be rejected before either a future plugin route or generic
  * record writer can see its body. Handler-side Content-Length checks miss this. */
@@ -148,7 +149,7 @@ static void setup(Fixture *f, gconstpointer data)
 		g_object_set(f->config, "server-tls-certificate", cert, "server-tls-private-key", key, NULL);
 	}
 	f->database = venture_database_new("sqlite://:memory:", &error); g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(f->database, venture_entity_registry_get_default(), &error)); g_assert_no_error(error);
+	g_assert_true(venture_test_database_make_ready(f->database, &error)); g_assert_no_error(error);
 	f->context = venture_context_new(f->config, f->database);
 	f->server = venture_web_server_new(f->context, &error); g_assert_no_error(error);
 	venture_web_server_add_classified_route(f->server, HTMX_METHOD_POST, "/fixture/write", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, write_handler, f);
@@ -439,7 +440,7 @@ static void test_invalid(void)
 	};
 	guint i;
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(database, venture_entity_registry_get_default(), &error)); g_assert_no_error(error);
+	g_assert_true(venture_test_database_make_ready(database, &error)); g_assert_no_error(error);
 	g_object_set(config, "hosted-enabled", TRUE,
 		"hosted-workspace-id", "0c505b10-4160-4e35-bda6-dd073544caed", "hosted-origin", "https://limits.example.test", NULL);
 	context = venture_context_new(config, database);

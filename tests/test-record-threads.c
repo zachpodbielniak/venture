@@ -23,6 +23,7 @@
 
 #include "db/venture-database-test-private.h"
 #include "model/venture-entity-test-private.h"
+#include "venture-test-ready-database.h"
 
 #define BUILDERS (4)
 #define ROUNDS (3)
@@ -119,7 +120,7 @@ test_every_type_on_four_threads(void)
 	guint64 built = 0;
 
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	g_assert_no_error(error);
 	seed(db);
 	venture_entity_types_freeze();

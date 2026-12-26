@@ -12,6 +12,7 @@
 #include <libsoup/soup.h>
 #include "venture-test-util.h"
 #include "venture-test-accounting.h"
+#include "venture-test-ready-database.h"
 
 #define FIXTURE(name) VENTURE_TEST_FIXTURES "/telephony/" name
 #define PBX_SECRET "pbx-secret-0001"
@@ -412,7 +413,7 @@ setup(Fixture *f, gconstpointer data)
 		"server-base-url", "https://venture.example.com", "state-dir", f->root, NULL);
 	f->db = venture_test_accounting_database(&error);
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(f->db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(f->db, &error));
 	g_assert_no_error(error);
 	g_assert_true(venture_integration_service_set_key(venture_integration_service_get(f->db), key, &error));
 	f->context = venture_context_new(f->config, f->db);

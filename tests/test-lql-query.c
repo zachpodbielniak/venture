@@ -32,6 +32,7 @@
 #include "lql/venture-lql.h"
 #include "venture-test-util.h"
 #include "venture-test-member.h"
+#include "venture-test-ready-database.h"
 
 /* VENTURE #44's query: nested concats of 16 MiB strings, 8 GiB at the end. */
 #define QUERY_44 \
@@ -255,7 +256,7 @@ fixture_setup(
 	uri = g_strconcat("sqlite://", f->directory, "/venture.db", NULL);
 	f->db = venture_database_new(uri, &error);
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(f->db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(f->db, &error));
 	g_assert_no_error(error);
 	f->context = venture_context_new(f->config, f->db);
 	f->org = venture_context_get_default_organization_id(f->context);
@@ -916,7 +917,7 @@ test_max_bytes(void)
 
 	db = venture_database_new("sqlite://:memory:", &error);
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	g_assert_no_error(error);
 	context = venture_context_new(config, db);
 

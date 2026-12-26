@@ -3,6 +3,7 @@
 #include <libsoup/soup.h>
 #include <string.h>
 #include "venture-test-util.h"
+#include "venture-test-ready-database.h"
 
 typedef struct
 {
@@ -33,7 +34,7 @@ setup(Fixture *f, gconstpointer unused)
 	f->db = venture_database_new("sqlite://:memory:", &error);
 	g_assert_no_error(error);
 	f->context = venture_context_new(f->config, f->db);
-	g_assert_true(venture_database_migrate(f->db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(f->db, &error));
 	g_assert_no_error(error);
 	f->contact = g_object_new(VENTURE_TYPE_CONTACT, "organization-id", (gint64)1,
 		"name", "Ada", "email", "ada@example.com", NULL);

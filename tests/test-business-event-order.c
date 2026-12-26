@@ -2,6 +2,7 @@
 #include <venture.h>
 #include "venture-test-accounting.h"
 #include "venture-test-util.h"
+#include "venture-test-ready-database.h"
 
 static void
 test_commit_order(void)
@@ -21,7 +22,7 @@ test_commit_order(void)
 	const gchar *schema;
 	gint64 organization, cursor;
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(first, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(first, &error));
 	g_assert_no_error(error);
 	context = venture_context_new(config, first);
 	organization = venture_context_get_default_organization_id(context);

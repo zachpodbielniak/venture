@@ -2,6 +2,7 @@
 #include <venture.h>
 #include <string.h>
 #include "venture-test-accounting.h"
+#include "venture-test-ready-database.h"
 
 /* Every integration must enter the same metadata and permission machinery. */
 static void
@@ -30,7 +31,7 @@ setup(Fixture *f, gconstpointer data)
 	(void)data;
 	f->db = venture_test_accounting_database(&error);
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(f->db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(f->db, &error));
 	g_assert_no_error(error);
 	g_object_set(a, "name", "A", NULL);
 	g_object_set(b, "name", "B", NULL);

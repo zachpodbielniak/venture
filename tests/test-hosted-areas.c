@@ -8,6 +8,7 @@
 #include <string.h>
 #include "venture-test-accounting.h"
 #include "venture-test-util.h"
+#include "venture-test-ready-database.h"
 
 typedef struct {
 	VentureDatabase *db;
@@ -93,7 +94,7 @@ static void setup(Fixture *f, gconstpointer unused)
 	g_object_set(f->config, "hosted-enabled", TRUE, "hosted-workspace-id", "8f062b79-1d2b-4d7f-99e5-bd3bf588e05a",
 		"hosted-origin", "https://example.test", "security-password-iterations", (gint64)2000,
 		"state-dir", f->directory, "server-bind-address", bind, "server-port", (gint64)0, NULL);
-	g_assert_true(venture_database_migrate(f->db, venture_entity_registry_get_default(), &error)); g_assert_no_error(error);
+	g_assert_true(venture_test_database_make_ready(f->db, &error)); g_assert_no_error(error);
 	tenant = venture_tenant_service_get(f->db);
 	g_assert_true(venture_tenant_service_configure(tenant, f->config, &error)); g_assert_no_error(error);
 	g_assert_true(venture_tenant_service_initialize(tenant, &error)); g_assert_no_error(error);

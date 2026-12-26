@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later
  * API coverage for src/banking/venture-bank-match-service.c */
 #include <venture.h>
+#include "venture-test-ready-database.h"
 
 static void
 test_search_symbol(void)
@@ -23,7 +24,7 @@ test_bank_account_creates_ledger(void)
 	gint kind = -1;
 	gint64 id = 0, org;
 	gboolean saved;
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	org = venture_entity_get_id(venture_database_find_one(db, venture_query_new(VENTURE_TYPE_ORGANIZATION), NULL));
 	venture_query_set_limit(count, 0);
 	checking = g_object_new(VENTURE_TYPE_BANK_ACCOUNT, "organization-id", org, "name", "Joint checking",
@@ -101,7 +102,7 @@ test_household_month(void)
 		"\"date_column\":\"Date\",\"amount_column\":\"Amount\",\"description_column\":\"Description\","
 		"\"external_id_column\":\"Ref\","
 		"\"data\":\"Date,Description,Amount,Ref\\n2026-09-01,Salary,3200.00,S1\\n2026-09-04,Grocer,-95.40,G1\\n\"}";
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	org = venture_entity_get_id(venture_database_find_one(db, venture_query_new(VENTURE_TYPE_ORGANIZATION), NULL));
 	bank = g_object_new(VENTURE_TYPE_BANK_ACCOUNT, "organization-id", org, "name", "Joint checking",
 		"kind", VENTURE_BANK_ACCOUNT_CHECKING, NULL);

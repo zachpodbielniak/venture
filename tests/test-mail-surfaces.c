@@ -2,6 +2,7 @@
 #include <venture.h>
 #include <string.h>
 #include "venture-test-util.h"
+#include "venture-test-ready-database.h"
 
 typedef struct {
 	gboolean done;
@@ -28,7 +29,7 @@ static void setup(Fixture *f, gconstpointer unused)
 	f->db = venture_database_new("sqlite://:memory:", &error);
 	g_assert_no_error(error);
 	f->context = venture_context_new(f->config, f->db);
-	g_assert_true(venture_database_migrate(f->db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(f->db, &error));
 	g_assert_no_error(error);
 	f->mailer = venture_log_mailer_new();
 	venture_context_set_mailer(f->context, VENTURE_MAILER(f->mailer));

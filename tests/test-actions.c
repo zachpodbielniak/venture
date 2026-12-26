@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include <venture.h>
 #include "venture-test-fiber.h"
+#include "venture-test-ready-database.h"
 
 /* Every surface must share the database's registry, rather than maintaining
  * its own declarations or a process-global action catalogue. */
@@ -57,7 +58,7 @@ test_dispatch(void)
 	guint calls = 0;
 	gulong handler;
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(database, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(database, &error));
 	g_assert_no_error(error);
 	registry = venture_database_get_action_registry(database);
 	g_assert_true(venture_action_registry_register(registry, action, allow, invoke, &calls, NULL, &error));
@@ -193,7 +194,7 @@ test_waiting_action_applied_once(void)
 	guint i;
 
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(database, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(database, &error));
 	g_assert_no_error(error);
 	slow.calls = 0;
 	slow.waiting = waiting;
@@ -310,7 +311,7 @@ test_confirmation_snapshot(void)
 	JsonObject *diff;
 	guint calls = 0;
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	g_ptr_array_add(specs, venture_field_spec_new("payload", "Payload", VENTURE_FIELD_KIND_JSON));
 	action = g_object_new(VENTURE_TYPE_ACTION, "type-name", "organization", "name", "snapshot",
 		"label", "Snapshot", "description", "Retain proposed parameters", "parameters", specs,
@@ -352,7 +353,7 @@ test_batch_posting_boundary(void)
 	VentureActor alice, bob;
 	gint64 org;
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	g_assert_no_error(error);
 	context = venture_context_new(config, db);
 	org = venture_context_get_default_organization_id(context);

@@ -16,6 +16,7 @@
 #include <string.h>
 #include "venture-test-util.h"
 #include "venture-test-accounting.h"
+#include "venture-test-ready-database.h"
 
 typedef struct
 {
@@ -124,7 +125,7 @@ setup(Fixture *f, gconstpointer data)
 	f->config = venture_config_new();
 	f->db = venture_test_accounting_database(&error);
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(f->db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(f->db, &error));
 	g_assert_no_error(error);
 	f->context = venture_context_new(f->config, f->db);
 	f->org = venture_context_get_default_organization_id(f->context);

@@ -7,6 +7,7 @@
 #include "printing-goldens.h"
 #include "venture-test-fiber.h"
 #include "venture-test-held.h"
+#include "venture-test-ready-database.h"
 
 /* Whether iconv can open @codepage. Fedora splits CP437/CP858 into
  * glibc-gconv-extra, so a minimal container has CP1252 and not those. */
@@ -601,7 +602,7 @@ test_payment(void)
 	g_object_set(config, "state-dir", state, "mail-receipts", FALSE, NULL);
 	db = venture_database_new("sqlite://:memory:", &error);
 	g_assert_no_error(error);
-	success = venture_database_migrate(db, venture_entity_registry_get_default(), &error);
+	success = venture_test_database_make_ready(db, &error);
 	g_assert_no_error(error);
 	g_assert_true(success);
 	context = venture_context_new(config, db);
@@ -667,7 +668,7 @@ test_web(void)
 				 FALSE, "mail-receipts", FALSE, "server-base-url", "https://venture.example", NULL);
 	db = venture_database_new("sqlite://:memory:", &error);
 	g_assert_no_error(error);
-	success = venture_database_migrate(db, venture_entity_registry_get_default(), &error);
+	success = venture_test_database_make_ready(db, &error);
 	g_assert_no_error(error);
 	g_assert_true(success);
 	context = venture_context_new(config, db);
@@ -777,7 +778,7 @@ test_invoice(void)
 	g_object_set(config, "state-dir", state, "mail-receipts", FALSE, NULL);
 	db = venture_database_new("sqlite://:memory:", &error);
 	g_assert_no_error(error);
-	success = venture_database_migrate(db, venture_entity_registry_get_default(), &error);
+	success = venture_test_database_make_ready(db, &error);
 	g_assert_no_error(error);
 	g_assert_true(success);
 	context = venture_context_new(config, db);
@@ -906,7 +907,7 @@ test_held_status(void)
 	uri = g_strdup_printf("sqlite://%s/venture.db", state);
 	db = venture_database_new(uri, &error);
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	g_assert_no_error(error);
 	context = venture_context_new(config, db);
 	payment = create_payment(db, venture_context_get_default_organization_id(context));

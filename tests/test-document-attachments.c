@@ -5,6 +5,7 @@
 #include <sys/stat.h>
 #include "venture-test-util.h"
 #include "venture-test-accounting.h"
+#include "venture-test-ready-database.h"
 typedef struct { VentureDatabase *database; VentureContext *context; VentureConfig *config; gchar *directory, *root, *path; } Fixture;
 static void setup(Fixture *f, gconstpointer unused)
 {
@@ -17,7 +18,7 @@ static void setup(Fixture *f, gconstpointer unused)
 	f->config = venture_config_new(); g_object_set(f->config, "state-dir", f->directory, NULL);
 	f->database = venture_test_accounting_database(&error); g_assert_no_error(error);
 	f->context = venture_context_new(f->config, f->database);
-	g_assert_true(venture_database_migrate(f->database, venture_entity_registry_get_default(), &error)); g_assert_no_error(error);
+	g_assert_true(venture_test_database_make_ready(f->database, &error)); g_assert_no_error(error);
 	g_object_set(other, "name", "Other organization", NULL); g_assert_true(venture_database_save(f->database, VENTURE_ENTITY(other), NULL, &error));
 }
 static void teardown(Fixture *f, gconstpointer unused)

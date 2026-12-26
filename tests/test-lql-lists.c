@@ -31,6 +31,7 @@
 #include "lql/venture-lql.h"
 #include "web/venture-web-picker-private.h"
 #include "venture-test-util.h"
+#include "venture-test-ready-database.h"
 
 #define TEST_PASSWORD "lists-long-password"
 
@@ -371,7 +372,7 @@ fixture_setup(
 	else
 		f->db = venture_database_new("sqlite://:memory:", NULL);
 
-	g_assert_true(venture_database_migrate(f->db, venture_entity_registry_get_default(), NULL));
+	g_assert_true(venture_test_database_make_ready(f->db, NULL));
 	f->context = venture_context_new(f->config, f->db);
 	f->org = venture_context_get_default_organization_id(f->context);
 

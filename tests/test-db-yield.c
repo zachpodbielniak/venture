@@ -23,6 +23,7 @@
 
 #include "venture-test-util.h"
 #include "venture-test-fiber.h"
+#include "venture-test-ready-database.h"
 #include "db/venture-database-test-private.h"
 #include "db/venture-database-context-private.h"
 
@@ -47,7 +48,7 @@ test_db_open(TestDb *t, gboolean memory, guint readers)
 	             : g_strdup_printf("sqlite://%s/venture.db", t->directory);
 	t->database = venture_database_new(uri, &error);
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(t->database, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(t->database, &error));
 	g_assert_no_error(error);
 	if (readers > 0)
 	{
@@ -720,7 +721,7 @@ server_start(Server *s, const gchar *label, const gchar *workspace, guint concur
 		"server-port", (gint64)0, "server-read-workers", (gint64)4, NULL);
 	s->database = venture_database_new(uri, &error);
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(s->database, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(s->database, &error));
 	g_assert_no_error(error);
 	if (NULL != workspace)
 	{

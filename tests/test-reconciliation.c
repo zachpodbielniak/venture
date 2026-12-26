@@ -3,6 +3,7 @@
 #include <libsoup/soup.h>
 #include "venture-test-util.h"
 #include "venture-test-fiber.h"
+#include "venture-test-ready-database.h"
 
 VENTURE_DECLARE_ENTITY(VentureMatchFixture, venture_match_fixture, MATCH_FIXTURE)
 static const VentureFieldDecl fixture_fields[] = {
@@ -193,7 +194,7 @@ test_ai_answer(gconstpointer data)
 	g_autoptr(GError) error = NULL;
 	guint i;
 	/* Even an injected model must resolve the transaction's real organization. */
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	g_assert_no_error(error);
 	provider->answer = g_strdup(data);
 	ai = venture_ai_service_new_with_provider(context, AI_PROVIDER(provider), &error);
@@ -341,7 +342,7 @@ test_auto_sweep(void)
 	person.prompt = NULL;
 	person.request_id = NULL;
 	person.approved_by = NULL;
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	bank_records(db, &transaction, &candidate);
 	service = venture_context_get_reconciliation_service(context);
 
@@ -449,7 +450,7 @@ test_auto_sweep_continues(void)
 	gint64 bank = 0, refused;
 	guint i;
 
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	bank_records(db, &transaction, &candidate);
 	refused = venture_entity_get_id(transaction);
 	g_object_get(transaction, "bank-account-id", &bank, NULL);
@@ -530,7 +531,7 @@ test_auto_sweep_measured(void)
 	gint64 total = 0;
 	guint i, wrong = 0, lines = 0;
 
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	venture_query_set_organization(query, 1);
 	venture_query_add_filter_string(query, "code", VENTURE_FILTER_OP_EQ, "1000", NULL);
 	cash = venture_database_find_one(db, query, &error);
@@ -623,7 +624,7 @@ test_deleted_candidate(void)
 	g_autoptr(GPtrArray) pending = NULL;
 	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_BANK_MATCH);
 	g_autoptr(GError) error = NULL;
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	bank_records(db, &transaction, &candidate);
 	result = venture_reconciliation_service_suggest(venture_context_get_reconciliation_service(context),
 		"bank_transaction", venture_entity_get_id(transaction), "exact", 80, NULL, "test", &error);
@@ -663,7 +664,7 @@ test_staging(void)
 	origin.prompt = NULL;
 	origin.request_id = NULL;
 	origin.approved_by = NULL;
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	g_assert_no_error(error);
 	g_assert_true(venture_database_save(db, transaction, &origin, &error));
 	g_assert_no_error(error);
@@ -785,7 +786,7 @@ test_http(gconstpointer data)
 		g_assert_true(venture_entity_registry_register(venture_entity_registry_get_default(), venture_bank_match_get_type(), NULL));
 	g_object_set(config, "state-dir", state, "server-bind-address", "127.0.0.1", "server-port", (gint64)port, "security-require-auth", FALSE, NULL);
 	context = venture_context_new(config, db);
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	g_assert_no_error(error);
 	g_assert_true(venture_database_save(db, transaction, NULL, &error));
 	g_assert_no_error(error);
@@ -875,7 +876,7 @@ test_assistant_stages(gconstpointer data)
 	principal.authenticated = TRUE;
 	if (venture_entity_registry_lookup(venture_entity_registry_get_default(), "bank_match") == G_TYPE_INVALID)
 		g_assert_true(venture_entity_registry_register(venture_entity_registry_get_default(), venture_bank_match_get_type(), NULL));
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	g_assert_no_error(error);
 	g_assert_true(venture_database_save(db, transaction, NULL, &error));
 	g_assert_no_error(error);
@@ -919,7 +920,7 @@ test_assistant_scope(gconstpointer data)
 	g_autofree gchar *answer = NULL;
 	gchar principal_name[] = "scoped-matcher";
 	VentureAuthPrincipal principal;
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	bank_records(db, &transaction, &candidate);
 	user = g_object_new(VENTURE_TYPE_USER, "username", "scoped-matcher", "active", TRUE,
 		"role", VENTURE_USER_ROLE_EDITOR, NULL);
@@ -992,7 +993,7 @@ test_registry_merges_matchers(void)
 	g_autoptr(GError) error = NULL;
 	gint confidence;
 	/* The organization binding is shared with production AI completion. */
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	g_assert_no_error(error);
 	provider->answer = g_strdup("[{\"id\":3,\"confidence\":95,\"why\":\"reference agrees\"}]");
 	ai = venture_ai_service_new_with_provider(context, AI_PROVIDER(provider), &error);
@@ -1042,7 +1043,7 @@ test_service_refuses_absent_source(gconstpointer data)
 	VentureActor actor;
 	actor.kind = VENTURE_ACTOR_KIND_USER; actor.name = "tester";
 	actor.prompt = NULL; actor.request_id = NULL; actor.approved_by = NULL;
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	g_assert_no_error(error);
 	if (GPOINTER_TO_INT(data))
 	{
@@ -1081,7 +1082,7 @@ test_source_reference_type(void)
 	if (venture_entity_registry_lookup(venture_entity_registry_get_default(), "bank_match") == G_TYPE_INVALID)
 		g_assert_true(venture_entity_registry_register(venture_entity_registry_get_default(), venture_bank_match_get_type(), NULL));
 	g_assert_true(venture_entity_registry_register(venture_entity_registry_get_default(), venture_other_match_fixture_get_type(), NULL));
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	g_assert_no_error(error);
 	g_assert_true(venture_database_save(db, candidate, &actor, &error));
 	g_assert_no_error(error);

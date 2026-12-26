@@ -2,6 +2,7 @@
 #include <venture.h>
 #include <string.h>
 #include "venture-test-util.h"
+#include "venture-test-ready-database.h"
 
 /* Configurable stages must participate in every generated record surface. */
 static void
@@ -36,7 +37,7 @@ test_first_use(void)
 	gint64 pipeline, stage;
 
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	g_object_set(deal, "name", "First opportunity", "organization-id", (gint64)1, NULL);
 	g_assert_true(venture_database_save(db, VENTURE_ENTITY(deal), NULL, &error));
 	g_assert_no_error(error);
@@ -54,7 +55,7 @@ test_generic_refused(void)
 	g_autoptr(VentureDeal) deal = venture_deal_new();
 
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	g_object_set(deal, "name", "Protected opportunity", "organization-id", (gint64)1, NULL);
 	g_assert_true(venture_database_save(db, VENTURE_ENTITY(deal), NULL, &error));
 	g_object_set(deal, "stage", VENTURE_DEAL_STAGE_WON, NULL);
@@ -80,7 +81,7 @@ test_move(void)
 	gint64 pipeline, stage_id;
 
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	g_object_set(deal, "name", "A sale", "organization-id", (gint64)1, NULL);
 	g_assert_true(venture_database_save(db, VENTURE_ENTITY(deal), NULL, &error));
 	g_object_get(deal, "pipeline-id", &pipeline, NULL);
@@ -171,7 +172,7 @@ test_history_retained(void)
 	g_autoptr(VentureDeal) deal = venture_deal_new();
 	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_DEAL_STAGE_ENTRY);
 	g_autoptr(VentureEntity) entry = NULL;
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	g_object_set(deal, "name", "Retained history", "organization-id", (gint64)1, NULL);
 	g_assert_true(venture_database_save(db, VENTURE_ENTITY(deal), NULL, &error));
 	entry = venture_database_find_one(db, query, &error);
@@ -198,7 +199,7 @@ test_report_values(void)
 	gint64 open = 0, committed = 0;
 	VentureReportRegistry *registry = venture_context_get_report_registry(context);
 
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	for (i = 0; i < 2; i++)
 	{
 		g_autoptr(VentureDeal) deal = venture_deal_new();
@@ -277,7 +278,7 @@ test_lifecycle_and_rollback(void)
 	gint64 initial, probability;
 	gint legacy;
 
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	g_object_set(deal, "name", "Lifecycle", "organization-id", (gint64)1,
 		"probability", (gint64)73, "probability-overridden", TRUE, NULL);
 	g_assert_true(venture_entity_set_field_from_string(VENTURE_ENTITY(deal), "value", "100 USD", &error));
@@ -369,7 +370,7 @@ test_custom_pipeline(void)
 	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_PIPELINE_STAGE);
 	g_autoptr(VentureEntity) other_stage = NULL;
 	gint64 pipeline_id, stage_id;
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	g_object_set(pipeline, "name", "Renewals", "organization-id", (gint64)1, "active", TRUE, NULL);
 	g_assert_true(venture_database_save(db, VENTURE_ENTITY(pipeline), NULL, &error));
 	pipeline_id = venture_entity_get_id(VENTURE_ENTITY(pipeline));
@@ -407,7 +408,7 @@ test_initial_admission(void)
 	g_autoptr(VenturePipelineStage) stage = venture_pipeline_stage_new();
 	g_autoptr(VentureDeal) deal = venture_deal_new();
 	g_autoptr(GDateTime) closed = NULL;
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	g_object_set(pipeline, "organization-id", (gint64)1, "name", "Admission", NULL);
 	g_assert_true(venture_database_save(db, VENTURE_ENTITY(pipeline), NULL, &error));
 	g_object_set(stage, "organization-id", (gint64)1, "pipeline-id", venture_entity_get_id(VENTURE_ENTITY(pipeline)),
