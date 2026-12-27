@@ -180,7 +180,7 @@ falls back rather than guesses.
 | =POST=   | =/api/v1/runs/external=             | start a run done outside VENTURE ([[file:forge.org][Git forges]]) |
 | =PATCH=  | =/api/v1/runs/external/:id=         | report its progress or its end       |
 | =GET=    | =/metrics=                          | Prometheus text; off unless =metrics.access= allows the caller ([[file:configuration.org::*Metrics][Metrics]]) |
-| =GET=    | =/api/v1/schema=                    | every record type and its fields     |
+| =GET=    | =/api/v1/schema=                    | every record type and its fields; has an =ETag=, below |
 | =GET=    | =/api/v1/schema/:type=              | one record type                      |
 | =GET=    | =/api/v1/:type=                     | list, filtered                       |
 | =POST=   | =/api/v1/:type=                     | create                               |
@@ -251,6 +251,8 @@ offer one of the two spellings, not both: they are one resource, and showing
 two invites a duplicate.
 
 ** Modules
+
+=/api/v1/schema= is over a megabyte and changes only when a type is registered, a module is switched or an action is added. The server builds it once and gives every caller the same bytes after that, behind the same sign-in check. The answer carries an =ETag=: send it back as =If-None-Match= and an unchanged schema is a =304= with no body. =venturectl mcp= does ([[file:mcp.org][venturectl mcp]]).
 
 =/api/v1/modules= lists every module in dependency order: name, label, description, what it requires and what requires it, the record types and reports it owns, whether it is locked, and — when it is off — why, in the words of the setting that turned it off. A type whose module is off is absent from =/api/v1/schema= and its generic routes answer 404 naming the module; a module's own routes do the same. See [[file:modules.org][Modules]].
 

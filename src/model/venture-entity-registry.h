@@ -279,6 +279,20 @@ JsonNode *
 venture_entity_registry_describe_all(VentureEntityRegistry *self);
 
 /**
+ * venture_entity_registry_get_generation:
+ * @self: a #VentureEntityRegistry
+ *
+ * A number that moves whenever a type is registered, hidden, shown or
+ * claimed by another module.
+ * Something built from the registry's descriptions is current for as long
+ * as this stays the same.
+ *
+ * Returns: the generation
+ */
+guint64
+venture_entity_registry_get_generation(VentureEntityRegistry *self);
+
+/**
  * venture_entity_registry_register_builtins:
  * @self: a #VentureEntityRegistry
  *

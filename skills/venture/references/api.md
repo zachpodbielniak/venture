@@ -44,7 +44,7 @@ curl -s -b jar -H 'Content-Type: application/json' -d '{"name":"books-agent"}' "
 
 | Verb | Path | Does | venturectl |
 |---|---|---|---|
-| GET | `/api/v1/schema`, `/schema/:type` | types, fields, actions | `types`, `describe TYPE` |
+| GET | `/api/v1/schema`, `/schema/:type` | types, fields, actions; the whole schema has an `ETag` (`If-None-Match` -> 304) | `types`, `describe TYPE` |
 | GET | `/api/v1/:type?filters` | list | `list TYPE k=v ...` |
 | GET | `/api/v1/:type/:id` | one (also a deleted one) | `get TYPE ID` |
 | POST | `/api/v1/:type` | create (201) | `create TYPE f=v ...` |

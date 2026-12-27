@@ -12,6 +12,7 @@
 
 #include "venture.h"
 #include "venture-http-limits-private.h"
+#include "web/venture-web-schema-private.h"
 #include "quotes/venture-document-print-style.h"
 #include "quotes/venture-quote-mail.h"
 #include "statements/venture-statements-private.h"
@@ -123,6 +124,20 @@ struct _VentureWebServer
 	 * server.read_workers is above zero.
 	 */
 	gboolean	 parallel_reads;
+
+	/*
+	 * GET /api/v1/schema as it was last built, its entity tag, and what
+	 * the registries were then (venture_web_schema_ensure()). It
+	 * describes the build's types and actions, never the caller, so
+	 * every caller is given the same bytes. Main thread only.
+	 */
+	GBytes		*schema_body;
+	gchar		*schema_etag;
+	guint64		 schema_generation;
+	guint		 schema_actions;
+	guint		 schema_builds;		/* for tests, as the next two */
+	guint		 schema_sent;
+	guint		 schema_not_modified;
 
 	/*
 	 * Freshly minted API tokens, keyed by a random handle, waiting to be
@@ -294,6 +309,8 @@ venture_web_server_finalize(GObject *object)
 	g_clear_pointer(&self->routes, g_ptr_array_unref);
 	g_clear_object(&self->classified_routes);
 	g_clear_pointer(&self->base_url, g_free);
+	g_clear_pointer(&self->schema_body, g_bytes_unref);
+	g_clear_pointer(&self->schema_etag, g_free);
 	g_clear_pointer(&self->reveals, g_hash_table_unref);
 	g_clear_pointer(&self->idempotent, g_hash_table_unref);
 	if (NULL != self->idempotent_order)
@@ -4775,6 +4792,138 @@ static void venture_web_append_form_field_scoped(VentureWebServer *self, GString
 
 #include "venture-web-actions-private.h"
 
+/*
+ * Makes self->schema_body current: every type with its fields and actions,
+ * built once and kept until a type is registered, hidden or shown or an
+ * action is added. Building it for each request held the main loop for a
+ * second or two each time, and every `venturectl mcp` asks as it starts
+ * (VENTURE #1059).
+ */
+static void
+venture_web_schema_ensure(VentureWebServer *self)
+{
+	VentureEntityRegistry *types = venture_context_get_entity_registry(self->context);
+	VentureActionRegistry *actions = venture_database_get_action_registry(
+		venture_context_get_database(self->context));
+	guint64 generation = venture_entity_registry_get_generation(types);
+	guint n_actions = venture_action_registry_get_n_actions(actions);
+	g_autoptr(JsonNode) node = NULL;
+	g_autofree gchar *digest = NULL;
+	gchar *body;
+	JsonArray *described;
+	guint i;
+
+	if (NULL != self->schema_body && generation == self->schema_generation &&
+	    n_actions == self->schema_actions)
+		return;
+
+	node = venture_entity_registry_describe_all(types);
+	described = json_node_get_array(node);
+
+	for (i = 0; i < json_array_get_length(described); i++)
+	{
+		JsonObject *object = json_array_get_object_element(described, i);
+
+		json_object_set_member(object, "actions", venture_action_registry_describe(
+			actions, json_object_get_string_member(object, "name")));
+	}
+
+	body = venture_json_to_string(node, TRUE);
+	digest = g_compute_checksum_for_string(G_CHECKSUM_SHA256, body, -1);
+
+	g_clear_pointer(&self->schema_body, g_bytes_unref);
+	g_clear_pointer(&self->schema_etag, g_free);
+	self->schema_body = g_bytes_new_take(body, strlen(body));
+	self->schema_etag = g_strdup_printf("\"%s\"", digest);
+	self->schema_generation = generation;
+	self->schema_actions = n_actions;
+	self->schema_builds++;
+}
+
+void
+venture_web_server_get_schema_counts(
+	VentureWebServer	*self,
+	guint			*out_builds,
+	guint			*out_sent,
+	guint			*out_not_modified
+){
+	g_return_if_fail(VENTURE_IS_WEB_SERVER(self));
+
+	*out_builds = self->schema_builds;
+	*out_sent = self->schema_sent;
+	*out_not_modified = self->schema_not_modified;
+}
+
+/*
+ * Whether an If-None-Match value names @etag: "*", or a list holding it. A
+ * proxy that compressed the answer may have made the tag weak (W/), which
+ * is the comparison this header asks for anyway.
+ */
+static gboolean
+venture_web_etag_matches(
+	const gchar	*if_none_match,
+	const gchar	*etag
+){
+	g_auto(GStrv) tags = NULL;
+	guint i;
+
+	if (NULL == if_none_match)
+		return FALSE;
+
+	tags = g_strsplit(if_none_match, ",", -1);
+
+	for (i = 0; NULL != tags[i]; i++)
+	{
+		const gchar *tag = g_strstrip(tags[i]);
+
+		if (g_str_has_prefix(tag, "W/"))
+			tag += 2;
+
+		if (0 == g_strcmp0(tag, "*") || 0 == g_strcmp0(tag, etag))
+			return TRUE;
+	}
+
+	return FALSE;
+}
+
+/* The whole schema: the kept bytes, or 304 to a client that has them. The
+ * caller has been authenticated already. */
+static HtmxResponse *
+venture_web_api_describe_all(
+	VentureWebServer	*self,
+	HtmxRequest		*request
+){
+	HtmxResponse *response;
+	const gchar *if_none_match;
+
+	venture_web_schema_ensure(self);
+
+	if_none_match = soup_message_headers_get_list(
+		soup_server_message_get_request_headers(htmx_request_get_message(request)),
+		"If-None-Match");
+	response = htmx_response_new();
+
+	if (venture_web_etag_matches(if_none_match, self->schema_etag))
+	{
+		self->schema_not_modified++;
+		htmx_response_set_status(response, 304);
+	}
+	else
+	{
+		self->schema_sent++;
+		htmx_response_set_status(response, 200);
+		htmx_response_set_bytes(response, self->schema_body);
+		htmx_response_set_content_type(response, "application/json; charset=utf-8");
+	}
+
+	/* Behind a sign-in, so no shared cache keeps it, and asked about each
+	 * time, so a type added since is seen at once. */
+	htmx_response_add_header(response, "ETag", self->schema_etag);
+	htmx_response_add_header(response, "Cache-Control", "private, no-cache");
+
+	return response;
+}
+
 static HtmxResponse *
 venture_web_api_describe(
 	HtmxRequest	*request,
@@ -4795,15 +4944,10 @@ venture_web_api_describe(
 	name = g_hash_table_lookup(params, "type");
 
 	if (NULL == name)
-	{
-		node = venture_entity_registry_describe_all(
-			venture_context_get_entity_registry(self->context));
-	}
-	else
-	{
-		node = venture_entity_registry_describe(
-			venture_context_get_entity_registry(self->context), name);
-	}
+		return venture_web_api_describe_all(self, request);
+
+	node = venture_entity_registry_describe(
+		venture_context_get_entity_registry(self->context), name);
 
 	if (NULL == node)
 	{
@@ -4814,21 +4958,8 @@ venture_web_api_describe(
 		return venture_web_error_response(error);
 	}
 
-	if (JSON_NODE_HOLDS_ARRAY(node))
-	{
-		JsonArray *types = json_node_get_array(node);
-		guint i;
-		for (i = 0; i < json_array_get_length(types); i++)
-		{
-			JsonObject *object = json_array_get_object_element(types, i);
-			json_object_set_member(object, "actions", venture_action_registry_describe(
-				venture_database_get_action_registry(venture_context_get_database(self->context)),
-				json_object_get_string_member(object, "name")));
-		}
-	}
-	else
-		json_object_set_member(json_node_get_object(node), "actions", venture_action_registry_describe(
-			venture_database_get_action_registry(venture_context_get_database(self->context)), name));
+	json_object_set_member(json_node_get_object(node), "actions", venture_action_registry_describe(
+		venture_database_get_action_registry(venture_context_get_database(self->context)), name));
 
 	return venture_web_json_response(node, 200);
 }
