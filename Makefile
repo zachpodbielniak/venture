@@ -588,8 +588,9 @@ pod-modules: $(OUTDIR)/$(LIB_STATIC) $(POD_MODULE_SOS)
 # TAP and stderr to its .log; FORCE reruns every binary on every `make test`
 # and overwrites both. A failure does not stop make, so one red binary never
 # hides the rest. The `test` recipe then reads the results, prints the log of
-# every failure, and only on a green suite runs the litter check, the version
-# check and the demo scripts -- serially, after every binary is done.
+# every failure, and only on a green suite runs the litter check. The version
+# check and the demo scripts need no server and no binary, so they are results
+# like the others and run beside them.
 #
 # The PostgreSQL tests share one database, and some drop its public schema, so
 # when one of the PostgreSQL variables is set they hold a flock while they run
@@ -604,6 +605,8 @@ part_count = $(patsubst $(1):%,%,$(filter $(1):%,$(TEST_PARTS)))
 part_numbers = $(wordlist 1,$(call part_count,$(1)),1 2 3 4 5 6 7 8)
 part_results = $(foreach k,$(call part_numbers,$(1)),$(TEST_RESULTS_DIR)/$(1).part-$(k)-of-$(call part_count,$(1)).result)
 TEST_RESULTS := $(foreach t,$(patsubst tests/%.c,%,$(TEST_SRCS)),$(if $(filter $(t),$(SPLIT_TESTS)),$(call part_results,$(t)),$(TEST_RESULTS_DIR)/$(t).result))
+TEST_SCRIPTS := demo-foreground demo-clock demo-market demo-accounts check-iso8601-allow
+SCRIPT_RESULTS := $(patsubst %,$(TEST_RESULTS_DIR)/%.result,$(TEST_SCRIPTS) check-iso8601-allow-self-test check-versions)
 # `env -u G_MESSAGES_DEBUG`: with it set in the caller's shell, every child
 # a test spawns prints GLib and libdex debug lines into its stdout, and the
 # tests that read venturectl's JSON from that stdout fail (VENTURE #650).
@@ -652,11 +655,20 @@ endef
 $(foreach t,$(SPLIT_TESTS),$(foreach k,$(call part_numbers,$(t)),\
 	$(eval $(call TEST_PART_RULE,$(t),$(k),$(call part_count,$(t))))))
 
-test: $(TEST_RESULTS)
+$(TEST_RESULTS_DIR)/check-versions.result: $(TOOLSDIR)/check-versions.sh test-prep FORCE
+	$(call RUN_TEST,check-versions,bash $<)
+
+$(TEST_RESULTS_DIR)/check-iso8601-allow-self-test.result: tests/check-iso8601-allow.sh test-prep FORCE
+	$(call RUN_TEST,check-iso8601-allow,bash $< --self-test)
+
+$(patsubst %,$(TEST_RESULTS_DIR)/%.result,$(TEST_SCRIPTS)): $(TEST_RESULTS_DIR)/%.result: tests/%.sh test-prep FORCE
+	$(call RUN_TEST,$*,bash $<)
+
+test: $(TEST_RESULTS) $(SCRIPT_RESULTS)
 	@TMPDIR=$$(cat $(TEST_RESULTS_DIR)/tmpdir); export TMPDIR; \
 	rm -rf "$$TMPDIR/ready-databases"; \
-	total=$$(cat $(TEST_RESULTS) | wc -l); \
-	failed=$$(grep -l '^fail$$' $(TEST_RESULTS) || true); \
+	total=$$(cat $(TEST_RESULTS) $(SCRIPT_RESULTS) | wc -l); \
+	failed=$$(grep -l '^fail$$' $(TEST_RESULTS) $(SCRIPT_RESULTS) || true); \
 	echo ""; \
 	if [ -n "$$failed" ]; then \
 		for r in $$failed; do \
@@ -671,13 +683,6 @@ test: $(TEST_RESULTS)
 	fi; \
 	$(foreach t,$(SPLIT_TESTS),bash $(TOOLSDIR)/venture-test-part.sh check $(OUTDIR)/tests/$(t) $(patsubst %.result,%.log,$(call part_results,$(t))) || exit 1;) \
 	bash $(TOOLSDIR)/venture-test-litter.sh check $(OUTDIR)/test-litter || exit 1; \
-	bash $(TOOLSDIR)/check-versions.sh || exit 1; \
-	bash tests/demo-foreground.sh || exit 1; \
-	bash tests/demo-clock.sh || exit 1; \
-	bash tests/demo-market.sh || exit 1; \
-	bash tests/demo-accounts.sh || exit 1; \
-	bash tests/check-iso8601-allow.sh --self-test || exit 1; \
-	bash tests/check-iso8601-allow.sh || exit 1; \
 	rmdir "$$TMPDIR" 2>/dev/null || true; \
 	echo "All $(words $(TEST_SRCS)) test binaries passed"
 
