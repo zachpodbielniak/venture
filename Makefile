@@ -595,7 +595,15 @@ pod-modules: $(OUTDIR)/$(LIB_STATIC) $(POD_MODULE_SOS)
 # when one of the PostgreSQL variables is set they hold a flock while they run
 # and never overlap each other. On SQLite there is nothing to share and no lock.
 TEST_RESULTS_DIR := $(OUTDIR)/test-results
-TEST_RESULTS := $(patsubst tests/%.c,$(TEST_RESULTS_DIR)/%.result,$(TEST_SRCS))
+# name:parts, at most 8. A binary that alone would hold up the end of a
+# parallel run is run as that many processes, each with every Nth case; the
+# `test` recipe checks that together they ran each case once.
+TEST_PARTS :=
+SPLIT_TESTS := $(foreach p,$(TEST_PARTS),$(firstword $(subst :, ,$(p))))
+part_count = $(patsubst $(1):%,%,$(filter $(1):%,$(TEST_PARTS)))
+part_numbers = $(wordlist 1,$(call part_count,$(1)),1 2 3 4 5 6 7 8)
+part_results = $(foreach k,$(call part_numbers,$(1)),$(TEST_RESULTS_DIR)/$(1).part-$(k)-of-$(call part_count,$(1)).result)
+TEST_RESULTS := $(foreach t,$(patsubst tests/%.c,%,$(TEST_SRCS)),$(if $(filter $(t),$(SPLIT_TESTS)),$(call part_results,$(t)),$(TEST_RESULTS_DIR)/$(t).result))
 # `env -u G_MESSAGES_DEBUG`: with it set in the caller's shell, every child
 # a test spawns prints GLib and libdex debug lines into its stdout, and the
 # tests that read venturectl's JSON from that stdout fail (VENTURE #650).
@@ -620,16 +628,29 @@ test-prep:
 	echo "$$TMPDIR" > $(TEST_RESULTS_DIR)/tmpdir; \
 	bash $(TOOLSDIR)/venture-test-litter.sh snapshot $(OUTDIR)/test-litter
 
-$(TEST_RESULTS_DIR)/%.result: $(OUTDIR)/tests/% plugins test-prep FORCE
+# $(1): the test's name, $(2): the command that runs it
+define RUN_TEST
 	@TMPDIR=$$(cat $(TEST_RESULTS_DIR)/tmpdir); export TMPDIR; \
 	lock=; \
-	case " $(TEST_SERIAL) " in *" $* "*) lock="flock $(TEST_RESULTS_DIR)/postgres.lock";; esac; \
+	case " $(TEST_SERIAL) " in *" $(1) "*) lock="flock $(TEST_RESULTS_DIR)/postgres.lock";; esac; \
 	if $(TEST_ENV) VENTURE_TEST_READY_DIRECTORY="$$TMPDIR/ready-databases" \
-		$$lock $< --tap > $(TEST_RESULTS_DIR)/$*.log 2>&1; then \
-		echo "  PASS $*"; echo pass > $@; \
+		$$lock $(2) > $(@:.result=.log) 2>&1; then \
+		echo "  PASS $(basename $(notdir $@))"; echo pass > $@; \
 	else \
-		echo "  FAIL $*"; echo fail > $@; \
+		echo "  FAIL $(basename $(notdir $@))"; echo fail > $@; \
 	fi
+endef
+
+$(TEST_RESULTS_DIR)/%.result: $(OUTDIR)/tests/% plugins test-prep FORCE
+	$(call RUN_TEST,$*,$< --tap)
+
+# $(1): the test's name, $(2): the part, $(3): how many parts it has
+define TEST_PART_RULE
+$(TEST_RESULTS_DIR)/$(1).part-$(2)-of-$(3).result: $(OUTDIR)/tests/$(1) plugins test-prep FORCE
+	$$(call RUN_TEST,$(1),bash $(TOOLSDIR)/venture-test-part.sh run $$< $(2) $(3))
+endef
+$(foreach t,$(SPLIT_TESTS),$(foreach k,$(call part_numbers,$(t)),\
+	$(eval $(call TEST_PART_RULE,$(t),$(k),$(call part_count,$(t))))))
 
 test: $(TEST_RESULTS)
 	@TMPDIR=$$(cat $(TEST_RESULTS_DIR)/tmpdir); export TMPDIR; \
@@ -643,11 +664,12 @@ test: $(TEST_RESULTS)
 			sed 's/^/      /' "$${r%.result}.log"; \
 		done; \
 		echo ""; \
-		echo "$$(echo "$$failed" | wc -l) of $$total test binaries failed"; \
+		echo "$$(echo "$$failed" | wc -l) of $$total test runs failed"; \
 		echo "logs are under $(TEST_RESULTS_DIR)"; \
 		echo "fixtures from this run are under $$TMPDIR"; \
 		exit 1; \
 	fi; \
+	$(foreach t,$(SPLIT_TESTS),bash $(TOOLSDIR)/venture-test-part.sh check $(OUTDIR)/tests/$(t) $(patsubst %.result,%.log,$(call part_results,$(t))) || exit 1;) \
 	bash $(TOOLSDIR)/venture-test-litter.sh check $(OUTDIR)/test-litter || exit 1; \
 	bash $(TOOLSDIR)/check-versions.sh || exit 1; \
 	bash tests/demo-foreground.sh || exit 1; \
@@ -657,7 +679,7 @@ test: $(TEST_RESULTS)
 	bash tests/check-iso8601-allow.sh --self-test || exit 1; \
 	bash tests/check-iso8601-allow.sh || exit 1; \
 	rmdir "$$TMPDIR" 2>/dev/null || true; \
-	echo "All $$total test binaries passed"
+	echo "All $(words $(TEST_SRCS)) test binaries passed"
 
 # ---------------------------------------------------------------------------
 # Kernel checks: the Tallow kernels prove and test themselves
