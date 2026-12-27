@@ -27,7 +27,7 @@ Five habits that settle most problems before a theory is needed:
 
 | Symptom | First check | Guide |
 |---|---|---|
-| 503 on everything, `health` fine | `GET /api/v1/ready`; PostgreSQL is away, VENTURE reconnects by itself (0.17.x and before: 401 until restarted) | [api.md](api.md) |
+| 503 on everything, `health` fine | `GET /api/v1/ready`; PostgreSQL is away, VENTURE reconnects by itself (0.17.0 and before: 401 until restarted) | [api.md](api.md) |
 | exit 7, connection refused | `venturectl -s URL health`; the port | [cli.md](cli.md) |
 | exit 5 / 401 "Sign in to continue" | `VENTURE_TOKEN` set, not revoked/expired, minted on *this* server | [api.md](api.md) |
 | minted a token at `/account/tokens`, no secret shown (`?reveal=` in the URL) | a server from before the mint form was `data-no-inline`: the handle was spent unseen. Revoke it and mint again on a fixed build | [api.md](api.md) |

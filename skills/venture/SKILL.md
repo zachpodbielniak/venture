@@ -122,7 +122,7 @@ as record, link and worklog creates do: a retry after a lost answer gets
 the first run back (api.md "Errors", api-routes.md). No verb, route or
 answer shape changed.
 
-After a PostgreSQL restart VENTURE connects again by itself. Meanwhile
+0.17.1: after a PostgreSQL restart VENTURE connects again by itself. Meanwhile
 every request is 503, never 401, and `GET /api/v1/ready` is 503 while
 `health` stays 200 (api.md, VENTURE #1057). An operator mints a hosted
 service token that outlives 90 days with `venture --tenant-service-token`
