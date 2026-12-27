@@ -50,7 +50,9 @@ shown exactly once; only its hash is stored. Who may call it:
   the token is refused (401) everywhere, =account-authority= included; mint a
   new one from a session.
 - *A global owner or admin* mints a token that never expires unless the body
-  gives =expires_in_days=, which must then be 1 to 3650.
+  gives =expires_in_days=, which must then be 1 to 3650. A hosted workspace has no
+  global administrator; its operator mints a lasting service token on the server
+  ([[file:hosted-workspaces.org][A trusted service's token]]).
 - *A bearer token* may mint another only if it carries the global admin role
   or higher. Any other token is refused with 403: a token minting its own
   successor would outlive its revocation or expiry.

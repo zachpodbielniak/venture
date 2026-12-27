@@ -124,7 +124,11 @@ restored login capability). `--tenant-status` and `--tenant-state` expose
 the lifecycle; `--tenant-support USER` (with `--tenant-support-organization`,
 `--tenant-support-seconds`, `--tenant-support-write`,
 `--tenant-support-private`, `--tenant-support-emergency`) issues an audited,
-scoped support capability. Never pass passwords in argv. See
+scoped support capability. `--tenant-service-token ADMIN
+--tenant-service-scopes hosted:provisioning,hosted:billing` (optional
+`--tenant-service-days N`) mints the sign-up or billing program's token:
+only `/api/v1/hosted/...`, until revoked, secret once on stdout. The
+server is stopped while any of these run. Never pass passwords in argv. See
 `docs/hosted-workspaces.org`.
 
 **Platform workspace lifecycle** is `tools/venture-tenantctl`, a local
