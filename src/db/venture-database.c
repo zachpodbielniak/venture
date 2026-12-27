@@ -155,6 +155,21 @@ struct _VentureDatabase
 	gint			*reader_load;
 
 	/*
+	 * What a new PostgreSQL session is given before it is used in the
+	 * place of one the server ended (db_session_ready(), VENTURE #1057):
+	 * the readers' and the writer's settings, and a query that takes what
+	 * only one session may hold and must answer 1 -- the process lease's
+	 * advisory lock, which ends with its session. NULL for none. Set while
+	 * the connection they are for is idle, read on its worker.
+	 */
+	gchar			*reader_session_sql;
+	gchar			*writer_session_sql;
+	gchar			*writer_claim_sql;
+	/* The writer's session is gone and no new one is in its place
+	 * (atomic): venture_database_check_reachable() asks it too. */
+	gint			 writer_away;
+
+	/*
 	 * The thread that made the database, which is the only one that may
 	 * write through it. The lock keeps two threads from interleaving one
 	 * statement, but not from what a write sets off: entity-saved runs
@@ -242,6 +257,9 @@ venture_database_finalize(GObject *object)
 
 	self = VENTURE_DATABASE(object);
 	g_clear_object(&self->mail_outbox);
+	g_clear_pointer(&self->reader_session_sql, g_free);
+	g_clear_pointer(&self->writer_session_sql, g_free);
+	g_clear_pointer(&self->writer_claim_sql, g_free);
 
 	g_clear_object(&self->access_policy);
 	g_clear_object(&self->quote_service);
@@ -536,6 +554,17 @@ typedef struct
 	gint64			 changes;
 	gint64			 last_insert_rowid;
 
+	/* In: no transaction is open on the connection, so a session the
+	 * server ended may be replaced before this is sent. */
+	gboolean		 may_reconnect;
+	/* In: only reads, in a session that can do nothing else: may be sent
+	 * again when the session was lost under it. Never set for a write. */
+	gboolean		 may_resend;
+	/* Out: it failed because the server is away, and whether it had been
+	 * sent by then. */
+	gboolean		 lost;
+	gboolean		 sent;
+
 	/* Records built from the rows on the connection's thread
 	 * (VENTURE_STATEMENT_QUERY_RECORDS): in, their type; out, the array. */
 	GType			 entity_type;
@@ -616,13 +645,11 @@ db_build_records(
  * signal, no access policy, all of which belong to the main thread.
  */
 static gboolean
-venture_database_statement_send(
-	OrmConnection	 *connection,
-	gpointer	  user_data,
-	GCancellable	 *cancellable,
-	GError		**error
+db_statement_send_once(
+	OrmConnection		 *connection,
+	VentureStatement	 *statement,
+	GError			**error
 ){
-	VentureStatement *statement = user_data;
 	VentureDatabase *self = statement->database;
 
 	/* Building a chunk sends nothing: no hook, no delay. */
@@ -723,6 +750,216 @@ venture_database_statement_send(
 		g_assert_not_reached();
 	}
 	return FALSE;
+}
+
+/* --- A server that was restarted ----------------------------------------- */
+
+/*
+ * VENTURE #1057. PostgreSQL ends every session when it is restarted, and
+ * each connection here is kept for the life of the process: the dead ones
+ * used to fail every statement until VENTURE itself was restarted, while
+ * the sign-in check read the failure as "no such token".
+ *
+ * Before a statement is sent, its connection's session is asked whether it
+ * is still there -- a look at the socket, not a round trip. If not, a new
+ * one takes its place, unless a transaction is open: the server rolled
+ * that back, and the rest of it must not run outside one. A statement
+ * whose session ends under it fails; only a read is sent again.
+ *
+ * All of it runs on the connection's worker.
+ */
+
+/* The first wait after a failed try, and the longest. A try that hangs is
+ * followed by a wait of twice its length, so that a server which answers
+ * nothing holds the callers for a third of the time at most. */
+#define VENTURE_DB_RECONNECT_WAIT_MIN (G_TIME_SPAN_SECOND)
+#define VENTURE_DB_RECONNECT_WAIT_MAX (15 * G_TIME_SPAN_SECOND)
+
+/* What a connection's worker keeps of its session's state. */
+typedef struct
+{
+	gboolean	 away;
+	gint64		 retry_at;	/* monotonic; no try before it */
+	gchar		*why;		/* the last try's error */
+} DbSession;
+
+static void
+db_session_free(gpointer data)
+{
+	DbSession *session = data;
+
+	g_free(session->why);
+	g_free(session);
+}
+
+static DbSession *
+db_session_of(OrmConnection *connection)
+{
+	DbSession *session;
+
+	session = g_object_get_data(G_OBJECT(connection), "venture-db-session");
+	if (NULL == session)
+	{
+		session = g_new0(DbSession, 1);
+		g_object_set_data_full(G_OBJECT(connection), "venture-db-session",
+		                       session, db_session_free);
+	}
+	return session;
+}
+
+static void
+db_session_lost(
+	VentureDatabase	*self,
+	OrmConnection	*connection,
+	DbSession	*session
+){
+	if (session->away)
+		return;
+	session->away = TRUE;
+	session->retry_at = 0;
+	if (connection == self->connection)
+	{
+		g_atomic_int_set(&self->writer_away, 1);
+		g_message("The connection to PostgreSQL was lost; it is made again when it is next needed");
+	}
+}
+
+/* A new session in the place of the old one, with its settings and its
+ * claim. Without the claim another server may be writing: the session is
+ * not used then, and is tried again later. */
+static gboolean
+db_session_open(
+	VentureDatabase	 *self,
+	OrmConnection	 *connection,
+	GError		**error
+){
+	gboolean writer = connection == self->connection;
+	const gchar *sql = writer ? self->writer_session_sql : self->reader_session_sql;
+
+	if (!orm_connection_reconnect(connection, error))
+		return FALSE;
+	if (NULL != sql && !orm_connection_execute(connection, sql, error))
+		return FALSE;
+	if (writer && NULL != self->writer_claim_sql)
+	{
+		g_autoptr(OrmResult) claim = NULL;
+
+		claim = orm_connection_query(connection, self->writer_claim_sql, error);
+		if (NULL == claim)
+			return FALSE;
+		if (!orm_result_next(claim) ||
+		    1 != orm_row_get_integer(orm_result_get_row(claim), 0))
+		{
+			g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_CONFLICT,
+				"Another server or maintenance process holds this database");
+			return FALSE;
+		}
+	}
+	return TRUE;
+}
+
+/*
+ * Whether @statement can be sent on @connection: its session is there, or
+ * a new one was put in its place.
+ */
+static gboolean
+db_session_ready(
+	VentureDatabase		 *self,
+	OrmConnection		 *connection,
+	VentureStatement	 *statement,
+	GError			**error
+){
+	DbSession *session;
+	g_autoptr(GError) local_error = NULL;
+	gint64 started, now;
+
+	session = db_session_of(connection);
+	if (!session->away && orm_connection_is_alive(connection))
+		return TRUE;
+	db_session_lost(self, connection, session);
+
+	if (!statement->may_reconnect)
+	{
+		/* The end of a transaction the server already rolled back is
+		 * still handed to orm-glib, whose record of it ends there; the
+		 * dead connection refuses it at once. */
+		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_DATABASE,
+			"The connection was lost during the transaction");
+		return FALSE;
+	}
+
+	started = g_get_monotonic_time();
+	if (started < session->retry_at)
+	{
+		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_DATABASE, "%s", session->why);
+		return FALSE;
+	}
+	if (db_session_open(self, connection, &local_error))
+	{
+		session->away = FALSE;
+		g_clear_pointer(&session->why, g_free);
+		if (connection == self->connection)
+		{
+			g_atomic_int_set(&self->writer_away, 0);
+			g_message("Connected to PostgreSQL again");
+		}
+		return TRUE;
+	}
+	now = g_get_monotonic_time();
+	session->retry_at = now + CLAMP(2 * (now - started),
+		VENTURE_DB_RECONNECT_WAIT_MIN, VENTURE_DB_RECONNECT_WAIT_MAX);
+	g_free(session->why);
+	session->why = g_strdup(local_error->message);
+	g_propagate_error(error, g_steal_pointer(&local_error));
+	return FALSE;
+}
+
+static gboolean
+venture_database_statement_send(
+	OrmConnection	 *connection,
+	gpointer	  user_data,
+	GCancellable	 *cancellable,
+	GError		**error
+){
+	VentureStatement *statement = user_data;
+	VentureDatabase *self = statement->database;
+	gboolean again;
+
+	(void)cancellable;
+	/* SQLite has no server to lose, and building a chunk asks none. */
+	if (VENTURE_DATABASE_BACKEND_POSTGRES != self->backend ||
+	    VENTURE_STATEMENT_BUILD_CHUNK == statement->kind)
+		return db_statement_send_once(connection, statement, error);
+
+	for (again = statement->may_resend; ; again = FALSE)
+	{
+		g_autoptr(GError) local_error = NULL;
+
+		if (!db_session_ready(self, connection, statement, &local_error))
+		{
+			statement->lost = TRUE;
+			if (VENTURE_STATEMENT_COMMIT == statement->kind ||
+			    VENTURE_STATEMENT_ROLLBACK == statement->kind)
+				(void)db_statement_send_once(connection, statement, NULL);
+			g_propagate_error(error, g_steal_pointer(&local_error));
+			return FALSE;
+		}
+		if (db_statement_send_once(connection, statement, &local_error))
+			return TRUE;
+		if (orm_connection_is_alive(connection))
+		{
+			g_propagate_error(error, g_steal_pointer(&local_error));
+			return FALSE;
+		}
+		db_session_lost(self, connection, db_session_of(connection));
+		if (!again || g_cancellable_is_cancelled(statement->cancellable))
+		{
+			statement->lost = TRUE;
+			statement->sent = TRUE;
+			g_propagate_error(error, g_steal_pointer(&local_error));
+			return FALSE;
+		}
+	}
 }
 
 /*
@@ -963,6 +1200,8 @@ venture_database_send_on(
 	statement->records = g_steal_pointer(&yield->statement.records);
 	statement->changes = yield->statement.changes;
 	statement->last_insert_rowid = yield->statement.last_insert_rowid;
+	statement->lost = yield->statement.lost;
+	statement->sent = yield->statement.sent;
 	db_yield_unref(yield);
 	return ok;
 }
@@ -1336,6 +1575,11 @@ struct _VentureDbContext
 	/* What gives up this stack's reads on a read connection, or NULL
 	 * (venture_database_set_read_cancellable()). Borrowed. */
 	GCancellable		*read_cancellable;
+	/* Statements of this stack that failed because the server is away,
+	 * and changes it kept or may have kept
+	 * (venture_database_stack_away()). */
+	guint			 away;
+	guint			 kept;
 };
 
 static void plain_stack_key_free(gpointer key);
@@ -2730,6 +2974,15 @@ venture_database_enable_parallel_reads(
 		return FALSE;
 	}
 	orm_connection_pool_set_init_sql(pool, init_sql);
+	/* A session that replaces one of these, or the writer's, starts with
+	 * the same settings. */
+	g_free(self->reader_session_sql);
+	self->reader_session_sql = g_strdup(init_sql);
+	if (VENTURE_DATABASE_BACKEND_POSTGRES == self->backend)
+	{
+		g_free(self->writer_session_sql);
+		self->writer_session_sql = g_strdup(strstr(init_sql, "SELECT set_config("));
+	}
 
 	/* Take every connection now and never give one back until the end:
 	 * a read picks the least busy of them, so none is ever waited for. */
@@ -2839,6 +3092,49 @@ read_goes_to_reader(
 	return NULL != self->readers && !writer_turn_held(self) && sql_is_select(sql);
 }
 
+/*
+ * Reports a failed statement: @fallback and @local_error's message, or --
+ * when the server is away -- words and a code a caller can act on. Not
+ * sent, or part of a transaction the server rolled back, is BUSY: nothing
+ * of it was kept, and it may be tried again. A change that was on its way
+ * when the connection went is neither done nor undone as far as anybody
+ * here can tell, and says so; nothing sends it again.
+ */
+static void
+db_statement_failed(
+	VentureDatabase		 *self,
+	const VentureStatement	 *statement,
+	gboolean		  changes,
+	const gchar		 *fallback,
+	const GError		 *local_error,
+	GError			**error
+){
+	const gchar *message = (NULL != local_error) ? local_error->message : "failed";
+	VentureDbContext *context;
+
+	if (!statement->lost)
+	{
+		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_DATABASE,
+		            "%s%s", fallback, message);
+		return;
+	}
+
+	context = venture_database_context(self);
+	context->away++;
+	if (changes && statement->sent)
+	{
+		context->kept++;
+		g_warning("The connection to PostgreSQL was lost while a change was being saved: %s", message);
+		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_DATABASE,
+			"The connection to the database was lost while the change was being saved. "
+			"It may or may not have been saved: look before you send it again");
+		return;
+	}
+	g_debug("PostgreSQL is away: %s", message);
+	g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_BUSY,
+	                    "The database cannot be reached right now");
+}
+
 gboolean
 venture_database_execute(
 	VentureDatabase	 *self,
@@ -2848,6 +3144,7 @@ venture_database_execute(
 ){
 	g_autoptr(GError) local_error = NULL;
 	VentureStatement statement = { NULL };
+	gboolean alone;
 	gboolean ok;
 
 	g_return_val_if_fail(VENTURE_IS_DATABASE(self), FALSE);
@@ -2873,9 +3170,14 @@ venture_database_execute(
 	statement.kind = VENTURE_STATEMENT_EXECUTE;
 	statement.sql = sql;
 	statement.params = params;
+	/* Outside a transaction the statement is one: sent is saved. */
+	alone = NULL == DB_TX(self)->transaction;
+	statement.may_reconnect = alone;
 	ok = venture_database_send(self, &statement, &local_error);
 	if (ok)
 	{
+		if (alone)
+			DB_TX(self)->kept++;
 		self->last_changes = statement.changes;
 		self->last_insert_rowid = statement.last_insert_rowid;
 	}
@@ -2884,9 +3186,7 @@ venture_database_execute(
 
 	if (!ok)
 	{
-		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_DATABASE,
-		            "%s", (NULL != local_error) ? local_error->message
-		                                        : "statement failed");
+		db_statement_failed(self, &statement, alone, "", local_error, error);
 		return FALSE;
 	}
 
@@ -2907,6 +3207,7 @@ venture_database_read(
 	GError			**error
 ){
 	g_autoptr(GError) local_error = NULL;
+	gboolean changes = FALSE;
 	gboolean ok;
 
 	if (read_goes_to_reader(self, statement->sql))
@@ -2940,6 +3241,8 @@ venture_database_read(
 		/* A read connection only: the writer's statement may be inside
 		 * a transaction, which PostgreSQL would then abort. */
 		statement->cancellable = venture_database_context(self)->read_cancellable;
+		statement->may_reconnect = TRUE;
+		statement->may_resend = TRUE;
 		reader = reader_pick(self);
 
 		__atomic_add_fetch(&self->statements, 1, __ATOMIC_RELAXED);
@@ -2972,7 +3275,11 @@ venture_database_read(
 
 		__atomic_add_fetch(&self->statements, 1, __ATOMIC_RELAXED);
 		venture_fiber_count_statement();
+		statement->may_reconnect = NULL == DB_TX(self)->transaction;
+		changes = statement->may_reconnect && !sql_is_select(statement->sql);
 		ok = venture_database_send(self, statement, &local_error);
+		if (ok && changes)
+			DB_TX(self)->kept++;
 		writer_turn_unlock(self);
 	}
 
@@ -2980,12 +3287,62 @@ venture_database_read(
 	{
 		g_clear_object(&statement->result);
 		g_clear_pointer(&statement->records, g_ptr_array_unref);
-		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_DATABASE,
-		            "%s", (NULL != local_error) ? local_error->message
-		                                        : "query failed");
+		db_statement_failed(self, statement, changes, "", local_error, error);
 		return FALSE;
 	}
 	return TRUE;
+}
+
+void
+venture_database_stack_away(
+	VentureDatabase	*self,
+	guint		*out_away,
+	guint		*out_kept
+){
+	VentureDbContext *context;
+
+	g_return_if_fail(VENTURE_IS_DATABASE(self));
+
+	context = venture_database_context(self);
+	*out_away = context->away;
+	*out_kept = context->kept;
+}
+
+void
+venture_database_set_writer_claim(
+	VentureDatabase	*self,
+	const gchar	*sql
+){
+	g_return_if_fail(VENTURE_IS_DATABASE(self));
+
+	g_free(self->writer_claim_sql);
+	self->writer_claim_sql = g_strdup(sql);
+}
+
+gboolean
+venture_database_check_reachable(
+	VentureDatabase	 *self,
+	GError		**error
+){
+	g_autoptr(OrmResult) result = NULL;
+
+	g_return_val_if_fail(VENTURE_IS_DATABASE(self), FALSE);
+
+	result = venture_database_query_raw(self, "SELECT 1", NULL, error);
+	if (NULL == result)
+		return FALSE;
+
+	/* The reads are back; a writer known to be away is asked itself,
+	 * which is also what brings it back while nobody writes. */
+	if (0 != g_atomic_int_get(&self->writer_away))
+	{
+		g_clear_object(&result);
+		if (!writer_turn_lock(self, error))
+			return FALSE;
+		result = venture_database_query_raw(self, "SELECT 1", NULL, error);
+		writer_turn_unlock(self);
+	}
+	return NULL != result;
 }
 
 GCancellable *
@@ -3063,6 +3420,7 @@ venture_database_begin(
 	DB_TX(self)->owner = g_thread_self();
 
 	statement.kind = VENTURE_STATEMENT_BEGIN;
+	statement.may_reconnect = TRUE;
 	if (venture_database_send(self, &statement, &local_error))
 		DB_TX(self)->transaction = g_steal_pointer(&statement.transaction);
 	g_atomic_int_set(&self->tx_open, NULL != DB_TX(self)->transaction);
@@ -3073,9 +3431,8 @@ venture_database_begin(
 		DB_TX(self)->depth--;
 		DB_TX(self)->owner = NULL;
 		writer_turn_unlock(self);
-		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_DATABASE,
-		            "Cannot begin a transaction: %s",
-		            (NULL != local_error) ? local_error->message : "failed");
+		db_statement_failed(self, &statement, FALSE, "Cannot begin a transaction: ",
+		                    local_error, error);
 		return FALSE;
 	}
 
@@ -3085,6 +3442,7 @@ venture_database_begin(
 gboolean
 venture_database_begin_serializable(VentureDatabase *self, GError **error)
 {
+	g_autoptr(GError) local_error = NULL;
 	VentureStatement statement = { NULL };
 
 	venture_database_check_thread(self, "venture_database_begin_serializable()");
@@ -3099,13 +3457,15 @@ venture_database_begin_serializable(VentureDatabase *self, GError **error)
 		return FALSE;
 	}
 	statement.kind = VENTURE_STATEMENT_BEGIN_SERIALIZABLE;
-	if (venture_database_send(self, &statement, error))
+	statement.may_reconnect = TRUE;
+	if (venture_database_send(self, &statement, &local_error))
 		DB_TX(self)->transaction = g_steal_pointer(&statement.transaction);
 	g_atomic_int_set(&self->tx_open, NULL != DB_TX(self)->transaction);
 	g_clear_object(&statement.transaction);
 	if (DB_TX(self)->transaction == NULL)
 	{
 		writer_turn_unlock(self);
+		db_statement_failed(self, &statement, FALSE, "", local_error, error);
 		return FALSE;
 	}
 	DB_TX(self)->depth = 1;
@@ -3175,6 +3535,8 @@ venture_database_commit(
 	statement.kind = VENTURE_STATEMENT_COMMIT;
 	statement.transaction = DB_TX(self)->transaction;
 	ok = venture_database_send(self, &statement, &local_error);
+	if (ok)
+		DB_TX(self)->kept++;
 	g_clear_object(&DB_TX(self)->transaction);
 	g_atomic_int_set(&self->tx_open, 0);
 	DB_TX(self)->owner = NULL;
@@ -3187,9 +3549,7 @@ venture_database_commit(
 
 	if (!ok)
 	{
-		g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_DATABASE,
-		            "Cannot commit: %s",
-		            (NULL != local_error) ? local_error->message : "failed");
+		db_statement_failed(self, &statement, TRUE, "Cannot commit: ", local_error, error);
 		return FALSE;
 	}
 

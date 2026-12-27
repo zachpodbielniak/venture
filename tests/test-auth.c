@@ -3125,6 +3125,7 @@ test_auth_health_stays_public(
 	 * anyone has credentials, and it reveals only that the process is up
 	 * and which backend it opened.
 	 */
+	g_assert_cmpuint(server_fixture_get_anonymous(fixture, "/api/v1/ready"), ==, SOUP_STATUS_OK);
 	g_assert_cmpuint(server_fixture_get_anonymous(fixture, "/api/v1/health"),
 	                 ==, SOUP_STATUS_OK);
 

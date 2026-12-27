@@ -160,6 +160,55 @@ guint
 venture_database_stack_writes(VentureDatabase *self);
 
 /*
+ * venture_database_stack_away:
+ * @self: a #VentureDatabase
+ * @out_away: (out): statements of the calling stack that failed because the
+ *   database server is away
+ * @out_kept: (out): changes it saved, or sent without learning whether they
+ *   were saved
+ *
+ * Both only grow, and a request fiber's stack is its own: the difference
+ * across a request says whether its answer can be believed (VENTURE #1057).
+ */
+void
+venture_database_stack_away(
+	VentureDatabase	*self,
+	guint		*out_away,
+	guint		*out_kept
+);
+
+/*
+ * venture_database_set_writer_claim:
+ * @self: a #VentureDatabase
+ * @sql: (nullable): a query that takes what only one session may hold and
+ *   answers 1 when it did, or %NULL for none
+ *
+ * Run by every new session of the writer before it is used in the place of
+ * one the server ended. Call it holding the writer turn.
+ */
+void
+venture_database_set_writer_claim(
+	VentureDatabase	*self,
+	const gchar	*sql
+);
+
+/*
+ * venture_database_check_reachable:
+ * @self: a #VentureDatabase
+ * @error: (out) (optional): why not
+ *
+ * Asks the database for one row, on a read connection and, when the
+ * writer's connection was lost, on that too, so that a lost one is replaced.
+ *
+ * Returns: %TRUE when it answered
+ */
+gboolean
+venture_database_check_reachable(
+	VentureDatabase	 *self,
+	GError		**error
+);
+
+/*
  * venture_database_set_read_cancellable:
  * @self: a #VentureDatabase
  * @cancellable: (nullable) (transfer none): what gives this stack's reads

@@ -122,6 +122,13 @@ as record, link and worklog creates do: a retry after a lost answer gets
 the first run back (api.md "Errors", api-routes.md). No verb, route or
 answer shape changed.
 
+After a PostgreSQL restart VENTURE connects again by itself. Meanwhile
+every request is 503, never 401, and `GET /api/v1/ready` is 503 while
+`health` stays 200 (api.md, VENTURE #1057). An operator mints a hosted
+service token that outlives 90 days with `venture --tenant-service-token`
+(operations.md, #1052). `GET /api/v1/schema` answers 304 to a matching
+`If-None-Match` (api.md, #1059).
+
 0.16.3 (2026-12-23): resuming a paused subscription moves its billing day
 and bills nothing for the pause, `bill_paused` bills it (billing.md); a
 customer keeping to a payment plan is not dunned or charged a late fee; an

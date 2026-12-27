@@ -12,6 +12,7 @@
 
 #include "venture.h"
 #include "venture-http-limits-private.h"
+#include "db/venture-database-context-private.h"
 #include "web/venture-web-schema-private.h"
 #include "quotes/venture-document-print-style.h"
 #include "quotes/venture-quote-mail.h"
@@ -5731,7 +5732,7 @@ venture_web_error_for_browser(VentureWebServer *self, HtmxContext *context)
  * whether a path exists is not information for people without a session.
  */
 static void
-venture_web_pipeline_run(
+venture_web_pipeline_steps(
 	VentureWebServer	*self,
 	HtmxContext		*context,
 	HtmxMiddlewareNext	 route,
@@ -5804,6 +5805,71 @@ venture_web_pipeline_run(
 			venture_web_page(self, request, NULL, "Not found",
 			                 body->str), 404));
 	}
+}
+
+/*
+ * Replaces an answer that was made without the database (VENTURE #1057).
+ *
+ * A sign-in check that cannot read the token finds no token, a record that
+ * cannot be read is not found, and each says so in its own words: 401, 403,
+ * 404, a redirect to the login page. All of them are wrong while the
+ * database is away, and a client that believes a 401 throws its credential
+ * out. So the refusal is judged here, once, by whether a statement of this
+ * request found the server gone; @away and @kept are the stack's counts
+ * from before it. An answer that is not a refusal stands, and so does a
+ * redirect after something was saved: that one is a form's success.
+ *
+ * Retry-After only when nothing was saved: a client that repeats a change
+ * whose first half was kept would make it twice.
+ */
+static void
+venture_web_database_away(
+	VentureWebServer	*self,
+	HtmxContext		*context,
+	guint			 away,
+	guint			 kept
+){
+	g_autoptr(GError) error = NULL;
+	HtmxResponse *response = htmx_context_get_response(context);
+	guint away_now, kept_now, status;
+
+	venture_database_stack_away(venture_context_get_database(self->context), &away_now, &kept_now);
+	if (away_now == away || NULL == response || htmx_response_is_deferred(response))
+		return;
+	/* A read saves nothing of its caller's: only the token's last use. */
+	if (HTMX_METHOD_GET == htmx_request_get_method(htmx_context_get_request(context)))
+		kept_now = kept;
+	status = htmx_response_get_status(response);
+	if (status < 300 || (status < 400 && kept_now != kept))
+		return;
+
+	if (kept_now == kept)
+		g_set_error_literal(&error, VENTURE_ERROR, VENTURE_ERROR_BUSY,
+			"The database cannot be reached right now. Nothing was saved");
+	else
+		g_set_error_literal(&error, VENTURE_ERROR, VENTURE_ERROR_DATABASE,
+			"The database went away during this request. Some of it may have been saved: "
+			"look before you send it again");
+	response = venture_web_error_response(error);
+	htmx_response_set_status(response, 503);
+	htmx_response_add_header(response, "Cache-Control", "no-store");
+	htmx_context_set_response(context, response);
+	venture_web_error_for_browser(self, context);
+}
+
+/* The pipeline, and what its answer is worth. */
+static void
+venture_web_pipeline_run(
+	VentureWebServer	*self,
+	HtmxContext		*context,
+	HtmxMiddlewareNext	 route,
+	gpointer		 route_data
+){
+	guint away, kept;
+
+	venture_database_stack_away(venture_context_get_database(self->context), &away, &kept);
+	venture_web_pipeline_steps(self, context, route, route_data);
+	venture_web_database_away(self, context, away, kept);
 }
 
 /*
@@ -19427,6 +19493,41 @@ venture_web_api_settings(
 
 /* --- Health -------------------------------------------------------------- */
 
+/*
+ * GET /api/v1/ready: whether requests can be served, for whoever decides
+ * where to send them. 200 when the database answered, 503 when it did not.
+ *
+ * Apart from /api/v1/health, which says the process is alive and is what a
+ * container's healthcheck restarts it by: restarting VENTURE does not bring
+ * a database back. No sign-in, because the sign-in needs the database; it
+ * says no more than that.
+ */
+static HtmxResponse *
+venture_web_api_ready(
+	HtmxRequest	*request,
+	GHashTable	*params,
+	gpointer	 user_data
+){
+	VentureWebServer *self = user_data;
+	g_autoptr(JsonNode) node = json_node_new(JSON_NODE_OBJECT);
+	JsonObject *object = json_object_new();
+	HtmxResponse *response;
+	gboolean reachable;
+
+	(void)request;
+	(void)params;
+	reachable = venture_database_check_reachable(venture_context_get_database(self->context), NULL);
+	json_object_set_string_member(object, "status", reachable ? "ready" : "unavailable");
+	json_object_set_boolean_member(object, "database_reachable", reachable);
+	json_node_take_object(node, object);
+	response = venture_web_json_response(node, reachable ? 200 : 503);
+	htmx_response_add_header(response, "Cache-Control", "no-store");
+	if (!reachable)
+		htmx_response_add_header(response, "Retry-After", VENTURE_WEB_BUSY_RETRY_AFTER);
+
+	return response;
+}
+
 static HtmxResponse *
 venture_web_api_health(
 	HtmxRequest	*request,
@@ -20076,7 +20177,7 @@ venture_web_metrics_class(const gchar *path)
 	if (0 == g_strcmp0(path, "/metrics"))
 		return "metrics";
 
-	if (0 == g_strcmp0(path, "/api/v1/health"))
+	if (0 == g_strcmp0(path, "/api/v1/health") || 0 == g_strcmp0(path, "/api/v1/ready"))
 		return "health";
 
 	/* An MCP call is an API call in another envelope. */
@@ -38638,6 +38739,7 @@ venture_web_server_new(
 	/* API */
 	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/api/v1/business-events", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_api_business_events, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/api/v1/health", VENTURE_DATA_CLASS_REFERENCE, VENTURE_HOSTED_ROUTE_NONE, venture_web_api_health, self);
+	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/api/v1/ready", VENTURE_DATA_CLASS_REFERENCE, VENTURE_HOSTED_ROUTE_NONE, venture_web_api_ready, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/api/v1/whoami", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_api_whoami, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/api/v1/forge_repo/resolve", VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, venture_web_api_forge_repo_resolve, self);
 	venture_web_server_add_classified_route(self, HTMX_METHOD_GET, "/metrics", VENTURE_DATA_CLASS_PLATFORM, VENTURE_HOSTED_ROUTE_NONE, venture_web_metrics, self);
