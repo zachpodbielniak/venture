@@ -521,6 +521,113 @@ venture_tenant_service_bootstrap_operator(VentureTenantService *self, VentureCon
 	return bootstrap_identity(self, config, username, password, recover, FALSE, reason, error);
 }
 
+#define SCOPE_PROVISIONING "hosted:provisioning"
+#define SCOPE_BILLING "hosted:billing"
+#define SERVICE_TOKEN_MAX_DAYS 3650
+
+/* Reads a scope list. Returns FALSE when it names anything but the two
+ * service scopes, or nothing. */
+static gboolean
+service_scopes_read(const gchar *scopes, gboolean *provisioning, gboolean *billing)
+{
+	g_auto(GStrv) names = g_strsplit(scopes ? scopes : "", ",", -1);
+	gboolean only = TRUE;
+	guint i;
+	*provisioning = *billing = FALSE;
+	for (i = 0; names[i]; i++) {
+		const gchar *name = g_strstrip(names[i]);
+		if (!g_strcmp0(name, SCOPE_PROVISIONING)) *provisioning = TRUE;
+		else if (!g_strcmp0(name, SCOPE_BILLING)) *billing = TRUE;
+		else only = FALSE;
+	}
+	return only && (*provisioning || *billing);
+}
+
+gboolean
+venture_tenant_service_scope_allows(const gchar *scopes, const gchar *path)
+{
+	gboolean provisioning, billing;
+	service_scopes_read(scopes, &provisioning, &billing);
+	if (!provisioning && !billing) return TRUE;
+	/* Judged as written: a path the router would read differently from this
+	 * prefix -- a doubled slash, an escape -- is no route of either scope. */
+	if (!path || !g_str_has_prefix(path, "/api/v1/hosted/") || strstr(path, "//") || strchr(path, '%')) return FALSE;
+	return g_str_has_prefix(path, "/api/v1/hosted/billing/") ? billing : provisioning;
+}
+
+gchar *
+venture_tenant_service_create_service_token(VentureTenantService *self,
+	const gchar *username, const gchar *scopes, gint days, const gchar *reason, GError **error)
+{
+	g_autoptr(VentureAccessScope) internal = NULL;
+	g_autoptr(VentureQuery) query = NULL;
+	g_autoptr(GPtrArray) users = NULL;
+	g_autoptr(VentureApiToken) token = NULL;
+	g_autofree gchar *secret = NULL, *kept = NULL;
+	VentureEntity *user;
+	gboolean provisioning, billing, active = FALSE, committed = FALSE;
+	gint role = VENTURE_USER_ROLE_OWNER;
+	g_return_val_if_fail(VENTURE_IS_TENANT_SERVICE(self), NULL);
+	if (!self->enabled || !self->initialized || !username || !*username ||
+	    !reason || !*reason || strlen(reason) > 1000) {
+		tenant_fail(error, "a service token requires initialized hosted mode, a username and a bounded reason");
+		return NULL;
+	}
+	if (venture_access_policy_get_actor(venture_database_get_access_policy(self->database))) {
+		tenant_fail(error, "minting a service token is a local operator operation");
+		return NULL;
+	}
+	if (!service_scopes_read(scopes, &provisioning, &billing)) {
+		tenant_fail(error, "a service token's scopes are " SCOPE_PROVISIONING ", " SCOPE_BILLING " or both");
+		return NULL;
+	}
+	if (days < 0 || days > SERVICE_TOKEN_MAX_DAYS) {
+		tenant_fail(error, "a service token lasts 1 to 3650 days, or until it is revoked");
+		return NULL;
+	}
+	internal = venture_access_policy_enter(venture_database_get_access_policy(self->database), NULL);
+	self->maintenance_depth++;
+	if (!venture_database_begin(self->database, error)) goto done;
+	/* Serialized with membership changes, which revoke the tokens there are:
+	 * one minted beside a demotion must not be missed by it. */
+	if (!lock_administration(self, error)) goto rollback;
+	query = venture_query_new(VENTURE_TYPE_USER);
+	venture_query_add_filter_string(query, "username", VENTURE_FILTER_OP_EQ, username, NULL);
+	users = venture_database_find(self->database, query, error);
+	if (!users) goto rollback;
+	user = users->len == 1 ? g_ptr_array_index(users, 0) : NULL;
+	if (user) g_object_get(user, "active", &active, "role", &role, NULL);
+	if (!user || !active || role == VENTURE_USER_ROLE_OWNER || role == VENTURE_USER_ROLE_ADMIN ||
+	    role == VENTURE_USER_ROLE_VIEWER || !venture_tenant_service_is_member(self, venture_entity_get_id(user), TRUE)) {
+		tenant_fail(error, "a service token belongs to an existing active workspace administrator");
+		goto rollback;
+	}
+	kept = g_strconcat(provisioning ? SCOPE_PROVISIONING : "", provisioning && billing ? "," : "",
+		billing ? SCOPE_BILLING : "", NULL);
+	token = venture_api_token_new();
+	g_object_set(token, "name", "Hosted service", "user-id", venture_entity_get_id(user),
+		"role", VENTURE_USER_ROLE_EDITOR, "scopes", kept, "description", reason, NULL);
+	if (days > 0) {
+		g_autoptr(GDateTime) now = venture_time_now();
+		g_autoptr(GDateTime) end = g_date_time_add_days(now, days);
+		g_object_set(token, "expires-at", end, NULL);
+	}
+	secret = venture_api_token_generate(token);
+	if (!secret) {
+		g_set_error_literal(error, VENTURE_ERROR, VENTURE_ERROR_FAILED, "Service token creation failed");
+		goto rollback;
+	}
+	if (!venture_database_save(self->database, VENTURE_ENTITY(token), NULL, error) ||
+	    !record_event(self, "operator.service_token", 0, 0, username, reason, error)) goto rollback;
+	committed = venture_database_commit(self->database, error);
+	goto done;
+rollback:
+	venture_database_rollback(self->database);
+done:
+	self->maintenance_depth--;
+	return committed ? g_steal_pointer(&secret) : NULL;
+}
+
 gboolean
 venture_tenant_service_is_member(VentureTenantService *self, gint64 user_id, gboolean administrator)
 {

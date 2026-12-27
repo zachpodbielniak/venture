@@ -46,6 +46,8 @@ At startup the server fetches =GET /api/v1/schema= and builds its tools from wha
 
 This follows from what the API already promises: it is generated from the record registry, and =docs/api.org= says outright that a plugin's record type becomes a resource the moment it registers, with no routing to add. A hand-written tool list would be a second copy of VENTURE's data model, and it would go stale the first time a plugin registered a type — offering an agent a surface that is confidently missing things.
 
+=venturectl mcp= keeps what it fetched in =$XDG_CACHE_HOME/venture/schema-<digest>.json= (=~/.cache/venture= by default), one file per server address, readable by its owner alone. The next start asks the server only whether that is still its schema (=If-None-Match=) and downloads it again when it is not. The question is always asked, so a wrong token or a stopped server is reported at once. The file holds the schema and its tag, never the token, and may be deleted at any time. =POST /mcp= keeps nothing.
+
 Concretely: register a record type in a plugin, restart both, and it is in the =type= enumeration of every tool that takes one. =tests/test-mcp.c= pins this with two schema fixtures differing by a single entry.
 
 *** Twenty tools

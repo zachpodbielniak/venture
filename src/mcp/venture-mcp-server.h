@@ -187,6 +187,24 @@ venture_mcp_server_set_server_name(
 );
 
 /**
+ * venture_mcp_server_set_schema_cache_dir:
+ * @self: a #VentureMcpServer
+ * @directory: (nullable): where to keep the schema between runs, or %NULL
+ *   to keep it nowhere (the default)
+ *
+ * With a directory, venture_mcp_server_load_catalog() sends the entity tag
+ * of the schema it kept from the last run and downloads it again only when
+ * the server's has changed. One file per server address, readable by its
+ * owner alone; it holds the schema and its tag, never the token. Not used
+ * with a transport set by venture_mcp_server_set_transport().
+ */
+void
+venture_mcp_server_set_schema_cache_dir(
+	VentureMcpServer	*self,
+	const gchar		*directory
+);
+
+/**
  * venture_mcp_server_load_catalog:
  * @self: a #VentureMcpServer
  * @error: (out) (optional): return location for a #GError

@@ -38,6 +38,23 @@ while the workspace remains suspended. Ordinary provisioning
 retries cannot reset a working administrator. Hosted startup does not create
 the self-hosted global =owner= account.
 
+* A trusted service's token
+
+The programs that sign customers up and bill them call =/api/v1/hosted/...= with an API token. Minted by a workspace administrator in the browser or over the API, such a token ends within ninety days. The operator can mint one on the server that does not:
+
+#+begin_src sh
+venture --config workspace.yaml --tenant-service-token administrator \
+  --tenant-service-scopes hosted:provisioning,hosted:billing \
+  --tenant-reason 'Sign-up and billing daemon' > private-token-file
+#+end_src
+
+- It belongs to the named workspace administrator, who must exist and be active, and to this workspace alone.
+- =hosted:billing= opens =/api/v1/hosted/billing/...=; =hosted:provisioning= opens every other =/api/v1/hosted/...= route (sign-ups, owner, bookings, departure, schedule tokens). Everything else, reading a record or minting another token included, is 403. A token has one of the two or both, never another scope beside them.
+- It lasts until it is revoked, or =--tenant-service-days= days (1 to 3650).
+- The secret is printed once, alone on standard output; redirect it into a private file (=umask 077=). Only its hash is stored. The reason is kept as the token's description and in the tenant event =operator.service_token=.
+- It is listed with its last use at =/account/tokens= of that administrator, who can revoke it there. =--tenant-recover=, a membership change and =--tenant-revoke-credentials= revoke it with the administrator's other tokens; mint a new one afterwards.
+- Like the other =--tenant-*= commands it takes the workspace's exclusive lock, so the server must be stopped while it runs. No session and no token can make one.
+
 * Tenant and platform authority
 
 A tenant administrator is an ordinary global EDITOR with a separate active

@@ -11,6 +11,9 @@ record rules every write obeys are in [records.md](records.md). Source:
 - Base path `/api/v1`, JSON in and out (`Content-Type: application/json`).
   Default server `http://127.0.0.1:8747` (`just start` uses 8748, `make
   demo` 8749). Both `/api/v1/sale` and `/api/v1/sales` name one resource.
+- `GET /api/v1/ready` needs none either: 200, or 503 while the database is
+  away (`health` stays 200 then). Any request then is 503, not 401: with
+  `Retry-After` nothing was saved; without it, read before sending again.
 - `GET /api/v1/health` needs no credentials and says what the *build* can
   do: `version`, `database`, `ai`, `staged_writes`, `account_logins`.
 - **Bearer token**: `Authorization: Bearer vk_...`. A token carries the role
@@ -44,7 +47,7 @@ curl -s -b jar -H 'Content-Type: application/json' -d '{"name":"books-agent"}' "
 
 | Verb | Path | Does | venturectl |
 |---|---|---|---|
-| GET | `/api/v1/schema`, `/schema/:type` | types, fields, actions | `types`, `describe TYPE` |
+| GET | `/api/v1/schema`, `/schema/:type` | types, fields, actions; the whole schema has an `ETag` (`If-None-Match` -> 304) | `types`, `describe TYPE` |
 | GET | `/api/v1/:type?filters` | list | `list TYPE k=v ...` |
 | GET | `/api/v1/:type/:id` | one (also a deleted one) | `get TYPE ID` |
 | POST | `/api/v1/:type` | create (201) | `create TYPE f=v ...` |

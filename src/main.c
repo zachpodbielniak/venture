@@ -304,6 +304,8 @@ main(
 	g_autofree gchar *owner_password = NULL;
 	g_autofree gchar *rotation_key_file = NULL;
 	g_autoptr(GBytes) rotation_key = NULL;
+	g_autofree gchar *tenant_service_token = NULL, *tenant_service_scopes = NULL;
+	gint tenant_service_days = 0;
 	g_autofree gchar *tenant_admin = NULL, *tenant_password_file = NULL, *tenant_reason = NULL;
 	gboolean tenant_recover = FALSE, tenant_status = FALSE, tenant_revoke_credentials = FALSE;
 	g_autofree gchar *tenant_state = NULL, *tenant_operator = NULL, *tenant_support = NULL;
@@ -358,6 +360,12 @@ main(
 		  "Explicitly include private records in the support organization", NULL },
 		{ "tenant-support-emergency", 0, 0, G_OPTION_ARG_NONE, &tenant_support_emergency,
 		  "Permit bounded emergency support during suspension", NULL },
+		{ "tenant-service-token", 0, 0, G_OPTION_ARG_STRING, &tenant_service_token,
+		  "Mint a trusted service's API token for a named workspace administrator and exit", "USERNAME" },
+		{ "tenant-service-scopes", 0, 0, G_OPTION_ARG_STRING, &tenant_service_scopes,
+		  "What it may do: hosted:provisioning, hosted:billing or both", "SCOPES" },
+		{ "tenant-service-days", 0, 0, G_OPTION_ARG_INT, &tenant_service_days,
+		  "Days until it ends (1-3650); without this it lasts until revoked", "DAYS" },
 		{ "tenant-admin", 0, 0, G_OPTION_ARG_STRING, &tenant_admin,
 		  "Bootstrap an explicitly named hosted administrator and exit", "USERNAME" },
 		{ "tenant-password-file", 0, 0, G_OPTION_ARG_FILENAME, &tenant_password_file,
@@ -459,6 +467,7 @@ main(
 			tenant_recover || tenant_state || tenant_status || tenant_revoke_credentials ||
 			tenant_support_organization || tenant_support_seconds != 900 ||
 			tenant_support_write || tenant_support_private || tenant_support_emergency ||
+			tenant_service_token || tenant_service_scopes || tenant_service_days ||
 			(rotation_key_file != NULL && check_integration_key))
 		{
 			g_printerr("Key rotation is a separate offline maintenance command\n");
@@ -627,6 +636,27 @@ main(
 		if (check_integration_key)
 			g_print("All retained integration credentials authenticated; no envelopes changed. An empty repository cannot identify a previous key.\n");
 		else g_print("Integration credentials re-encrypted. Set VENTURE_INTEGRATION_KEY from the new file before restarting. Retain the old key for older backups.\n");
+		return 0;
+	}
+
+	if (tenant_service_token || tenant_service_scopes || tenant_service_days) {
+		g_autofree gchar *secret = NULL;
+		/* A given 0 is indistinguishable from no option, and means the
+		 * same: until revoked. A negative one is refused by the service. */
+		if (!tenant_service_token || !tenant_service_scopes || !tenant_reason || tenant_admin || tenant_operator ||
+		    tenant_support || tenant_password_file || tenant_recover || tenant_state || tenant_status || tenant_revoke_credentials) {
+			g_printerr("A service token requires only --tenant-service-token, --tenant-service-scopes and --tenant-reason, and optionally --tenant-service-days.\n");
+			return 2;
+		}
+		secret = venture_tenant_service_create_service_token(venture_tenant_service_get(database),
+			tenant_service_token, tenant_service_scopes, tenant_service_days, tenant_reason, &error);
+		if (!secret) {
+			g_printerr("Service token: %s\n", error->message);
+			return venture_error_to_exit_code(VENTURE_ERROR_PERMISSION_DENIED);
+		}
+		/* The one time it is shown, alone on stdout so it can be redirected
+		 * into a private file. */
+		g_print("%s\n", secret);
 		return 0;
 	}
 

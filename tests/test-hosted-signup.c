@@ -576,6 +576,137 @@ test_authority(Fixture *f, gconstpointer data)
 	result = signup(f, payload, 201);
 }
 
+/* The newest token row, read as the server's own code reads it. */
+static VentureEntity *
+last_token(Fixture *f)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_API_TOKEN);
+	VentureEntity *token;
+	venture_query_add_order(query, "id", VENTURE_SORT_DESCENDING, NULL);
+	token = venture_database_find_one(f->db, query, &error);
+	g_assert_no_error(error); g_assert_nonnull(token);
+	return token;
+}
+
+/* The credential an operator mints on the server for the sign-up and billing
+ * programs (VENTURE #1052). If this regresses, either those programs stop
+ * every ninety days, or a leaked one opens the whole workspace. */
+static void
+test_service_token(Fixture *f, gconstpointer data)
+{
+	static const gchar *const elsewhere[] = {
+		"/api/v1/organization", "/api/v1/user", "/api/v1/api_token", "/api/v1/schema", "/account/tokens", "/",
+		"/api/v1/hosted" };
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *payload = body_for("signup:service", "service@example.test", "kc-service", "Service Ltd");
+	g_autofree gchar *again = body_for("signup:service-2", "service2@example.test", "kc-service-2", "Second Ltd");
+	g_autofree gchar *both = NULL, *billing = NULL, *dated = NULL, *scopes = NULL, *cookie = NULL, *page = NULL;
+	g_autoptr(JsonNode) result = NULL;
+	g_autoptr(VentureEntity) token = NULL, ended = NULL;
+	g_autoptr(GDateTime) end = NULL, used = NULL, now = g_date_time_new_now_utc();
+	guint i;
+	(void)data;
+
+	/* Until revoked: no end, whatever the ninety-day bound says. */
+	both = venture_tenant_service_create_service_token(f->service, "provisioner",
+		" hosted:billing , hosted:provisioning", 0, "Sign-up and billing daemon", &error);
+	g_assert_no_error(error); g_assert_nonnull(both);
+	token = last_token(f);
+	g_object_get(token, "expires-at", &end, "scopes", &scopes, NULL);
+	g_assert_null(end);
+	g_assert_cmpstr(scopes, ==, "hosted:provisioning,hosted:billing");
+	result = signup_full(f, both, NULL, payload, 201); g_clear_pointer(&result, json_node_unref);
+
+	/* The administrator's rights do not come with it. */
+	for (i = 0; i < G_N_ELEMENTS(elsewhere); i++) {
+		guint status = exchange(f, "GET", elsewhere[i], NULL, NULL, both, NULL, NULL, NULL, NULL, NULL);
+		if (status != 403) g_test_message("%s answered %u", elsewhere[i], status);
+		g_assert_cmpuint(status, ==, 403);
+	}
+	g_assert_cmpuint(exchange(f, "POST", "/api/v1/tokens", NULL, NULL, both, "application/json", "{}", NULL, NULL, NULL), ==, 403);
+
+	/* One scope alone does not open the other's routes. */
+	billing = venture_tenant_service_create_service_token(f->service, "provisioner", "hosted:billing", 0, "Billing", &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(exchange(f, "POST", SIGNUPS, NULL, NULL, billing, "application/json", again, NULL, NULL, NULL), ==, 403);
+	g_assert_true(venture_tenant_service_scope_allows("hosted:billing", "/api/v1/hosted/billing/enroll"));
+	g_assert_false(venture_tenant_service_scope_allows("hosted:provisioning", "/api/v1/hosted/billing/enroll"));
+	g_assert_false(venture_tenant_service_scope_allows("hosted:provisioning", "/api/v1/hosted//billing/enroll"));
+	g_assert_false(venture_tenant_service_scope_allows("hosted:provisioning", "/api/v1/hosted/%62illing/enroll"));
+	g_assert_true(venture_tenant_service_scope_allows("hosted:provisioning", SIGNUPS));
+	g_assert_false(venture_tenant_service_scope_allows("metrics,hosted:billing", "/metrics"));
+	g_assert_true(venture_tenant_service_scope_allows("metrics", "/metrics"));
+	g_assert_true(venture_tenant_service_scope_allows(NULL, "/api/v1/user"));
+
+	/* An end of the operator's choice, well past ninety days. */
+	dated = venture_tenant_service_create_service_token(f->service, "provisioner", "hosted:provisioning", 730, "Two years", &error);
+	g_assert_no_error(error);
+	ended = last_token(f);
+	g_object_get(ended, "expires-at", &end, NULL);
+	g_assert_nonnull(end);
+	g_assert_cmpint(g_date_time_difference(end, now) / G_TIME_SPAN_DAY, >=, 729);
+	g_assert_cmpint(g_date_time_difference(end, now) / G_TIME_SPAN_DAY, <=, 730);
+
+	/* Listed with its last use beside the administrator's others. */
+	g_clear_object(&token);
+	{
+		g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_API_TOKEN);
+		venture_query_add_filter_string(query, "description", VENTURE_FILTER_OP_EQ, "Sign-up and billing daemon", NULL);
+		token = venture_database_find_one(f->db, query, &error);
+		g_assert_no_error(error); g_assert_nonnull(token);
+	}
+	g_object_get(token, "last-used-at", &used, NULL);
+	g_assert_nonnull(used);
+	g_assert_cmpuint(login_status(f, "provisioner", "private-test-password", &cookie), ==, 302);
+	g_assert_cmpuint(exchange(f, "GET", "/account/tokens", NULL, cookie, NULL, NULL, NULL, NULL, &page, NULL), ==, 200);
+	g_assert_nonnull(strstr(page, "Hosted service"));
+
+	/* Revoking it, or ending the administrator's authority, ends it. */
+	g_object_set(token, "active", FALSE, NULL);
+	g_assert_true(venture_database_save(f->db, token, NULL, &error)); g_assert_no_error(error);
+	result = signup_full(f, both, NULL, again, 401); g_clear_pointer(&result, json_node_unref);
+	sql(f->db, "UPDATE tenant_memberships SET role='member' WHERE name='provisioner'");
+	result = signup_full(f, dated, NULL, again, 403); g_clear_pointer(&result, json_node_unref);
+	sql(f->db, "UPDATE tenant_memberships SET role='admin' WHERE name='provisioner'");
+	result = signup_full(f, dated, NULL, again, 201);
+}
+
+/* Who may be given one, and by whom. Nothing refused leaves a token. */
+static void
+test_service_token_refused(Fixture *f, gconstpointer data)
+{
+	static const struct { const gchar *username, *scopes; gint days; const gchar *reason; } refused[] = {
+		{ "nobody", "hosted:billing", 0, "Reason" },
+		{ "member", "hosted:billing", 0, "Reason" },
+		{ "provisioner", "", 0, "Reason" },
+		{ "provisioner", "hosted:everything", 0, "Reason" },
+		{ "provisioner", "hosted:billing,metrics", 0, "Reason" },
+		{ "provisioner", "hosted:billing", -1, "Reason" },
+		{ "provisioner", "hosted:billing", 3651, "Reason" },
+		{ "provisioner", "hosted:billing", 0, "" } };
+	g_autoptr(VentureEntity) member = hosted_member(f, "member", "member@example.test", f->home, VENTURE_ORGANIZATION_ROLE_OWNER, TRUE);
+	guint i, before = count_type(f->db, VENTURE_TYPE_API_TOKEN);
+	(void)data;
+	for (i = 0; i < G_N_ELEMENTS(refused); i++) {
+		g_autoptr(GError) error = NULL;
+		g_assert_null(venture_tenant_service_create_service_token(f->service, refused[i].username,
+			refused[i].scopes, refused[i].days, refused[i].reason, &error));
+		g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_PERMISSION_DENIED);
+	}
+	/* A request, whoever makes it, is not the operator at the server. */
+	{
+		g_autoptr(GError) error = NULL;
+		g_autoptr(VentureAuthPrincipal) actor = g_new0(VentureAuthPrincipal, 1);
+		g_autoptr(VentureAccessScope) scope = NULL;
+		actor->authenticated = TRUE; actor->user_id = f->admin_id; actor->role = VENTURE_USER_ROLE_EDITOR;
+		scope = venture_access_policy_enter(venture_database_get_access_policy(f->db), actor);
+		g_assert_null(venture_tenant_service_create_service_token(f->service, "provisioner", "hosted:billing", 0, "Reason", &error));
+		g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_PERMISSION_DENIED);
+	}
+	g_assert_cmpuint(count_type(f->db, VENTURE_TYPE_API_TOKEN), ==, before);
+}
+
 /* The body is a closed, bounded object. Every refusal writes nothing. */
 static void
 test_body(Fixture *f, gconstpointer data)
@@ -1236,6 +1367,8 @@ main(int argc, char **argv)
 	g_test_add("/hosted-signup/schedule-token", Fixture, NULL, setup, test_schedule_token, teardown);
 	g_test_add("/hosted-signup/refuses-unavailable-identity", Fixture, NULL, setup, test_refuses_unavailable_identity, teardown);
 	g_test_add("/hosted-signup/authority", Fixture, NULL, setup, test_authority, teardown);
+	g_test_add("/hosted-signup/service-token/confined", Fixture, NULL, setup, test_service_token, teardown);
+	g_test_add("/hosted-signup/service-token/refused", Fixture, NULL, setup, test_service_token_refused, teardown);
 	g_test_add("/hosted-signup/body", Fixture, NULL, setup, test_body, teardown);
 	g_test_add("/hosted-signup/rollback", Fixture, NULL, setup, test_rollback, teardown);
 	g_test_add("/hosted-signup/usernames", Fixture, NULL, setup, test_usernames, teardown);

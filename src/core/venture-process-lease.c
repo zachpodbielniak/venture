@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture.h"
+#include "db/venture-database-context-private.h"
 #include <glib/gstdio.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -33,6 +34,7 @@ lease_release_on_writer(VentureDatabase *database, OrmConnection *connection,
 	(void)error;
 	if (self->postgres_locked)
 	{
+		venture_database_set_writer_claim(self->database, NULL);
 		g_autoptr(OrmResult) released = venture_database_query_raw(self->database, LEASE_RELEASE_SQL, NULL, NULL);
 		/* An aborted transaction refuses the unlock statement. Forgetting
 		 * that failure would let this connection recursively acquire a
@@ -146,6 +148,10 @@ lease_acquire_on_writer(VentureDatabase *database, OrmConnection *connection,
 			break;
 		}
 	}
+	/* The lock is the session's: PostgreSQL drops it when it restarts, and
+	 * the session that comes after must take it again before it writes. */
+	if (self->postgres_locked)
+		venture_database_set_writer_claim(database, LEASE_TRY_SQL);
 	g_object_set_data(G_OBJECT(database), LEASE_DATA, self);
 	call->lease = g_steal_pointer(&self);
 	return TRUE;

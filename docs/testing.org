@@ -55,6 +55,18 @@ VENTURE_TEST_ACCOUNTING_POSTGRES_URI=postgres://venture:t@127.0.0.1:55432/ventur
 These cases compare complete accounting snapshots, balances and relationships.
 The backup suite also restores between SQLite and PostgreSQL in both directions
 and checks rollback after malformed input and an injected late write failure.
+=test-database-restart= restarts a real PostgreSQL under a running server (VENTURE #1057). It needs one nothing else uses, because it ends every session on it, and is skipped without. Give it time to create a database and migrate it once per case:
+
+#+begin_src sh
+podman run -d --name venture-restart-pg -p 127.0.0.1:55433:5432 \
+  -e POSTGRES_USER=venture -e POSTGRES_PASSWORD=t docker.io/pgvector/pgvector:pg17
+VENTURE_TEST_RESTART_POSTGRES_URI=postgres://venture:t@127.0.0.1:55433/venture \
+VENTURE_TEST_RESTART_CONTAINER=venture-restart-pg \
+  build/debug/tests/test-database-restart
+#+end_src
+
+Without =VENTURE_TEST_RESTART_CONTAINER= only the restart itself is skipped: the other cases cut the sessions from a second connection. It checks 503 and =/api/v1/ready= during the gap, 200 after it, that a change sent in the gap exists once or not at all, that a transaction cut in the middle does not go on outside one, that a commit cut on its way is reported as unknown, and that the lock against a second server is held again.
+
 Migration integration uses =VENTURE_TEST_MIGRATION_POSTGRES_URI= with
 =test-migrations -p /migrations/postgresql= and owns a separate schema.
 
