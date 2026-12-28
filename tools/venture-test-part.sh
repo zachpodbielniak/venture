@@ -5,7 +5,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 #
 # Part K of N runs the cases K, K+N, K+2N... of the binary's own list, so a
-# new case needs no entry anywhere.
+# new case needs no entry anywhere. A case /a runs together with /a/b, and
+# counts once, because GLib runs both for -p /a.
 #
 # Usage: venture-test-part.sh run <binary> <part> <parts>
 #        venture-test-part.sh check <binary> <log>...
@@ -20,6 +21,19 @@ list_cases () {
     "${1}" -l | sed -n 's|^\(# \)\{0,1\}\(/.*\)$|\2|p'
 }
 
+cases_that_no_other_case_runs () {
+    awk '{ listed[$0] = 1; path[NR] = $0 }
+        END {
+            for (i = 1; i <= NR; i++) {
+                above = path[i]
+                runs_with_another = 0
+                while (sub("/[^/]*$", "", above) && above != "")
+                    if (above in listed) runs_with_another = 1
+                if (!runs_with_another) print path[i]
+            }
+        }'
+}
+
 run_part () {
     local binary="${1}"
     local part="${2}"
@@ -28,8 +42,9 @@ run_part () {
     local -a selected=()
 
     cases="$(list_cases "${binary}")"
-    mapfile -t selected < <(awk -v part="${part}" -v parts="${parts}" \
-        '(NR - 1) % parts == part - 1 { print "-p"; print }' <<< "${cases}")
+    mapfile -t selected < <(cases_that_no_other_case_runs <<< "${cases}" \
+        | awk -v part="${part}" -v parts="${parts}" \
+            '(NR - 1) % parts == part - 1 { print "-p"; print }')
     if [[ ${#selected[@]} -eq 0 ]]
     then
         echo "venture-test-part: ${binary} has no case for part ${part} of ${parts}"
