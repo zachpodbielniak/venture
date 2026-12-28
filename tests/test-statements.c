@@ -2,6 +2,7 @@
 #include <venture.h>
 #include <libsoup/soup.h>
 #include "venture-test-util.h"
+#include "venture-test-ready-database.h"
 
 typedef struct
 {
@@ -18,7 +19,7 @@ setup(Fixture *f, gconstpointer data)
 	(void)data;
 	f->db = venture_database_new("sqlite://:memory:", &error);
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(f->db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(f->db, &error));
 	g_assert_no_error(error);
 	f->config = venture_config_new();
 	g_object_set(f->config, "locale-timezone", "UTC", NULL);

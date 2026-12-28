@@ -2,6 +2,7 @@
 #include <venture.h>
 #include "venture-test-accounting.h"
 #include "venture-test-util.h"
+#include "venture-test-ready-database.h"
 
 /* The generic API, forms and reports must discover these declarations. */
 static void test_sales_records(void)
@@ -23,7 +24,7 @@ static void sales_setup(SalesFixture *f, gconstpointer data)
 	g_autoptr(GError) error = NULL;
 	(void)data;
 	f->db = venture_test_accounting_database(&error); g_assert_no_error(error);
-	{ gboolean migrated = venture_database_migrate(f->db, venture_entity_registry_get_default(), &error); g_assert_no_error(error); g_assert_true(migrated); }
+	{ gboolean migrated = venture_test_database_make_ready(f->db, &error); g_assert_no_error(error); g_assert_true(migrated); }
 	f->config = venture_config_new(); f->context = venture_context_new(f->config, f->db);
 	f->org = venture_context_get_default_organization_id(f->context);
 }

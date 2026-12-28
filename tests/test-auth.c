@@ -23,6 +23,7 @@
 #include "db/venture-database-test-private.h"
 #include "venture-test-util.h"
 #include "venture-test-forge.h"
+#include "venture-test-ready-database.h"
 
 typedef struct
 {
@@ -53,8 +54,7 @@ fixture_set_up(
 	fixture->database = venture_database_new("sqlite://:memory:", &error);
 	g_assert_no_error(error);
 
-	g_assert_true(venture_database_migrate(fixture->database,
-		venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(fixture->database, &error));
 	g_assert_no_error(error);
 
 	fixture->context = venture_context_new(fixture->config, fixture->database);
@@ -722,8 +722,7 @@ server_fixture_set_up(
 	fixture->database = venture_database_new("sqlite://:memory:", &error);
 	g_assert_no_error(error);
 
-	g_assert_true(venture_database_migrate(fixture->database,
-		venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(fixture->database, &error));
 	g_assert_no_error(error);
 
 	fixture->context = venture_context_new(fixture->config,
@@ -3125,6 +3124,7 @@ test_auth_health_stays_public(
 	 * anyone has credentials, and it reveals only that the process is up
 	 * and which backend it opened.
 	 */
+	g_assert_cmpuint(server_fixture_get_anonymous(fixture, "/api/v1/ready"), ==, SOUP_STATUS_OK);
 	g_assert_cmpuint(server_fixture_get_anonymous(fixture, "/api/v1/health"),
 	                 ==, SOUP_STATUS_OK);
 

@@ -29,6 +29,11 @@ fixtures with `g_dir_make_tmp()`, never a fixed path or port. The PostgreSQL
 tests serialise among themselves through a `flock` when a PostgreSQL URI is
 set. Failure logs are kept under `build/debug/test-results/`.
 
+A binary that would hold up the end of a parallel run goes into `TEST_PARTS`
+in the Makefile as `name:parts`. It then runs as that many processes, each
+with every Nth case, and `tools/venture-test-part.sh check` fails the run
+unless they ran each case once. A new case needs no entry.
+
 **Always build and test the DEBUG version.** `make test` builds the plugins
 first, because the suite loads the example plugin for real; without them that
 test skips itself rather than failing.

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include <venture.h>
+#include "venture-test-ready-database.h"
 
 static void
 test_queue_failure(void)
@@ -14,7 +15,7 @@ test_queue_failure(void)
 	g_autoptr(VentureQuery) leads = venture_query_new(VENTURE_TYPE_LEAD);
 	gint64 organization;
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(database, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(database, &error));
 	g_assert_no_error(error);
 	context = venture_context_new(config, database);
 	organization = venture_context_get_default_organization_id(context);
@@ -47,7 +48,7 @@ test_history_is_immutable(void)
 	g_autoptr(JsonNode) replay = NULL;
 	gint64 organization;
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(database, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(database, &error));
 	g_assert_no_error(error);
 	context = venture_context_new(config, database);
 	organization = venture_context_get_default_organization_id(context);
@@ -93,7 +94,7 @@ test_closed_organization_is_deferred(void)
 	g_autoptr(GDateTime) next = NULL;
 	gint64 attempts = -1, org;
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(database, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(database, &error));
 	g_assert_no_error(error);
 	context = venture_context_new(config, database);
 	g_assert_true(venture_database_save(database, VENTURE_ENTITY(organization), NULL, &error));

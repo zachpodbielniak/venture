@@ -23,6 +23,7 @@
 #include <libsoup/soup.h>
 #include <string.h>
 #include "venture-test-util.h"
+#include "venture-test-ready-database.h"
 
 #define WORKSPACE_A "5a1c2e3d-4b5f-4a6b-8c7d-9e0f1a2b3c4d"
 #define WORKSPACE_B "6b2d3f4e-5c60-4b7c-9d8e-0f1a2b3c4d5e"
@@ -164,7 +165,7 @@ workspace_setup(
 	uri = g_strconcat("sqlite://", w->directory, "/venture.db", NULL);
 	w->db = venture_database_new(uri, &error);
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(w->db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(w->db, &error));
 	g_assert_no_error(error);
 
 	w->service = venture_tenant_service_get(w->db);

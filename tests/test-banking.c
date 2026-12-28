@@ -5,6 +5,7 @@
 #include <libsoup/soup.h>
 #include "venture-test-util.h"
 #include "venture-test-accounting.h"
+#include "venture-test-ready-database.h"
 
 static void
 test_records(void)
@@ -29,7 +30,7 @@ test_match_guard(void)
 	g_autoptr(VentureContext) context = NULL;
 	g_autoptr(VentureBankMatch) match = venture_bank_match_new();
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	context = venture_context_new(config, db);
 	venture_entity_set_organization_id(VENTURE_ENTITY(match), venture_context_get_default_organization_id(context));
 	g_object_set(match, "record-type", "expense", "record-id", (gint64)1, "kind", "exact", NULL);
@@ -59,7 +60,7 @@ test_import_match_reconcile(void)
 	VentureBankMatchService *service;
 	gint64 org, id;
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	context = venture_context_new(config, db);
 	org = venture_context_get_default_organization_id(context);
 	venture_query_set_organization(query, org);
@@ -151,7 +152,7 @@ bank_setup(BankFixture *f, gconstpointer data)
 	(void)data;
 	f->database = venture_database_new("sqlite://:memory:", &error);
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(f->database, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(f->database, &error));
 	f->config = venture_config_new();
 	f->context = venture_context_new(f->config, f->database);
 	f->org = venture_context_get_default_organization_id(f->context);

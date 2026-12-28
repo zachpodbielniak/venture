@@ -23,6 +23,7 @@
 #include "venture-test-accounting.h"
 #include "venture-test-util.h"
 #include "venture-test-held.h"
+#include "venture-test-ready-database.h"
 
 #define WORKSPACE "8f062b79-1d2b-4d7f-99e5-bd3bf588e05a"
 #define ORIGIN "https://example.test:8443"
@@ -325,7 +326,7 @@ static void start(Fixture *f, gboolean trusted)
 	g_autoptr(VentureEntity) home = g_object_new(VENTURE_TYPE_ORGANIZATION, "name", "Provider", "active", TRUE, "is-default", TRUE, NULL);
 	gboolean ok;
 	configure(f, trusted);
-	ok = venture_database_migrate(f->db, venture_entity_registry_get_default(), &error);
+	ok = venture_test_database_make_ready(f->db, &error);
 	g_assert_no_error(error); g_assert_true(ok);
 	f->service = venture_tenant_service_get(f->db);
 	g_assert_true(venture_tenant_service_configure(f->service, f->config, &error)); g_assert_no_error(error);

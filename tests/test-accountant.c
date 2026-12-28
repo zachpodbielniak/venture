@@ -8,6 +8,7 @@
 #include <archive_entry.h>
 #endif
 #include "venture-test-util.h"
+#include "venture-test-ready-database.h"
 
 /* --- Policy fixtures ------------------------------------------------------ */
 
@@ -30,7 +31,7 @@ policy_set_up(PolicyFixture *f, gconstpointer unused)
 	f->db = venture_database_new("sqlite://:memory:", &error);
 	g_assert_no_error(error);
 	f->context = venture_context_new(f->config, f->db);
-	g_assert_true(venture_database_migrate(f->db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(f->db, &error));
 	g_assert_no_error(error);
 	f->org = venture_context_get_default_organization_id(f->context);
 	f->user = g_object_new(VENTURE_TYPE_USER, "username", "cpa", "active", TRUE,
@@ -344,7 +345,7 @@ test_year_end_pack(void)
 	g_autoptr(GError) error = NULL;
 	VentureReport *report;
 	guint i;
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	context = venture_context_new(config, db);
 	report = venture_report_registry_lookup(venture_context_get_report_registry(context), "year_end_pack");
 	g_assert_nonnull(report);
@@ -433,7 +434,7 @@ test_year_end_pack_scheduled(void)
 	g_autofree gchar *output = NULL;
 	VentureReportPackService *service;
 	gint64 org;
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	context = venture_context_new(config, db);
 	org = venture_context_get_default_organization_id(context);
 	service = venture_report_pack_service_get(db);
@@ -566,7 +567,7 @@ server_set_up(ServerFixture *f, gconstpointer unused)
 	f->db = venture_database_new("sqlite://:memory:", &error);
 	g_assert_no_error(error);
 	f->context = venture_context_new(f->config, f->db);
-	g_assert_true(venture_database_migrate(f->db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(f->db, &error));
 	g_assert_no_error(error);
 	f->org = venture_context_get_default_organization_id(f->context);
 	g_assert_true(venture_database_save(f->db, second, NULL, &error));

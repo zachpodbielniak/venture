@@ -19,6 +19,7 @@
 #include <libsoup/soup.h>
 #include "venture-test-held.h"
 #include "venture-test-util.h"
+#include "venture-test-ready-database.h"
 #include <libxml/HTMLparser.h>
 #include <libxml/tree.h>
 
@@ -42,7 +43,7 @@ setup(Fixture *f, gconstpointer data)
 	f->config = venture_config_new();
 	f->db = venture_database_new("sqlite://:memory:", &error);
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(f->db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(f->db, &error));
 	g_assert_no_error(error);
 	f->context = venture_context_new(f->config, f->db);
 	f->org = venture_context_get_default_organization_id(f->context);
@@ -451,7 +452,7 @@ test_submission_retry(Fixture *f, gconstpointer data)
 	f->state_dir = g_dir_make_tmp("venture-receipt-restart-XXXXXX", &error); g_assert_no_error(error);
 	path = g_build_filename(f->state_dir, "test.db", NULL); uri = g_strconcat("sqlite://", path, NULL);
 	f->db = venture_database_new(uri, &error); g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(f->db, venture_entity_registry_get_default(), &error)); g_assert_no_error(error);
+	g_assert_true(venture_test_database_make_ready(f->db, &error)); g_assert_no_error(error);
 	f->context = venture_context_new(f->config, f->db); f->org = venture_context_get_default_organization_id(f->context);
 	form = contact_form(f, "retry-form"); nonce = venture_forms_payment_nonce(form);
 	venture_forms_answers_add(answers, "name", "Alice");
@@ -801,7 +802,7 @@ test_signed_relay(Fixture *f, gconstpointer unused)
 	guint i;
 	g_clear_object(&f->context); g_clear_object(&f->db);
 	f->db = venture_database_new(database_uri, &error); g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(f->db, venture_entity_registry_get_default(), &error)); g_assert_no_error(error);
+	g_assert_true(venture_test_database_make_ready(f->db, &error)); g_assert_no_error(error);
 	f->context = venture_context_new(f->config, f->db); f->org = venture_context_get_default_organization_id(f->context);
 	form = contact_form(f, "relay-contact");
 	{

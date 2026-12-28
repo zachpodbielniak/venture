@@ -5,6 +5,7 @@
 #include "venture-test-accounting.h"
 #include "venture-test-held.h"
 #include "venture-test-fiber.h"
+#include "venture-test-ready-database.h"
 #include <glib/gstdio.h>
 #if defined(VENTURE_HAVE_POPPLER) && defined(VENTURE_HAVE_OCR_RASTER)
 #include <cairo.h>
@@ -72,7 +73,7 @@ static void setup(Fixture *f, gconstpointer data)
 	f->database = venture_test_accounting_database(&error);
 	g_assert_no_error(error);
 	f->context = venture_context_new(f->config, f->database);
-	g_assert_true(venture_database_migrate(f->database, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(f->database, &error));
 	g_assert_no_error(error);
 	f->service = venture_ocr_service_get(f->database);
 }
@@ -193,7 +194,7 @@ static void test_pdf_resume(Fixture *f, gconstpointer data)
 	gint64 cursor;
 	(void)data;
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(database, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(database, &error));
 	g_assert_no_error(error);
 	cairo_move_to(cr, 10, 30); cairo_show_text(cr, "Native invoice 100"); cairo_show_page(cr);
 	cairo_set_source_rgb(cr, 0, 0, 0); cairo_rectangle(cr, 10, 10, 20, 20); cairo_fill(cr); cairo_show_page(cr);

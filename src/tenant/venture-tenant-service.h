@@ -251,6 +251,39 @@ gboolean venture_tenant_service_check_write(VentureTenantService *self, VentureE
 gboolean venture_tenant_service_bootstrap_admin(VentureTenantService *self, VentureConfig *config,
 	const gchar *username, const gchar *password, gboolean recover, const gchar *reason, GError **error);
 /**
+ * venture_tenant_service_scope_allows:
+ * @scopes: (nullable): an API token's comma-separated scopes
+ * @path: the request path
+ *
+ * The hosted platform's service scopes confine the token that carries one:
+ * "hosted:billing" to /api/v1/hosted/billing/, "hosted:provisioning" to every
+ * other route under /api/v1/hosted/. A token with both may use either, and
+ * any other scope beside them adds nothing. Scopes without one of the two
+ * are not judged here.
+ *
+ * Returns: %FALSE when @scopes confines the token and @path is outside
+ */
+gboolean venture_tenant_service_scope_allows(const gchar *scopes, const gchar *path);
+/**
+ * venture_tenant_service_create_service_token:
+ * @self: initialized hosted service
+ * @username: an existing active workspace administrator
+ * @scopes: comma-separated: hosted:provisioning, hosted:billing or both
+ * @days: days until the token ends, 1 to 3650, or 0 for until it is revoked
+ * @reason: required bounded administrative justification
+ * @error: (out) (optional): refusal
+ *
+ * Mints the credential a trusted service (sign-up, billing) keeps. Local
+ * operator only: refuses a request principal, so no session or token can
+ * make a credential that outlives the ninety days a member is held to. The
+ * token is the administrator's: it is listed with theirs, ends with their
+ * authority, and may do only what @scopes names.
+ *
+ * Returns: (transfer full) (nullable): the secret, kept nowhere else
+ */
+gchar *venture_tenant_service_create_service_token(VentureTenantService *self,
+	const gchar *username, const gchar *scopes, gint days, const gchar *reason, GError **error);
+/**
  * venture_tenant_service_is_member:
  * @self: service
  * @user_id: explicit local identity

@@ -19,6 +19,7 @@
 #include <libsoup/soup.h>
 
 #include "venture-test-util.h"
+#include "venture-test-ready-database.h"
 
 typedef struct
 {
@@ -169,8 +170,7 @@ fixture_set_up(Fixture *f, gconstpointer data)
 
 	f->database = venture_database_new("sqlite://:memory:", &error);
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(f->database,
-		venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(f->database, &error));
 	g_assert_no_error(error);
 	f->context = venture_context_new(f->config, f->database);
 	f->org = venture_context_get_default_organization_id(f->context);

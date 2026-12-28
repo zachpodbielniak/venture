@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include <venture.h>
 #include "venture-test-accounting.h"
+#include "venture-test-ready-database.h"
 
 static gboolean paused(VentureMailOutbox *outbox, VentureMailMessage *message,
 	GDateTime *now, gpointer data)
@@ -21,7 +22,7 @@ static void test_defer(void)
 	gint64 attempts;
 	gboolean hold = TRUE;
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	g_assert_no_error(error);
 	outbox = venture_mail_outbox_new(db, VENTURE_MAILER(mailer));
 	g_assert_cmpuint(g_signal_lookup("before-claim", VENTURE_TYPE_MAIL_OUTBOX), !=, 0);
@@ -56,7 +57,7 @@ static void test_cancel(void)
 	g_autoptr(GDateTime) now = venture_time_now();
 	gint64 id;
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	g_assert_no_error(error);
 	outbox = venture_mail_outbox_new(db, VENTURE_MAILER(mailer));
 	g_object_set(input, "organization-id", (gint64)1, "to", "reader@example.test",

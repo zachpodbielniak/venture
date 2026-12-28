@@ -4763,6 +4763,14 @@ venture_cli_command_mcp(
 	venture_mcp_server_set_stage_writes(server, !cli->apply_writes);
 	venture_mcp_server_set_apply_low_risk(server, cli->apply_low_risk);
 
+	{
+		g_autofree gchar *cache = NULL;
+
+		/* $XDG_CACHE_HOME/venture: losing it costs one download. */
+		cache = g_build_filename(g_get_user_cache_dir(), "venture", NULL);
+		venture_mcp_server_set_schema_cache_dir(server, cache);
+	}
+
 	if (!venture_mcp_server_load_catalog(server, error))
 		return -1;
 

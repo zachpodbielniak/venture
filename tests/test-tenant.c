@@ -5,6 +5,7 @@
 #include "web/venture-web-later-private.h"
 #include "venture-test-accounting.h"
 #include "venture-test-util.h"
+#include "venture-test-ready-database.h"
 
 /* Hosted administration must use the same declared model and audit surfaces
  * rather than a second ad-hoc identity database. */
@@ -31,7 +32,7 @@ test_tenant_identity(void)
 	VentureTenantService *service;
 	gboolean result;
 	g_assert_no_error(error);
-	result = venture_database_migrate(db, venture_entity_registry_get_default(), &error);
+	result = venture_test_database_make_ready(db, &error);
 	g_assert_no_error(error); g_assert_true(result);
 	service = venture_tenant_service_get(db);
 	g_object_set(config, "hosted-enabled", TRUE,
@@ -127,7 +128,7 @@ tenant_setup(TenantFixture *f, gconstpointer data)
 	 * The restored-identity fixture explicitly retains this optional table. */
 	venture_entity_registry_set_type_module(venture_entity_registry_get_default(), "oidc_identity", "oidc", TRUE);
 	f->database = venture_test_accounting_database(&error); g_assert_no_error(error);
-	ok = venture_database_migrate(f->database, venture_entity_registry_get_default(), &error);
+	ok = venture_test_database_make_ready(f->database, &error);
 	g_assert_no_error(error); g_assert_true(ok);
 	f->config = venture_config_new();
 	g_object_set(f->config, "hosted-enabled", TRUE, "hosted-workspace-id", "8f062b79-1d2b-4d7f-99e5-bd3bf588e05a",
@@ -945,7 +946,7 @@ test_tenant_http_invalid_fresh(void)
 	g_autofree gchar *state_dir = NULL;
 	g_assert_no_error(error);
 	state_dir = g_dir_make_tmp("venture-admission-fresh-XXXXXX", &error); g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(database, venture_entity_registry_get_default(), &error)); g_assert_no_error(error);
+	g_assert_true(venture_test_database_make_ready(database, &error)); g_assert_no_error(error);
 	g_object_set(config, "state-dir", state_dir, "hosted-enabled", TRUE,
 		"hosted-workspace-id", "b94b25be-7878-48c9-b941-98ca5d0d00d7", "hosted-origin", "https://fresh.example.test",
 		"hosted-http-burst", (gint64)0, NULL);

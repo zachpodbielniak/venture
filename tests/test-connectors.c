@@ -2,6 +2,7 @@
 #include <venture.h>
 #include <string.h>
 #include "venture-test-accounting.h"
+#include "venture-test-ready-database.h"
 
 typedef struct {
 	VentureDatabase *database;
@@ -20,7 +21,7 @@ static void setup(Fixture *f, gconstpointer data)
 		"calendar-allowed-origins", "https://dav.example.test", NULL);
 	f->database = venture_test_accounting_database(&error);
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(f->database, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(f->database, &error));
 	organization = venture_database_find_one(f->database, query, &error);
 	g_assert_no_error(error);
 	f->organization = venture_entity_get_id(organization);

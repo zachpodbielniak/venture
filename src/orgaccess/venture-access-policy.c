@@ -1823,8 +1823,11 @@ public_capability_request(HtmxRequest *request)
 	return method == HTMX_METHOD_POST && !g_strcmp0(suffix, "/accept");
 }
 
+/* Whether a token whose scopes confine it to a few routes may use this one:
+ * a hosted business's schedule token, or the hosted platform's own service
+ * token (venture_tenant_service_create_service_token()). */
 static gboolean
-schedule_token_route(VentureDatabase *database, const VentureAuthPrincipal *actor, HtmxRequest *request)
+scoped_token_route(VentureDatabase *database, const VentureAuthPrincipal *actor, HtmxRequest *request)
 {
 	g_autoptr(VentureEntity) token = NULL;
 	g_autofree gchar *scopes = NULL;
@@ -1835,6 +1838,7 @@ schedule_token_route(VentureDatabase *database, const VentureAuthPrincipal *acto
 	 * open every editor route of the business the principal still names. */
 	if (token == NULL) return FALSE;
 	g_object_get(token, "scopes", &scopes, NULL);
+	if (!venture_tenant_service_scope_allows(scopes, path)) return FALSE;
 	if (g_strcmp0(scopes, "lightsite:schedule")) return TRUE;
 	return htmx_request_get_method(request) == HTMX_METHOD_POST &&
 		(!g_strcmp0(path, "/api/v1/dunning_policy/0/actions/sweep") ||
@@ -1864,7 +1868,7 @@ venture_orgaccess_web_dispatch(VentureAuth *auth, VentureContext *context,
 		actor = venture_auth_authenticate(auth, request);
 		if (actor->authenticated)
 		{
-			if (!schedule_token_route(venture_context_get_database(context), actor, request)) {
+			if (!scoped_token_route(venture_context_get_database(context), actor, request)) {
 				HtmxResponse *response = htmx_response_new();
 				htmx_response_set_status(response, 403);
 				htmx_context_set_response(http, response);

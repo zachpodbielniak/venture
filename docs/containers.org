@@ -247,6 +247,8 @@ state and the AI conversation log, which are smaller but still yours.
 startup; =database.auto_migrate: false= turns that into a deliberate separate
 step with =venture --migrate=.
 
+*A database restart.* VENTURE connects again by itself; until then it answers 503, and =GET /api/v1/ready= is 503 too. The healthcheck keeps asking =/api/v1/health=, which stays 200, so that a database restart does not restart the application as well.
+
 *Monitoring.* =GET /metrics= is off. A Prometheus in another container is
 not on loopback -- a published port arrives from the container network's
 gateway -- so give it a token: =VENTURE_METRICS_ACCESS=token=, and a viewer

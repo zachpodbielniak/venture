@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include <venture.h>
 #include <string.h>
+#include "venture-test-ready-database.h"
 
 #define TYPE_CANNED_PROVIDER (canned_provider_get_type())
 G_DECLARE_FINAL_TYPE(CannedProvider, canned_provider, CANNED, PROVIDER, GObject)
@@ -131,7 +132,7 @@ static void fixture_set_up(Fixture *fixture, gconstpointer unused)
 	fixture->config = venture_config_new();
 	fixture->database = venture_database_new("sqlite://:memory:", &error); g_assert_no_error(error);
 	fixture->context = venture_context_new(fixture->config, fixture->database);
-	g_assert_true(venture_database_migrate(fixture->database, venture_entity_registry_get_default(), &error)); g_assert_no_error(error);
+	g_assert_true(venture_test_database_make_ready(fixture->database, &error)); g_assert_no_error(error);
 }
 
 static void

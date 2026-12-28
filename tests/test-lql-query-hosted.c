@@ -27,6 +27,7 @@
 #include <unistd.h>
 #include "lql/venture-lql.h"
 #include "venture-test-util.h"
+#include "venture-test-ready-database.h"
 
 /* VENTURE #44's query: nested concats of 16 MiB strings, 8 GiB at the end. */
 #define QUERY_44 \
@@ -232,7 +233,7 @@ workspace_setup(
 	uri = g_strconcat("sqlite://", w->directory, "/venture.db", NULL);
 	w->db = venture_database_new(uri, &error);
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(w->db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(w->db, &error));
 	g_assert_no_error(error);
 
 	w->service = venture_tenant_service_get(w->db);

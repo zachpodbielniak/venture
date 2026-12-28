@@ -33,6 +33,10 @@ struct _VentureEntityRegistry
 	 * re-registering anything, but every lookup and listing skips it.
 	 */
 	GHashTable *hidden;
+
+	/* How many times what describe_all() answers has changed; see
+	 * venture_entity_registry_get_generation(). */
+	guint64 generation;
 };
 
 enum
@@ -256,6 +260,7 @@ venture_entity_registry_register(
 	                    GSIZE_TO_POINTER(entity_type));
 	g_hash_table_insert(self->prototypes, g_strdup(entity_name),
 	                    g_steal_pointer(&prototype));
+	self->generation++;
 
 	g_signal_emit(self, venture_entity_registry_signals[SIGNAL_TYPE_REGISTERED],
 	              0, entity_name);
@@ -355,6 +360,12 @@ venture_entity_registry_set_type_module(
 	if (!venture_entity_registry_find_any(self, entity_name, &canonical, NULL))
 		return;
 
+	/* The masks are applied again on every settings change; only one that
+	 * moves, hides or shows a type makes a new generation. A module also
+	 * marks its types financial, which their descriptions say. */
+	if (0 != g_strcmp0(g_hash_table_lookup(self->modules, canonical), module_name))
+		self->generation++;
+
 	if (NULL != module_name)
 		g_hash_table_insert(self->modules, g_strdup(canonical),
 		                    g_strdup(module_name));
@@ -362,9 +373,20 @@ venture_entity_registry_set_type_module(
 		g_hash_table_remove(self->modules, canonical);
 
 	if (enabled)
-		g_hash_table_remove(self->hidden, canonical);
-	else
-		g_hash_table_add(self->hidden, g_strdup(canonical));
+	{
+		if (g_hash_table_remove(self->hidden, canonical))
+			self->generation++;
+	}
+	else if (g_hash_table_add(self->hidden, g_strdup(canonical)))
+		self->generation++;
+}
+
+guint64
+venture_entity_registry_get_generation(VentureEntityRegistry *self)
+{
+	g_return_val_if_fail(VENTURE_IS_ENTITY_REGISTRY(self), 0);
+
+	return self->generation;
 }
 
 void

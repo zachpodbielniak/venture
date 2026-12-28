@@ -15,6 +15,7 @@
 #include "db/venture-database-test-private.h"
 #include "core/venture-fiber-private.h"
 #include <glib/gstdio.h>
+#include "venture-test-ready-database.h"
 
 typedef struct
 {
@@ -66,8 +67,7 @@ fixture_set_up(
 
 	fixture->registry = venture_entity_registry_get_default();
 
-	g_assert_true(venture_database_migrate(fixture->database,
-	                                       fixture->registry, &error));
+	g_assert_true(venture_test_database_make_ready(fixture->database, &error));
 	g_assert_no_error(error);
 
 	query = venture_query_new(VENTURE_TYPE_ORGANIZATION);

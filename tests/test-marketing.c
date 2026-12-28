@@ -3,6 +3,7 @@
 #include <string.h>
 #include "venture-test-accounting.h"
 #include "venture-test-util.h"
+#include "venture-test-ready-database.h"
 #include "db/venture-migrations.h"
 #include <libsoup/soup.h>
 
@@ -25,7 +26,7 @@ static void test_evidence_guard(void)
 		"organization-id", (gint64)1, "email", "reader@example.test",
 		"purpose", "marketing", "source", "Forged import", "evidence-key", "forged", NULL);
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	g_assert_no_error(error);
 	g_assert_false(venture_database_save(db, consent, NULL, &error));
 	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
@@ -81,7 +82,7 @@ static void setup(Fixture *f, gconstpointer data)
 		f->db = venture_database_new(f->uri, &error);
 	} else f->db = venture_test_accounting_database(&error);
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(f->db, venture_entity_registry_get_default(), &error)); g_assert_no_error(error);
+	g_assert_true(venture_test_database_make_ready(f->db, &error)); g_assert_no_error(error);
 	f->service = venture_marketing_service_get(f->db);
 	f->mailer = venture_log_mailer_new(); f->outbox = venture_mail_outbox_new(f->db, VENTURE_MAILER(f->mailer));
 	f->contact = contact(f, "Alice", " Alice@Example.test ");

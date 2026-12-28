@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #include "venture-test-util.h"
+#include "venture-test-ready-database.h"
 
 #define KEY_VARIABLE "VENTURE_TEST_MFA_KEY"
 #define SESSION_VARIABLE "VENTURE_TEST_MFA_SESSION_SECRET"
@@ -67,7 +68,7 @@ fixture_set_up(Fixture *fixture, gconstpointer user_data)
 
 	fixture->database = venture_database_new("sqlite://:memory:", &error);
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(fixture->database, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(fixture->database, &error));
 	g_assert_no_error(error);
 	fixture->context = venture_context_new(fixture->config, fixture->database);
 	fixture->auth = venture_auth_new(fixture->context);

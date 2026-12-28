@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include <venture.h>
 #include "venture-test-util.h"
+#include "venture-test-ready-database.h"
 #include <libsoup/soup.h>
 #include <glib/gstdio.h>
 #include <string.h>
@@ -38,7 +39,7 @@ static void setup(Fixture *f, gconstpointer unused)
 	g_assert_no_error(error);
 	f->context = venture_context_new(f->config, f->db);
 	g_object_set(venture_sequence_service_get(f->db), "base-url", "https://example.test", NULL);
-	g_assert_true(venture_database_migrate(f->db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(f->db, &error));
 	g_assert_no_error(error);
 	f->mailer = venture_log_mailer_new();
 	venture_context_set_mailer(f->context, VENTURE_MAILER(f->mailer));

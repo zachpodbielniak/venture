@@ -3,6 +3,7 @@
 #include <libsoup/soup.h>
 #include <string.h>
 #include "venture-test-util.h"
+#include "venture-test-ready-database.h"
 
 /* These records must reach every generated CRUD surface. */
 static void
@@ -49,7 +50,7 @@ test_report(void)
 	g_assert_no_error(error);
 	g_object_set(config, "state-dir", state, NULL);
 	context = venture_context_new(config, db);
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	g_assert_no_error(error);
 	report = venture_report_registry_lookup(venture_context_get_report_registry(context), "competitor_win_loss");
 	g_assert_nonnull(report);
@@ -150,7 +151,7 @@ test_link_validation(void)
 	g_assert_no_error(error);
 	g_object_set(config, "state-dir", state, NULL);
 	context = venture_context_new(config, db);
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	g_assert_no_error(error);
 	rival = record(db, "competitor", "Example Rival");
 	deal = record(db, "deal", "Example Deal");
@@ -195,7 +196,7 @@ setup(Fixture *f, gconstpointer unused)
 	f->db = venture_database_new("sqlite://:memory:", &error);
 	g_assert_no_error(error);
 	f->context = venture_context_new(f->config, f->db);
-	g_assert_true(venture_database_migrate(f->db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(f->db, &error));
 	g_assert_no_error(error);
 }
 
