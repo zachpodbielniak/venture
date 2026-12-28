@@ -599,7 +599,10 @@ TEST_RESULTS_DIR := $(OUTDIR)/test-results
 # name:parts, at most 8. A binary that alone would hold up the end of a
 # parallel run is run as that many processes, each with every Nth case; the
 # `test` recipe checks that together they ran each case once.
-TEST_PARTS :=
+TEST_PARTS := test-arbitrage-scan:2 test-auth:3 test-backup-schedule:3 \
+	test-books-import-qbo:2 test-external-books:2 test-headline-metrics:2 \
+	test-hosted-billing:2 test-migrations:8 test-query-abandoned:2 \
+	test-ready-database:2 test-receivables:2 test-stripe:4
 SPLIT_TESTS := $(foreach p,$(TEST_PARTS),$(firstword $(subst :, ,$(p))))
 part_count = $(patsubst $(1):%,%,$(filter $(1):%,$(TEST_PARTS)))
 part_numbers = $(wordlist 1,$(call part_count,$(1)),1 2 3 4 5 6 7 8)
