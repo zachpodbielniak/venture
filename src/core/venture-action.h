@@ -107,6 +107,16 @@ VentureEntity *venture_action_registry_perform(VentureActionRegistry *self,
  */
 gboolean venture_action_validate_parameters(VentureAction *self, GHashTable *params, GError **error);
 /**
+ * venture_action_registry_get_n_actions:
+ * @self: registry
+ *
+ * Actions are only ever added, so what was built from their descriptions
+ * is current for as long as this stays the same.
+ *
+ * Returns: how many actions are registered
+ */
+guint venture_action_registry_get_n_actions(VentureActionRegistry *self);
+/**
  * venture_action_registry_describe:
  * @self: registry
  * @type_name: registered type

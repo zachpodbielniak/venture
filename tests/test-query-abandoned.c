@@ -16,10 +16,20 @@
  * Two more cases say where the last one breaks: the same request with a
  * token already used this minute, and beside the same read made by a GET.
  *
- * "Soon" is BOUND_FACTOR times the slowest of CONTROL_REQUESTS token
- * requests timed in the same process with no query running, and the whole
- * read must take READ_FACTOR bounds or the case is skipped: a slow machine
- * moves the bound with it. Every case drains the query before it ends. The
+ * For a request, "soon" is BOUND_FACTOR times the slowest of
+ * CONTROL_REQUESTS token requests timed in the same process with no query
+ * running, and the whole read must take READ_FACTOR bounds or the case is
+ * skipped: a slow machine moves the bound with it.
+ *
+ * For the query's own work it is a WORK_FACTOR-th of what the whole read
+ * costs, both in processor time: letting go takes a twentieth, and a read
+ * nobody stops takes a third. A query given up stops within a
+ * millisecond; what is left is letting go of the rows it had read, which
+ * grows with their number and has nothing to do with how long a token
+ * request takes -- and by the clock it also grows with whatever else the
+ * machine is doing, which failed the case now and then (VENTURE #1065).
+ *
+ * Every case drains the query before it ends. The
  * long read is a count of the whole log, with query.max_rows raised to let
  * it through; the one entry asked for is a query of its own.
  */
@@ -27,6 +37,7 @@
 #include <venture.h>
 #include <libsoup/soup.h>
 #include <string.h>
+#include <time.h>
 #include "db/venture-database-context-private.h"
 #include "db/venture-database-test-private.h"
 #include "web/venture-web-query-private.h"
@@ -37,6 +48,7 @@
 #define CONTROL_REQUESTS (5)
 #define BOUND_FACTOR (40)
 #define READ_FACTOR (3)
+#define WORK_FACTOR (8)
 #define WAIT_LIMIT_S (300)
 #define LONG_TIMEOUT_MS (300000)
 #define SHORT_TIMEOUT_MS (200)
@@ -63,6 +75,7 @@ typedef struct
 	gchar			*used_secret;		/* used this minute: nothing to save */
 	gint64			 bound_us;
 	gint64			 read_us;
+	gint64			 read_cpu_us;
 } Fixture;
 
 typedef struct
@@ -90,6 +103,16 @@ static gint64
 elapsed_ms(gint64 since_us, gint64 until_us)
 {
 	return (until_us - since_us) / G_TIME_SPAN_MILLISECOND;
+}
+
+/* The processor time this process has used, on every thread. */
+static gint64
+cpu_now_us(void)
+{
+	struct timespec used;
+
+	g_assert_cmpint(clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &used), ==, 0);
+	return (gint64)used.tv_sec * G_TIME_SPAN_SECOND + used.tv_nsec / 1000;
 }
 
 /* --- Requests --------------------------------------------------------------- */
@@ -293,6 +316,7 @@ fixture_measure_controls(Fixture *f)
 {
 	Exchange query;
 	gint64 slowest = 0;
+	gint64 cpu_from;
 	guint i;
 
 	for (i = 0; i < CONTROL_REQUESTS; i++)
@@ -304,14 +328,17 @@ fixture_measure_controls(Fixture *f)
 	}
 	f->bound_us = BOUND_FACTOR * slowest;
 
+	cpu_from = cpu_now_us();
 	exchange_start(f, &query, "POST", "/api/v1/query", f->query_secret, QUERY_BODY);
 	exchange_wait(&query);
 	f->read_us = query.answered_at - query.started_at;
 	exchange_clear(&query);
 	(void)wait_database_quiet();
+	f->read_cpu_us = cpu_now_us() - cpu_from;
 	g_test_message("control: slowest token request %" G_GINT64_FORMAT " ms, so the bound is %"
-	               G_GINT64_FORMAT " ms; the whole query %" G_GINT64_FORMAT " ms",
-	               elapsed_ms(0, slowest), elapsed_ms(0, f->bound_us), elapsed_ms(0, f->read_us));
+	               G_GINT64_FORMAT " ms; the whole query %" G_GINT64_FORMAT " ms, %" G_GINT64_FORMAT
+	               " ms of processor time", elapsed_ms(0, slowest), elapsed_ms(0, f->bound_us),
+	               elapsed_ms(0, f->read_us), elapsed_ms(0, f->read_cpu_us));
 }
 
 static void
@@ -411,40 +438,66 @@ check_within_bound(Fixture *f, const gchar *what, gint64 took_us)
 
 /* --- The query's work ends --------------------------------------------------- */
 
+/*
+ * The read can have used no more processor time than @ran_us by the time it
+ * is given up (its walk keeps one core busy), so run to its end it would use
+ * at least the rest. FALSE, and the case skipped, unless that rest is
+ * clearly over the WORK_FACTOR-th that check_work_ended() allows.
+ */
+static gboolean
+rest_of_read_would_show(Fixture *f, gint64 ran_us)
+{
+	gint64 needed_us = 2 * MAX(ran_us, G_TIME_SPAN_SECOND / 2);
+
+	if (f->read_cpu_us >= needed_us)
+		return TRUE;
+	g_test_skip_printf("the whole query uses %" G_GINT64_FORMAT " ms of processor time here and this "
+	                   "case needs %" G_GINT64_FORMAT " ms: raise AUDIT_ROWS",
+	                   elapsed_ms(0, f->read_cpu_us), elapsed_ms(0, needed_us));
+	return FALSE;
+}
+
+/* Waits for the query's work to end, and holds what it used since
+ * @cpu_from to a WORK_FACTOR-th of the whole read's. */
+static void
+check_work_ended(Fixture *f, const gchar *what, gint64 cpu_from)
+{
+	(void)wait_database_quiet();
+	check_within(f->read_cpu_us / WORK_FACTOR, what, cpu_now_us() - cpu_from);
+}
+
 static void
 test_work_ends_when_client_leaves(Fixture *f, gconstpointer data)
 {
 	g_autoptr(GSocketConnection) client = NULL;
-	gint64 left_at;
 
 	(void)data;
-	if (!read_is_long_enough(f, READ_FACTOR * f->bound_us))
+	if (!rest_of_read_would_show(f, 0))
 		return;
 	client = query_client_start(f);
 	wait_audit_read_started();
 	g_assert_true(g_io_stream_close(G_IO_STREAM(client), NULL, NULL));
-	left_at = g_get_monotonic_time();
-	check_within_bound(f, "the query's database work, after its client left,",
-	                   wait_database_quiet() - left_at);
+	check_work_ended(f, "the query's work after its client left, in processor time,", cpu_now_us());
 }
 
 static void
 test_work_ends_at_deadline(Fixture *f, gconstpointer data)
 {
 	g_autoptr(GSocketConnection) client = NULL;
+	const gint64 allowed_us = (SHORT_TIMEOUT_MS + DEADLINE_GRACE_MS) * G_TIME_SPAN_MILLISECOND;
 	gint64 deadline_at;
 
 	(void)data;
-	if (!read_is_long_enough(f, READ_FACTOR * f->bound_us +
-	                            (SHORT_TIMEOUT_MS + DEADLINE_GRACE_MS) * G_TIME_SPAN_MILLISECOND))
+	if (!rest_of_read_would_show(f, allowed_us))
 		return;
 	g_object_set(f->config, "query-timeout-ms", (gint64)SHORT_TIMEOUT_MS, NULL);
 	client = query_client_start(f);
 	wait_audit_read_started();
-	deadline_at = g_get_monotonic_time() +
-		(SHORT_TIMEOUT_MS + DEADLINE_GRACE_MS) * G_TIME_SPAN_MILLISECOND;
-	check_within_bound(f, "the query's database work, after its deadline,",
-	                   wait_database_quiet() - deadline_at);
+	deadline_at = g_get_monotonic_time() + allowed_us;
+	while (g_get_monotonic_time() < deadline_at)
+		if (!g_main_context_iteration(NULL, FALSE))
+			g_usleep(500);
+	check_work_ended(f, "the query's work after its deadline, in processor time,", cpu_now_us());
 }
 
 /* --- Everybody else is answered ---------------------------------------------- */

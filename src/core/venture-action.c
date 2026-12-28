@@ -284,15 +284,29 @@ venture_action_registry_lookup(VentureActionRegistry *self, const gchar *type_na
 GPtrArray *
 venture_action_registry_list_for_type(VentureActionRegistry *self, const gchar *type_name)
 {
+	VentureEntityRegistry *types = venture_entity_registry_get_default();
 	GPtrArray *result = g_ptr_array_new();
+	GType type = venture_entity_registry_lookup(types, type_name);
 	guint i;
+
+	/* One pass. A name is taken once per type, so what lookup() would
+	 * find under each action's own name is that action; asking it for
+	 * every action made the whole schema cubic in what is registered. */
+	if (!type) return result;
 	for (i = 0; i < self->actions->len; i++)
 	{
 		VentureAction *action = g_ptr_array_index(self->actions, i);
-		if (venture_action_registry_lookup(self, type_name, action->name) == action)
+		if (type == venture_entity_registry_lookup(types, action->type_name))
 			g_ptr_array_add(result, action);
 	}
 	return result;
+}
+guint
+venture_action_registry_get_n_actions(VentureActionRegistry *self)
+{
+	g_return_val_if_fail(VENTURE_IS_ACTION_REGISTRY(self), 0);
+
+	return self->actions->len;
 }
 gboolean
 venture_action_registry_allowed(VentureActionRegistry *self, VentureAction *action,

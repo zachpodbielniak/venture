@@ -478,12 +478,13 @@ settle(Fixture *fixture)
 }
 
 static gint64
-create_source(
+create_source_full(
 	Fixture		*fixture,
 	const gchar	*name,
 	const gchar	*provider,
 	const gchar	*settings,
-	const gchar	*schedule
+	const gchar	*schedule,
+	gboolean	 enabled
 ){
 	g_autoptr(VentureDataSource) source = NULL;
 	g_autoptr(GError) error = NULL;
@@ -491,11 +492,24 @@ create_source(
 	source = venture_data_source_new();
 	venture_entity_set_organization_id(VENTURE_ENTITY(source), fixture->org);
 	g_object_set(source, "name", name, "provider", provider, "settings", settings,
-	             "schedule", schedule, "currency", "USD", NULL);
+	             "schedule", schedule, "currency", "USD", "enabled", enabled, NULL);
 	if (!venture_database_save(fixture->database, VENTURE_ENTITY(source), NULL, &error))
 		g_error("%s: %s", name, error->message);
 
 	return venture_entity_get_id(VENTURE_ENTITY(source));
+}
+
+/* A source that is on: the worker has it from the moment this returns, and
+ * syncs a scheduled one at once, whatever the test does next. */
+static gint64
+create_source(
+	Fixture		*fixture,
+	const gchar	*name,
+	const gchar	*provider,
+	const gchar	*settings,
+	const gchar	*schedule
+){
+	return create_source_full(fixture, name, provider, settings, schedule, TRUE);
 }
 
 static VentureEntity *
@@ -3951,7 +3965,9 @@ test_feeds_closed_store_waits_its_turn(
 	Fixture		*fixture,
 	gconstpointer	 user_data
 ){
+	g_autoptr(VentureEntity) source = NULL;
 	g_autoptr(VentureEntity) run = NULL;
+	g_autoptr(GError) error = NULL;
 	g_autofree gchar *dir = NULL;
 	g_autofree gchar *path = NULL;
 	g_autofree gchar *settings = NULL;
@@ -3959,9 +3975,12 @@ test_feeds_closed_store_waits_its_turn(
 
 	(void)user_data;
 
+	/* Off until its store is spoilt: an hourly source that is on is synced
+	 * as soon as it is saved, and on a busy machine the worker had made a
+	 * good store before the bad file was written (VENTURE #1066). */
 	scripted_add(&fixture->http, "/ok.json", 200, auction_body);
 	settings = http_settings(fixture, "/ok.json", "units: [realm]\n");
-	id = create_source(fixture, "Shut", "http_json", settings, "hourly");
+	id = create_source_full(fixture, "Shut", "http_json", settings, "hourly", FALSE);
 
 	/* A store that is somebody else's file is refused before anything. */
 	dir = source_store_dir(fixture, id);
@@ -3969,8 +3988,13 @@ test_feeds_closed_store_waits_its_turn(
 	path = g_build_filename(dir, "store.db", NULL);
 	g_assert_true(g_file_set_contents(path, "this is not a database, whatever its name says", -1, NULL));
 
+	source = get_source(fixture, id);
+	g_object_set(source, "enabled", TRUE, NULL);
+	g_assert_true(venture_database_save(fixture->database, source, NULL, &error));
+	g_assert_no_error(error);
+
 	venture_feeds_service_refresh(service_of(fixture));
-	g_assert_true(wait_for_runs(fixture, id, 1, 20));
+	g_assert_true(wait_for_runs(fixture, id, 1, 60));
 	run = latest_run(fixture, id);
 	g_assert_cmpint(run_status(run), ==, VENTURE_DATA_SOURCE_RUN_STATUS_FAILED);
 

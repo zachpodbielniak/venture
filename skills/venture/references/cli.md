@@ -183,6 +183,8 @@ to `VENTURE_SERVER`); `--server` is fine. Its tools (`venture_schema`,
 needs `--apply-writes`), `venture_quote`, `venture_invoice` (send needs
 `--apply-writes`), `venture_bill`, plus `venture_TYPE_ACTION` for every
 action the schema offers) are generated from `/api/v1/schema` at startup.
+The schema is kept in `~/.cache/venture/` per server and asked about by its
+`ETag` each start; deleting the file costs one download.
 
 **Writes are staged** (`?stage=1`) unless started with `--apply-writes`;
 the tool answers with the confirmation id and the routes that decide it,

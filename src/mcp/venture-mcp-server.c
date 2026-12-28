@@ -61,6 +61,9 @@ struct _VentureMcpServer
 	SoupSession		*session;
 	VentureMcpCatalog	*catalog;
 
+	/* Where the schema is kept between runs, or NULL: nowhere. */
+	gchar			*schema_cache_dir;
+
 	VentureMcpTransportFunc	 transport;
 	gpointer		 transport_data;
 	GDestroyNotify		 transport_notify;
@@ -96,6 +99,7 @@ venture_mcp_server_finalize(GObject *object)
 
 	g_clear_object(&self->session);
 	g_clear_object(&self->catalog);
+	g_clear_pointer(&self->schema_cache_dir, g_free);
 
 	G_OBJECT_CLASS(venture_mcp_server_parent_class)->finalize(object);
 }
@@ -230,6 +234,17 @@ venture_mcp_server_set_server_name(
 }
 
 void
+venture_mcp_server_set_schema_cache_dir(
+	VentureMcpServer	*self,
+	const gchar		*directory
+){
+	g_return_if_fail(VENTURE_IS_MCP_SERVER(self));
+
+	g_free(self->schema_cache_dir);
+	self->schema_cache_dir = g_strdup(directory);
+}
+
+void
 venture_mcp_server_set_stage_writes(
 	VentureMcpServer	*self,
 	gboolean		 stage_writes
@@ -259,6 +274,8 @@ venture_mcp_server_get_catalog(VentureMcpServer *self)
 
 /*
  * The built-in transport. Used unless a caller injected another one.
+ * @if_none_match (nullable) is sent as that header, and @out_etag
+ * (optional) receives the answer's entity tag.
  */
 static gchar *
 venture_mcp_server_http(
@@ -266,8 +283,10 @@ venture_mcp_server_http(
 	const gchar		 *method,
 	const gchar		 *path,
 	JsonNode		 *body,
+	const gchar		 *if_none_match,
 	guint			 *out_status,
 	gchar			**out_content_type,
+	gchar			**out_etag,
 	GError			**error
 ){
 	g_autoptr(SoupMessage) message = NULL;
@@ -291,6 +310,10 @@ venture_mcp_server_http(
 	authorization = g_strconcat("Bearer ", self->token, NULL);
 	soup_message_headers_append(soup_message_get_request_headers(message),
 	                            "Authorization", authorization);
+
+	if (NULL != if_none_match)
+		soup_message_headers_append(soup_message_get_request_headers(message),
+		                            "If-None-Match", if_none_match);
 
 	if (NULL != body)
 	{
@@ -324,6 +347,15 @@ venture_mcp_server_http(
 			soup_message_get_response_headers(message), "Content-Type");
 		*out_content_type = g_strdup(content_type);
 	}
+
+	if (NULL != out_etag)
+		*out_etag = g_strdup(soup_message_headers_get_one(
+			soup_message_get_response_headers(message), "ETag"));
+
+	/* An empty body -- a 304 has none -- is "", not the NULL that says the
+	 * request failed. */
+	if (0 == g_bytes_get_size(response))
+		return g_strdup("");
 
 	return g_strndup(g_bytes_get_data(response, NULL),
 	                 g_bytes_get_size(response));
@@ -427,8 +459,8 @@ venture_mcp_server_request_text(
 	}
 	else
 	{
-		text = venture_mcp_server_http(self, method, path, body, &status,
-		                               &content_type, error);
+		text = venture_mcp_server_http(self, method, path, body, NULL, &status,
+		                               &content_type, NULL, error);
 	}
 
 	if (NULL == text)
@@ -482,6 +514,140 @@ venture_mcp_server_request(
 
 /* --- The catalog --------------------------------------------------------- */
 
+#define VENTURE_MCP_SCHEMA_PATH "/api/v1/schema"
+
+/*
+ * The file one server's schema is kept in. Named by a digest of the
+ * server's address: an address is not a file name, and two servers must
+ * never answer for each other.
+ */
+static gchar *
+venture_mcp_schema_cache_path(VentureMcpServer *self)
+{
+	g_autofree gchar *digest = NULL;
+	g_autofree gchar *name = NULL;
+
+	digest = g_compute_checksum_for_string(G_CHECKSUM_SHA256, self->base_url, -1);
+	name = g_strconcat("schema-", digest, ".json", NULL);
+
+	return g_build_filename(self->schema_cache_dir, name, NULL);
+}
+
+/*
+ * Reads the kept schema: its entity tag on the first line, the answer's
+ * bytes after it. Anything unreadable is as good as nothing kept.
+ *
+ * Returns: (transfer full) (nullable): the schema, with @out_etag set
+ */
+static JsonNode *
+venture_mcp_schema_cache_read(
+	const gchar	 *path,
+	gchar		**out_etag
+){
+	g_autofree gchar *text = NULL;
+	JsonNode *schema;
+	gchar *body;
+
+	if (!g_file_get_contents(path, &text, NULL, NULL))
+		return NULL;
+
+	body = strchr(text, '\n');
+
+	if (NULL == body || body == text)
+		return NULL;
+
+	*body++ = '\0';
+	schema = venture_json_parse(body, NULL);
+
+	if (NULL != schema)
+		*out_etag = g_strdup(text);
+
+	return schema;
+}
+
+/*
+ * Keeps @text for the next start. Replaced whole, never in place, because
+ * several agents start at once; and a failure -- a full disk, a read-only
+ * home -- costs only the next start's download, so it is not reported.
+ */
+static void
+venture_mcp_schema_cache_write(
+	VentureMcpServer	*self,
+	const gchar		*path,
+	const gchar		*etag,
+	const gchar		*text
+){
+	g_autofree gchar *kept = NULL;
+	g_autoptr(GError) error = NULL;
+
+	kept = g_strconcat(etag, "\n", text, NULL);
+
+	if (0 != g_mkdir_with_parents(self->schema_cache_dir, 0700) ||
+	    !g_file_set_contents_full(path, kept, -1, G_FILE_SET_CONTENTS_CONSISTENT,
+	                              0600, &error))
+		g_debug("The schema was not kept in %s: %s", path,
+		        (NULL != error) ? error->message : "no directory");
+}
+
+/*
+ * GET /api/v1/schema. With a cache directory, the server is asked only
+ * whether the schema kept from the last start is still the one it has: it
+ * is over a megabyte, and a client that starts its MCP servers for each
+ * session asks each time (VENTURE #1059). The question is always asked, so
+ * a wrong token or a stopped server is found out here as before.
+ */
+static JsonNode *
+venture_mcp_server_fetch_schema(
+	VentureMcpServer	 *self,
+	GError			**error
+){
+	g_autoptr(JsonNode) kept = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *kept_etag = NULL;
+	g_autofree gchar *etag = NULL;
+	g_autofree gchar *text = NULL;
+	JsonNode *schema;
+	guint status = 0;
+
+	if (NULL == self->schema_cache_dir || NULL != self->transport)
+		return venture_mcp_server_request(self, "GET", VENTURE_MCP_SCHEMA_PATH,
+		                                  NULL, error);
+
+	path = venture_mcp_schema_cache_path(self);
+	kept = venture_mcp_schema_cache_read(path, &kept_etag);
+	text = venture_mcp_server_http(self, "GET", VENTURE_MCP_SCHEMA_PATH, NULL,
+	                               kept_etag, &status, NULL, &etag, error);
+
+	if (NULL == text)
+		return NULL;
+
+	if (304 == status && NULL != kept)
+		return g_steal_pointer(&kept);
+
+	if (status >= 400)
+	{
+		venture_mcp_error_from_response(status, text, error);
+		return NULL;
+	}
+
+	schema = venture_json_parse(text, NULL);
+
+	if (NULL == schema)
+	{
+		g_set_error_literal(error, VENTURE_ERROR,
+		                    VENTURE_ERROR_SERIALIZATION,
+		                    "The VENTURE server returned something that is "
+		                    "not JSON.");
+		return NULL;
+	}
+
+	/* An older server sends no tag, and then there is nothing to ask with. */
+	if (NULL != etag && '\0' != etag[0])
+		venture_mcp_schema_cache_write(self, path, etag, text);
+
+	return schema;
+}
+
 gboolean
 venture_mcp_server_load_catalog(
 	VentureMcpServer	 *self,
@@ -493,8 +659,7 @@ venture_mcp_server_load_catalog(
 
 	g_return_val_if_fail(VENTURE_IS_MCP_SERVER(self), FALSE);
 
-	schema = venture_mcp_server_request(self, "GET", "/api/v1/schema", NULL,
-	                                    error);
+	schema = venture_mcp_server_fetch_schema(self, error);
 
 	if (NULL == schema)
 		return FALSE;

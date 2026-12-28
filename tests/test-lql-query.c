@@ -1158,8 +1158,28 @@ test_changepoints_max_wrap(
 	"fetch ticket | fields id, xs = split(repeat(\"x,\", 1600), \",\") " \
 	"| expand xs | fields id, z = nap()"
 
+/* The rows QUERY_MANY_NAPS evaluates nap() on when nothing stops it. */
+#define QUERY_MANY_NAPS_ROWS (8005)
+
 /* How long nap() sleeps, on whichever thread evaluates the query. */
 static gulong nap_microseconds = 5000;
+
+/* How many naps were taken since naps_reset(), and when the last began. */
+static gint naps_taken;		/* atomic */
+static gint64 last_nap_at;	/* atomic */
+
+/* Naps after which a nap waits for nap_gate to be cancelled; 0: none does. */
+static gint nap_gate_after;
+static GCancellable *nap_gate;
+
+static void
+naps_reset(void)
+{
+	g_atomic_int_set(&naps_taken, 0);
+	__atomic_store_n(&last_nap_at, 0, __ATOMIC_RELAXED);
+	nap_gate_after = 0;
+	nap_gate = NULL;
+}
 
 /* nap(), slower: the time it takes is nap_microseconds. */
 static LqlValue *
@@ -1172,7 +1192,15 @@ long_nap(
 	(void)user_data;
 	(void)error;
 
+	__atomic_store_n(&last_nap_at, g_get_monotonic_time(), __ATOMIC_RELAXED);
 	g_usleep(nap_microseconds);
+	if (g_atomic_int_add(&naps_taken, 1) + 1 == nap_gate_after)
+	{
+		gint64 limit = g_get_monotonic_time() + 60 * G_TIME_SPAN_SECOND;
+
+		while (!g_cancellable_is_cancelled(nap_gate) && g_get_monotonic_time() < limit)
+			g_usleep(1000);
+	}
 
 	return lql_value_new_int(1);
 }
@@ -1304,7 +1332,14 @@ test_main_loop_responsive(
 /*
  * A query past query.timeout_ms is stopped part-way through, not run to
  * the end: over a second of nap() (QUERY_MANY_NAPS) under a quarter-second
- * limit answers 504 long before the second is up.
+ * limit answers 504 with most of its naps not taken.
+ *
+ * Naps are counted, not timed. How long the answer takes is mostly the
+ * request around the query and the wait for a core, and a limit on it
+ * failed on a busy machine (VENTURE #1067). A nap never takes less than
+ * nap_microseconds, so a quarter-second holds at most 1667 of them however
+ * busy the machine is, and LQL looks at its deadline again within 4096
+ * evaluation steps, several to a row: half the rows is beyond both.
  */
 static void
 test_deadline_stops_the_query(
@@ -1313,24 +1348,28 @@ test_deadline_stops_the_query(
 ){
 	g_autoptr(JsonNode) answer = NULL;
 	gint64 started;
-	gint64 elapsed_ms;
+	gint naps;
 	guint status = 0;
 
 	(void)data;
 
+	naps_reset();
 	nap_microseconds = 150;
 	venture_lql_set_environment_hook(add_long_nap, NULL);
 	g_object_set(f->config, "query-timeout-ms", (gint64)250, NULL);
 
 	started = g_get_monotonic_time();
 	answer = api_query(f, f->admin_secret, QUERY_MANY_NAPS, &status);
-	elapsed_ms = (g_get_monotonic_time() - started) / 1000;
-	g_test_message("answered %u after %" G_GINT64_FORMAT " ms", status, elapsed_ms);
+	naps = g_atomic_int_get(&naps_taken);
+	g_test_message("answered %u after %" G_GINT64_FORMAT " ms; %d of %d naps taken, the last after %"
+	               G_GINT64_FORMAT " ms", status, (g_get_monotonic_time() - started) / 1000,
+	               naps, QUERY_MANY_NAPS_ROWS,
+	               (__atomic_load_n(&last_nap_at, __ATOMIC_RELAXED) - started) / 1000);
 
 	g_assert_cmpuint(status, ==, 504);
 	g_assert_nonnull(strstr(json_object_get_string_member(json_node_get_object(answer), "message"),
 	                        "query.timeout_ms"));
-	g_assert_cmpint(elapsed_ms, <, 800);
+	g_assert_cmpint(naps, <, QUERY_MANY_NAPS_ROWS / 2);
 
 	venture_lql_set_environment_hook(NULL, NULL);
 }
@@ -1390,8 +1429,7 @@ test_cancel_mid_query(
 	VentureAuthPrincipal admin;
 	CancelJob job;
 	GThread *thread;
-	gint64 started;
-	gint64 elapsed_ms;
+	gint naps;
 	gboolean read_one = FALSE;
 
 	(void)data;
@@ -1417,7 +1455,11 @@ test_cancel_mid_query(
 	job.cancellable = g_cancellable_new();
 	job.reads = g_async_queue_new();
 
-	started = g_get_monotonic_time();
+	/* The 100th nap waits for the cancel, so it lands part-way through the
+	 * rows whichever thread the machine runs first. */
+	naps_reset();
+	nap_gate = job.cancellable;
+	nap_gate_after = 100;
 	thread = g_thread_new("test-query", cancel_job_run, &job);
 
 	while (!g_atomic_int_get(&job.finished))
@@ -1429,23 +1471,24 @@ test_cancel_mid_query(
 		{
 			venture_lql_read_perform(read);
 			read_one = TRUE;
-			g_usleep(150000);
-			g_cancellable_cancel(job.cancellable);
 			continue;
 		}
+		if (g_atomic_int_get(&naps_taken) >= nap_gate_after)
+			g_cancellable_cancel(job.cancellable);
 
 		g_main_context_iteration(NULL, FALSE);
 		g_usleep(1000);
 	}
 
 	g_thread_join(thread);
-	elapsed_ms = (g_get_monotonic_time() - started) / 1000;
-	g_test_message("cancelled query answered after %" G_GINT64_FORMAT " ms", elapsed_ms);
+	naps = g_atomic_int_get(&naps_taken);
+	g_test_message("cancelled at nap %d; %d of %d naps taken", nap_gate_after, naps, QUERY_MANY_NAPS_ROWS);
 
 	g_assert_true(read_one);
 	g_assert_null(job.document);
 	g_assert_error(job.error, VENTURE_ERROR, VENTURE_ERROR_TIMEOUT);
-	g_assert_cmpint(elapsed_ms, <, 800);
+	g_assert_cmpint(naps, <, QUERY_MANY_NAPS_ROWS / 2);
+	naps_reset();
 	g_clear_error(&job.error);
 	g_clear_pointer(&job.prepared, venture_lql_prepared_free);
 	g_clear_object(&job.cancellable);
