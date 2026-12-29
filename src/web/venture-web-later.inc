@@ -312,23 +312,17 @@ venture_web_later_done(gpointer data)
 	later->server->request_fibers--;
 	(void)g_object_steal_data(G_OBJECT(later->request), "venture-web-later");
 	/* The route answered with a placeholder of its own -- a read worker's,
-	 * a threaded one: the request is answered when that one is. */
-	if (htmx_response_is_deferred(response) && !htmx_response_is_completed(response))
+	 * a threaded one: the request is answered when that one is. It may
+	 * have been already: the pipeline's steps after the route wait for the
+	 * database with the fiber parked, and the worker does not wait for
+	 * them. The hook then runs at once, with the same answer. */
+	if (htmx_response_is_deferred(response))
 	{
 		VentureWebLaterChain *chain = g_new0(VentureWebLaterChain, 1);
 
 		chain->deferred = g_object_ref(later->deferred);
 		htmx_response_on_complete(response, venture_web_later_chain_complete, chain,
 			venture_web_later_chain_free);
-	}
-	else if (htmx_response_is_deferred(response))
-	{
-		/* Completed inside the route: htmx-glib does not hand its answer
-		 * out again. No route here does this. */
-		g_autoptr(HtmxResponse) failed = venture_web_error_response(NULL);
-
-		g_warning("A route completed its own placeholder before returning it");
-		htmx_response_complete(later->deferred, failed);
 	}
 	else
 		htmx_response_complete(later->deferred, response);

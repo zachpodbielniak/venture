@@ -18,7 +18,9 @@
  *   - an error answer gives the turn back;
  *   - past server.max_request_fibers the server answers 503, Retry-After 1;
  *   - a GET that writes without being declared writing is reported by
- *     strict mode (ticket #140), and a declared one is not.
+ *     strict mode (ticket #140), and a declared one is not;
+ *   - a placeholder that has its answer before the pipeline ends gives it
+ *     to the client.
  *
  * Each case asks from venture_web_later_set_test_hook(), which runs on the
  * request's fiber just before the handler.
@@ -234,6 +236,22 @@ fixture_error_route(HtmxRequest *request, GHashTable *params, gpointer data)
 	return response;
 }
 
+/* Answers with a placeholder that already has its answer: what a worker
+ * leaves that finished before the pipeline did. */
+static HtmxResponse *
+fixture_answered_route(HtmxRequest *request, GHashTable *params, gpointer data)
+{
+	HtmxResponse *placeholder = htmx_response_new_deferred();
+	g_autoptr(HtmxResponse) answer = htmx_response_new_with_content("answered early");
+
+	(void)request;
+	(void)params;
+	(void)data;
+	htmx_response_set_status(answer, 202);
+	htmx_response_complete(placeholder, answer);
+	return placeholder;
+}
+
 static void
 fixture_setup(Fixture *f, gconstpointer data)
 {
@@ -282,6 +300,8 @@ fixture_setup(Fixture *f, gconstpointer data)
 	venture_web_later_declare_writing_get("/fixture/get-writes-declared");
 	venture_web_server_add_classified_route(f->server, HTMX_METHOD_GET, "/fixture/get-writes-declared",
 		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, fixture_get_writes_route, f);
+	venture_web_server_add_classified_route(f->server, HTMX_METHOD_GET, "/fixture/answered-placeholder",
+		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, fixture_answered_route, f);
 	g_assert_true(venture_web_server_start(f->server, &error));
 	g_assert_no_error(error);
 	f->session = soup_session_new_with_options("timeout", 30, NULL);
@@ -578,6 +598,42 @@ test_fiber_cap(Fixture *f, gconstpointer data)
 	g_assert_cmpuint(fixture_call(f, "GET", "/api/v1/health", NULL), ==, 200);
 }
 
+/* An anonymous GET that accepts @accept; the body, and its status. */
+static gchar *
+fixture_get(Fixture *f, const gchar *path, const gchar *accept, guint *status)
+{
+	Call *call = call_start(f->session, venture_web_server_get_base_url(f->server), "GET", path,
+		NULL, NULL, "Accept", accept, NULL);
+	const gchar *bytes;
+	gchar *text;
+	gsize length;
+
+	call_wait(call);
+	*status = call_status(call);
+	bytes = g_bytes_get_data(call->body, &length);
+	text = g_strndup(NULL != bytes ? bytes : "", length);
+	call_free(call);
+	return text;
+}
+
+/*
+ * A placeholder that was answered before the pipeline ended still gives
+ * its client that answer. Breaks if the request is hung only on one that
+ * is still open: a worker faster than the steps after the route would make
+ * a 500 of its own success.
+ */
+static void
+test_answered_placeholder(Fixture *f, gconstpointer data)
+{
+	g_autofree gchar *text = NULL;
+	guint status;
+
+	(void)data;
+	text = fixture_get(f, "/fixture/answered-placeholder", "text/html", &status);
+	g_assert_cmpuint(status, ==, 202);
+	g_assert_cmpstr(text, ==, "answered early");
+}
+
 /* --- Hosted, with a support capability ----------------------------------- */
 
 /*
@@ -715,6 +771,8 @@ main(int argc, char **argv)
 		test_transaction_keeps_turn, fixture_teardown);
 	g_test_add("/request-fibers/cap-answers-503", Fixture, GINT_TO_POINTER(1), fixture_setup,
 		test_fiber_cap, fixture_teardown);
+	g_test_add("/request-fibers/answered-placeholder", Fixture, NULL, fixture_setup,
+		test_answered_placeholder, fixture_teardown);
 	g_test_add_func("/request-fibers/hosted-support-capability", test_hosted_support);
 	return g_test_run();
 }
