@@ -1338,8 +1338,7 @@ venture_web_query_error_response(
 	response = venture_web_json_response(node,
 		(VENTURE_ERROR == error->domain)
 			? venture_error_to_http_status((VentureError)error->code) : 500);
-	g_object_set_data_full(G_OBJECT(response), "venture-error", g_error_copy(error),
-	                       (GDestroyNotify)g_error_free);
+	venture_web_response_set_error(response, error);
 
 	/* Every worker the caller may have is taken (503): when to come back. */
 	if ((VENTURE_ERROR == error->domain) && (VENTURE_ERROR_BUSY == error->code))

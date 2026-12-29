@@ -2,16 +2,35 @@
 /* Included after VentureWebServer is defined. Declaration matching uses the
  * same router and ordering as execution; plugins cannot acquire a declaration
  * merely by registering a callback directly with the underlying router. */
+
+/* What the matched route declared, on the request: the class in the low byte,
+ * the VentureHostedRouteFlags above it. Not the grant itself -- the request is
+ * classified (venture_data_class_declare_resource()) only once admitted. */
+#define VENTURE_WEB_HOSTED_DECLARATION_KEY "venture-hosted-declaration"
+
+/* Written on the request and not on the response: htmx_router_match() returns
+ * a copy of the response, and GObject data is not on the copy. */
 static HtmxResponse *
 venture_web_classification_response(HtmxRequest *request, GHashTable *params, gpointer data)
 {
-	HtmxResponse *response = htmx_response_new();
-	guint declaration = GPOINTER_TO_UINT(data);
-	(void)request;
 	(void)params;
-	venture_data_class_declare_resource(G_OBJECT(response), declaration & 0xff);
-	g_object_set_data(G_OBJECT(response), "venture-hosted-flags", GUINT_TO_POINTER(declaration >> 8));
-	return response;
+	g_object_set_data(G_OBJECT(request), VENTURE_WEB_HOSTED_DECLARATION_KEY, data);
+	return htmx_response_new();
+}
+
+/* The declaration of the route @request matches, 0 for none. Cleared before
+ * the match and taken off after it, so what is read is this match's own: a
+ * request that matches no declared route reads 0, which is
+ * VENTURE_DATA_CLASS_UNKNOWN, and is refused. */
+static guint
+venture_web_hosted_declaration(VentureWebServer *self, HtmxRequest *request, GHashTable **params)
+{
+	g_autoptr(HtmxResponse) matched = NULL;
+	guint declaration;
+	g_object_set_data(G_OBJECT(request), VENTURE_WEB_HOSTED_DECLARATION_KEY, NULL);
+	matched = htmx_router_match(self->classified_routes, request, params);
+	declaration = GPOINTER_TO_UINT(g_object_steal_data(G_OBJECT(request), VENTURE_WEB_HOSTED_DECLARATION_KEY));
+	return NULL != matched ? declaration : 0;
 }
 
 void
@@ -82,12 +101,11 @@ venture_web_hosted_preflight(VentureWebServer *self, HtmxContext *http, VentureT
 {
 	VentureTenantService *service = venture_tenant_service_get(venture_context_get_database(self->context));
 	HtmxRequest *request = htmx_context_get_request(http);
-	g_autoptr(HtmxResponse) declaration = NULL;
 	g_autoptr(GHashTable) params = NULL, cookies = NULL;
 	g_autoptr(VentureAuthPrincipal) actor = NULL;
 	g_autoptr(VentureTenantSupportScope) verified = NULL;
 	VentureDataClass classification;
-	guint flags;
+	guint declaration, flags;
 	gboolean control, write;
 	HtmxMethod method;
 	HtmxResponse *refused;
@@ -95,9 +113,9 @@ venture_web_hosted_preflight(VentureWebServer *self, HtmxContext *http, VentureT
 	SoupServerMessage *message;
 	if (!venture_tenant_service_is_enabled(service)) return TRUE;
 	*support_scope = venture_tenant_service_enter_request(service, NULL, NULL, htmx_request_get_path(request), NULL);
-	declaration = htmx_router_match(self->classified_routes, request, &params);
-	classification = declaration ? venture_data_class_for_resource(G_OBJECT(declaration)) : VENTURE_DATA_CLASS_UNKNOWN;
-	flags = declaration ? GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(declaration), "venture-hosted-flags")) : 0;
+	declaration = venture_web_hosted_declaration(self, request, &params);
+	classification = (VentureDataClass)(declaration & 0xff);
+	flags = declaration >> 8;
 	control = (flags & VENTURE_HOSTED_ROUTE_CONTROL) != 0;
 	method = htmx_request_get_method(request);
 	write = method != HTMX_METHOD_GET && method != HTMX_METHOD_HEAD;

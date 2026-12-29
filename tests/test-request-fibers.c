@@ -19,8 +19,10 @@
  *   - past server.max_request_fibers the server answers 503, Retry-After 1;
  *   - a GET that writes without being declared writing is reported by
  *     strict mode (ticket #140), and a declared one is not;
- *   - a placeholder that has its answer before the pipeline ends gives it
- *     to the client.
+ *   - the error a handler answered with, and no other, becomes the page a
+ *     browser is shown;
+ *   - one placeholder answers one client, also when its answer was there
+ *     before the pipeline ended.
  *
  * Each case asks from venture_web_later_set_test_hook(), which runs on the
  * request's fiber just before the handler.
@@ -176,6 +178,8 @@ typedef struct
 	Probe			 probe;
 	VentureFiber		*tx_parked;	/* /fixture/tx-yield, suspended */
 	gint64			 tx_company;
+	HtmxResponse		*shared;	/* /fixture/shared-placeholder */
+	guint			 shared_calls;
 } Fixture;
 
 /*
@@ -234,6 +238,41 @@ fixture_error_route(HtmxRequest *request, GHashTable *params, gpointer data)
 	response = htmx_response_new_with_content("refused");
 	htmx_response_set_status(response, 422);
 	return response;
+}
+
+/* Refuses an anonymous caller, with the API's error response. */
+static HtmxResponse *
+fixture_refusal_route(HtmxRequest *request, GHashTable *params, gpointer data)
+{
+	Fixture *f = data;
+
+	(void)params;
+	return venture_web_server_require_api(f->server, request, VENTURE_USER_ROLE_VIEWER);
+}
+
+/* Makes the same error response, and answers with something else. */
+static HtmxResponse *
+fixture_recovered_route(HtmxRequest *request, GHashTable *params, gpointer data)
+{
+	Fixture *f = data;
+	g_autoptr(HtmxResponse) refusal = venture_web_server_require_api(f->server, request,
+		VENTURE_USER_ROLE_VIEWER);
+
+	(void)params;
+	g_assert_nonnull(refusal);
+	return htmx_response_new_with_content("recovered");
+}
+
+/* Gives every caller the one placeholder: what no route may do. */
+static HtmxResponse *
+fixture_shared_route(HtmxRequest *request, GHashTable *params, gpointer data)
+{
+	Fixture *f = data;
+
+	(void)request;
+	(void)params;
+	f->shared_calls++;
+	return g_object_ref(f->shared);
 }
 
 /* Answers with a placeholder that already has its answer: what a worker
@@ -300,6 +339,13 @@ fixture_setup(Fixture *f, gconstpointer data)
 	venture_web_later_declare_writing_get("/fixture/get-writes-declared");
 	venture_web_server_add_classified_route(f->server, HTMX_METHOD_GET, "/fixture/get-writes-declared",
 		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, fixture_get_writes_route, f);
+	f->shared = htmx_response_new_deferred();
+	venture_web_server_add_classified_route(f->server, HTMX_METHOD_GET, "/fixture/refusal",
+		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, fixture_refusal_route, f);
+	venture_web_server_add_classified_route(f->server, HTMX_METHOD_GET, "/fixture/recovered",
+		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, fixture_recovered_route, f);
+	venture_web_server_add_classified_route(f->server, HTMX_METHOD_GET, "/fixture/shared-placeholder",
+		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, fixture_shared_route, f);
 	venture_web_server_add_classified_route(f->server, HTMX_METHOD_GET, "/fixture/answered-placeholder",
 		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, fixture_answered_route, f);
 	g_assert_true(venture_web_server_start(f->server, &error));
@@ -316,6 +362,7 @@ fixture_teardown(Fixture *f, gconstpointer data)
 	venture_web_later_set_test_hook(NULL, NULL);
 	g_clear_object(&f->session);
 	venture_web_server_stop(f->server);
+	g_clear_object(&f->shared);
 	g_clear_object(&f->server);
 	g_clear_object(&f->context);
 	g_clear_object(&f->database);
@@ -617,6 +664,70 @@ fixture_get(Fixture *f, const gchar *path, const gchar *accept, guint *status)
 }
 
 /*
+ * The error a handler answered with reaches the end of the pipeline, where
+ * a browser is given a page for it. Breaks if it is left on the handler's
+ * response, which htmx-glib copies without it (a page of JSON), or if it is
+ * taken when an error response is made instead of when it is the answer
+ * (a page that worked is replaced by an error nobody met).
+ */
+static void
+test_error_page(Fixture *f, gconstpointer data)
+{
+	g_autofree gchar *page = NULL, *json = NULL, *recovered = NULL, *again = NULL;
+	guint status;
+
+	(void)data;
+	page = fixture_get(f, "/fixture/refusal", "text/html", &status);
+	g_assert_cmpuint(status, ==, 401);
+	g_assert_nonnull(strstr(page, "class=\"empty error-page\""));
+	g_assert_null(strstr(page, "\"error\":"));
+	json = fixture_get(f, "/fixture/refusal", "application/json", &status);
+	g_assert_cmpuint(status, ==, 401);
+	g_assert_nonnull(strstr(json, "\"message\""));
+	g_assert_null(strstr(json, "error-page"));
+	recovered = fixture_get(f, "/fixture/recovered", "text/html", &status);
+	g_assert_cmpuint(status, ==, 200);
+	g_assert_cmpstr(recovered, ==, "recovered");
+	again = fixture_get(f, "/fixture/refusal", "text/html", &status);
+	g_assert_cmpstr(again, ==, page);
+}
+
+/*
+ * A placeholder a route returns belongs to the first client that gets it.
+ * The second is told 500 at once; the first still gets the answer, and it
+ * alone. Breaks if a request can be hung on another client's placeholder
+ * and so be sent that client's answer.
+ */
+static void
+test_shared_placeholder(Fixture *f, gconstpointer data)
+{
+	g_autoptr(HtmxResponse) answer = htmx_response_new_with_content("for the first client");
+	Call *first, *second;
+	gint64 deadline = g_get_monotonic_time() + 30 * G_TIME_SPAN_SECOND;
+
+	(void)data;
+	first = call_start(f->session, venture_web_server_get_base_url(f->server), "GET",
+		"/fixture/shared-placeholder", NULL, NULL, NULL);
+	while (0 == f->shared_calls && g_get_monotonic_time() < deadline)
+		g_main_context_iteration(NULL, TRUE);
+	g_assert_cmpuint(f->shared_calls, ==, 1);
+	g_test_expect_message(NULL, G_LOG_LEVEL_CRITICAL, "a deferred response was used for a second request*");
+	second = call_start(f->session, venture_web_server_get_base_url(f->server), "GET",
+		"/fixture/shared-placeholder", NULL, NULL, NULL);
+	call_wait(second);
+	g_test_assert_expected_messages();
+	g_assert_cmpuint(call_status(second), ==, 500);
+	g_assert_false(first->done);
+	htmx_response_complete(f->shared, answer);
+	call_wait(first);
+	g_assert_cmpuint(call_status(first), ==, 200);
+	g_assert_cmpmem(g_bytes_get_data(first->body, NULL), g_bytes_get_size(first->body),
+		"for the first client", strlen("for the first client"));
+	call_free(second);
+	call_free(first);
+}
+
+/*
  * A placeholder that was answered before the pipeline ended still gives
  * its client that answer. Breaks if the request is hung only on one that
  * is still open: a worker faster than the steps after the route would make
@@ -771,6 +882,9 @@ main(int argc, char **argv)
 		test_transaction_keeps_turn, fixture_teardown);
 	g_test_add("/request-fibers/cap-answers-503", Fixture, GINT_TO_POINTER(1), fixture_setup,
 		test_fiber_cap, fixture_teardown);
+	g_test_add("/request-fibers/error-page", Fixture, NULL, fixture_setup, test_error_page, fixture_teardown);
+	g_test_add("/request-fibers/shared-placeholder", Fixture, NULL, fixture_setup,
+		test_shared_placeholder, fixture_teardown);
 	g_test_add("/request-fibers/answered-placeholder", Fixture, NULL, fixture_setup,
 		test_answered_placeholder, fixture_teardown);
 	g_test_add_func("/request-fibers/hosted-support-capability", test_hosted_support);

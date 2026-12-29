@@ -536,6 +536,12 @@ do not alter the transport budget of existing connections.
 | =max_request_fibers= | 256 | 1..65536. Requests answered at once: every request runs on a fiber of its own, an 8 MiB stack mapped and committed only as it is used. Past the cap a request is answered =503= with =Retry-After: 1= instead of mapping another. =VENTURE_SERVER_MAX_REQUEST_FIBERS=. See [[file:architecture.org::*Concurrency][Concurrency]] |
 | =stall_warn_ms= | 1000 | 250..600000. Milliseconds the 250 ms main-loop heartbeat may be late before that lateness is one stall, logged once at detection and once when the loop runs again. =VENTURE_SERVER_STALL_WARN_MS=. See [[file:architecture.org::*Main-loop stalls][Main-loop stalls]] |
 
+=max_request_size_mb= is the only limit on the size of a body: htmx-glib's own
+64 MiB cap is switched off. htmx-glib does bound the number of fields: a query
+string or a urlencoded body of more than 10240 fields is answered =413= before
+any route runs, and a multipart body of more than 10240 parts, or with a
+boundary longer than 70 bytes, is refused by the route that reads it.
+
 Invalid limits fail before the server executable opens its database or creates a
 workspace binding. Embedded server construction validates before initializing its
 workspace as well. The receive clock starts when a connection is accepted,

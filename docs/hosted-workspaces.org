@@ -200,8 +200,10 @@ such a field outside explicit operator maintenance.
 Routes register execution and classification together through
 =venture_web_server_add_classified_route()=. A second metadata-only
 =HtmxRouter= uses the same pattern matching and ordering before dispatch. It
-never invokes business handlers. Direct, undeclared plugin router additions
-are refused in hosted mode. Verified Host and Origin checks use the configured
+never invokes business handlers. What it finds is written on the request and
+taken off again by the preflight, because GObject data on a response does not
+survive htmx-glib's copy; a request that comes out with no declaration is
+refused. Direct, undeclared plugin router additions are refused in hosted mode. Verified Host and Origin checks use the configured
 public authority, never a caller-selected organization or a forwarded header.
 The build-only health route remains available to an internal container probe.
 

@@ -55,6 +55,17 @@ void
 venture_web_later_declare_writing_get(const gchar *pattern);
 
 /*
+ * venture_web_later_add_undeclared_route:
+ *
+ * Registers a route with no hosted declaration, which no public function
+ * does: a hosted workspace has to refuse it although the router knows it.
+ * For the test suite only.
+ */
+void
+venture_web_later_add_undeclared_route(VentureWebServer *self, HtmxMethod method,
+	const gchar *pattern, HtmxRouteCallback callback, gpointer user_data);
+
+/*
  * VentureWebLaterCostHook:
  * @request: the request just answered (its response not yet written)
  * @statements: the SQL statements its fiber sent, on any database

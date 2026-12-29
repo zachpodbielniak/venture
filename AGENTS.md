@@ -709,6 +709,16 @@ threads (`server.read_workers`, 4; 0 keeps everything on the main thread).
   bytes. Middleware that reads the response after `next()` must handle a
   deferred one with `htmx_response_on_complete()`, as the metrics
   middleware does.
+- **GObject data on an `HtmxResponse` stops at the route.** htmx-glib 1.2.0
+  gives the pipeline and the completion hooks a copy, and the data is not on
+  it. What a handler has to tell the pipeline goes on the `HtmxRequest`:
+  `venture_web_note_error()` moves an error there, and
+  `venture_web_hosted_declaration()` carries what a route declared, where
+  finding nothing refuses. The keys in `src/forms/` are on records
+  (`form_submission`), not on responses. One placeholder answers one client:
+  make it in the handler, per request
+  (`/request-fibers/shared-placeholder`, `/request-fibers/error-page`,
+  `/tenant/route-declaration`).
 - **Hosted installs and in-memory databases use them too, since #98 step
   5** (`venture_web_parallel_start()`). Every request is a fiber, so a
   support scope and admission travel with it, and an in-memory database is

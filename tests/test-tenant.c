@@ -745,6 +745,105 @@ tenant_suspend_during_response(HtmxRequest *request, GHashTable *params, gpointe
 	return response;
 }
 
+/* Counts its calls and answers 200; the second answers from a placeholder
+ * of its own, completed after the handler returned. */
+static HtmxResponse *
+tenant_declared_handler(HtmxRequest *request, GHashTable *params, gpointer data)
+{
+	guint *calls = data;
+	(void)request; (void)params;
+	(*calls)++;
+	return htmx_response_new_with_content("answered");
+}
+
+static gboolean
+tenant_declared_complete(gpointer data)
+{
+	g_autoptr(HtmxResponse) answer = htmx_response_new_with_content("answered later");
+	htmx_response_complete(data, answer);
+	return G_SOURCE_REMOVE;
+}
+
+static HtmxResponse *
+tenant_declared_later_handler(HtmxRequest *request, GHashTable *params, gpointer data)
+{
+	HtmxResponse *placeholder = htmx_response_new_deferred();
+	guint *calls = data;
+	(void)request; (void)params;
+	(*calls)++;
+	g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, tenant_declared_complete, g_object_ref(placeholder), g_object_unref);
+	return placeholder;
+}
+
+/* What a route declares decides the request, and declaring nothing refuses
+ * it. The declaration has to reach the preflight from the metadata router:
+ * lost on the way, every declared route is refused; guessed, an undeclared
+ * one is served. Each kind is asked directly and with a placeholder, and
+ * more than once, so one request's declaration cannot serve the next. */
+static void
+test_tenant_route_declaration(TenantFixture *f, gconstpointer data)
+{
+	static const gchar *const host = "tenant.example.test";
+	g_autoptr(GError) error = NULL;
+	g_autoptr(VentureContext) context = NULL;
+	g_autoptr(VentureWebServer) server = NULL;
+	g_autoptr(SoupSession) session = soup_session_new();
+	g_autofree gchar *state_dir = g_dir_make_tmp("venture-tenant-declaration-XXXXXX", &error);
+	g_autofree gchar *cookie = NULL;
+	guint port, round, declared = 0, undeclared = 0, control = 0, platform = 0;
+	(void)data;
+	g_assert_no_error(error);
+	g_object_set(f->config, "state-dir", state_dir, "server-bind-address", "127.0.0.1",
+		"server-port", (gint64)0, NULL);
+	context = venture_context_new(f->config, f->database);
+	server = venture_web_server_new(context, &error); g_assert_no_error(error);
+	venture_web_server_add_classified_route(server, HTMX_METHOD_GET, "/fixture/declared",
+		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, tenant_declared_handler, &declared);
+	venture_web_server_add_classified_route(server, HTMX_METHOD_GET, "/fixture/declared-later",
+		VENTURE_DATA_CLASS_TENANT, VENTURE_HOSTED_ROUTE_NONE, tenant_declared_later_handler, &declared);
+	venture_web_server_add_classified_route(server, HTMX_METHOD_GET, "/fixture/control",
+		VENTURE_DATA_CLASS_PERSONAL, VENTURE_HOSTED_ROUTE_CONTROL, tenant_declared_handler, &control);
+	venture_web_server_add_classified_route(server, HTMX_METHOD_GET, "/fixture/platform",
+		VENTURE_DATA_CLASS_PLATFORM, VENTURE_HOSTED_ROUTE_CONTROL, tenant_declared_handler, &platform);
+	venture_web_later_add_undeclared_route(server, HTMX_METHOD_GET, "/fixture/undeclared",
+		tenant_declared_handler, &undeclared);
+	venture_web_later_add_undeclared_route(server, HTMX_METHOD_GET, "/fixture/undeclared-later",
+		tenant_declared_later_handler, &undeclared);
+	/* Declared for reading only: the same path's POST is not. */
+	venture_web_later_add_undeclared_route(server, HTMX_METHOD_POST, "/fixture/declared",
+		tenant_declared_handler, &undeclared);
+	g_assert_true(venture_web_server_start(server, &error)); g_assert_no_error(error);
+	port = venture_web_server_get_port(server);
+	soup_session_set_timeout(session, 15);
+	g_assert_cmpuint(tenant_http(session, port, "POST", "/login", host, NULL,
+		"username=administrator&password=private-initial-password", &cookie), ==, 302);
+	g_assert_nonnull(cookie);
+	for (round = 1; round <= 2; round++)
+	{
+		g_assert_cmpuint(tenant_http(session, port, "GET", "/fixture/declared", host, cookie, NULL, NULL), ==, 200);
+		g_assert_cmpuint(tenant_http(session, port, "GET", "/fixture/undeclared", host, cookie, NULL, NULL), ==, 403);
+		g_assert_cmpuint(tenant_http(session, port, "GET", "/fixture/declared-later", host, cookie, NULL, NULL), ==, 200);
+		g_assert_cmpuint(tenant_http(session, port, "GET", "/fixture/undeclared-later", host, cookie, NULL, NULL), ==, 403);
+		g_assert_cmpuint(tenant_http(session, port, "POST", "/fixture/declared", host, cookie, "", NULL), ==, 403);
+		g_assert_cmpuint(tenant_http(session, port, "GET", "/fixture/platform", host, cookie, NULL, NULL), ==, 403);
+		g_assert_cmpuint(tenant_http(session, port, "GET", "/fixture/control", host, cookie, NULL, NULL), ==, 200);
+		g_assert_cmpuint(declared, ==, 2 * round);
+		g_assert_cmpuint(control, ==, round);
+	}
+	/* The flags travel with the class: suspended, only control answers. */
+	g_assert_true(venture_tenant_service_set_state_operator(f->service, "suspended", "Declared flags fixture", &error));
+	g_assert_no_error(error);
+	g_assert_cmpuint(tenant_http(session, port, "GET", "/fixture/declared", host, cookie, NULL, NULL), ==, 403);
+	g_assert_cmpuint(tenant_http(session, port, "GET", "/fixture/control", host, cookie, NULL, NULL), ==, 200);
+	/* No handler behind a refusal ran. */
+	g_assert_cmpuint(declared, ==, 4);
+	g_assert_cmpuint(undeclared, ==, 0);
+	g_assert_cmpuint(platform, ==, 0);
+	venture_web_server_stop(server);
+	g_clear_object(&server); g_clear_object(&context);
+	venture_test_remove_tree(state_dir);
+}
+
 /* HTTPS authority is pinned even when the gateway reaches the backend over
  * HTTP. An authenticated workspace administrator still cannot reach host
  * settings; suspension preserves only classified control/health surfaces. */
@@ -1129,6 +1228,7 @@ main(int argc, char **argv)
 	g_test_add("/tenant/actions", TenantFixture, NULL, tenant_setup, test_tenant_actions, tenant_teardown);
 	g_test_add("/tenant/host-authority", TenantFixture, NULL, tenant_setup, test_tenant_host_authority, tenant_teardown);
 	g_test_add("/tenant/http", TenantFixture, NULL, tenant_setup, test_tenant_http, tenant_teardown);
+	g_test_add("/tenant/route-declaration", TenantFixture, NULL, tenant_setup, test_tenant_route_declaration, tenant_teardown);
 	g_test_add("/tenant/booking-browser-origin", TenantFixture, NULL, tenant_setup, test_tenant_booking_browser, tenant_teardown);
 	g_test_add("/tenant/booking-owner-by-account", TenantFixture, NULL, tenant_setup, test_tenant_booking_owner_by_account, tenant_teardown);
 	g_test_add("/tenant/http-admission", TenantFixture, NULL, tenant_setup, test_tenant_http_admission, tenant_teardown);

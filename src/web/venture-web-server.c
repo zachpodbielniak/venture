@@ -378,6 +378,40 @@ venture_web_json_response(
 #define VENTURE_WEB_BUSY_RETRY_AFTER "2"
 
 /*
+ * The GError behind an answer, under one key on two objects. A handler
+ * leaves it on the response it returns, because venture_web_error_response()
+ * has no request at hand; only VENTURE's own code before htmx-glib takes the
+ * response may read it there. htmx-glib gives the pipeline a copy, and
+ * GObject data is not on the copy, so venture_web_note_error() moves the
+ * finding to the request, where venture_web_error_for_browser() reads it.
+ */
+#define VENTURE_WEB_ERROR_KEY "venture-error"
+
+static void
+venture_web_response_set_error(HtmxResponse *response, const GError *error)
+{
+	g_object_set_data_full(G_OBJECT(response), VENTURE_WEB_ERROR_KEY,
+		g_error_copy(error), (GDestroyNotify)g_error_free);
+}
+
+/*
+ * Records on @request the error @response was made from, or that it was
+ * made from none. For the response that is about to be the answer, and not
+ * when an error response is made: a handler may make one and answer with
+ * something else. @response is only read, since it may be reused.
+ */
+static void
+venture_web_note_error(HtmxRequest *request, HtmxResponse *response)
+{
+	const GError *error = (NULL != response)
+		? g_object_get_data(G_OBJECT(response), VENTURE_WEB_ERROR_KEY) : NULL;
+
+	g_object_set_data_full(G_OBJECT(request), VENTURE_WEB_ERROR_KEY,
+		(NULL != error) ? g_error_copy(error) : NULL,
+		(NULL != error) ? (GDestroyNotify)g_error_free : NULL);
+}
+
+/*
  * Renders a #GError as the standard JSON error body with the HTTP status the
  * error domain maps to, so every failure looks the same to a client. A
  * VENTURE_ERROR_BUSY refusal (503) says when to come back: Retry-After.
@@ -385,6 +419,7 @@ venture_web_json_response(
 static HtmxResponse *
 venture_web_error_response(const GError *error)
 {
+	g_autoptr(GError) unknown = NULL;
 	g_autoptr(JsonBuilder) builder = NULL;
 	g_autoptr(JsonNode) node = NULL;
 	guint status;
@@ -405,13 +440,11 @@ venture_web_error_response(const GError *error)
 	{
 		HtmxResponse *response = venture_web_json_response(node, status);
 
-		/* Kept on the response so the pipeline can give a person in a
-		 * browser a page instead of this JSON; see
-		 * venture_web_error_for_browser(). */
-		g_object_set_data_full(G_OBJECT(response), "venture-error",
-			(NULL != error) ? g_error_copy(error)
-			                : g_error_new_literal(VENTURE_ERROR, VENTURE_ERROR_FAILED, "Unknown error"),
-			(GDestroyNotify)g_error_free);
+		/* So the pipeline can give a person in a browser a page
+		 * instead of this JSON; see venture_web_error_for_browser(). */
+		if (NULL == error)
+			unknown = g_error_new_literal(VENTURE_ERROR, VENTURE_ERROR_FAILED, "Unknown error");
+		venture_web_response_set_error(response, (NULL != error) ? error : unknown);
 
 		if ((NULL != error) && (VENTURE_ERROR == error->domain) &&
 		    (VENTURE_ERROR_BUSY == error->code))
@@ -5656,7 +5689,7 @@ venture_web_error_for_browser(VentureWebServer *self, HtmxContext *context)
 	g_autoptr(GString) body = NULL;
 	g_autoptr(VentureAuthPrincipal) principal = NULL;
 
-	error = g_object_get_data(G_OBJECT(response), "venture-error");
+	error = g_object_get_data(G_OBJECT(request), VENTURE_WEB_ERROR_KEY);
 	if (NULL == error || NULL == message)
 		return;
 	if (g_str_has_prefix(path, "/api/") || g_str_has_prefix(path, "/hooks/") ||
@@ -5853,6 +5886,7 @@ venture_web_database_away(
 	response = venture_web_error_response(error);
 	htmx_response_set_status(response, 503);
 	htmx_response_add_header(response, "Cache-Control", "no-store");
+	venture_web_note_error(htmx_context_get_request(context), response);
 	htmx_context_set_response(context, response);
 	venture_web_error_for_browser(self, context);
 }
@@ -38444,6 +38478,11 @@ venture_web_server_new(
 	config = htmx_config_new();
 	htmx_config_set_host(config, bind_address);
 	htmx_config_set_port(config, (guint16)port);
+	/* venture_http_limits_install() below bounds the body, by
+	 * server.max_request_size_mb and per route. htmx-glib's own 64 MiB cap
+	 * would refuse what that setting allows, and past both limits each
+	 * would take the connection to refuse it. */
+	htmx_config_set_max_body_size(config, 0);
 
 	self->server = htmx_server_new_with_config(config);
 	venture_http_limits_install(htmx_server_get_soup_server(self->server), venture_context_get_config(context), venture_web_forms_body_limit, self);

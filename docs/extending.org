@@ -417,6 +417,10 @@ The rules:
 - *Routes through =venture_web_server_add_classified_route()=*, never the
   raw router: hosted mode refuses unclassified routes, and the class is
   what tenant isolation reads.
+- *A handler returns a response and nothing beside it.* The pipeline works on
+  a copy, so =g_object_set_data()= on the response is seen by nobody. A
+  response may be reused for many requests; a deferred one
+  (=htmx_response_new_deferred()=) may not, and is made anew for each.
 - *Every route carries its own guard.* =venture_web_server_require_page()=
   sends an anonymous visitor to the login page and refuses a role short of
   the page's with a 403; =venture_web_server_require_api()= answers 401 and

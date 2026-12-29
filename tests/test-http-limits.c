@@ -147,6 +147,9 @@ static void setup(Fixture *f, gconstpointer data)
 		g_autofree gchar *key = g_canonicalize_filename("tests/fixtures/federation/tls-key.pem", NULL);
 		g_object_set(f->config, "server-tls-certificate", cert, "server-tls-private-key", key, NULL);
 	}
+	/* Pointer 4 allows more than any library's default does. */
+	if (data == GINT_TO_POINTER(4))
+		g_object_set(f->config, "server-max-request-size-mb", (gint64)96, "server-max-buffered-request-mb", (gint64)96, NULL);
 	f->database = venture_database_new("sqlite://:memory:", &error); g_assert_no_error(error);
 	g_assert_true(venture_database_migrate(f->database, venture_entity_registry_get_default(), &error)); g_assert_no_error(error);
 	f->context = venture_context_new(f->config, f->database);
@@ -170,6 +173,20 @@ static void test_declared(Fixture *f, gconstpointer data)
 	g_autofree gchar *response = exchange(f, "POST /fixture/write HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1048577\r\nConnection: close\r\n\r\n");
 	(void)data;
 	g_assert_nonnull(strstr(response, " 413 ")); g_assert_cmpuint(f->writes, ==, 0);
+}
+/* server.max_request_size_mb is the one limit on a body. Under it and over
+ * htmx-glib's own default of 64 MiB, the body is waited for (408, none was
+ * sent); over it, VENTURE's refusal is the answer, and the only one. */
+static void test_above_library_default(Fixture *f, gconstpointer data)
+{
+	g_autofree gchar *allowed = exchange(f, "POST /fixture/write HTTP/1.1\r\nHost: localhost\r\nContent-Length: 67108865\r\nConnection: close\r\n\r\n");
+	g_autofree gchar *refused = NULL;
+	(void)data;
+	g_assert_nonnull(strstr(allowed, " 408 "));
+	refused = exchange(f, "POST /fixture/write HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100663297\r\nConnection: close\r\n\r\n");
+	g_assert_true(g_str_has_prefix(refused, "HTTP/1.1 413 Content Too Large\r\n"));
+	g_assert_null(strstr(refused + 1, "HTTP/1.1"));
+	g_assert_cmpuint(f->writes, ==, 0);
 }
 static void test_ordinary(Fixture *f, gconstpointer data)
 {
@@ -522,6 +539,7 @@ int main(int argc, char **argv)
 {
 	g_test_init(&argc, &argv, NULL);
 	g_test_add("/http-limits/declared", Fixture, NULL, setup, test_declared, teardown);
+	g_test_add("/http-limits/above-library-default", Fixture, GINT_TO_POINTER(4), setup, test_above_library_default, teardown);
 	g_test_add("/http-limits/ordinary-chunked", Fixture, NULL, setup, test_ordinary, teardown);
 	g_test_add("/http-limits/chunked-overflow", Fixture, NULL, setup, test_chunked_overflow, teardown);
 	g_test_add("/http-limits/slow-body", Fixture, NULL, setup, test_slow_body, teardown);

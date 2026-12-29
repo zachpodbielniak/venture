@@ -4,7 +4,8 @@
 static HtmxResponse *
 account_request_finish(HtmxResponse *response, const gchar *what)
 {
-	const GError *error = g_object_get_data(G_OBJECT(response), "venture-error");
+	/* The handler's own response, not yet given to htmx-glib. */
+	const GError *error = g_object_get_data(G_OBJECT(response), VENTURE_WEB_ERROR_KEY);
 	if (error != NULL)
 		g_message("%s request failed: cause=%s domain=%s code=%d", what,
 			error->domain == VENTURE_ERROR ? venture_error_get_slug(error->code) : "internal_failure",

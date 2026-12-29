@@ -217,23 +217,16 @@ venture_web_later_current(HtmxRequest *request)
 }
 
 /*
- * The end of the pipeline, as htmx-glib's own router_dispatch() is: the
- * route @context's request matches, or no response for the 404 to give.
- * Runs on the request's fiber.
+ * The end of the pipeline, as it is of htmx-glib's own: the route
+ * @context's request matches, or no response for the 404 to give. Runs on
+ * the request's fiber.
  */
 static void
 venture_web_later_route(HtmxContext *context, gpointer data)
 {
 	VentureWebServer *self = data;
-	HtmxResponse *response;
-	GHashTable *params = NULL;
 
-	response = htmx_router_match(htmx_server_get_router(self->server),
-		htmx_context_get_request(context), &params);
-	if (NULL != params)
-		htmx_context_set_params(context, params);
-	if (NULL != response)
-		htmx_context_set_response(context, response);
+	htmx_router_dispatch(htmx_server_get_router(self->server), context);
 }
 
 /* The fiber: the whole pipeline, the route at its end. */
@@ -428,6 +421,7 @@ venture_web_route_dispatch(HtmxRequest *request, GHashTable *params, gpointer da
 {
 	VentureWebRoute *route = data;
 	VentureWebLater *later = venture_web_later_current(request);
+	HtmxResponse *response;
 
 	if (NULL != later)
 	{
@@ -442,7 +436,11 @@ venture_web_route_dispatch(HtmxRequest *request, GHashTable *params, gpointer da
 	}
 	if (NULL != later_test_hook)
 		later_test_hook(request, later_test_hook_data);
-	return route->callback(request, params, route->user_data);
+	response = route->callback(request, params, route->user_data);
+	/* The last place that has the handler's own object: the pipeline
+	 * gets a copy, without the GObject data. */
+	venture_web_note_error(request, response);
+	return response;
 }
 
 /*
@@ -472,6 +470,16 @@ venture_web_route_add(VentureWebServer *self, HtmxMethod method, const gchar *pa
 	g_ptr_array_add(self->routes, route);
 	htmx_router_add_route(htmx_server_get_router(self->server), method, pattern,
 		venture_web_route_dispatch, route);
+}
+
+void
+venture_web_later_add_undeclared_route(VentureWebServer *self, HtmxMethod method,
+	const gchar *pattern, HtmxRouteCallback callback, gpointer user_data)
+{
+	g_return_if_fail(VENTURE_IS_WEB_SERVER(self));
+	g_return_if_fail(NULL != pattern && NULL != callback);
+
+	venture_web_route_add(self, method, pattern, callback, user_data);
 }
 
 /*
