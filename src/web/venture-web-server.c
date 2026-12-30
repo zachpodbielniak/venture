@@ -576,7 +576,7 @@ venture_web_api_require(
 	if (venture_web_hosted_auth_require(self, request, principal, role, &error))
 		return NULL;
 
-	return venture_web_error_response(g_steal_pointer(&error));
+	return venture_web_error_response(error);
 }
 
 /*
@@ -8814,7 +8814,6 @@ venture_web_ui_list(
 	g_ptr_array_sort_values(specs, venture_field_spec_compare_display_order);
 
 	path = g_strdup_printf("/e/%s", type_name);
-	heading = venture_web_type_label(entity_type, TRUE);
 	views = venture_entity_type_get_list_views(entity_type);
 	view = venture_web_list_active_view(request, views);
 	/* A view the sidebar offers marks its own row. */
@@ -19906,11 +19905,11 @@ venture_web_api_forge_repo_resolve(
 
 	if (!venture_web_hosted_auth_require(self, request, principal,
 	                                     VENTURE_USER_ROLE_VIEWER, &error))
-		return venture_web_error_response(g_steal_pointer(&error));
+		return venture_web_error_response(error);
 
 	if (!venture_web_require_for_type(self, principal, VENTURE_TYPE_FORGE_REPO,
 	                                  VENTURE_USER_ROLE_VIEWER, &error))
-		return venture_web_error_response(g_steal_pointer(&error));
+		return venture_web_error_response(error);
 
 	url = htmx_request_get_query_param(request, "url");
 	wanted = venture_forge_canonical_remote(url);
@@ -19921,7 +19920,7 @@ venture_web_api_forge_repo_resolve(
 		                    "url: give a git remote such as "
 		                    "git@host:owner/repo.git or "
 		                    "https://host/owner/repo");
-		return venture_web_error_response(g_steal_pointer(&error));
+		return venture_web_error_response(error);
 	}
 
 	database = venture_context_get_database(self->context);
@@ -19929,7 +19928,7 @@ venture_web_api_forge_repo_resolve(
 	repos = venture_database_find(database, query, &error);
 
 	if (NULL == repos)
-		return venture_web_error_response(g_steal_pointer(&error));
+		return venture_web_error_response(error);
 
 	for (i = 0; i < repos->len; i++)
 	{
@@ -19993,7 +19992,7 @@ venture_web_api_forge_repo_resolve(
 
 	g_set_error(&error, VENTURE_ERROR, VENTURE_ERROR_NOT_FOUND,
 	            "No repository you can see matches %s", wanted);
-	return venture_web_error_response(g_steal_pointer(&error));
+	return venture_web_error_response(error);
 }
 
 /* --- Who am I ------------------------------------------------------------ */
@@ -20029,7 +20028,7 @@ venture_web_api_whoami(
 
 	if (!venture_web_hosted_auth_require(self, request, principal,
 	                                     VENTURE_USER_ROLE_VIEWER, &error))
-		return venture_web_error_response(g_steal_pointer(&error));
+		return venture_web_error_response(error);
 
 	database = venture_context_get_database(self->context);
 	builder = json_builder_new();

@@ -10384,6 +10384,10 @@ test_auth_sales_routes(ServerFixture *fixture, gconstpointer unused)
 	g_assert_cmpuint(server_fixture_request(fixture, "GET", "/books-import/quickbooks/connect", viewer, NULL, NULL, NULL), !=, SOUP_STATUS_FOUND);
 	g_assert_cmpuint(server_fixture_request(fixture, "GET", "/books-import/quickbooks/callback?state=unknown&code=y&realmId=1", editor, NULL, NULL, NULL), !=, SOUP_STATUS_FOUND);
 	g_assert_cmpuint(server_fixture_request(fixture, "GET", "/books-import/quickbooks/callback?state=unknown&code=y&realmId=1", editor, NULL, NULL, NULL), !=, SOUP_STATUS_OK);
+	/* Refusals from inside the two halves themselves: nothing is set up to
+	 * connect with, and Intuit came back saying no. */
+	g_assert_cmpuint(server_fixture_request(fixture, "GET", "/books-import/quickbooks/connect", editor, NULL, NULL, NULL), !=, SOUP_STATUS_FOUND);
+	g_assert_cmpuint(server_fixture_request(fixture, "GET", "/books-import/quickbooks/callback?error=access_denied", editor, NULL, NULL, NULL), ==, SOUP_STATUS_UNAUTHORIZED);
 }
 
 /* Lane 6, phone and text: every route refuses the anonymous, a viewer can

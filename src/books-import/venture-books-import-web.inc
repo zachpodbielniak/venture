@@ -84,7 +84,7 @@ venture_books_import_qbo_gate(VentureWebServer *self, HtmxRequest *request, Vent
 		return gate;
 	*principal = venture_auth_authenticate(self->auth, request);
 	if (!venture_web_require_for_type(self, *principal, VENTURE_TYPE_BOOKS_IMPORT, VENTURE_USER_ROLE_EDITOR, &error))
-		return venture_web_error_response(g_steal_pointer(&error));
+		return venture_web_error_response(error);
 	return NULL;
 }
 
@@ -129,7 +129,7 @@ venture_books_import_qbo_connect(HtmxRequest *request, GHashTable *params, gpoin
 		venture_web_active_organization(self, request), principal != NULL ? principal->user_id : 0, redirect,
 		htmx_request_get_query_param(request, "start"), htmx_request_get_query_param(request, "export_date"), &error);
 	if (url == NULL)
-		return venture_web_error_response(g_steal_pointer(&error));
+		return venture_web_error_response(error);
 	return venture_web_redirect_to(url);
 }
 
@@ -152,7 +152,7 @@ venture_books_import_qbo_callback(HtmxRequest *request, GHashTable *params, gpoi
 	{
 		g_set_error_literal(&error, VENTURE_ERROR, VENTURE_ERROR_UNAUTHENTICATED,
 			"QuickBooks did not grant access. Nothing was read; connect again when you are ready.");
-		return venture_web_error_response(g_steal_pointer(&error));
+		return venture_web_error_response(error);
 	}
 	venture_auth_to_actor(principal, &actor);
 	redirect = venture_books_import_qbo_redirect(self);
@@ -160,7 +160,7 @@ venture_books_import_qbo_callback(HtmxRequest *request, GHashTable *params, gpoi
 		htmx_request_get_query_param(request, "state"), htmx_request_get_query_param(request, "code"),
 		htmx_request_get_query_param(request, "realmId"), principal != NULL ? principal->user_id : 0, redirect, &actor, &error);
 	if (batch == NULL)
-		return venture_web_error_response(g_steal_pointer(&error));
+		return venture_web_error_response(error);
 	path = g_strdup_printf("/e/books_import/%" G_GINT64_FORMAT, venture_entity_get_id(batch));
 	return venture_web_redirect_to(path);
 }
