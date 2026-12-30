@@ -42,6 +42,7 @@
 #include "lql/venture-lql.h"
 #include "web/venture-web-query-private.h"
 #include "venture-test-util.h"
+#include "venture-test-ready-database.h"
 
 #define TEST_PASSWORD "guards-long-password"
 
@@ -555,7 +556,7 @@ fixture_setup(
 	uri = g_strconcat("sqlite://", f->directory, "/venture.db", NULL);
 	f->db = venture_database_new(uri, &error);
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(f->db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(f->db, &error));
 	g_assert_no_error(error);
 	f->context = venture_context_new(f->config, f->db);
 	f->org = venture_context_get_default_organization_id(f->context);
@@ -1258,7 +1259,7 @@ workspace_setup(
 	uri = g_strconcat("sqlite://", w->directory, "/venture.db", NULL);
 	w->db = venture_database_new(uri, &error);
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(w->db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(w->db, &error));
 	g_assert_no_error(error);
 
 	/* Room for a full waiting line: 3 running, 8 waiting and the ones

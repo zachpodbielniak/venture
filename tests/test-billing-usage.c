@@ -3,6 +3,7 @@
 #include <venture.h>
 #include <string.h>
 #include "venture-test-util.h"
+#include "venture-test-ready-database.h"
 
 /*
  * Usage-based pricing: a metered plan price charges for the units a
@@ -80,7 +81,7 @@ setup(Fixture *f, gconstpointer data)
 	(void)data;
 	f->db = venture_database_new("sqlite://:memory:", &error);
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(f->db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(f->db, &error));
 	g_assert_no_error(error);
 	f->org = 1;
 	company = record(f, "company");

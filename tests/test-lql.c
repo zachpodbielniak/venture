@@ -30,6 +30,7 @@
 #include "lql/venture-lql.h"
 #include "venture-test-util.h"
 #include "venture-test-member.h"
+#include "venture-test-ready-database.h"
 
 /* 2026-11-15T12:00:00Z: every query's now(), so periods are known. */
 #define TEST_NOW_USEC (G_GINT64_CONSTANT(1794744000) * G_USEC_PER_SEC)
@@ -194,7 +195,7 @@ fixture_setup(
 		venture_config_set_module_enabled(f->config, disabled_module, FALSE);
 
 	f->db = venture_database_new("sqlite://:memory:", NULL);
-	g_assert_true(venture_database_migrate(f->db, venture_entity_registry_get_default(), NULL));
+	g_assert_true(venture_test_database_make_ready(f->db, NULL));
 	f->context = venture_context_new(f->config, f->db);
 	f->org = venture_context_get_default_organization_id(f->context);
 	f->tickets = g_array_new(FALSE, FALSE, sizeof(gint64));

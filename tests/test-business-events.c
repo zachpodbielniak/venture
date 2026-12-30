@@ -3,6 +3,7 @@
 #include <libsoup/soup.h>
 #include <string.h>
 #include "venture-test-util.h"
+#include "venture-test-ready-database.h"
 
 static void
 test_lead_atomic_event(void)
@@ -21,7 +22,7 @@ test_lead_atomic_event(void)
 
 	g_assert_no_error(error);
 	context = venture_context_new(config, database);
-	g_assert_true(venture_database_migrate(database, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(database, &error));
 	g_assert_no_error(error);
 	organization = venture_context_get_default_organization_id(context);
 	lead = g_object_new(VENTURE_TYPE_LEAD, "organization-id", organization,
@@ -61,7 +62,7 @@ test_outbox_failure_rolls_back(void)
 	gint64 organization;
 	g_assert_no_error(error);
 	context = venture_context_new(config, database);
-	g_assert_true(venture_database_migrate(database, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(database, &error));
 	g_assert_no_error(error);
 	organization = venture_context_get_default_organization_id(context);
 	g_assert_true(venture_database_execute(database,
@@ -206,7 +207,7 @@ test_retry_keeps_delivery(void)
 	gint64 organization;
 	g_assert_no_error(error);
 	context = venture_context_new(config, database);
-	g_assert_true(venture_database_migrate(database, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(database, &error));
 	g_assert_no_error(error);
 	organization = venture_context_get_default_organization_id(context);
 	soup_server_add_handler(endpoint, "/", receive_event, &receiver, NULL);
@@ -343,7 +344,7 @@ test_http_replay(void)
 	g_object_set(config, "state-dir", directory, "server-bind-address", bind,
 		"server-port", (gint64)0, "security-require-auth", FALSE, NULL);
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(database, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(database, &error));
 	context = venture_context_new(config, database);
 	organization = venture_context_get_default_organization_id(context);
 	lead = g_object_new(VENTURE_TYPE_LEAD, "organization-id", organization, "name", "Private inquiry", NULL);
@@ -393,7 +394,7 @@ test_organization_access(void)
 	VentureAuthPrincipal principal;
 	gint64 organization;
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(database, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(database, &error));
 	context = venture_context_new(config, database);
 	organization = venture_context_get_default_organization_id(context);
 	other = g_object_new(VENTURE_TYPE_ORGANIZATION, "name", "Other organization", "slug", "other", "active", TRUE, NULL);
@@ -454,7 +455,7 @@ test_paused_hooks_do_not_starve(void)
 	guint i;
 	gboolean delivered = FALSE;
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(database, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(database, &error));
 	context = venture_context_new(config, database);
 	organization = venture_context_get_default_organization_id(context);
 	soup_server_add_handler(endpoint, "/", receive_event, &receiver, NULL);
@@ -562,7 +563,7 @@ test_booking_hook_body(void)
 	receiver.secret = secret;
 	cancel_receiver.secret = secret;
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(database, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(database, &error));
 	context = venture_context_new(config, database);
 	organization = venture_context_get_default_organization_id(context);
 	soup_server_add_handler(endpoint, "/", receive_event, &receiver, NULL);

@@ -581,18 +581,35 @@ pod-modules: $(OUTDIR)/$(LIB_STATIC) $(POD_MODULE_SOS)
 #
 # test-prep makes the run's TMPDIR and records its path in the results
 # directory, because every per-binary recipe is its own shell and must find
-# the same one. Each binary writes pass or fail to its .result file and its
+# the same one. In it, ready-databases/ holds the migrated databases that the
+# binaries copy instead of migrating (tests/venture-test-ready-database.h):
+# one directory for each run, so an image never meets a later build.
+# Each binary writes pass or fail to its .result file and its
 # TAP and stderr to its .log; FORCE reruns every binary on every `make test`
 # and overwrites both. A failure does not stop make, so one red binary never
 # hides the rest. The `test` recipe then reads the results, prints the log of
-# every failure, and only on a green suite runs the litter check, the version
-# check and the demo scripts -- serially, after every binary is done.
+# every failure, and only on a green suite runs the litter check. The version
+# check and the demo scripts need no server and no binary, so they are results
+# like the others and run beside them.
 #
 # The PostgreSQL tests share one database, and some drop its public schema, so
 # when one of the PostgreSQL variables is set they hold a flock while they run
 # and never overlap each other. On SQLite there is nothing to share and no lock.
 TEST_RESULTS_DIR := $(OUTDIR)/test-results
-TEST_RESULTS := $(patsubst tests/%.c,$(TEST_RESULTS_DIR)/%.result,$(TEST_SRCS))
+# name:parts, at most 8. A binary that alone would hold up the end of a
+# parallel run is run as that many processes, each with every Nth case; the
+# `test` recipe checks that together they ran each case once.
+TEST_PARTS := test-arbitrage-scan:2 test-auth:3 test-backup-schedule:3 \
+	test-books-import-qbo:2 test-external-books:2 test-headline-metrics:2 \
+	test-hosted-billing:2 test-migrations:8 test-query-abandoned:2 \
+	test-ready-database:2 test-receivables:2 test-stripe:4
+SPLIT_TESTS := $(foreach p,$(TEST_PARTS),$(firstword $(subst :, ,$(p))))
+part_count = $(patsubst $(1):%,%,$(filter $(1):%,$(TEST_PARTS)))
+part_numbers = $(wordlist 1,$(call part_count,$(1)),1 2 3 4 5 6 7 8)
+part_results = $(foreach k,$(call part_numbers,$(1)),$(TEST_RESULTS_DIR)/$(1).part-$(k)-of-$(call part_count,$(1)).result)
+TEST_RESULTS := $(foreach t,$(patsubst tests/%.c,%,$(TEST_SRCS)),$(if $(filter $(t),$(SPLIT_TESTS)),$(call part_results,$(t)),$(TEST_RESULTS_DIR)/$(t).result))
+TEST_SCRIPTS := demo-foreground demo-clock demo-market demo-accounts check-iso8601-allow
+SCRIPT_RESULTS := $(patsubst %,$(TEST_RESULTS_DIR)/%.result,$(TEST_SCRIPTS) check-iso8601-allow-self-test check-versions)
 # `env -u G_MESSAGES_DEBUG`: with it set in the caller's shell, every child
 # a test spawns prints GLib and libdex debug lines into its stdout, and the
 # tests that read venturectl's JSON from that stdout fail (VENTURE #650).
@@ -613,23 +630,48 @@ test-prep:
 	@echo "Running test suite ($(BUILD_TYPE))..."
 	@mkdir -p $(TEST_RESULTS_DIR)
 	@TMPDIR=$$(mktemp -d /tmp/venture-run-XXXXXX); export TMPDIR; \
+	mkdir "$$TMPDIR/ready-databases"; \
 	echo "$$TMPDIR" > $(TEST_RESULTS_DIR)/tmpdir; \
 	bash $(TOOLSDIR)/venture-test-litter.sh snapshot $(OUTDIR)/test-litter
 
-$(TEST_RESULTS_DIR)/%.result: $(OUTDIR)/tests/% plugins test-prep FORCE
+# $(1): the test's name, $(2): the command that runs it
+define RUN_TEST
 	@TMPDIR=$$(cat $(TEST_RESULTS_DIR)/tmpdir); export TMPDIR; \
 	lock=; \
-	case " $(TEST_SERIAL) " in *" $* "*) lock="flock $(TEST_RESULTS_DIR)/postgres.lock";; esac; \
-	if $(TEST_ENV) $$lock $< --tap > $(TEST_RESULTS_DIR)/$*.log 2>&1; then \
-		echo "  PASS $*"; echo pass > $@; \
+	case " $(TEST_SERIAL) " in *" $(1) "*) lock="flock $(TEST_RESULTS_DIR)/postgres.lock";; esac; \
+	if $(TEST_ENV) VENTURE_TEST_READY_DIRECTORY="$$TMPDIR/ready-databases" \
+		$$lock $(2) > $(@:.result=.log) 2>&1; then \
+		echo "  PASS $(basename $(notdir $@))"; echo pass > $@; \
 	else \
-		echo "  FAIL $*"; echo fail > $@; \
+		echo "  FAIL $(basename $(notdir $@))"; echo fail > $@; \
 	fi
+endef
 
-test: $(TEST_RESULTS)
+$(TEST_RESULTS_DIR)/%.result: $(OUTDIR)/tests/% plugins test-prep FORCE
+	$(call RUN_TEST,$*,$< --tap)
+
+# $(1): the test's name, $(2): the part, $(3): how many parts it has
+define TEST_PART_RULE
+$(TEST_RESULTS_DIR)/$(1).part-$(2)-of-$(3).result: $(OUTDIR)/tests/$(1) plugins test-prep FORCE
+	$$(call RUN_TEST,$(1),bash $(TOOLSDIR)/venture-test-part.sh run $$< $(2) $(3))
+endef
+$(foreach t,$(SPLIT_TESTS),$(foreach k,$(call part_numbers,$(t)),\
+	$(eval $(call TEST_PART_RULE,$(t),$(k),$(call part_count,$(t))))))
+
+$(TEST_RESULTS_DIR)/check-versions.result: $(TOOLSDIR)/check-versions.sh test-prep FORCE
+	$(call RUN_TEST,check-versions,bash $<)
+
+$(TEST_RESULTS_DIR)/check-iso8601-allow-self-test.result: tests/check-iso8601-allow.sh test-prep FORCE
+	$(call RUN_TEST,check-iso8601-allow,bash $< --self-test)
+
+$(patsubst %,$(TEST_RESULTS_DIR)/%.result,$(TEST_SCRIPTS)): $(TEST_RESULTS_DIR)/%.result: tests/%.sh test-prep FORCE
+	$(call RUN_TEST,$*,bash $<)
+
+test: $(TEST_RESULTS) $(SCRIPT_RESULTS)
 	@TMPDIR=$$(cat $(TEST_RESULTS_DIR)/tmpdir); export TMPDIR; \
-	total=$$(cat $(TEST_RESULTS) | wc -l); \
-	failed=$$(grep -l '^fail$$' $(TEST_RESULTS) || true); \
+	rm -rf "$$TMPDIR/ready-databases"; \
+	total=$$(cat $(TEST_RESULTS) $(SCRIPT_RESULTS) | wc -l); \
+	failed=$$(grep -l '^fail$$' $(TEST_RESULTS) $(SCRIPT_RESULTS) || true); \
 	echo ""; \
 	if [ -n "$$failed" ]; then \
 		for r in $$failed; do \
@@ -637,21 +679,15 @@ test: $(TEST_RESULTS)
 			sed 's/^/      /' "$${r%.result}.log"; \
 		done; \
 		echo ""; \
-		echo "$$(echo "$$failed" | wc -l) of $$total test binaries failed"; \
+		echo "$$(echo "$$failed" | wc -l) of $$total test runs failed"; \
 		echo "logs are under $(TEST_RESULTS_DIR)"; \
 		echo "fixtures from this run are under $$TMPDIR"; \
 		exit 1; \
 	fi; \
+	$(foreach t,$(SPLIT_TESTS),bash $(TOOLSDIR)/venture-test-part.sh check $(OUTDIR)/tests/$(t) $(patsubst %.result,%.log,$(call part_results,$(t))) || exit 1;) \
 	bash $(TOOLSDIR)/venture-test-litter.sh check $(OUTDIR)/test-litter || exit 1; \
-	bash $(TOOLSDIR)/check-versions.sh || exit 1; \
-	bash tests/demo-foreground.sh || exit 1; \
-	bash tests/demo-clock.sh || exit 1; \
-	bash tests/demo-market.sh || exit 1; \
-	bash tests/demo-accounts.sh || exit 1; \
-	bash tests/check-iso8601-allow.sh --self-test || exit 1; \
-	bash tests/check-iso8601-allow.sh || exit 1; \
 	rmdir "$$TMPDIR" 2>/dev/null || true; \
-	echo "All $$total test binaries passed"
+	echo "All $(words $(TEST_SRCS)) test binaries passed"
 
 # ---------------------------------------------------------------------------
 # Kernel checks: the Tallow kernels prove and test themselves

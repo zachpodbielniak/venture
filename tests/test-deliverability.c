@@ -9,6 +9,7 @@
 #include "venture-test-util.h"
 #include <libsoup/soup.h>
 #include "venture-test-held.h"
+#include "venture-test-ready-database.h"
 
 #define FIXTURE(name) VENTURE_TEST_FIXTURES "/deliverability/" name
 #define SECRET "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -113,7 +114,7 @@ static void setup(Fixture *f, gconstpointer data)
 	(void)data;
 	f->db = venture_test_accounting_database(&error);
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(f->db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(f->db, &error));
 	g_assert_no_error(error);
 	for (i = 0; i < sizeof bytes; i++) bytes[i] = (guint8)(i * 7 + 3);
 	key = g_bytes_new(bytes, sizeof bytes);
@@ -1173,7 +1174,7 @@ test_held_dns(void)
 	uri = g_strdup_printf("sqlite://%s/venture.db", directory);
 	db = venture_database_new(uri, &error);
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	g_assert_no_error(error);
 	context = venture_context_new(config, db);
 	org = venture_context_get_default_organization_id(context);

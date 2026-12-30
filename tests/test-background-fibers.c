@@ -16,6 +16,7 @@
 #include "core/venture-fiber-private.h"
 #include "db/venture-database-test-private.h"
 #include "venture-test-util.h"
+#include "venture-test-ready-database.h"
 
 /* Short enough for several ticks in a test, long enough to be a timer. */
 #define TEST_SYNC_MS (10u)
@@ -67,7 +68,7 @@ test_timer_tick_runs_on_a_fiber(void)
 	g_assert_no_error(error);
 	g_object_set(config, "federation-enabled", TRUE, "federation-sync-interval", (gint64)0, NULL);
 	context = venture_context_new(config, database);
-	g_assert_true(venture_database_migrate(database, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(database, &error));
 	g_assert_no_error(error);
 	g_assert_true(venture_context_module_enabled(context, "federation"));
 
@@ -159,7 +160,7 @@ test_completion_writes_on_a_fiber(void)
 
 	g_assert_no_error(error);
 	context = venture_context_new(config, database);
-	g_assert_true(venture_database_migrate(database, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(database, &error));
 	g_assert_no_error(error);
 	organization = venture_context_get_default_organization_id(context);
 	venture_config_set_module_enabled(config, "webhooks", TRUE);

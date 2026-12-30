@@ -86,7 +86,7 @@ port=9
 start_server
 
 waited=0
-while [[ ! -s "${stub}/child-ppid" && ${waited} -lt 50 ]]
+while [[ ! -s "${stub}/child-ppid" && ${waited} -lt 600 ]]
 do
     sleep 0.05
     waited=$((waited + 1))

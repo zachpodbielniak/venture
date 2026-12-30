@@ -4,6 +4,7 @@
 #include <string.h>
 #include "venture-test-util.h"
 #include "venture-test-accounting.h"
+#include "venture-test-ready-database.h"
 
 typedef struct
 {
@@ -30,7 +31,7 @@ setup(Fixture *f, gconstpointer unused)
 	f->config = venture_config_new();
 	f->db = venture_test_accounting_database(&error);
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(f->db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(f->db, &error));
 	g_assert_no_error(error);
 	f->context = venture_context_new(f->config, f->db);
 	f->org = venture_context_get_default_organization_id(f->context);
@@ -233,7 +234,7 @@ web_setup(WebFixture *f, gconstpointer unused)
 		"security-require-auth", f->require_auth, NULL);
 	f->base.db = venture_test_accounting_database(&error);
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(f->base.db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(f->base.db, &error));
 	g_assert_no_error(error);
 	f->base.context = venture_context_new(f->base.config, f->base.db);
 	f->base.org = venture_context_get_default_organization_id(f->base.context);

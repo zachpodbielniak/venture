@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include <venture.h>
 #include "venture-test-accounting.h"
+#include "venture-test-ready-database.h"
 
 typedef struct {
 	GObject parent_instance;
@@ -138,7 +139,7 @@ static void test_organization_selection(void)
 	g_autoptr(GBytes) key = g_bytes_new_static("01234567890123456789012345678901", 32);
 	gint64 org, other_org, connection_id = 0, version = 0;
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	g_object_set(organization, "name", "Mail owner", NULL);
 	g_assert_true(venture_database_save(db, VENTURE_ENTITY(organization), NULL, &error));
 	org = venture_entity_get_id(VENTURE_ENTITY(organization));
@@ -317,7 +318,7 @@ static void test_outbox_binding(gconstpointer data)
 	BoundMailer *mailer = g_object_new(bound_mailer_get_type(), NULL);
 	gint64 org, id;
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	g_object_set(organization, "name", "Mail delivery", NULL);
 	g_assert_true(venture_database_save(db, VENTURE_ENTITY(organization), NULL, &error));
 	org = venture_entity_get_id(VENTURE_ENTITY(organization));
@@ -380,7 +381,7 @@ static void test_selected_delivery(void)
 	g_autofree gchar *state = NULL;
 	gint64 org, id;
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	g_object_set(organization, "name", "Test mail", NULL);
 	g_assert_true(venture_database_save(db, VENTURE_ENTITY(organization), NULL, &error));
 	org = venture_entity_get_id(VENTURE_ENTITY(organization));
@@ -437,7 +438,7 @@ static void test_real_smtp_isolation(void)
 	g_assert_true(g_ascii_string_to_signed(port_text, 10, 1, 65535, &port, &error));
 	db = venture_test_accounting_database(&error);
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	g_object_set(a, "name", "SMTP A", NULL);
 	g_object_set(b, "name", "SMTP B", NULL);
 	g_assert_true(venture_database_save(db, VENTURE_ENTITY(a), NULL, &error));

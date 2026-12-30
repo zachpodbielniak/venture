@@ -5,6 +5,7 @@
 #include <unistd.h>
 #include "venture-test-accounting.h"
 #include "venture-test-util.h"
+#include "venture-test-ready-database.h"
 
 typedef struct { gboolean done; GBytes *body; GError *error; } Reply;
 static void received(GObject *source, GAsyncResult *result, gpointer data)
@@ -102,7 +103,7 @@ static void identity_http(void)
 	g_object_set(config, "hosted-enabled", TRUE, "hosted-workspace-id", "8f062b79-1d2b-4d7f-99e5-bd3bf588e05a",
 		"hosted-origin", origin, "security-password-iterations", (gint64)2000,
 		"state-dir", directory, "server-bind-address", "127.0.0.1", "server-port", (gint64)0, NULL);
-	ok = venture_database_migrate(db, venture_entity_registry_get_default(), &error);
+	ok = venture_test_database_make_ready(db, &error);
 	g_assert_no_error(error); g_assert_true(ok);
 	service = venture_tenant_service_get(db);
 	g_assert_true(venture_tenant_service_configure(service, config, &error)); g_assert_no_error(error);
@@ -333,7 +334,7 @@ static void member_mint_http(void)
 	g_object_set(config, "hosted-enabled", TRUE, "hosted-workspace-id", "8f062b79-1d2b-4d7f-99e5-bd3bf588e05a",
 		"hosted-origin", "http://127.0.0.1:8443", "security-password-iterations", (gint64)2000,
 		"state-dir", directory, "server-bind-address", "127.0.0.1", "server-port", (gint64)0, NULL);
-	ok = venture_database_migrate(db, venture_entity_registry_get_default(), &error);
+	ok = venture_test_database_make_ready(db, &error);
 	g_assert_no_error(error); g_assert_true(ok);
 	service = venture_tenant_service_get(db);
 	g_assert_true(venture_tenant_service_configure(service, config, &error)); g_assert_no_error(error);
@@ -499,7 +500,7 @@ static void owner_edits_own_organization_http(void)
 	g_object_set(config, "hosted-enabled", TRUE, "hosted-workspace-id", "8f062b79-1d2b-4d7f-99e5-bd3bf588e05a",
 		"hosted-origin", "http://127.0.0.1:8443", "security-password-iterations", (gint64)2000,
 		"state-dir", directory, "server-bind-address", "127.0.0.1", "server-port", (gint64)0, NULL);
-	ok = venture_database_migrate(db, venture_entity_registry_get_default(), &error);
+	ok = venture_test_database_make_ready(db, &error);
 	g_assert_no_error(error); g_assert_true(ok);
 	service = venture_tenant_service_get(db);
 	g_assert_true(venture_tenant_service_configure(service, config, &error)); g_assert_no_error(error);
@@ -617,7 +618,7 @@ static void default_organization_is_workspace_wide(void)
 	g_object_set(config, "hosted-enabled", TRUE, "hosted-workspace-id", "8f062b79-1d2b-4d7f-99e5-bd3bf588e05a",
 		"hosted-origin", "http://127.0.0.1:8443", "security-password-iterations", (gint64)2000,
 		"state-dir", directory, NULL);
-	ok = venture_database_migrate(db, venture_entity_registry_get_default(), &error);
+	ok = venture_test_database_make_ready(db, &error);
 	g_assert_no_error(error); g_assert_true(ok);
 	service = venture_tenant_service_get(db);
 	g_assert_true(venture_tenant_service_configure(service, config, &error)); g_assert_no_error(error);

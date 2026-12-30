@@ -37,6 +37,7 @@
 #include "web/venture-web-later-private.h"
 #include "venture-test-accounting.h"
 #include "venture-test-util.h"
+#include "venture-test-ready-database.h"
 
 #define HOSTED_ORIGIN "https://tenant.example.test"
 #define HOSTED_HOST "tenant.example.test"
@@ -310,7 +311,7 @@ fixture_setup(Fixture *f, gconstpointer data)
 		g_object_set(f->config, "server-max-request-fibers", max_fibers, NULL);
 	f->database = venture_database_new(uri, &error);
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(f->database, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(f->database, &error));
 	g_assert_no_error(error);
 	f->context = venture_context_new(f->config, f->database);
 
@@ -774,7 +775,7 @@ test_hosted_support(void)
 	Call *call;
 
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(database, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(database, &error));
 	g_assert_no_error(error);
 	g_object_set(config, "hosted-enabled", TRUE, "hosted-workspace-id", "5b1f2c7e-3a7d-4f6e-9c1a-2d4e8f0a6b13",
 		"hosted-origin", HOSTED_ORIGIN, "security-password-iterations", (gint64)2000,

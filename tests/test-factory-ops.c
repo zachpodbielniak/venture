@@ -24,6 +24,7 @@
 
 #include <glib.h>
 #include <string.h>
+#include "venture-test-ready-database.h"
 
 /*
  * A moment some days or hours from now. venture_time_now() is transfer
@@ -205,8 +206,7 @@ fixture_set_up(
 
 	fixture->context = venture_context_new(fixture->config, fixture->database);
 
-	g_assert_true(venture_database_migrate(fixture->database,
-		venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(fixture->database, &error));
 	g_assert_no_error(error);
 
 	forge = venture_forge_new();

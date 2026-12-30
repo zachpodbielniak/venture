@@ -3,6 +3,7 @@
 #include <string.h>
 #include "venture-test-util.h"
 #include "venture-test-member.h"
+#include "venture-test-ready-database.h"
 
 /* A complete export must not require the operator to discover that a
  * supported vendor has no mapping for one of its ordinary CRM modules. */
@@ -170,7 +171,7 @@ test_complete_export(gconstpointer data)
 	g_object_set(config, "state-dir", dir, NULL);
 	db = venture_database_new("sqlite://:memory:", &error);
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	g_assert_no_error(error);
 	context = venture_context_new(config, db);
 	org = venture_context_get_default_organization_id(context);
@@ -461,7 +462,7 @@ test_accounting_match(void)
 	g_assert_no_error(error);
 	g_object_set(config, "state-dir", dir, NULL);
 	db = venture_database_new("sqlite://:memory:", &error); g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error)); g_assert_no_error(error);
+	g_assert_true(venture_test_database_make_ready(db, &error)); g_assert_no_error(error);
 	context = venture_context_new(config, db); org = venture_context_get_default_organization_id(context);
 	g_assert_true(json_parser_load_from_data(books_parser, books, -1, &error)); g_assert_no_error(error);
 	cutover = venture_cutover_service_preview(venture_cutover_service_get(db), org,

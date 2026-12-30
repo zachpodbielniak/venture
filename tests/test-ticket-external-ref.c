@@ -17,6 +17,7 @@
 #include <venture.h>
 
 #include <glib.h>
+#include "venture-test-ready-database.h"
 
 typedef struct
 {
@@ -51,8 +52,7 @@ fixture_set_up(
 	fixture->config = venture_config_new();
 	fixture->database = venture_database_new("sqlite://:memory:", &error);
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(fixture->database,
-		venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(fixture->database, &error));
 	g_assert_no_error(error);
 
 	fixture->context = venture_context_new(fixture->config, fixture->database);

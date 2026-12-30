@@ -42,6 +42,7 @@
 #include "db/venture-database-test-private.h"
 #include "web/venture-web-query-private.h"
 #include "venture-test-util.h"
+#include "venture-test-ready-database.h"
 
 #define AUDIT_ROWS "80000"
 #define CONTROL_REQUESTS (5)
@@ -359,7 +360,7 @@ fixture_setup(Fixture *f, gconstpointer data)
 	uri = g_strconcat("sqlite://", f->directory, "/venture.db", NULL);
 	f->db = venture_database_new(uri, &error);
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(f->db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(f->db, &error));
 	g_assert_no_error(error);
 	f->context = venture_context_new(f->config, f->db);
 

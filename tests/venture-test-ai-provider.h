@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #pragma once
 #include "venture-test-util.h"
+#include "venture-test-ready-database.h"
 #include <sqlite3.h>
 
 typedef struct {
@@ -71,7 +72,7 @@ static void ai_fixture_setup(AiFixture *f, gconstpointer data)
 	f->directory = g_dir_make_tmp("venture-ai-provider-XXXXXX", &error); g_assert_no_error(error);
 	g_object_set(f->config, "state-dir", f->directory, "ai-enabled", TRUE, "ai-allow-loopback", TRUE, NULL);
 	f->context = venture_context_new(f->config, f->database);
-	g_assert_true(venture_database_migrate(f->database, venture_entity_registry_get_default(), &error)); g_assert_no_error(error);
+	g_assert_true(venture_test_database_make_ready(f->database, &error)); g_assert_no_error(error);
 	f->service = venture_ai_provider_service_get(f->database);
 	g_assert_true(venture_integration_service_set_key(venture_integration_service_get(f->database), key, &error)); g_assert_no_error(error);
 	first = g_object_new(VENTURE_TYPE_ORGANIZATION, "name", "First business", "slug", "ai-first", "active", TRUE, NULL);

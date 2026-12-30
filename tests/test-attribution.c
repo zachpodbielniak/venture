@@ -4,6 +4,7 @@
 #include <libsoup/soup.h>
 #include "venture-test-accounting.h"
 #include "venture-test-util.h"
+#include "venture-test-ready-database.h"
 #include "db/venture-migrations.h"
 
 /* Every surface must discover the same owned site and retained evidence. */
@@ -23,7 +24,7 @@ static void test_evidence_guard(void)
 	g_autoptr(VentureEntity) visitor = g_object_new(VENTURE_TYPE_ATTRIBUTION_VISITOR,
 		"organization-id", (gint64)1, "token-hash", "forged-consent", NULL);
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(database, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(database, &error));
 	g_assert_no_error(error);
 	g_assert_false(venture_database_save(database, visitor, NULL, &error));
 	g_assert_error(error, VENTURE_ERROR, VENTURE_ERROR_VALIDATION);
@@ -54,7 +55,7 @@ static void setup(Fixture *f, gconstpointer data)
 		f->db = venture_database_new(f->uri, &error);
 	} else f->db = venture_test_accounting_database(&error);
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(f->db, venture_entity_registry_get_default(), &error)); g_assert_no_error(error);
+	g_assert_true(venture_test_database_make_ready(f->db, &error)); g_assert_no_error(error);
 	f->service = venture_attribution_service_get(f->db); f->now = venture_time_now();
 	f->form = g_object_new(VENTURE_TYPE_LEAD_FORM, "organization-id", (gint64)1,
 		"name", "Site inquiry", "active", TRUE, "honeypot", "company_fax", NULL); persist(f, f->form);

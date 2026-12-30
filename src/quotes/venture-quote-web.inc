@@ -174,6 +174,10 @@ quote_public(HtmxRequest *request, GHashTable *params, gpointer data)
 		g_autoptr(JsonNode) body = htmx_request_get_json(request, NULL);
 		const gchar *by = htmx_request_get_form_value(request, "accepted_by");
 		VentureActor actor;
+		/* A second press or a reload of the answer: they did accept it. The
+		 * route holds the writer turn, so a press sent at the same moment
+		 * reads what the first one recorded. */
+		if (state == VENTURE_QUOTE_ACCEPTED) return quote_accepted_page(self, quote);
 		if (body != NULL && JSON_NODE_HOLDS_OBJECT(body))
 			by = venture_json_object_get_string(json_node_get_object(body), "accepted_by", "");
 		actor.kind = VENTURE_ACTOR_KIND_USER;

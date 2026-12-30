@@ -17,6 +17,7 @@
 #include <string.h>
 #include "venture-test-accounting.h"
 #include "venture-test-util.h"
+#include "venture-test-ready-database.h"
 #include "core/venture-fiber-private.h"
 #include "web/venture-web-later-private.h"
 
@@ -136,7 +137,7 @@ setup(Fixture *f, gconstpointer data)
 	g_object_set(f->config, "hosted-enabled", TRUE, "hosted-workspace-id", WORKSPACE, "hosted-origin", ORIGIN,
 		"security-password-iterations", (gint64)2000, "state-dir", f->directory,
 		"server-bind-address", loopback, "server-port", (gint64)0, NULL);
-	g_assert_true(venture_database_migrate(f->db, venture_entity_registry_get_default(), &error)); g_assert_no_error(error);
+	g_assert_true(venture_test_database_make_ready(f->db, &error)); g_assert_no_error(error);
 	f->service = venture_tenant_service_get(f->db);
 	g_assert_true(venture_tenant_service_configure(f->service, f->config, &error)); g_assert_no_error(error);
 	g_assert_true(venture_tenant_service_initialize(f->service, &error)); g_assert_no_error(error);

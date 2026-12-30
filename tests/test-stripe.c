@@ -5,6 +5,7 @@
 #include <libsoup/soup.h>
 #include "venture-test-util.h"
 #include "venture-test-accounting.h"
+#include "venture-test-ready-database.h"
 #include "db/venture-migrations.h"
 #include "core/venture-fiber-private.h"
 #include "stripe/venture-stripe-transport-private.h"
@@ -52,8 +53,7 @@ set_up(Fixture *f, gconstpointer data)
 	else
 		f->database = venture_test_accounting_database(&error);
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(f->database,
-		venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(f->database, &error));
 	g_assert_no_error(error);
 	f->context = venture_context_new(f->config, f->database);
 	f->organization_id = venture_context_get_default_organization_id(f->context);
@@ -357,7 +357,7 @@ test_missing_key(void)
 	g_unsetenv("VENTURE_STRIPE_SECRET_KEY");
 	db = venture_database_new("sqlite://:memory:", &error);
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	g_assert_no_error(error);
 	service = venture_stripe_service_new(db, 1, NULL, &error);
 	g_assert_null(service);

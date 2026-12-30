@@ -11,6 +11,7 @@
 #include "venture-test-held.h"
 #include "core/venture-fiber-private.h"
 #include "venture-test-util.h"
+#include "venture-test-ready-database.h"
 
 /* The fixture signs real ID tokens. Only the provider's HTTP server runs on
  * another thread; every Venture operation and database access stays here. */
@@ -179,7 +180,7 @@ static void setup(Fixture *f, gconstpointer data)
 		"server-base-url", "http://127.0.0.1:8748", "state-dir", f->directory, "security-require-auth", TRUE,
 		"security-session-secret-env", "VENTURE_TEST_OIDC_SESSION", "security-mfa-key-env", "VENTURE_TEST_OIDC_MFA", NULL);
 	f->context = venture_context_new(f->config, f->db);
-	g_assert_true(venture_database_migrate(f->db, venture_entity_registry_get_default(), &error)); g_assert_no_error(error);
+	g_assert_true(venture_test_database_make_ready(f->db, &error)); g_assert_no_error(error);
 	g_object_set(org, "name", "OIDC fixture", NULL); g_assert_true(venture_database_save(f->db, VENTURE_ENTITY(org), NULL, &error));
 	f->org = venture_entity_get_id(VENTURE_ENTITY(org));
 	g_object_set(user, "username", "local-member", "active", TRUE, "role", VENTURE_USER_ROLE_VIEWER, NULL);

@@ -22,6 +22,7 @@
 #include <string.h>
 #include "mcp/venture-mcp-server.h"
 #include "web/venture-web-schema-private.h"
+#include "venture-test-ready-database.h"
 #include "venture-test-util.h"
 
 /* A plugin's record type, registered while the server runs. */
@@ -175,8 +176,7 @@ fixture_set_up(
 	             "security-session-secret-env", "VENTURE_TEST_SESSION_SECRET", NULL);
 	f->database = venture_database_new("sqlite://:memory:", &error);
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(f->database,
-		venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(f->database, &error));
 	g_assert_no_error(error);
 	f->context = venture_context_new(f->config, f->database);
 

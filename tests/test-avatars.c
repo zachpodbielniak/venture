@@ -33,6 +33,7 @@
 #include "venture-test-util.h"
 #include "venture-test-accounting.h"
 #include "venture-test-held.h"
+#include "venture-test-ready-database.h"
 #include "core/venture-avatar-test-private.h"
 
 /* --- Fixture pictures ------------------------------------------------------ */
@@ -1254,8 +1255,7 @@ fixture_set_up(Fixture *f, gconstpointer data)
 
 	f->database = venture_database_new("sqlite://:memory:", &error);
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(f->database,
-		venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(f->database, &error));
 	g_assert_no_error(error);
 	f->context = venture_context_new(f->config, f->database);
 	f->org = venture_context_get_default_organization_id(f->context);
@@ -2558,7 +2558,7 @@ test_hosted_held_decode(void)
 	             "hosted-origin", HOSTED_ORIGIN, "security-password-iterations", (gint64)2000,
 	             "state-dir", directory, "server-bind-address", "127.0.0.1",
 	             "server-port", (gint64)0, NULL);
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	g_assert_no_error(error);
 	service = venture_tenant_service_get(db);
 	g_assert_true(venture_tenant_service_configure(service, config, &error));

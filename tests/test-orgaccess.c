@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "venture-test-util.h"
+#include "venture-test-ready-database.h"
 #include "web/venture-web-later-private.h"
 
 /* Access records must participate in the generated model, not a private
@@ -131,7 +132,7 @@ test_bootstrap(void)
 	g_autofree gchar *password = NULL;
 	g_setenv("ORGACCESS_TEST_SECRET", "test-only-secret", TRUE);
 	g_object_set(config, "security-session-secret-env", "ORGACCESS_TEST_SECRET", "security-password-iterations", (gint64)100000, NULL);
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	context = venture_context_new(config, db);
 	auth = venture_auth_new(context);
 	password = venture_auth_ensure_owner(auth, "test-password", &error);
@@ -155,7 +156,7 @@ test_token_scope(void)
 	VentureAuthPrincipal actor;
 	gchar actor_name[] = "token";
 	gint64 first;
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), NULL));
+	g_assert_true(venture_test_database_make_ready(db, NULL));
 	context = venture_context_new(config, db);
 	first = venture_context_get_default_organization_id(context);
 	user = g_object_new(VENTURE_TYPE_USER, "username", "token-minter", "role", VENTURE_USER_ROLE_EDITOR, "active", TRUE, NULL);
@@ -219,7 +220,7 @@ test_ai_boundary(void)
 	g_autoptr(GError) error = NULL;
 	VentureAuthPrincipal actor;
 	g_object_set(config, "ai-enabled", TRUE, "ai-provider", "ollama", NULL);
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	context = venture_context_new(config, db);
 	user = g_object_new(VENTURE_TYPE_USER, "username", "ai-caller", "active", TRUE, "role", VENTURE_USER_ROLE_EDITOR, NULL);
 	g_assert_true(venture_database_save(db, user, NULL, &error));
@@ -256,7 +257,7 @@ test_role_matrix(gconstpointer data)
 	VentureAccessPolicy *policy;
 	gint role;
 	gint64 org;
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), NULL));
+	g_assert_true(venture_test_database_make_ready(db, NULL));
 	if (NULL == data)
 	{
 		context = venture_context_new(config, db);
@@ -341,7 +342,7 @@ test_household_account_privacy(void)
 	VentureAuthPrincipal actor = { 0 };
 	VentureAccessPolicy *policy;
 	gint64 organization;
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), NULL));
+	g_assert_true(venture_test_database_make_ready(db, NULL));
 	org = venture_database_find_one(db, query, NULL);
 	organization = venture_entity_get_id(org);
 	user = g_object_new(VENTURE_TYPE_USER, "username", "household-reader", "active", TRUE, NULL);
@@ -499,7 +500,7 @@ test_team_revocation(void)
 	VentureAuthPrincipal actor = { 0 };
 	VentureAccessPolicy *policy;
 	gint64 org;
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), NULL));
+	g_assert_true(venture_test_database_make_ready(db, NULL));
 	context = venture_context_new(config, db);
 	org = venture_context_get_default_organization_id(context);
 	g_assert_true(venture_database_save(db, user, NULL, NULL));
@@ -556,7 +557,7 @@ test_bootstrap_rollback(void)
 	g_autoptr(VentureQuery) members = venture_query_new(VENTURE_TYPE_ORGANIZATION_MEMBERSHIP);
 	g_autoptr(GError) error = NULL;
 	guint writes = 0;
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), NULL));
+	g_assert_true(venture_test_database_make_ready(db, NULL));
 	g_assert_true(venture_database_save(db, second, NULL, NULL));
 	venture_database_add_save_validator(db, VENTURE_TYPE_ORGANIZATION_MEMBERSHIP, fail_second_membership, &writes, NULL);
 	g_assert_false(venture_orgaccess_bootstrap_owner(db, user, &error));
@@ -582,7 +583,7 @@ test_pagination_and_picker(void)
 	VentureAuthPrincipal actor = { 0 };
 	guint i;
 	gint64 last = 0;
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), NULL));
+	g_assert_true(venture_test_database_make_ready(db, NULL));
 	home = venture_database_find_one(db, orgs, NULL);
 	child = g_object_new(VENTURE_TYPE_ORGANIZATION, "name", "Hidden child", "slug", "child", "parent-id", venture_entity_get_id(home), NULL);
 	g_assert_true(venture_database_save(db, child, NULL, NULL));
@@ -653,7 +654,7 @@ test_watched_change_scope(void)
 	gchar writer_name[] = "writer";
 	gchar watcher_name[] = "watcher";
 	gint64 org;
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	context = venture_context_new(config, db);
 	org = venture_context_get_default_organization_id(context);
 	g_assert_true(venture_database_save(db, writer, NULL, &error));
@@ -711,7 +712,7 @@ test_assignment_ownership(void)
 	GType types[] = { VENTURE_TYPE_LEAD, VENTURE_TYPE_ACTIVITY, VENTURE_TYPE_DEAL, VENTURE_TYPE_TICKET };
 	gint64 org;
 	guint i;
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), NULL));
+	g_assert_true(venture_test_database_make_ready(db, NULL));
 	org = venture_context_get_default_organization_id(context);
 	g_assert_true(venture_database_save(db, user, NULL, NULL));
 	member = g_object_new(VENTURE_TYPE_ORGANIZATION_MEMBERSHIP, "user-id", venture_entity_get_id(user),
@@ -773,7 +774,7 @@ test_crm_ai_scopes(void)
 	VentureAuthPrincipal principal;
 	gint64 org;
 	guint i, mode;
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	g_assert_no_error(error);
 	org = venture_context_get_default_organization_id(context);
 	g_assert_true(venture_database_save(db, user, NULL, &error));
@@ -978,7 +979,7 @@ test_type_level_actions(void)
 	g_autoptr(GError) error = NULL;
 	VentureAuthPrincipal finance_a, editor_a, finance_b, owner;
 	gint64 org_a, org_b;
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	g_assert_no_error(error);
 	context = venture_context_new(config, db);
 	org_a = venture_context_get_default_organization_id(context);
@@ -1126,7 +1127,7 @@ test_list_cost_is_local(void)
 	guint64 alone[G_N_ELEMENTS(paths)];
 	gint64 first;
 	guint i, j;
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), NULL));
+	g_assert_true(venture_test_database_make_ready(db, NULL));
 	context = venture_context_new(config, db);
 	first = venture_context_get_default_organization_id(context);
 	user = g_object_new(VENTURE_TYPE_USER, "username", "owner", "role", VENTURE_USER_ROLE_EDITOR, "active", TRUE, NULL);
@@ -1251,7 +1252,7 @@ test_list_paging_matches_row_by_row(void)
 	VentureAuthPrincipal actors[7];
 	guint a, t, w, p, i;
 
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), NULL));
+	g_assert_true(venture_test_database_make_ready(db, NULL));
 	context = venture_context_new(config, db);
 	policy = venture_database_get_access_policy(db);
 	types[0] = VENTURE_TYPE_COMPANY;
@@ -1367,7 +1368,7 @@ test_list_page_stops_early(void)
 	gulong handler;
 	guint i;
 
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), NULL));
+	g_assert_true(venture_test_database_make_ready(db, NULL));
 	context = venture_context_new(config, db);
 	policy = venture_database_get_access_policy(db);
 	home = venture_context_get_default_organization_id(context);
@@ -1438,7 +1439,7 @@ test_list_page_past_refused_rows(void)
 	gulong handler;
 	guint i, j;
 
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), NULL));
+	g_assert_true(venture_test_database_make_ready(db, NULL));
 	context = venture_context_new(config, db);
 	policy = venture_database_get_access_policy(db);
 	home = venture_context_get_default_organization_id(context);
@@ -1539,7 +1540,7 @@ test_ai_stages_nothing_unwritable(void)
 	guint i;
 
 	g_object_set(config, "ai-enabled", TRUE, "ai-provider", "ollama", NULL);
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	g_assert_no_error(error);
 	context = venture_context_new(config, db);
 	user = g_object_new(VENTURE_TYPE_USER, "username", "asker", "active", TRUE, "role", VENTURE_USER_ROLE_OWNER, NULL);
@@ -1591,7 +1592,7 @@ test_ai_missing_record_is_an_answer(void)
 	gint mode;
 
 	g_object_set(config, "ai-enabled", TRUE, "ai-provider", "ollama", NULL);
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	g_assert_no_error(error);
 	context = venture_context_new(config, db);
 	user = g_object_new(VENTURE_TYPE_USER, "username", "asker", "active", TRUE, "role", VENTURE_USER_ROLE_OWNER, NULL);
@@ -1646,7 +1647,7 @@ test_get_existing(void)
 	g_autoptr(VentureEntity) absent = NULL;
 	g_autoptr(GError) error = NULL;
 
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(db, &error));
 	g_assert_no_error(error);
 	g_assert_true(venture_database_save(db, company, NULL, &error));
 	g_assert_no_error(error);

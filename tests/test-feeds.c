@@ -23,6 +23,7 @@
 #include <unistd.h>
 
 #include "venture-test-util.h"
+#include "venture-test-ready-database.h"
 #include "core/venture-fiber-private.h"
 
 /* A build without SQLite has no series store and no feeds worker. */
@@ -395,8 +396,7 @@ fixture_set_up(
 
 	fixture->database = venture_database_new("sqlite://:memory:", &error);
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(fixture->database,
-	                                       venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(fixture->database, &error));
 	g_assert_no_error(error);
 
 	fixture->context = venture_context_new(fixture->config, fixture->database);
@@ -2227,7 +2227,7 @@ test_feeds_home_thread_critical(void)
 		GThread *thread;
 
 		database = venture_database_new("sqlite://:memory:", &error);
-		g_assert_true(venture_database_migrate(database, venture_entity_registry_get_default(), &error));
+		g_assert_true(venture_test_database_make_ready(database, &error));
 		off.database = database;
 		off.saved = FALSE;
 		thread = g_thread_new("wrong-thread", save_off_thread, &off);

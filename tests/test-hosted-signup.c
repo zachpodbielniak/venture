@@ -20,6 +20,7 @@
 #include <string.h>
 #include "venture-test-accounting.h"
 #include "venture-test-util.h"
+#include "venture-test-ready-database.h"
 
 #define WORKSPACE "8f062b79-1d2b-4d7f-99e5-bd3bf588e05a"
 #define ORIGIN "https://example.test:8443"
@@ -267,7 +268,7 @@ setup(Fixture *f, gconstpointer data)
 	g_object_set(f->config, "hosted-enabled", TRUE, "hosted-workspace-id", WORKSPACE, "hosted-origin", ORIGIN,
 		"security-password-iterations", (gint64)2000, "state-dir", f->directory,
 		"server-bind-address", loopback, "server-port", (gint64)0, NULL);
-	ok = venture_database_migrate(f->db, venture_entity_registry_get_default(), &error);
+	ok = venture_test_database_make_ready(f->db, &error);
 	g_assert_no_error(error); g_assert_true(ok);
 	f->service = venture_tenant_service_get(f->db);
 	g_assert_true(venture_tenant_service_configure(f->service, f->config, &error)); g_assert_no_error(error);

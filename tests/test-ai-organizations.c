@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include <venture.h>
 #include "venture-test-accounting.h"
+#include "venture-test-ready-database.h"
 
 /* Provider ownership, platform grants and usage must use the same metadata
  * registry as every other record, not disappear into a process-only cache. */
@@ -24,7 +25,7 @@ static void test_organization_scope(void)
 	VentureAccessPolicy *policy = venture_database_get_access_policy(db);
 	g_autofree gchar *name = g_strdup("fixture-owner");
 	VentureAuthPrincipal actor;
-	g_assert_true(venture_database_migrate(db, venture_entity_registry_get_default(), &error)); g_assert_no_error(error);
+	g_assert_true(venture_test_database_make_ready(db, &error)); g_assert_no_error(error);
 	g_assert_true(venture_database_save(db, first, NULL, &error));
 	g_assert_true(venture_database_save(db, second, NULL, &error));
 	venture_entity_set_organization_id(company, venture_entity_get_id(second));

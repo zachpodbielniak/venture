@@ -22,6 +22,7 @@
 #include <string.h>
 
 #include "venture-test-util.h"
+#include "venture-test-ready-database.h"
 
 #define RENDEZVOUS (3)
 
@@ -242,7 +243,7 @@ fixture_build(Fixture *f, gint64 workers)
 		"server-port", (gint64)0, "server-read-workers", workers, NULL);
 	f->database = venture_database_new(uri, &error);
 	g_assert_no_error(error);
-	g_assert_true(venture_database_migrate(f->database, venture_entity_registry_get_default(), &error));
+	g_assert_true(venture_test_database_make_ready(f->database, &error));
 	g_assert_no_error(error);
 	f->context = venture_context_new(f->config, f->database);
 

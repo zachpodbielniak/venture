@@ -29,6 +29,11 @@ fixtures with `g_dir_make_tmp()`, never a fixed path or port. The PostgreSQL
 tests serialise among themselves through a `flock` when a PostgreSQL URI is
 set. Failure logs are kept under `build/debug/test-results/`.
 
+A binary that would hold up the end of a parallel run goes into `TEST_PARTS`
+in the Makefile as `name:parts`. It then runs as that many processes, each
+with every Nth case, and `tools/venture-test-part.sh check` fails the run
+unless they ran each case once. A new case needs no entry.
+
 **Always build and test the DEBUG version.** `make test` builds the plugins
 first, because the suite loads the example plugin for real; without them that
 test skips itself rather than failing.
@@ -898,6 +903,16 @@ implements it, and say in a comment what breaks if it regresses.
 When you fix a bug, add the test that would have caught it, and check that it
 fails without the fix — several tests here were written after a bug that
 looked like a data problem and was an ordering one.
+
+A fixture that needs a migrated database calls
+`venture_test_database_make_ready()` (`tests/venture-test-ready-database.h`)
+on an empty one, not `venture_database_migrate()`: it copies an image that
+was migrated once, and migrating per case was nearly all of the suite's
+time. Keep the real migration only where the migration is what is tested. A
+step added to `venture_database_migrate()` that changes the process rather
+than the database (the currency registry, the stock engine) goes into the
+helper too; `test-ready-database` compares databases and cannot see it.
+`docs/testing.org` "A migrated database".
 
 A fixture that needs a state directory removes it with
 `venture_test_remove_tree()` from `tests/venture-test-util.h`. **Never
