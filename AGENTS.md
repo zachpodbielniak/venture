@@ -894,6 +894,16 @@ When you fix a bug, add the test that would have caught it, and check that it
 fails without the fix — several tests here were written after a bug that
 looked like a data problem and was an ordering one.
 
+A fixture that needs a migrated database calls
+`venture_test_database_make_ready()` (`tests/venture-test-ready-database.h`)
+on an empty one, not `venture_database_migrate()`: it copies an image that
+was migrated once, and migrating per case was nearly all of the suite's
+time. Keep the real migration only where the migration is what is tested. A
+step added to `venture_database_migrate()` that changes the process rather
+than the database (the currency registry, the stock engine) goes into the
+helper too; `test-ready-database` compares databases and cannot see it.
+`docs/testing.org` "A migrated database".
+
 A fixture that needs a state directory removes it with
 `venture_test_remove_tree()` from `tests/venture-test-util.h`. **Never
 `g_rmdir()` and never `g_file_delete()`** — both do nothing at all to a

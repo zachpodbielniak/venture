@@ -314,6 +314,40 @@ g_test_add("/area/behaviour", Fixture, NULL,
 
 Write the test around the behaviour that matters rather than the function that implements it, and say in a comment what breaks if it regresses. Several tests in this suite exist because a plausible implementation would have been wrong in a way that only shows up in a tax return.
 
+** A migrated database
+:PROPERTIES:
+:CUSTOM_ID: ready-database
+:END:
+
+A fixture that needs an empty, migrated database opens one and calls =venture_test_database_make_ready()= from =tests/venture-test-ready-database.h=, not =venture_database_migrate()=:
+
+#+begin_src C
+fixture->database = venture_database_new("sqlite://:memory:", &error);
+g_assert_no_error(error);
+g_assert_true(venture_test_database_make_ready(fixture->database, &error));
+g_assert_no_error(error);
+#+end_src
+
+Migrating from nothing was nearly all of the suite's time. The helper migrates one database for each set of enabled types and default currency, and copies that image into every other one. =make test= keeps the images in =ready-databases/= under the run's =TMPDIR= (=VENTURE_TEST_READY_DIRECTORY=), so an image never meets a later build; a binary started by hand makes a directory of its own and removes it at exit.
+
+- *The database must be empty.* One that already holds a table is refused with =VENTURE_ERROR_CONFLICT=, never overwritten.
+- *A failed copy is an error.* It does not fall back on migrating, or the suite would get slow again without saying so.
+- *PostgreSQL is always migrated.* Only SQLite is copied.
+- *Keep =venture_database_migrate()= where the migration is what is tested*: an upgrade from old data, a second start, a registry that is not the default one, a database that is not empty.
+
+What =venture_database_migrate()= does in the process rather than in the database -- load the currency registry, open the stock engine -- the helper calls after the copy. A new step of that kind must be added to the helper too. =test-ready-database= compares a copy with a real migration (every table, index and row, in memory and in a file), but it reads the database and cannot see a step that only changes the process.
+
+** Tests that run in parts
+:PROPERTIES:
+:CUSTOM_ID: test-parts
+:END:
+
+Each binary is one job of =make -j=, so the longest one decides when the run ends. A binary listed in =TEST_PARTS= in the =Makefile= as =name:parts= (at most 8) runs as that many processes, each with every Nth case of the binary's own list (=tools/venture-test-part.sh=). A new case needs no entry. The results and logs are named after the part, =test-auth.part-2-of-3.log=.
+
+After a green run =venture-test-part.sh check= compares the cases in the logs with the list, and fails the run when one was not run or was run twice. The cases of a listed binary must not depend on one another, because a case may run without the ones before it.
+
+The version check and the demo scripts are results like the binaries and run beside them.
+
 ** Temporary directories
 :PROPERTIES:
 :CUSTOM_ID: temporary-directories
