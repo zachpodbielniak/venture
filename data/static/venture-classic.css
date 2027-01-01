@@ -4705,6 +4705,8 @@ input:not([type="hidden"]):focus-visible {
 /* The move form: out of the way until the card is hovered or a keyboard
  * is inside it, then a full-width row. */
 .ticket-move select { flex: 1; min-width: 0; }
+/* Its Move or Assign is being saved. */
+.ticket-card[aria-busy="true"] { opacity: 0.6; }
 
 /* --- The phone ----------------------------------------------------------- */
 

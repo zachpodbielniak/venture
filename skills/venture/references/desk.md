@@ -21,7 +21,9 @@ board; `?view=list`, filters `kind`, `issue_type`, `repo_id`,
 short name (after the last `/`) as a chip linking to `?repo_id=N`; none
 for no repository or one the viewer cannot read (one `forge_repo` read
 per board, never per card). The list view has a Repository column with
-the same rules and the same single read.
+the same rules and the same single read. Move and Assign on a card save in
+place (0.17.9): only that card is redrawn, and one that no longer matches
+the filters leaves the board.
 
 ```bash
 venturectl create ticket title="Checkout returns 500" kind=external issue_type=bug priority=high company_id=4

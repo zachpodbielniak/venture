@@ -4639,7 +4639,170 @@
 	 * what a browser without scripting uses -- and what this handler posts
 	 * to. There is one endpoint and one set of rules; dragging is a nicer
 	 * way to reach them, not a second implementation that can disagree.
+	 *
+	 * Move and Assign post from here and redraw only their own card: the
+	 * page is never reloaded, so the filters, the scroll position and a
+	 * picker open on another card all stay as they were. The new card is
+	 * taken from this same page asked for again, so the server stays the
+	 * only thing that draws a card and the only judge of the filters.
 	 */
+
+	/* While its write is out a card takes no clicks, keys or drags. */
+	function board_set_busy(card, busy) {
+		card.inert = busy;
+
+		if (busy) {
+			card.setAttribute("aria-busy", "true");
+		} else {
+			card.removeAttribute("aria-busy");
+		}
+	}
+
+	/* Resolves when the write is saved; rejects with the words to show. */
+	function board_post(action, data) {
+		data.set("async", "1");
+
+		return fetch(action, {
+			method: "POST",
+			mode: "same-origin",
+			credentials: "same-origin",
+			body: data,
+			headers: { "Accept": "text/html", "X-Venture-Inline": "1" }
+		}).catch(function () {
+			/* The write may have committed before its reply was lost. */
+			throw new Error(failureMessage(""));
+		}).then(function (response) {
+			/* A saved write answers JSON. A redirect is the sign-in page. */
+			if (response.redirected) {
+				window.location.assign(response.url);
+				throw new Error("Please sign in again. Nothing was changed.");
+			}
+
+			if (!response.ok) {
+				return response.text().then(function (text) {
+					throw new Error(failureMessage(text));
+				});
+			}
+
+			return null;
+		});
+	}
+
+	/*
+	 * Puts @card where, and as, the server now draws it. A card the page's
+	 * filters no longer match is taken off the board, as a reload would.
+	 * @action is the form that was pressed, whose button gets focus back.
+	 */
+	function board_redraw(board, card, action) {
+		var read = (board.board_reads || 0) + 1;
+
+		board.board_reads = read;
+
+		return fetch(window.location.href, {
+			credentials: "same-origin",
+			cache: "no-store",
+			headers: { "Accept": "text/html" }
+		}).then(function (response) {
+			if (!response.ok) {
+				throw new Error("board not read");
+			}
+
+			return response.text();
+		}).then(function (html) {
+			var page = new DOMParser().parseFromString(html, "text/html");
+			var fresh_board = page.querySelector("[data-board]");
+			var id = card.dataset.ticket;
+			var selector = "[data-ticket=\"" + id + "\"]";
+			var active = document.activeElement;
+			var refocus = !active || active === document.body
+				|| card.contains(active);
+			var fresh;
+			var column;
+			var next;
+			var replacement;
+			var summary;
+			var fresh_summary;
+			var button;
+
+			if (!fresh_board) {
+				throw new Error("board not read");
+			}
+
+			/* The heading's totals; an older answer never undoes a newer. */
+			summary = document.querySelector(".page-title .subtitle");
+			fresh_summary = page.querySelector(".page-title .subtitle");
+
+			if (read === board.board_reads && summary && fresh_summary) {
+				summary.innerHTML = fresh_summary.innerHTML;
+			}
+
+			fresh = fresh_board.querySelector(selector);
+			column = fresh ? board.querySelector("[data-drop=\""
+				+ fresh.closest("[data-drop]").dataset.drop + "\"]") : null;
+
+			if (!column) {
+				card.remove();
+				updateColumnCounts(board);
+				toast("Ticket #" + id + " was saved. It no longer matches this view.");
+				return;
+			}
+
+			/* Before the first card after it that is on this board too. */
+			next = fresh.nextElementSibling;
+			while (next && !column.querySelector("[data-ticket=\""
+			                                     + next.dataset.ticket + "\"]")) {
+				next = next.nextElementSibling;
+			}
+			next = next ? column.querySelector("[data-ticket=\""
+				+ next.dataset.ticket + "\"]") : null;
+
+			replacement = document.importNode(fresh, true);
+			card.remove();
+			column.insertBefore(replacement, next);
+			wirePickers(replacement);
+			updateColumnCounts(board);
+
+			button = action ? replacement.querySelector("form[action=\""
+				+ action + "\"] button[type=submit]") : null;
+
+			if (button && refocus) {
+				button.focus({ preventScroll: true });
+			}
+		});
+	}
+
+	/* A card's own Move or Assign, ahead of the page's inline-form handler,
+	 * which would follow the redirect and load the whole board again. */
+	function board_submit(board, event) {
+		var form = event.target;
+		var card = form.closest("[data-ticket]");
+		var action = form.getAttribute("action");
+
+		if (!card || !window.fetch) {
+			return;
+		}
+
+		event.preventDefault();
+
+		if (card.inert) {
+			return;
+		}
+
+		board_set_busy(card, true);
+
+		board_post(action, new URLSearchParams(new FormData(form))).then(function () {
+			return board_redraw(board, card, action).catch(function () {
+				board_set_busy(card, false);
+				toast("Ticket #" + card.dataset.ticket + " was saved, but the board "
+					+ "could not be read again. Reload to see it.", "warning", 7000);
+			});
+		}, function (error) {
+			board_set_busy(card, false);
+			markInvalidField(form, error.message);
+			toast(error.message, "negative", 7000);
+		});
+	}
+
 	function wireBoard(root) {
 		var board = root.querySelector("[data-board]");
 
@@ -4648,6 +4811,10 @@
 		}
 
 		var dragging = null;
+
+		board.addEventListener("submit", function (event) {
+			board_submit(board, event);
+		});
 
 		board.addEventListener("dragstart", function (event) {
 			var card = event.target.closest("[data-ticket]");
@@ -4726,7 +4893,6 @@
 			var data = new URLSearchParams();
 
 			data.set("status", column.dataset.drop);
-			data.set("async", "1");
 
 			if (previous && previous.dataset.ticket) {
 				data.set("after", previous.dataset.ticket);
@@ -4744,26 +4910,23 @@
 
 			updateColumnCounts(board);
 
-			fetch("/tickets/" + card.dataset.ticket + "/move", {
-				method: "POST",
-				headers: { "Content-Type": "application/x-www-form-urlencoded" },
-				body: data.toString(),
-				credentials: "same-origin"
-			}).then(function (response) {
-				if (!response.ok) {
-					throw new Error("move failed");
-				}
-			}).catch(function () {
+			board_set_busy(card, true);
+
+			board_post("/tickets/" + card.dataset.ticket + "/move", data).then(function () {
+				board_set_busy(card, false);
+			}, function (error) {
 				/*
 				 * The card is already where the pointer left it, and the
-				 * server disagrees. Say so rather than silently showing
-				 * a board that is wrong.
+				 * server disagrees. Say so, and put it back where the
+				 * server has it, rather than show a board that is wrong.
 				 */
-				if (window.venture && window.venture.toast) {
-					window.venture.toast("Could not move that ticket. Reloading.");
-				}
+				toast(error.message, "negative", 7000);
 
-				window.setTimeout(function () { window.location.reload(); }, 1200);
+				return board_redraw(board, card, null).catch(function () {
+					board_set_busy(card, false);
+					toast("The board could not be read again. Reload to see "
+						+ "where the ticket is.", "warning", 7000);
+				});
 			});
 		});
 	}
@@ -5538,9 +5701,23 @@
 			function (column) {
 				var count = column.querySelectorAll("[data-ticket]").length;
 				var label = column.querySelector(".count");
+				var body = column.querySelector("[data-drop]");
+				var empty = column.querySelector("[data-drop] > p");
 
 				if (label) {
 					label.textContent = String(count);
+					label.setAttribute("aria-label",
+						count + (count === 1 ? " ticket" : " tickets"));
+				}
+
+				/* The words an empty column shows, as the server draws them. */
+				if (count > 0 && empty) {
+					empty.remove();
+				} else if (count === 0 && !empty && body) {
+					empty = document.createElement("p");
+					empty.className = "board-empty";
+					empty.textContent = "Nothing here";
+					body.appendChild(empty);
 				}
 			}
 		);

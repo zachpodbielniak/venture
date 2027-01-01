@@ -413,6 +413,8 @@ duplicate implementation: it is what a browser with scripting disabled uses,
 and it posts the same endpoint the drag handler does, so the two cannot
 disagree about what moving means.
 
+With scripting on, *Move* and *Assign* save without reloading the page: the card dims while the write is out, then only that card is redrawn, in the column and position the server gives it, and the column counts and the totals under the heading follow. The filters, the scroll position and anything open on another card stay as they were. A card that no longer matches the view's filters (reassigned on a board filtered to you) leaves the board, and a message says so. A refusal is shown as a message and changes nothing; a drag the server refuses goes back where it was. The redrawn card is read from the same =/tickets= URL, so there is one renderer. =/ui-script/board= pins this.
+
 Moving into =done= or =cancelled= stamps the resolution time, so "how long
 did that take" is answerable without reading the audit log. Moving back out
 clears it — a ticket that was reopened was not resolved.

@@ -36,7 +36,7 @@
 
 VERSION_MAJOR := 0
 VERSION_MINOR := 17
-VERSION_MICRO := 8
+VERSION_MICRO := 9
 VERSION := $(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_MICRO)
 
 # API version used for the pkg-config name and installed header directory.

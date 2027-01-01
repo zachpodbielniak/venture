@@ -112,6 +112,9 @@ on the wrong verb. `--delete`, `--apply`, `--kb`, `--force`, `--all`,
 `--state`, `kb export --format` and `assets run-period --dry-run` work as
 written, with no `--` before them (cli.md "Global flags").
 
+0.17.9: Move and Assign on a ticket board card no longer reload the page
+(desk.md). No verb, route or answer changed.
+
 0.17.7: the built-in TLS listener waits for a client's first byte, runs at
 most 6 unfinished handshakes (3 per address) and gives each step at most 10
 seconds (operations.md, VENTURE #1135). No verb, route or answer changed.

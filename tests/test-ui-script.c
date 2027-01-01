@@ -31,5 +31,6 @@ main(int argc, char **argv)
 	g_test_add_data_func("/ui-script/filter-focus", "tests/ui-filter-focus.cjs", test_script);
 	g_test_add_data_func("/ui-script/navigation", "tests/ui-navigation.cjs", test_script);
 	g_test_add_data_func("/ui-script/content-copy", "tests/ui-content-copy.cjs", test_script);
+	g_test_add_data_func("/ui-script/board", "tests/ui-board.cjs", test_script);
 	return g_test_run();
 }
