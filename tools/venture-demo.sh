@@ -117,8 +117,9 @@ Examples:
 What it seeds:
   Two ventures and a year of trade, posted through to a general ledger.
   Receivables and payables with their credits and refunds. A bank
-  statement, imported and matched. A fiscal year with its first quarter
-  closed. Fixed assets and deferrals. Leads, activities, quotes and a
+  statement, imported and matched. The previous business year and this
+  one, with the three earliest months already closed. Fixed assets and
+  deferrals. Leads, activities, quotes and a
   sales pipeline the deals have actually been moved through.
   Subscriptions, a dunning ladder and a follow-up sequence. A support
   desk, a sprint, a release and the incident that followed. Fourteen
@@ -760,14 +761,13 @@ seed_ledger_catchup () {
         || die "could not backfill the general ledger"
 }
 
-# The business calendar's year, and the UTC year, as "start end". For a
-# few hours around New Year they are not the same year: west of UTC the
-# business date is still 31 December while UTC is already 1 January, and
-# east of UTC the business date is already the new year. A fiscal calendar
-# built from only one of them refuses a document dated on the other.
+# "start end first". start is the year before the business year, end is
+# the later of the business year and the UTC year, and first is the first
+# day of the current business month. Around New Year the two years differ,
+# and a document dated on either one has to fall inside a fiscal year.
 fiscal_span () {
     local zone
-    local years
+    local span
 
     zone="$(curl --silent --show-error --fail --max-time 10 \
         --header "Authorization: Bearer ${token}" \
@@ -776,34 +776,37 @@ fiscal_span () {
 print(next(s["value"] for s in json.load(sys.stdin) if s["name"] == "locale-timezone"))')" \
         || die "could not read locale-timezone"
 
-    years="$(ZONE="${zone}" python3 -c 'import os
+    span="$(ZONE="${zone}" python3 -c 'import os
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
-business = datetime.now(ZoneInfo(os.environ["ZONE"])).year
+now = datetime.now(ZoneInfo(os.environ["ZONE"]))
+business = now.year
 utc = datetime.now(timezone.utc).year
-print(min(business, utc), max(business, utc))')" \
+print(business - 1, max(business, utc), now.replace(day=1).date().isoformat())')" \
         || die "could not read the business year"
 
-    printf '%s\n' "${years}"
+    printf '%s\n' "${span}"
 }
 
 # A fiscal calendar, so the period reports have boundaries to respect and
 # the closing controls have something to close.
 seed_periods () {
-    step "A fiscal year, and the first quarter closed"
+    step "Fiscal years, with the three earliest months closed"
 
     local periods
     local period
     local start_year
     local end_year
+    local month_start
+    local count
 
-    # Each fiscal year is twelve months; a longer one is refused. When the
-    # business year and the UTC year differ, write both, earlier first, so
-    # they sit against each other with no gap. Otherwise this is the one
-    # year it always was.
-    read -r start_year end_year <<<"$(fiscal_span)" \
+    # Each fiscal year is twelve months; a longer one is refused. The
+    # previous business year is always written, then this one, then the
+    # UTC year when that is a different year, earlier first so they sit
+    # against each other with no gap.
+    read -r start_year end_year month_start <<<"$(fiscal_span)" \
         || die "could not choose the fiscal year"
-    [[ -n "${start_year}" && -n "${end_year}" ]] \
+    [[ -n "${start_year}" && -n "${end_year}" && -n "${month_start}" ]] \
         || die "could not choose the fiscal year"
 
     local year="${start_year}"
@@ -814,25 +817,35 @@ seed_periods () {
         year=$(( year + 1 ))
     done
 
-    # Closing a period freezes the reports as they stood and refuses any
-    # later posting dated inside it, which is why this runs after every
-    # document has been written and posted. The first quarter is closed
-    # and the rest left open, so the demo has both.
-    periods="$(ctl --format json list fiscal_period limit=36 "organization_id=${home_org}" 2>/dev/null \
-        | python3 -c \
-        'import json, sys
+    # Close runs after every seeded document has been posted. Periods
+    # close from the oldest, so these are the three earliest months, and
+    # each of them has already ended on or before the first day of the
+    # current business month. The month that holds today is not among
+    # them. A later month stays open for the quickstart to close next.
+    periods="$(ctl --format json list fiscal_period \
+        limit=100 "organization_id=${home_org}" 2>/dev/null \
+        | MONTH_START="${month_start}" python3 -c \
+        'import json, os, sys
 try:
+    first = os.environ["MONTH_START"]
     rows = json.load(sys.stdin).get("records", [])
     rows.sort(key=lambda r: r["start_at"])
-    print(" ".join(str(r["id"]) for r in rows[:3]))
+    finished = [r for r in rows if r["end_at"][:10] <= first]
+    if len(finished) < 3:
+        sys.exit(1)
+    print(" ".join(str(r["id"]) for r in finished[:3]))
 except Exception:
-    pass' 2>/dev/null || true)"
+    sys.exit(1)' )" \
+        || die "could not choose three finished periods"
 
+    count=0
     for period in ${periods}
     do
         ctl update fiscal_period "${period}" state=closed > /dev/null \
             || die "could not close fiscal period ${period}"
+        count=$(( count + 1 ))
     done
+    [[ "${count}" -eq 3 ]] || die "closed ${count} periods, wanted 3"
 }
 
 # ──────────────────────────────────────────────────────────────────────────

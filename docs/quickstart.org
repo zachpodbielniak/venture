@@ -110,7 +110,7 @@ VENTURE 0.17.5 listening on http://127.0.0.1:8749
 What is in there: two ventures, a year of sales and expenses posted
 through to a general ledger, companies and contacts, a sales pipeline,
 invoices issued and one settled, supplier bills, a matched bank
-statement, a fiscal year with its first quarter closed, a support desk,
+statement, the previous business year and this one with the three earliest months closed, a support desk,
 a sprint, a release and an incident, and dashboards -- and, beside the
 demo organisation, a second one (/Evermoor Trading/) that runs an
 auction-house trade inside a game world in its own gold, with farming
@@ -238,10 +238,12 @@ reconciliation.
 
 * 7. Close a period
 
-The demo's fiscal year has its first quarter closed. Close the next open
-period: the close checks refuse unbalanced batches and draft invoices
-dated inside it, snapshot every report as it stood, and refuse any later
-posting dated into it.
+The demo closes the three earliest months of the earlier fiscal year.
+Those months have already ended, whichever month it is now, and the
+month that holds today stays open. Close the next open period, the
+fourth month of that earlier year: the close checks refuse unbalanced
+batches and draft invoices dated inside it, snapshot every report as it
+stood, and refuse any later posting dated into it.
 
 #+name: qs-close
 #+begin_src sh
