@@ -30,7 +30,10 @@ server:
   # newsletters and webhooks. Leave empty to derive it from the request.
   base_url: ""
 
-  # Optional TLS. When both are set the server speaks HTTPS directly.
+  # Optional TLS. When both are set the server speaks HTTPS directly. For any
+  # server reachable from outside, end the TLS in a reverse proxy instead: the
+  # built-in listener has no limit on unfinished TLS handshakes. The limits it
+  # does have are request_timeout and max_connections, below.
   tls_certificate: ""
   tls_private_key: ""
 

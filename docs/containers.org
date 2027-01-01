@@ -230,6 +230,8 @@ uncomment the TLS block and mount a certificate and key. Both must be set --
 venture refuses to start with one and not the other, because half a TLS
 configuration is a plaintext server that looks encrypted.
 
+For any server reachable from outside, end the TLS in a reverse proxy: the built-in listener has no limit on unfinished TLS handshakes. The limits it does have are =server.request_timeout= and =server.max_connections=.
+
 Whichever you pick, pick one. =cookie_secure= is =true= in the deployment
 file, which means the session cookie is not sent over plain HTTP at all and
 nobody can log in. That is the failure mode you want.
