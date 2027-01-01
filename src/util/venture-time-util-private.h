@@ -5,8 +5,9 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  *
  * Not installed. venture_time_from_string() and venture_date_range_parse()
- * read "today" from the settlement service, which is the one place the
- * business date is answered. A public setter would be a second clock.
+ * read "today" from the zone name the settlement service last stored.
+ * The parser keeps that copy and never touches the service object: the
+ * service frees its own string on the thread that sets the property.
  */
 
 #ifndef VENTURE_TIME_UTIL_PRIVATE_H
@@ -17,41 +18,18 @@
 G_BEGIN_DECLS
 
 /*
- * VentureBusinessTodayFunc:
- * @service: one watched service
- *
- * Returns: (transfer full) (nullable): midnight UTC on that service's
- * business date. The settlement service registers
- * venture_settlement_service_today(); the parser never names that type,
- * because the core library is built without it.
- */
-typedef GDateTime *(*VentureBusinessTodayFunc)(gpointer service);
-
-/*
- * venture_time_set_business_today:
- * @func: (scope forever): reads one watched service's business date
- *
- * Registered once, from the settlement service's class init. With no
- * reader a relative word stays the process-local date, which is what a
- * process without a settlement service (venturectl) already did.
- */
-void
-venture_time_set_business_today(VentureBusinessTodayFunc func);
-
-/*
  * venture_time_watch_business_service:
- * @service: a settlement service
- * @watch: TRUE to follow its timezone, FALSE to stop
+ * @service: a settlement service, used only as a key
+ * @name: (nullable): the IANA zone it names, or %NULL to stop watching
  *
- * @service stays referenced only by a weak ref: when its timezone property
- * is a real IANA name it is the business calendar, and when that name is
- * cleared or the service is destroyed it drops out. Call it from the
- * property setter, not from a reader.
+ * Stores a copy of @name. The pointer is never dereferenced. A later set
+ * replaces the copy. An empty @name drops the entry. The service's own
+ * timezone string may be freed on another thread the moment this returns.
  */
 void
 venture_time_watch_business_service(
 	gpointer	 service,
-	gboolean	 watch
+	const gchar	*name
 );
 
 /*
@@ -59,7 +37,8 @@ venture_time_watch_business_service(
  *
  * The zone every watched service currently names, when they all name the
  * same one. NULL when none is configured, or when two live services name
- * different zones -- a reader must not pick one.
+ * different zones -- a reader must not pick one. One process has one
+ * context, so a disagreement falls back to the process zone.
  *
  * Returns: (transfer full) (nullable): that zone
  */

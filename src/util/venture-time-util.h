@@ -71,11 +71,11 @@ venture_time_as_instant(GDateTime *when);
  *   - "now", "today", "yesterday", "tomorrow"
  *
  * "today", "yesterday" and "tomorrow" are the business date: midnight UTC
- * on that day in the zone venture_settlement_service_today() reads, which
- * is the organization's configured calendar rather than the zone the
- * process runs in. With no business zone configured they are the
- * process-local date, as before. "now" is the current instant. A full
- * date or an instant with an offset is not read in that zone.
+ * on that day, from venture_time_today() on the zone the settlement
+ * service names. That is the same instant venture_settlement_service_today()
+ * returns. With no business zone, or two that disagree, they are the
+ * process-local date. "now" is the current instant. A full date or an
+ * instant with an offset is not read in that zone.
  *
  * A date without a time of day ("YYYY-MM-DD", "today" ...) is a calendar
  * date, midnight UTC on that day. So is exactly "YYYY-MM-DDT00:00:00Z",

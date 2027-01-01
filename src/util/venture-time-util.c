@@ -335,21 +335,56 @@ venture_time_scan_date(
 		((GTimeSpan)offset * G_TIME_SPAN_SECOND)));
 }
 
-/* Settlement services whose timezone is the business calendar. A weak
- * ref, not an owning one: the database already owns the service, and an
- * extra ref would keep it after the database was gone.
- *
- * business_today_func is set once from the settlement class init. This
- * file is also built into the core library, which has no settlement
- * type, so the reader is a pointer rather than a direct call. */
-static GMutex	 business_mu;
-static GSList	*business_services;
-static gpointer	 business_today_func;
+/* The zone name each settlement service last stored, copied under the
+ * mutex. @key is never dereferenced: the service frees its own timezone
+ * string on the thread that sets the property, and the parser runs on
+ * workers. A weak ref drops the entry when the service is destroyed,
+ * which is the only time the key is handed back, and only for comparison. */
+typedef struct {
+	gpointer	 key;
+	gchar		*name;
+} BusinessWatch;
 
-void
-venture_time_set_business_today(VentureBusinessTodayFunc func)
+static GMutex	 business_mu;
+static GSList	*business_watches;
+
+static BusinessWatch *
+business_watch_find(gpointer key)
 {
-	g_atomic_pointer_set(&business_today_func, (gpointer)func);
+	GSList *link;
+
+	for (link = business_watches; NULL != link; link = link->next)
+	{
+		BusinessWatch *watch;
+
+		watch = link->data;
+
+		if (watch->key == key)
+			return watch;
+	}
+
+	return NULL;
+}
+
+static void
+business_watch_drop(gpointer key)
+{
+	GSList *link;
+
+	for (link = business_watches; NULL != link; link = link->next)
+	{
+		BusinessWatch *watch;
+
+		watch = link->data;
+
+		if (watch->key != key)
+			continue;
+
+		business_watches = g_slist_delete_link(business_watches, link);
+		g_free(watch->name);
+		g_free(watch);
+		return;
+	}
 }
 
 static void
@@ -360,149 +395,116 @@ business_service_gone(
 	(void)data;
 
 	g_mutex_lock(&business_mu);
-	business_services = g_slist_remove(business_services, object);
+	business_watch_drop(object);
 	g_mutex_unlock(&business_mu);
 }
 
 void
 venture_time_watch_business_service(
 	gpointer	 service,
-	gboolean	 watch
+	const gchar	*name
 ){
-	gboolean listed;
+	BusinessWatch *watch;
+	gboolean drop;
+	gboolean was;
+	gboolean fresh;
 
 	g_return_if_fail(G_IS_OBJECT(service));
 
-	g_mutex_lock(&business_mu);
-	listed = (NULL != g_slist_find(business_services, service));
+	drop = (NULL == name) || ('\0' == name[0]);
 
-	if (watch && !listed)
-		business_services = g_slist_prepend(business_services, service);
-	else if (!watch && listed)
-		business_services = g_slist_remove(business_services, service);
+	g_mutex_lock(&business_mu);
+	watch = business_watch_find(service);
+	was = (NULL != watch);
+	fresh = !was && !drop;
+
+	if (drop)
+	{
+		if (was)
+			business_watch_drop(service);
+	}
+	else if (NULL == watch)
+	{
+		watch = g_new0(BusinessWatch, 1);
+		watch->key = service;
+		watch->name = g_strdup(name);
+		business_watches = g_slist_prepend(business_watches, watch);
+	}
+	else
+	{
+		/* The property was set again. The last name wins, and the
+		 * previous copy is the one this list owns. */
+		g_free(watch->name);
+		watch->name = g_strdup(name);
+	}
 
 	g_mutex_unlock(&business_mu);
 
 	/* The weak call takes the object's lock. The notify takes this
 	 * mutex. Doing it while the mutex is held deadlocks a service
-	 * destroyed on another thread. The caller of the property setter
-	 * holds a ref, so the service cannot finish finalizing here. */
-	if (watch && !listed)
+	 * destroyed on another thread. */
+	if (fresh)
 		g_object_weak_ref(G_OBJECT(service), business_service_gone, NULL);
-	else if (!watch && listed)
+	else if (drop && was)
 		g_object_weak_unref(G_OBJECT(service), business_service_gone, NULL);
-}
-
-/* Services held for the length of one read, so a database torn down on
- * another thread cannot free one under us. */
-static GPtrArray *
-business_services_held(void)
-{
-	GPtrArray *held;
-	GSList *link;
-
-	held = g_ptr_array_new_with_free_func(g_object_unref);
-	g_mutex_lock(&business_mu);
-
-	for (link = business_services; NULL != link; link = link->next)
-		g_ptr_array_add(held, g_object_ref(link->data));
-
-	g_mutex_unlock(&business_mu);
-
-	return held;
 }
 
 GTimeZone *
 venture_time_business_zone(void)
 {
-	g_autoptr(GPtrArray) held = NULL;
 	g_autofree gchar *agreed = NULL;
-	guint i;
+	GSList *link;
+	gboolean disagree;
 
-	held = business_services_held();
+	disagree = FALSE;
+	g_mutex_lock(&business_mu);
 
-	for (i = 0; i < held->len; i++)
+	for (link = business_watches; NULL != link; link = link->next)
 	{
-		g_autofree gchar *name = NULL;
+		BusinessWatch *watch;
 
-		g_object_get(g_ptr_array_index(held, i), "timezone", &name, NULL);
+		watch = link->data;
 
-		if ((NULL == name) || ('\0' == name[0]))
+		if ((NULL == watch->name) || ('\0' == watch->name[0]))
 			continue;
 
 		if (NULL == agreed)
 		{
-			agreed = g_steal_pointer(&name);
+			agreed = g_strdup(watch->name);
 			continue;
 		}
 
 		/* Two installs in one process, two calendars. Guessing
 		 * would date one of them on the other's day. */
-		if (0 != g_strcmp0(agreed, name))
-			return NULL;
-	}
-
-	if (NULL == agreed)
-		return NULL;
-
-	return venture_time_get_timezone(agreed);
-}
-
-/*
- * Midnight UTC on the business date, plus @offset days. The date itself
- * comes from the reader the settlement service registered, which is
- * venture_settlement_service_today(), so a word and a generated invoice
- * cannot disagree about which day it is. No reader, no configured zone,
- * or two dates that disagree, keeps the process-local date.
- */
-static GDateTime *
-business_relative_day(gint offset)
-{
-	g_autoptr(GPtrArray) held = NULL;
-	g_autoptr(GDateTime) today = NULL;
-	VentureBusinessTodayFunc read_today;
-	gboolean disagree;
-	guint i;
-
-	read_today = (VentureBusinessTodayFunc)g_atomic_pointer_get(&business_today_func);
-	held = business_services_held();
-	disagree = FALSE;
-
-	for (i = 0; (NULL != read_today) && (i < held->len); i++)
-	{
-		gpointer service;
-		g_autofree gchar *name = NULL;
-		g_autoptr(GDateTime) day = NULL;
-
-		service = g_ptr_array_index(held, i);
-		g_object_get(service, "timezone", &name, NULL);
-
-		if ((NULL == name) || ('\0' == name[0]))
-			continue;
-
-		day = read_today(service);
-
-		if (NULL == day)
-			continue;
-
-		if (NULL == today)
-		{
-			today = g_steal_pointer(&day);
-			continue;
-		}
-
-		if (!venture_time_equal(today, day))
+		if (0 != g_strcmp0(agreed, watch->name))
 		{
 			disagree = TRUE;
 			break;
 		}
 	}
 
-	if ((NULL == today) || disagree)
-	{
-		g_clear_pointer(&today, g_date_time_unref);
-		today = venture_time_today(NULL);
-	}
+	g_mutex_unlock(&business_mu);
+
+	if (disagree || (NULL == agreed))
+		return NULL;
+
+	return venture_time_get_timezone(agreed);
+}
+
+/*
+ * Midnight UTC on the business date, plus @offset days. venture_time_today()
+ * is the same call venture_settlement_service_today() makes, so a word and
+ * a generated invoice cannot disagree. No configured zone, or two that
+ * disagree, keeps the process-local date.
+ */
+static GDateTime *
+business_relative_day(gint offset)
+{
+	g_autoptr(GTimeZone) zone = NULL;
+	g_autoptr(GDateTime) today = NULL;
+
+	zone = venture_time_business_zone();
+	today = venture_time_today(zone);
 
 	if (0 == offset)
 		return g_steal_pointer(&today);

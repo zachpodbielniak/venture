@@ -157,8 +157,7 @@ run_frozen(const gchar *stamp, const gchar *zone, const gchar *expect)
 
 	if (NULL == library)
 	{
-		g_test_fail();
-		g_test_message("libfaketime is not installed (Fedora package libfaketime)");
+		g_test_skip("libfaketime is not installed (Fedora package libfaketime)");
 		return;
 	}
 
@@ -208,6 +207,74 @@ test_kiritimati_before_utc_midnight(void)
 	run_frozen("2026-12-31 15:00:00", "Pacific/Kiritimati", "2027-01-01");
 }
 
+/* One thread replaces the zone name while another parses. The watcher
+ * keeps its own copy, so the setter freeing the service's string must
+ * not be a use after free. */
+static gpointer
+zone_parse_loop(gpointer data)
+{
+	gint *stop;
+
+	stop = data;
+
+	while (0 == g_atomic_int_get(stop))
+	{
+		g_autoptr(GDateTime) today = NULL;
+		g_autoptr(VentureDateRange) month = NULL;
+		g_autoptr(GError) error = NULL;
+
+		today = venture_time_from_string("today", &error);
+		g_assert_no_error(error);
+		g_assert_nonnull(today);
+
+		month = venture_date_range_parse("this_month", NULL, 1, &error);
+		g_assert_no_error(error);
+		g_assert_nonnull(month);
+	}
+
+	return NULL;
+}
+
+static void
+test_zone_races_the_parser(void)
+{
+	static const gchar *zones[] = {
+		"America/New_York",
+		"Europe/Berlin",
+		"Pacific/Kiritimati",
+		""
+	};
+	g_autoptr(VentureConfig) config = NULL;
+	g_autoptr(VentureDatabase) db = NULL;
+	g_autoptr(VentureContext) context = NULL;
+	g_autoptr(GError) error = NULL;
+	VentureSettlementService *service;
+	GThread *parser;
+	gint stop;
+	guint i;
+
+	venture_entity_registry_get_default();
+	config = venture_config_new();
+	g_object_set(config, "locale-timezone", "America/New_York", NULL);
+	db = venture_database_new("sqlite://:memory:", &error);
+	g_assert_no_error(error);
+	g_assert_true(venture_test_database_make_ready(db, &error));
+	g_assert_no_error(error);
+	context = venture_context_new(config, db);
+	g_assert_nonnull(context);
+	service = venture_settlement_service_get(db);
+	g_assert_nonnull(service);
+
+	stop = 0;
+	parser = g_thread_new("zone-parse", zone_parse_loop, &stop);
+
+	for (i = 0; i < 4000; i++)
+		g_object_set(service, "timezone", zones[i % G_N_ELEMENTS(zones)], NULL);
+
+	g_atomic_int_set(&stop, 1);
+	g_thread_join(parser);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -222,6 +289,8 @@ main(int argc, char **argv)
 	                test_new_york_afternoon);
 	g_test_add_func("/business-date/kiritimati/before-utc-midnight",
 	                test_kiritimati_before_utc_midnight);
+	g_test_add_func("/business-date/zone-races-the-parser",
+	                test_zone_races_the_parser);
 
 	return g_test_run();
 }

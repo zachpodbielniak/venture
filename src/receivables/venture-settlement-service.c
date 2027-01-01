@@ -124,9 +124,12 @@ service_set_property(GObject *object, guint id, const GValue *value, GParamSpec 
 		g_free(self->timezone);
 		self->timezone = g_value_dup_string(value);
 		/* Empty is the process zone, which venture_time_today(NULL)
-		 * already is, so it is not a business calendar to follow. */
+		 * already is, so it is not a business calendar to follow.
+		 * The watcher copies the name; this string is freed on the
+		 * next set. */
 		venture_time_watch_business_service(self,
-			(NULL != self->timezone) && ('\0' != self->timezone[0]));
+			((NULL != self->timezone) && ('\0' != self->timezone[0]))
+				? self->timezone : NULL);
 		break;
 	default: G_OBJECT_WARN_INVALID_PROPERTY_ID(object, id, spec);
 	}
@@ -145,15 +148,6 @@ service_finalize(GObject *object)
 	G_OBJECT_CLASS(venture_settlement_service_parent_class)->finalize(object);
 }
 
-/* The parser asks this instead of naming the settlement type. The core
- * library is compiled without that type, and this is the one function
- * that already answers the business date. */
-static GDateTime *
-settlement_business_today(gpointer service)
-{
-	return venture_settlement_service_today(VENTURE_SETTLEMENT_SERVICE(service));
-}
-
 static void
 venture_settlement_service_class_init(VentureSettlementServiceClass *klass)
 {
@@ -163,7 +157,6 @@ venture_settlement_service_class_init(VentureSettlementServiceClass *klass)
 	object_class->get_property = service_get_property;
 	object_class->set_property = service_set_property;
 	object_class->finalize = service_finalize;
-	venture_time_set_business_today(settlement_business_today);
 	g_object_class_install_property(object_class, PROP_DATABASE,
 		g_param_spec_object("database", "Database", "Owning database",
 			VENTURE_TYPE_DATABASE, G_PARAM_READWRITE | G_PARAM_CONSTRUCT_ONLY | G_PARAM_STATIC_STRINGS));
