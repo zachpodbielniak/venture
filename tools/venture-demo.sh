@@ -760,6 +760,33 @@ seed_ledger_catchup () {
         || die "could not backfill the general ledger"
 }
 
+# The business calendar's year, and the UTC year, as "start end". For a
+# few hours around New Year they are not the same year: west of UTC the
+# business date is still 31 December while UTC is already 1 January, and
+# east of UTC the business date is already the new year. A fiscal calendar
+# built from only one of them refuses a document dated on the other.
+fiscal_span () {
+    local zone
+    local years
+
+    zone="$(curl --silent --show-error --fail --max-time 10 \
+        --header "Authorization: Bearer ${token}" \
+        "${base_url}/api/v1/settings" \
+        | python3 -c 'import json, sys
+print(next(s["value"] for s in json.load(sys.stdin) if s["name"] == "locale-timezone"))')" \
+        || die "could not read locale-timezone"
+
+    years="$(ZONE="${zone}" python3 -c 'import os
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+business = datetime.now(ZoneInfo(os.environ["ZONE"])).year
+utc = datetime.now(timezone.utc).year
+print(min(business, utc), max(business, utc))')" \
+        || die "could not read the business year"
+
+    printf '%s\n' "${years}"
+}
+
 # A fiscal calendar, so the period reports have boundaries to respect and
 # the closing controls have something to close.
 seed_periods () {
@@ -767,17 +794,31 @@ seed_periods () {
 
     local periods
     local period
+    local start_year
+    local end_year
 
-    # The periods are generated from the year, so this one record is the
-    # whole calendar.
-    add fiscal_year name="FY$(date -u +%Y)" start_at="$(date -u +%Y)-01-01" \
-        end_at="$(( $(date -u +%Y) + 1 ))-01-01" state=open period_length=monthly
+    # Each fiscal year is twelve months; a longer one is refused. When the
+    # business year and the UTC year differ, write both, earlier first, so
+    # they sit against each other with no gap. Otherwise this is the one
+    # year it always was.
+    read -r start_year end_year <<<"$(fiscal_span)" \
+        || die "could not choose the fiscal year"
+    [[ -n "${start_year}" && -n "${end_year}" ]] \
+        || die "could not choose the fiscal year"
+
+    local year="${start_year}"
+    while [[ "${year}" -le "${end_year}" ]]
+    do
+        add fiscal_year name="FY${year}" start_at="${year}-01-01" \
+            end_at="$(( year + 1 ))-01-01" state=open period_length=monthly
+        year=$(( year + 1 ))
+    done
 
     # Closing a period freezes the reports as they stood and refuses any
     # later posting dated inside it, which is why this runs after every
     # document has been written and posted. The first quarter is closed
     # and the rest left open, so the demo has both.
-    periods="$(ctl --format json list fiscal_period limit=12 "organization_id=${home_org}" 2>/dev/null \
+    periods="$(ctl --format json list fiscal_period limit=36 "organization_id=${home_org}" 2>/dev/null \
         | python3 -c \
         'import json, sys
 try:

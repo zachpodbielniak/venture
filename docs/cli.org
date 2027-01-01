@@ -191,6 +191,8 @@ list — the full grammar is:
 | explicit range           | =2026-01-01..2026-03-31=                     |
 | everything               | =all=                                        |
 
+A named period is read on the business calendar (=locale.timezone=). =today=, =yesterday= and =tomorrow= on a record field are that same business date. A full date or an instant with an offset keeps the day it writes.
+
 * Arguments and flags
 
 Everything a command is given is either in what it sends or refused with exit code 2 before anything is sent. A word too many (=get invoice 5 6=), an argument that is not =name=value= where only those are taken (=update invoice 5 status sent=), an =update= that names no field and a flag the command does not read (=list sale --state open=) are usage errors; none of them is dropped. Quote a value that has spaces in it: =note='two words'=.

@@ -6,6 +6,7 @@
  */
 
 #include "venture.h"
+#include "util/venture-time-util-private.h"
 
 #include <errno.h>
 #include <string.h>
@@ -334,6 +335,181 @@ venture_time_scan_date(
 		((GTimeSpan)offset * G_TIME_SPAN_SECOND)));
 }
 
+/* Settlement services whose timezone is the business calendar. A weak
+ * ref, not an owning one: the database already owns the service, and an
+ * extra ref would keep it after the database was gone.
+ *
+ * business_today_func is set once from the settlement class init. This
+ * file is also built into the core library, which has no settlement
+ * type, so the reader is a pointer rather than a direct call. */
+static GMutex	 business_mu;
+static GSList	*business_services;
+static gpointer	 business_today_func;
+
+void
+venture_time_set_business_today(VentureBusinessTodayFunc func)
+{
+	g_atomic_pointer_set(&business_today_func, (gpointer)func);
+}
+
+static void
+business_service_gone(
+	gpointer	 data,
+	GObject		*object
+){
+	(void)data;
+
+	g_mutex_lock(&business_mu);
+	business_services = g_slist_remove(business_services, object);
+	g_mutex_unlock(&business_mu);
+}
+
+void
+venture_time_watch_business_service(
+	gpointer	 service,
+	gboolean	 watch
+){
+	gboolean listed;
+
+	g_return_if_fail(G_IS_OBJECT(service));
+
+	g_mutex_lock(&business_mu);
+	listed = (NULL != g_slist_find(business_services, service));
+
+	if (watch && !listed)
+		business_services = g_slist_prepend(business_services, service);
+	else if (!watch && listed)
+		business_services = g_slist_remove(business_services, service);
+
+	g_mutex_unlock(&business_mu);
+
+	/* The weak call takes the object's lock. The notify takes this
+	 * mutex. Doing it while the mutex is held deadlocks a service
+	 * destroyed on another thread. The caller of the property setter
+	 * holds a ref, so the service cannot finish finalizing here. */
+	if (watch && !listed)
+		g_object_weak_ref(G_OBJECT(service), business_service_gone, NULL);
+	else if (!watch && listed)
+		g_object_weak_unref(G_OBJECT(service), business_service_gone, NULL);
+}
+
+/* Services held for the length of one read, so a database torn down on
+ * another thread cannot free one under us. */
+static GPtrArray *
+business_services_held(void)
+{
+	GPtrArray *held;
+	GSList *link;
+
+	held = g_ptr_array_new_with_free_func(g_object_unref);
+	g_mutex_lock(&business_mu);
+
+	for (link = business_services; NULL != link; link = link->next)
+		g_ptr_array_add(held, g_object_ref(link->data));
+
+	g_mutex_unlock(&business_mu);
+
+	return held;
+}
+
+GTimeZone *
+venture_time_business_zone(void)
+{
+	g_autoptr(GPtrArray) held = NULL;
+	g_autofree gchar *agreed = NULL;
+	guint i;
+
+	held = business_services_held();
+
+	for (i = 0; i < held->len; i++)
+	{
+		g_autofree gchar *name = NULL;
+
+		g_object_get(g_ptr_array_index(held, i), "timezone", &name, NULL);
+
+		if ((NULL == name) || ('\0' == name[0]))
+			continue;
+
+		if (NULL == agreed)
+		{
+			agreed = g_steal_pointer(&name);
+			continue;
+		}
+
+		/* Two installs in one process, two calendars. Guessing
+		 * would date one of them on the other's day. */
+		if (0 != g_strcmp0(agreed, name))
+			return NULL;
+	}
+
+	if (NULL == agreed)
+		return NULL;
+
+	return venture_time_get_timezone(agreed);
+}
+
+/*
+ * Midnight UTC on the business date, plus @offset days. The date itself
+ * comes from the reader the settlement service registered, which is
+ * venture_settlement_service_today(), so a word and a generated invoice
+ * cannot disagree about which day it is. No reader, no configured zone,
+ * or two dates that disagree, keeps the process-local date.
+ */
+static GDateTime *
+business_relative_day(gint offset)
+{
+	g_autoptr(GPtrArray) held = NULL;
+	g_autoptr(GDateTime) today = NULL;
+	VentureBusinessTodayFunc read_today;
+	gboolean disagree;
+	guint i;
+
+	read_today = (VentureBusinessTodayFunc)g_atomic_pointer_get(&business_today_func);
+	held = business_services_held();
+	disagree = FALSE;
+
+	for (i = 0; (NULL != read_today) && (i < held->len); i++)
+	{
+		gpointer service;
+		g_autofree gchar *name = NULL;
+		g_autoptr(GDateTime) day = NULL;
+
+		service = g_ptr_array_index(held, i);
+		g_object_get(service, "timezone", &name, NULL);
+
+		if ((NULL == name) || ('\0' == name[0]))
+			continue;
+
+		day = read_today(service);
+
+		if (NULL == day)
+			continue;
+
+		if (NULL == today)
+		{
+			today = g_steal_pointer(&day);
+			continue;
+		}
+
+		if (!venture_time_equal(today, day))
+		{
+			disagree = TRUE;
+			break;
+		}
+	}
+
+	if ((NULL == today) || disagree)
+	{
+		g_clear_pointer(&today, g_date_time_unref);
+		today = venture_time_today(NULL);
+	}
+
+	if (0 == offset)
+		return g_steal_pointer(&today);
+
+	return g_date_time_add_days(today, offset);
+}
+
 GDateTime *
 venture_time_from_string(
 	const gchar	 *text,
@@ -363,15 +539,21 @@ venture_time_from_string(
 		return venture_time_now();
 
 	if (0 == g_ascii_strcasecmp(trimmed, "today"))
-		return venture_time_today(NULL);
+		return business_relative_day(0);
 
 	if ((0 == g_ascii_strcasecmp(trimmed, "yesterday")) ||
 	    (0 == g_ascii_strcasecmp(trimmed, "tomorrow")))
 	{
-		g_autoptr(GDateTime) midnight = venture_time_today(NULL);
+		GDateTime *day;
 
-		return g_date_time_add_days(midnight,
-		                            (0 == g_ascii_strcasecmp(trimmed, "yesterday")) ? -1 : 1);
+		day = business_relative_day(
+			(0 == g_ascii_strcasecmp(trimmed, "yesterday")) ? -1 : 1);
+
+		if (NULL == day)
+			g_set_error(error, VENTURE_ERROR, VENTURE_ERROR_INVALID_ARGUMENT,
+			            "\"%s\" is not a date in this calendar", text);
+
+		return day;
 	}
 
 	/* A full ISO 8601 timestamp: let GLib do it, since it handles offsets,

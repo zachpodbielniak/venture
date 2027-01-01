@@ -193,7 +193,7 @@ venture_date_range_new_all_time(void);
 /**
  * venture_date_range_parse:
  * @text: the period expression to parse
- * @timezone: (nullable): the operator's calendar, which decides what "today", "this month" and "this year" are; %NULL means local time
+ * @timezone: (nullable): the operator's calendar, which decides what "today", "this month" and "this year" are; %NULL means the configured business zone when one settlement service names one, and the process-local zone otherwise
  * @fiscal_year_start_month: the month the fiscal year begins, 1-12
  * @error: (out) (optional): return location for a #GError
  *
@@ -236,7 +236,7 @@ venture_date_range_parse(
 /**
  * venture_date_range_parse_at:
  * @text: the period expression to parse
- * @timezone: (nullable): the operator's calendar; %NULL means local time
+ * @timezone: (nullable): the operator's calendar; %NULL means the configured business zone when one is bound, and the process-local zone otherwise
  * @fiscal_year_start_month: the month the fiscal year begins, 1-12
  * @reference: (nullable): the instant "today", "this month" and the rest
  *   are read from; %NULL means the clock

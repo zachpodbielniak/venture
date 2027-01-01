@@ -5429,6 +5429,8 @@ test_auth_whoami_midnight_instant_roundtrip(
 	ServerFixture	*fixture,
 	gconstpointer	 user_data
 ){
+	g_autoptr(GDateTime) now = NULL;
+	g_autoptr(GDateTime) later = NULL;
 	g_autoptr(GDateTime) midnight = NULL;
 	g_autoptr(GDateTime) instant = NULL;
 	g_autoptr(VentureEntity) token = NULL;
@@ -5444,6 +5446,7 @@ test_auth_whoami_midnight_instant_roundtrip(
 	g_autofree gchar *path = NULL;
 	g_autofree gchar *url = NULL;
 	g_autofree gchar *authorization = NULL;
+	g_autofree gchar *expected = NULL;
 	const gchar *expires_at;
 	RequestResult outcome = { FALSE, NULL, NULL };
 	gint64 user_id = 0;
@@ -5468,9 +5471,17 @@ test_auth_whoami_midnight_instant_roundtrip(
 	token_id = json_object_get_int_member(
 		json_node_get_object(json_parser_get_root(parser)), "token_id");
 
-	/* The clock's midnight, tagged as an instant, not a calendar date. */
-	midnight = g_date_time_new_utc(2027, 1, 1, 0, 0, 0.0);
+	/* Midnight a couple of days out, tagged as an instant. A frozen
+	 * 2027-01-01 is already in the past once that UTC day has started,
+	 * and whoami then rejects the token. */
+	now = g_date_time_new_now_utc();
+	later = g_date_time_add_days(now, 2);
+	midnight = g_date_time_new_utc(g_date_time_get_year(later),
+	                               g_date_time_get_month(later),
+	                               g_date_time_get_day_of_month(later),
+	                               0, 0, 0.0);
 	instant = venture_time_as_instant(midnight);
+	expected = venture_time_to_string(instant);
 	token = venture_database_get(fixture->database, VENTURE_TYPE_API_TOKEN,
 	                             token_id, NULL);
 	g_assert_nonnull(token);
@@ -5485,7 +5496,7 @@ test_auth_whoami_midnight_instant_roundtrip(
 	g_assert_true(json_parser_load_from_data(parser, body, -1, NULL));
 	expires_at = json_object_get_string_member(
 		json_node_get_object(json_parser_get_root(parser)), "expires_at");
-	g_assert_cmpstr(expires_at, ==, "2027-01-01T00:00:00.000000Z");
+	g_assert_cmpstr(expires_at, ==, expected);
 
 	patch_body = g_strdup_printf("{\"expires_at\":\"%s\"}", expires_at);
 	path = g_strdup_printf("/api/v1/api_token/%" G_GINT64_FORMAT, token_id);
@@ -5517,7 +5528,7 @@ test_auth_whoami_midnight_instant_roundtrip(
 	g_assert_true(json_parser_load_from_data(parser, body, -1, NULL));
 	g_assert_cmpstr(json_object_get_string_member(
 		json_node_get_object(json_parser_get_root(parser)), "expires_at"),
-		==, "2027-01-01T00:00:00.000000Z");
+		==, expected);
 
 	g_clear_object(&token);
 	token = venture_database_get(fixture->database, VENTURE_TYPE_API_TOKEN,

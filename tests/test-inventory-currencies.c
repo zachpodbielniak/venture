@@ -521,7 +521,17 @@ test_zero_cost_beside_costed(Fixture *f, gconstpointer data)
 	g_object_get(g_ptr_array_index(layers, 0), "unit-cost", &zero_unit, NULL);
 	g_assert_cmpstr(venture_money_get_currency(zero_unit), ==, "GOLD");
 	g_assert_true(venture_money_is_zero(zero_unit));
-	receive(f, herb, 4, "3 TICKET", "2027-01-01");
+	/* An absolute calendar day goes future the moment the business date
+	 * is still the day before it, and once that day is "today" in UTC
+	 * its midnight sorts before a lot produced at the real clock, so
+	 * FIFO would spend the costed layer first. The receipt is the
+	 * instant after the zero-cost produce. */
+	{
+		g_autoptr(GDateTime) arrived = venture_time_now();
+		g_autofree gchar *when = venture_time_to_string(arrived);
+
+		receive(f, herb, 4, "3 TICKET", when);
+	}
 
 	costs = issue(f, herb, 3);
 	g_assert_cmpint(amount_in(costs, "GOLD"), ==, 0);

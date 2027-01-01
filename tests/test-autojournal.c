@@ -193,7 +193,10 @@ balance(Fixture *f, const gchar *code)
 	g_autoptr(VentureQuery) query = venture_query_new(VENTURE_TYPE_ACCOUNT);
 	g_autoptr(VentureEntity) account = NULL;
 	g_autoptr(VentureMoney) value = NULL;
-	g_autoptr(GDateTime) when = g_date_time_new_from_iso8601("2026-12-31T00:00:00Z", NULL);
+	/* The posting is stamped when it is saved. A frozen year-end excludes
+	 * every entry made after that instant, which is the whole of the
+	 * next year, and the balances come back zero. */
+	g_autoptr(GDateTime) when = venture_time_now();
 	g_autoptr(GError) error = NULL;
 	venture_query_set_organization(query, f->org);
 	venture_query_add_filter_string(query, "code", VENTURE_FILTER_OP_EQ, code, NULL);

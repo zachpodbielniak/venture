@@ -6,6 +6,7 @@
  */
 
 #include "venture.h"
+#include "util/venture-time-util-private.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -369,6 +370,7 @@ venture_date_range_parse_at(
 	GError		**error
 ){
 	g_autoptr(GTimeZone) tz = NULL;
+	g_autoptr(GTimeZone) business = NULL;
 	g_autoptr(GTimeZone) utc = NULL;
 	g_autoptr(GDateTime) now = NULL;
 	g_autoptr(GDateTime) today = NULL;
@@ -390,7 +392,13 @@ venture_date_range_parse_at(
 	if ((fiscal_year_start_month < 1) || (fiscal_year_start_month > 12))
 		fiscal_year_start_month = 1;
 
-	tz = venture_date_range_resolve_tz(timezone);
+	/* A caller who names a zone means that zone. One who does not means
+	 * the business calendar the settlement service already answers, and
+	 * only then the process zone. */
+	if (NULL == timezone)
+		business = venture_time_business_zone();
+
+	tz = venture_date_range_resolve_tz((NULL != business) ? business : timezone);
 
 	/* The caller's instant, read on the operator's calendar, or the clock. */
 	now = (NULL != reference) ? g_date_time_to_timezone(reference, tz)
@@ -402,7 +410,7 @@ venture_date_range_parse_at(
 	 * on 31 March in New York it is still March. Every boundary, though,
 	 * is a midnight UTC, because that is how a calendar date is stored --
 	 * venture_time_from_string() turns "2026-03-01" into midnight UTC on
-	 * that day, and "today" into midnight UTC on the local date. Building
+	 * that day, and "today" into midnight UTC on the business date. Building
 	 * boundaries in the local zone put 1 March five hours before its own
 	 * boundary, so an expense dated the first of a month was counted in
 	 * the month before and one dated 1 January in the previous year, while

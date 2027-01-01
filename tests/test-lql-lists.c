@@ -319,7 +319,12 @@ fixture_scale(
 	Fixture	*f,
 	guint	 rows
 ){
-	g_autoptr(GDateTime) now = g_date_time_new_now_utc();
+	/* The fresh rows have to land inside period("this_month"), which is
+	 * the business calendar. UTC now on 1 January is already next month
+	 * while that calendar is still in December. */
+	g_autoptr(GDateTime) day = venture_settlement_service_today(
+		venture_settlement_service_get(f->db));
+	g_autoptr(GDateTime) now = venture_time_as_instant(day);
 	g_autofree gchar *stamp = venture_time_to_string(now);
 	g_autofree gchar *sql = NULL;
 	g_autoptr(GError) error = NULL;
@@ -346,6 +351,7 @@ fixture_setup(
 	const Variant *variant = data;
 	g_autoptr(GError) error = NULL;
 	g_autoptr(VentureEntity) customer = NULL;
+	g_autoptr(GDateTime) today = NULL;
 	guint i;
 
 	f->directory = g_dir_make_tmp("venture-lql-lists-XXXXXX", NULL);
@@ -376,6 +382,17 @@ fixture_setup(
 	f->context = venture_context_new(f->config, f->db);
 	f->org = venture_context_get_default_organization_id(f->context);
 
+	/* The scale filter counts these rows in this_month. Stamp them on
+	 * the business date, the same instant fixture_scale uses, or a UTC
+	 * now past midnight falls into next month. */
+	if (variant->scale)
+	{
+		g_autoptr(GDateTime) day = venture_settlement_service_today(
+			venture_settlement_service_get(f->db));
+
+		today = venture_time_as_instant(day);
+	}
+
 	/* ada owns the business; ana edits it, but is no finance member, so
 	 * invoices are not hers to read; fin is the finance member. */
 	f->ada_id = fixture_user(f, "ada", VENTURE_USER_ROLE_ADMIN, VENTURE_ORGANIZATION_ROLE_OWNER);
@@ -394,6 +411,9 @@ fixture_setup(
 
 		if (companies[i].ada_owns)
 			g_object_set(company, "owner-user-id", f->ada_id, NULL);
+
+		if (NULL != today)
+			g_object_set(company, "created-at", today, NULL);
 
 		/* A customer by relationship, or saving sets the flag again. */
 		g_assert_true(venture_entity_set_field_from_string(company, "kind",

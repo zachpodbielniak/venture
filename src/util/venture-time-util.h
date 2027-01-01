@@ -70,6 +70,13 @@ venture_time_as_instant(GDateTime *when);
  *     beyond the year 5000
  *   - "now", "today", "yesterday", "tomorrow"
  *
+ * "today", "yesterday" and "tomorrow" are the business date: midnight UTC
+ * on that day in the zone venture_settlement_service_today() reads, which
+ * is the organization's configured calendar rather than the zone the
+ * process runs in. With no business zone configured they are the
+ * process-local date, as before. "now" is the current instant. A full
+ * date or an instant with an offset is not read in that zone.
+ *
  * A date without a time of day ("YYYY-MM-DD", "today" ...) is a calendar
  * date, midnight UTC on that day. So is exactly "YYYY-MM-DDT00:00:00Z",
  * which is how venture_time_to_string() writes a calendar date. Any other

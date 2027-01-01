@@ -147,7 +147,10 @@ test_compose_invoice_dates(Fixture *f, gconstpointer data)
 	g_autoptr(VentureEntity) invoice = NULL;
 	g_autoptr(GDateTime) issued = NULL, due = NULL, expected_due = g_date_time_add_days(today, 30);
 	g_autoptr(GError) error = NULL;
-	g_autofree gchar *issued_text = g_date_time_format(start, "%Y-01-15");
+	/* 15 January is still ahead of the business date for the first two
+	 * weeks of the year, and issuance refuses a future date. The first
+	 * of that year is today or earlier. A due date may be later. */
+	g_autofree gchar *issued_text = g_date_time_format(start, "%Y-%m-%d");
 	g_autofree gchar *due_text = g_date_time_format(start, "%Y-02-15");
 	g_autofree gchar *outside = g_strdup_printf("%d-12-31", g_date_time_get_year(today) - 1);
 

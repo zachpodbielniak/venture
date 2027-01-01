@@ -704,7 +704,10 @@ test_dashboard_report_scope(
 
 	gross = venture_money_from_string("4242 USD", NULL, &error);
 	g_assert_no_error(error);
-	when = venture_time_now();
+	/* this_year is the business calendar. An instant read off the UTC
+	 * clock on 1 January is already outside last year's window while
+	 * New York is still on 31 December. */
+	when = venture_time_today(venture_context_get_timezone(fixture->context));
 	sale = venture_sale_new();
 	g_object_set(sale, "venture-id", venture_entity_get_id(VENTURE_ENTITY(venture)),
 	             "gross", gross, "occurred-at", when, "quantity", (gint64)1, NULL);

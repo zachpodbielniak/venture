@@ -198,7 +198,11 @@ fixture_invoice(
 ){
 	g_autoptr(VentureEntity) customer = NULL;
 	g_autoptr(VentureInvoice) invoice = venture_invoice_new();
-	g_autoptr(GDateTime) now = venture_time_now();
+	/* Issued on the business date. venture_time_now() on 1 January UTC
+	 * is already past this_quarter while the business calendar is
+	 * still in the previous quarter. */
+	g_autoptr(GDateTime) now = venture_settlement_service_today(
+		venture_settlement_service_get(f->db));
 	g_autoptr(GError) error = NULL;
 	guint i;
 
