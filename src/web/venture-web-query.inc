@@ -913,7 +913,7 @@ venture_web_query_client_watch(
 	VentureWebQueryJob	*job
 ){
 	SoupServerMessage *message = (NULL != request) ? htmx_request_get_message(request) : NULL;
-	GSocket *socket = (NULL != message) ? soup_server_message_get_socket(message) : NULL;
+	GSocket *socket = (NULL != message) ? venture_tls_front_message_socket(message) : NULL;
 	VentureWebQueryClient *client;
 	GSource *source;
 

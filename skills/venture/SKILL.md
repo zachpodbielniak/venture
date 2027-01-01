@@ -112,6 +112,10 @@ on the wrong verb. `--delete`, `--apply`, `--kb`, `--force`, `--all`,
 `--state`, `kb export --format` and `assets run-period --dry-run` work as
 written, with no `--` before them (cli.md "Global flags").
 
+0.17.7: the built-in TLS listener waits for a client's first byte, runs at
+most 6 unfinished handshakes (3 per address) and gives each step at most 10
+seconds (operations.md, VENTURE #1135). No verb, route or answer changed.
+
 A complete feed snapshot no longer calls an item sold out when its row was
 refused, a snapshot dated in the future is filed under its fetch, and one
 snapshot holds one currency (`docs/plugins.org`). No route or answer shape

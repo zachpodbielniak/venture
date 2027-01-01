@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 #include "venture-http-limits-private.h"
+#include "venture-tls-front-private.h"
 
 /* Soup's got-chunk signal follows its automatic accumulation. Disable that
  * accumulation before reading anything and retain only individually checked
@@ -174,7 +175,7 @@ static void got_chunk(SoupServerMessage *message, GBytes *chunk, gpointer data)
 static void request_read(SoupServer *server, SoupServerMessage *message, gpointer data)
 {
 	Limits *limits = data;
-	Connection *connection = g_hash_table_lookup(limits->connections, soup_server_message_get_socket(message));
+	Connection *connection = g_hash_table_lookup(limits->connections, venture_tls_front_message_socket(message));
 	(void)server;
 	if (!connection) return;
 	/* This signal precedes the normal handler. Finalize checked chunks in the
@@ -188,7 +189,7 @@ static void request_read(SoupServer *server, SoupServerMessage *message, gpointe
 static void request_finished(SoupServer *server, SoupServerMessage *message, gpointer data)
 {
 	Limits *limits = data;
-	Connection *connection = g_hash_table_lookup(limits->connections, soup_server_message_get_socket(message));
+	Connection *connection = g_hash_table_lookup(limits->connections, venture_tls_front_message_socket(message));
 	(void)server;
 	if (!connection) return;
 	/* Soup has freed the message's I/O by now, so neither body is read or
@@ -206,7 +207,7 @@ static gboolean close_excess(gpointer data)
 static void request_started(SoupServer *server, SoupServerMessage *message, gpointer data)
 {
 	Limits *limits = data;
-	GSocket *socket = soup_server_message_get_socket(message);
+	GSocket *socket = venture_tls_front_message_socket(message);
 	Connection *connection = socket ? g_hash_table_lookup(limits->connections, socket) : NULL;
 	(void)server;
 	soup_message_body_set_accumulate(soup_server_message_get_request_body(message), FALSE);
@@ -224,9 +225,10 @@ static void request_started(SoupServer *server, SoupServerMessage *message, gpoi
 			soup_server_message_set_status(message, SOUP_STATUS_SERVICE_UNAVAILABLE, NULL);
 			return;
 		}
-		/* TLS performs blocking socket reads in its handshake worker. Bound
-		 * those too: closing a descriptor alone need not wake an existing
-		 * poll in another thread on every backend. */
+		/* TLS can perform blocking socket reads in a worker. Bound those
+		 * too: closing a descriptor alone need not wake an existing poll in
+		 * another thread on every backend. The handshake is over by now; its
+		 * own bounds are in venture-tls-front.c. */
 		g_socket_set_timeout(socket, limits->timeout);
 		connection = g_new0(Connection, 1); connection->limits = limits;
 		connection->socket = g_object_ref(socket); connection->first = g_object_ref(message);
@@ -274,6 +276,13 @@ void venture_http_limits_shutdown(SoupServer *server)
 		source_clear(&connection->deadline);
 		socket_abort(connection->socket);
 	}
+}
+/* Whether one more connection fits under server.max_connections next to the
+ * @pending ones a listener has accepted and @server has not seen yet. */
+gboolean venture_http_limits_has_room(SoupServer *server, guint pending)
+{
+	Limits *limits = g_object_get_data(G_OBJECT(server), "venture-http-limits");
+	return !limits || g_hash_table_size(limits->connections) + limits->rejecting + pending < limits->maximum_connections;
 }
 gboolean venture_http_limits_validate(VentureConfig *config, GError **error)
 {

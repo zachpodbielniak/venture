@@ -12,6 +12,7 @@
 
 #include "venture.h"
 #include "venture-http-limits-private.h"
+#include "venture-tls-front-private.h"
 #include "db/venture-database-context-private.h"
 #include "web/venture-web-schema-private.h"
 #include "quotes/venture-document-print-style.h"
@@ -118,6 +119,7 @@ struct _VentureWebServer
 	HtmxRouter *classified_routes;
 	gchar		*base_url;
 	guint16		 port;
+	gint		 listen_backlog;
 
 	/*
 	 * Whether this server opened the database's read connections and
@@ -38506,6 +38508,9 @@ venture_web_server_new(
 	 * would take the connection to refuse it. */
 	htmx_config_set_max_body_size(config, 0);
 
+	/* The TLS listener is VENTURE's own and keeps the same backlog. */
+	self->listen_backlog = htmx_config_get_listen_backlog(config);
+
 	self->server = htmx_server_new_with_config(config);
 	venture_http_limits_install(htmx_server_get_soup_server(self->server), venture_context_get_config(context), venture_web_forms_body_limit, self);
 	self->classified_routes = htmx_router_new();
@@ -39269,8 +39274,9 @@ venture_web_server_start(
 			g_autoptr(GTlsCertificate) tls = NULL;
 			g_autoptr(GInetAddress) address = NULL;
 			g_autoptr(GSocketAddress) socket_address = NULL;
-			SoupServer *server = htmx_server_get_soup_server(self->server);
-			GSList *uris;
+			g_autoptr(GUri) uri = NULL;
+			gint64 request_timeout;
+			guint16 port = 0;
 			tls = g_tls_certificate_new_from_files(certificate, private_key, error);
 			if (!tls) return FALSE;
 			address = g_inet_address_new_from_string(bind);
@@ -39280,18 +39286,24 @@ venture_web_server_start(
 					"TLS bind address must be an IP address");
 				return FALSE;
 			}
-			soup_server_set_tls_certificate(server, tls);
+			/* Not for libsoup, which never listens here: /mcp pins its
+			 * loopback to the certificate it finds on the server. */
+			soup_server_set_tls_certificate(htmx_server_get_soup_server(self->server), tls);
 			socket_address = g_inet_socket_address_new(address, self->port);
-			if (!soup_server_listen(server, socket_address, SOUP_SERVER_LISTEN_HTTPS, error))
+			g_object_get(venture_context_get_config(self->context),
+				"server-request-timeout", &request_timeout, NULL);
+			/* Never soup_server_listen() for TLS: libsoup gives every
+			 * client that connects a worker of the shared GTask pool
+			 * before it has sent a byte. */
+			if (!venture_tls_front_start(htmx_server_get_soup_server(self->server),
+				tls, socket_address,
+				self->listen_backlog,
+				(guint)request_timeout, &port, error))
 				return FALSE;
-			/* Bound behind htmx-glib's back, so it would keep GSocket's
-			 * backlog of ten and drop a burst of clients' SYNs. */
-			htmx_server_apply_listen_backlog(self->server);
-			uris = soup_server_get_uris(server);
+			uri = g_uri_build(G_URI_FLAGS_NONE, "https", NULL, bind, port, "/", NULL, NULL);
 			g_free(self->base_url);
-			self->base_url = g_uri_to_string((GUri *)uris->data);
-			self->port = (guint16)g_uri_get_port((GUri *)uris->data);
-			g_slist_free_full(uris, (GDestroyNotify)g_uri_unref);
+			self->base_url = g_uri_to_string(uri);
+			self->port = port;
 			venture_federation_sync_start(self->context);
 			venture_stripe_collection_start(self->context);
 			venture_mail_delivery_start(self->context);
@@ -39336,6 +39348,7 @@ venture_web_server_stop(VentureWebServer *self)
 	venture_stripe_collection_stop(self->context);
 	venture_mail_delivery_stop(self->context);
 	venture_forge_issue_sync_stop(self->context);
+	venture_tls_front_stop(htmx_server_get_soup_server(self->server));
 	venture_http_limits_shutdown(htmx_server_get_soup_server(self->server));
 	soup_server_disconnect(htmx_server_get_soup_server(self->server));
 	htmx_server_stop(self->server);

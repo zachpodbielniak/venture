@@ -544,8 +544,8 @@ boundary longer than 70 bytes, is refused by the route that reads it.
 
 Invalid limits fail before the server executable opens its database or creates a
 workspace binding. Embedded server construction validates before initializing its
-workspace as well. The receive clock starts when a connection is accepted,
-including a stalled TLS handshake, and again when a keep-alive request begins.
+workspace as well. The receive clock starts when a connection is accepted --
+over TLS, when its handshake is done -- and again when a keep-alive request begins.
 Receiving a byte does not reset that deadline. An idle connection gets a fresh
 idle deadline after its response finishes.
 
@@ -586,6 +586,17 @@ Implementation uses the public libsoup [[https://libsoup.gnome.org/libsoup-3.0/s
 [[https://libsoup.gnome.org/libsoup-3.0/signal.ServerMessage.got-chunk.html][got-chunk]] signals, preserving the one application router.
 See [[file:http-limits-demonstration.org][the built-server demonstration]] for observable rejection,
 ordinary writes, TLS, timeout and neighboring-listener behavior.
+
+** The TLS listener
+
+With =server.tls_certificate= and =server.tls_private_key= set, VENTURE accepts connections itself and gives libsoup each one only once it is encrypted (=src/web/venture-tls-front.c=, VENTURE #1135). glib-networking runs every handshake on a worker of GLib's shared pool, the one mail, bank feeds and forge calls also use, and libsoup's own listener starts a handshake the moment a client connects. Clients that connected and said nothing used to hold those workers, and everything else waited.
+
+- *No worker before the first byte.* A client that connects and sends nothing costs a socket.
+- *At most 6 unfinished handshakes at once, and 3 for one address* (an IPv6 address counts as its /64). The rest wait their turn; a full address does not hold up the others.
+- *At most 10 seconds for each step*: until the first byte, in the queue, and for the handshake. A shorter =server.request_timeout= applies here too. After the handshake =server.request_timeout= counts afresh.
+- *=server.max_connections= counts these connections as well.* When it is reached, the oldest client that has sent nothing is closed to make room, so silent clients do not shut out honest ones.
+
+The numbers are constants, not settings. Two addresses that send half a handshake each can still keep all 6 places busy and delay new HTTPS connections; the rest of the process goes on. A reverse proxy in front is the answer to that.
 
 * Receipt printers
 

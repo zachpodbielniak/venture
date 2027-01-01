@@ -1459,6 +1459,10 @@ All 23 =test-http-limits= checks pass with this fixture, including TLS
 ordinary/oversized/slow-body requests, stalled-handshake shutdown, aggregate
 budget release and public form upload bounds.
 
+* Silent TLS clients
+
+=/http-limits/tls-silent-pool= and =/http-limits/tls-partial-pool= open 60 connections to the TLS listener that send nothing, or one byte, and require a job on GLib's shared pool to get a worker within two seconds (VENTURE #1135). Before =venture-tls-front.c= both waited past the four-second limit of the check. =/http-limits/tls-silent-gives-way= fills =server.max_connections= with silent clients and requires an honest request to be answered. =/http-limits/tls-slow-honest= pauses 1.5 seconds before the ClientHello and again in the middle of the handshake, and must succeed.
+
 * Feed window polling
 
 The full DEBUG run and an unchanged focused rerun exposed

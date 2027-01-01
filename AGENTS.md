@@ -197,6 +197,14 @@ order the data flows.
   Those take sensitive fields, because the server finds tokens by hash;
   a caller's comparison on one reads it a guess at a time. The JSON and
   query-string parsers call it already.
+- **TLS is accepted by `src/web/venture-tls-front.c`, never by
+  `soup_server_listen()`.** libsoup starts a handshake on accept, and
+  glib-networking runs it on the shared GTask pool, so silent clients held
+  the workers mail, feeds and forges need (#1135). A message's socket is
+  `venture_tls_front_message_socket()`: `soup_server_message_get_socket()`
+  is NULL for a TLS client, and the limits answer a NULL socket 503.
+  `soup_server_get_uris()` and `_get_listeners()` do not list the TLS port;
+  use `venture_web_server_get_port()`. `/http-limits/tls-*` pins it.
 - **A request body is wiped, never truncated.** It is where passwords
   arrive. Release a request `SoupMessageBody` with
   `htmx_secret_wipe_message_body()`, not `soup_message_body_truncate()`,

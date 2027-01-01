@@ -135,13 +135,15 @@ static void setup(Fixture *f, gconstpointer data)
 	f->owner = g_main_context_ref_thread_default();
 	f->state = g_dir_make_tmp("venture-http-limits-XXXXXX", &error); g_assert_no_error(error);
 	f->config = venture_config_new();
-	f->tls = data == GINT_TO_POINTER(1) || data == GINT_TO_POINTER(3);
+	f->tls = data == GINT_TO_POINTER(1) || data == GINT_TO_POINTER(3) || data == GINT_TO_POINTER(5);
 	/* Completed TLS exchanges may initialize the TLS backend and get five
 	 * seconds. Stalled handshakes and shutdown keep the one-second budget.
-	 * Pointer 3 is the completed TLS case; pointer 1 stays the short one. */
+	 * Pointer 3 is the completed TLS case; pointer 1 stays the short one.
+	 * Pointer 5 is TLS with room for more clients than the GTask pool has
+	 * workers. */
 	g_object_set(f->config, "state-dir", f->state, "server-port", (gint64)f->port,
 		"security-require-auth", FALSE, "server-max-request-size-mb", (gint64)1,
-		"server-request-timeout", (gint64)((data == GINT_TO_POINTER(2) || data == GINT_TO_POINTER(3)) ? 5 : 1), "server-max-connections", (gint64)2, "server-max-buffered-request-mb", (gint64)1, NULL);
+		"server-request-timeout", (gint64)((data == GINT_TO_POINTER(2) || data == GINT_TO_POINTER(3) || data == GINT_TO_POINTER(5)) ? 5 : 1), "server-max-connections", (gint64)(data == GINT_TO_POINTER(5) ? 64 : 2), "server-max-buffered-request-mb", (gint64)1, NULL);
 	if (f->tls)
 	{
 		g_autofree gchar *cert = g_canonicalize_filename("tests/fixtures/federation/tls-cert.pem", NULL);
@@ -273,6 +275,125 @@ static void test_tls_stall(Fixture *f, gconstpointer data)
 	g_clear_pointer(&response, g_free);
 	response = exchange(f, "GET /api/v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
 	g_assert_nonnull(strstr(response, " 200 "));
+}
+/* Opens @count plain connections to a TLS listener. With @byte each sends the
+ * first byte of a ClientHello and stops, which does start a handshake. */
+static GPtrArray *silent_peers(Fixture *f, guint count, gboolean byte)
+{
+	g_autoptr(GSocketClient) client = g_socket_client_new();
+	GPtrArray *peers = g_ptr_array_new_with_free_func(g_object_unref);
+	guint i;
+	for (i = 0; i < count; i++)
+	{
+		g_autoptr(GError) error = NULL;
+		GSocketConnection *peer = g_socket_client_connect_to_host(client, "127.0.0.1", (guint16)f->port, NULL, &error);
+		g_assert_no_error(error);
+		if (byte) { g_output_stream_write_all(g_io_stream_get_output_stream(G_IO_STREAM(peer)), "\x16", 1, NULL, NULL, &error); g_assert_no_error(error); }
+		g_ptr_array_add(peers, peer);
+		g_main_context_iteration(f->owner, FALSE);
+	}
+	pump();
+	return peers;
+}
+static void pool_job(GTask *task, gpointer source, gpointer data, GCancellable *cancellable)
+{
+	(void)source; (void)cancellable;
+	g_atomic_int_set((gint *)data, 1);
+	g_task_return_boolean(task, TRUE);
+}
+/* How long a job on GLib's shared pool waits for a worker, in microseconds.
+ * Gives up, and says so with the time it gave up at, after four seconds --
+ * before the fixture's five-second deadline can free the workers. */
+static gint64 pool_wait(Fixture *f)
+{
+	g_autoptr(GTask) task = g_task_new(NULL, NULL, NULL, NULL);
+	static gint done;
+	gint64 started = g_get_monotonic_time(), waited;
+	g_atomic_int_set(&done, 0);
+	g_task_set_task_data(task, &done, NULL);
+	g_task_run_in_thread(task, pool_job);
+	do { g_main_context_iteration(f->owner, FALSE); g_usleep(1000); waited = g_get_monotonic_time() - started; }
+	while (!g_atomic_int_get(&done) && waited < 4 * G_USEC_PER_SEC);
+	/* The job writes to done, so it is waited for whatever the verdict. */
+	while (!g_atomic_int_get(&done)) { g_main_context_iteration(f->owner, FALSE); g_usleep(1000); }
+	return waited;
+}
+/* VENTURE #1135: clients that connect to the TLS port and say nothing must
+ * not take the workers that mail, bank feeds and forges run on. */
+static void test_tls_silent_pool(Fixture *f, gconstpointer data)
+{
+	g_autoptr(GPtrArray) peers = silent_peers(f, 60, FALSE);
+	g_autofree gchar *response = NULL;
+	(void)data;
+	g_assert_cmpint(pool_wait(f), <, 2 * G_USEC_PER_SEC);
+	response = exchange(f, "GET /api/v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+	g_assert_nonnull(strstr(response, " 200 "));
+}
+/* One byte does start a handshake, so here it is the cap that protects. */
+static void test_tls_partial_pool(Fixture *f, gconstpointer data)
+{
+	g_autoptr(GPtrArray) peers = silent_peers(f, 60, TRUE);
+	(void)data;
+	g_assert_cmpint(pool_wait(f), <, 2 * G_USEC_PER_SEC);
+}
+/* Silent clients fill server.max_connections (2 here) and an honest one is
+ * served all the same: the oldest of them gives way. */
+static void test_tls_silent_gives_way(Fixture *f, gconstpointer data)
+{
+	g_autoptr(GPtrArray) peers = silent_peers(f, 2, FALSE);
+	g_autofree gchar *response = NULL;
+	(void)data;
+	response = exchange(f, "GET /api/v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+	g_assert_nonnull(strstr(response, " 200 "));
+}
+static gboolean slow_certificate(GTlsConnection *connection, GTlsCertificate *certificate, GTlsCertificateFlags errors, gpointer data)
+{
+	(void)connection; (void)certificate; (void)errors; (void)data;
+	/* The server has answered the ClientHello and waits for the client. */
+	g_usleep(1500 * 1000);
+	return TRUE;
+}
+static void slow_event(GSocketClient *client, GSocketClientEvent event, GSocketConnectable *connectable, GIOStream *connection, gpointer data)
+{
+	(void)client; (void)connectable; (void)data;
+	if (event != G_SOCKET_CLIENT_TLS_HANDSHAKING) return;
+	g_signal_connect(connection, "accept-certificate", G_CALLBACK(slow_certificate), NULL);
+	g_usleep(1500 * 1000);
+}
+static gpointer slow_thread(gpointer data)
+{
+	Exchange *x = data;
+	g_autoptr(GSocketClient) client = g_socket_client_new();
+	g_autoptr(GSocketConnection) connection = NULL;
+	gchar buffer[1024];
+	gssize count = 0;
+	g_socket_client_set_timeout(client, x->timeout);
+	g_socket_client_set_tls(client, TRUE);
+	g_signal_connect(client, "event", G_CALLBACK(slow_event), NULL);
+	connection = g_socket_client_connect_to_host(client, "127.0.0.1", (guint16)x->port, NULL, &x->error);
+	if (connection && g_output_stream_write_all(g_io_stream_get_output_stream(G_IO_STREAM(connection)), x->request, strlen(x->request), NULL, NULL, &x->error))
+		count = g_input_stream_read(g_io_stream_get_input_stream(G_IO_STREAM(connection)), buffer, sizeof(buffer), NULL, &x->error);
+	x->response = g_strndup(buffer, (gsize)MAX(count, (gssize)0));
+	g_atomic_int_set(&x->done, 1);
+	return NULL;
+}
+/* Slow is not hostile: 1.5 seconds before the ClientHello and as many in the
+ * middle of the handshake, and the request is answered. */
+static void test_tls_slow_honest(Fixture *f, gconstpointer data)
+{
+	Exchange x;
+	GThread *thread;
+	gint64 deadline = g_get_monotonic_time() + 15 * G_USEC_PER_SEC;
+	(void)data;
+	memset(&x, 0, sizeof(x));
+	x.port = f->port; x.timeout = 10;
+	x.request = (gchar *)"GET /api/v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+	thread = g_thread_new("slow-tls-client", slow_thread, &x);
+	while (!g_atomic_int_get(&x.done) && g_get_monotonic_time() < deadline)
+	{ g_main_context_iteration(f->owner, FALSE); g_usleep(1000); }
+	g_assert_true(g_atomic_int_get(&x.done)); g_thread_join(thread);
+	g_assert_no_error(x.error); g_assert_nonnull(strstr(x.response, " 200 "));
+	g_free(x.response);
 }
 static void test_generic(Fixture *f, gconstpointer data)
 {
@@ -554,6 +675,10 @@ int main(int argc, char **argv)
 	g_test_add("/http-limits/connections-and-neighbor", Fixture, GINT_TO_POINTER(2), setup, test_connections, teardown);
 	g_test_add("/http-limits/tls-active-teardown", Fixture, GINT_TO_POINTER(1), setup, test_tls_active_teardown, teardown);
 	g_test_add("/http-limits/tls-handshake-stall", Fixture, GINT_TO_POINTER(1), setup, test_tls_stall, teardown);
+	g_test_add("/http-limits/tls-silent-pool", Fixture, GINT_TO_POINTER(5), setup, test_tls_silent_pool, teardown);
+	g_test_add("/http-limits/tls-partial-pool", Fixture, GINT_TO_POINTER(5), setup, test_tls_partial_pool, teardown);
+	g_test_add("/http-limits/tls-silent-gives-way", Fixture, GINT_TO_POINTER(3), setup, test_tls_silent_gives_way, teardown);
+	g_test_add("/http-limits/tls-slow-honest", Fixture, GINT_TO_POINTER(5), setup, test_tls_slow_honest, teardown);
 	g_test_add("/http-limits/generic-record", Fixture, NULL, setup, test_generic, teardown);
 	g_test_add("/http-limits/aggregate-release", Fixture, GINT_TO_POINTER(2), setup, test_aggregate, teardown);
 	g_test_add("/http-limits/timeout-budget-release", Fixture, NULL, setup, test_timeout_budget, teardown);

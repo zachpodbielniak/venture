@@ -162,6 +162,9 @@ aggregate receive budget (`server.max_buffered_request_mb`, 64) is full.
 it bounds reception and idle keep-alive, not business execution). An
 incomplete TLS/header or a saturated listener
 (`server.max_connections`, 128) can close without an HTTP response.
+With `server.tls_certificate` set, an unfinished TLS handshake has its own
+bounds: 6 at once, 3 per address, at most 10 s each step
+(`docs/configuration.org`, "The TLS listener").
 Rejected partial bodies never reach a handler. Do not blindly retry a write
 whose response was lost after dispatch: read its retained identity first.
 Request bodies (where passwords arrive) are wiped from memory once the

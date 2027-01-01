@@ -31,16 +31,18 @@ server:
   base_url: ""
 
   # Optional TLS. When both are set the server speaks HTTPS directly. For any
-  # server reachable from outside, end the TLS in a reverse proxy instead: the
-  # built-in listener has no limit on unfinished TLS handshakes. The limits it
-  # does have are request_timeout and max_connections, below.
+  # server reachable from outside, a reverse proxy that ends the TLS is still
+  # the better place for it. The built-in listener runs at most 6 unfinished
+  # handshakes at once, 3 for one address, and gives each at most 10 seconds
+  # (less when request_timeout, below, is less).
   tls_certificate: ""
   tls_private_key: ""
 
   # Early body limit in MiB, counted from received chunks, including chunked uploads.
   max_request_size_mb: 32
 
-  # Absolute receive deadline (including headers/TLS) and keep-alive idle time.
+  # Absolute receive deadline (including headers) and keep-alive idle time. A
+  # TLS handshake has its own, of at most 10 seconds.
   # Does not preempt synchronous application handlers. Restart to change limits.
   request_timeout: 60
 

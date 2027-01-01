@@ -230,7 +230,7 @@ uncomment the TLS block and mount a certificate and key. Both must be set --
 venture refuses to start with one and not the other, because half a TLS
 configuration is a plaintext server that looks encrypted.
 
-For any server reachable from outside, end the TLS in a reverse proxy: the built-in listener has no limit on unfinished TLS handshakes. The limits it does have are =server.request_timeout= and =server.max_connections=.
+For any server reachable from outside, a reverse proxy that ends the TLS is still the better place for it: it also brings HTTP/2, rate limits and certificate renewal without a restart. The built-in listener does bound clients that connect and never finish a handshake; see [[file:configuration.org::*The TLS listener][The TLS listener]].
 
 Whichever you pick, pick one. =cookie_secure= is =true= in the deployment
 file, which means the session cookie is not sent over plain HTTP at all and
