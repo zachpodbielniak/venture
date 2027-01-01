@@ -391,7 +391,7 @@ venture_web_api_deliverability_report(HtmxRequest *request, GHashTable *params, 
 	if (send) report = venture_marketing_send_report(venture_context_get_database(self->context),
 		venture_entity_get_organization_id(send), venture_entity_get_id(send), &error);
 	if (!report) return venture_web_error_response(error);
-	return venture_web_json_response(venture_marketing_send_report_to_json(report), 200);
+	return venture_web_json_response_take(venture_marketing_send_report_to_json(report), 200);
 }
 
 static gchar *

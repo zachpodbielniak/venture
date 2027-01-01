@@ -72,7 +72,7 @@ group_api(HtmxRequest *request, GHashTable *params, gpointer data)
 		venture_context_get_default_organization_id(self->context), name, period, currency, &error);
 	if (result == NULL)
 		return venture_web_error_response(error);
-	return venture_web_json_response(venture_report_result_to_json(result), 200);
+	return venture_web_json_response_take(venture_report_result_to_json(result), 200);
 }
 
 static void

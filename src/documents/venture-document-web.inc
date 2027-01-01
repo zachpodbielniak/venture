@@ -967,7 +967,7 @@ venture_document_web_compose(HtmxRequest *request, GHashTable *params, gpointer 
 	{
 		/* The token stays out of the record's JSON as a sensitive field;
 		 * a caller that mails the customer itself still needs the link. */
-		JsonNode *reply = venture_serializable_to_json(VENTURE_SERIALIZABLE(result), FALSE);
+		g_autoptr(JsonNode) reply = venture_serializable_to_json(VENTURE_SERIALIZABLE(result), FALSE);
 		g_autofree gchar *link = quote ? quote_public_link(self, result) : NULL;
 		if (link != NULL && JSON_NODE_HOLDS_OBJECT(reply))
 			json_object_set_string_member(json_node_get_object(reply), "acceptance_url", link);

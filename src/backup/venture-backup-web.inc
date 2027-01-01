@@ -36,7 +36,7 @@ venture_backup_web_export(HtmxRequest *request, GHashTable *params, gpointer use
 		g_autofree gchar *path = g_strdup_printf("/e/accounting_backup/%" G_GINT64_FORMAT, venture_entity_get_id(result));
 		return venture_web_redirect_to(path);
 	}
-	return venture_web_json_response(venture_serializable_to_json(VENTURE_SERIALIZABLE(result), FALSE), 200);
+	return venture_web_json_response_take(venture_serializable_to_json(VENTURE_SERIALIZABLE(result), FALSE), 200);
 }
 
 static void

@@ -27,7 +27,7 @@ venture_books_import_web_preview(HtmxRequest *request, GHashTable *params, gpoin
 	result = venture_books_import_service_preview(venture_books_import_service_get(venture_context_get_database(self->context)),
 		venture_web_active_organization(self, request), json_node_get_object(body), &actor, &error);
 	if (result == NULL) return venture_web_error_response(error);
-	return venture_web_json_response(venture_serializable_to_json(VENTURE_SERIALIZABLE(result), FALSE), 200);
+	return venture_web_json_response_take(venture_serializable_to_json(VENTURE_SERIALIZABLE(result), FALSE), 200);
 }
 
 static HtmxResponse *
@@ -54,7 +54,7 @@ venture_books_import_web_action(HtmxRequest *request, GHashTable *params, gpoint
 		VENTURE_USER_ROLE_EDITOR, &error);
 	g_hash_table_unref(empty);
 	if (result == NULL) return venture_web_error_response(error);
-	return venture_web_json_response(venture_serializable_to_json(VENTURE_SERIALIZABLE(result), FALSE), 200);
+	return venture_web_json_response_take(venture_serializable_to_json(VENTURE_SERIALIZABLE(result), FALSE), 200);
 }
 
 /* --- QuickBooks Online: one Connect button (VENTURE #655) ------------------ */

@@ -372,6 +372,29 @@ venture_web_json_response(
 	return response;
 }
 
+/*
+ * venture_web_json_response_take:
+ * @node: (transfer full) (nullable): the tree to send
+ * @status: the HTTP status
+ *
+ * The same answer as venture_web_json_response(), then frees @node.
+ * That function only reads the node: a g_autoptr or a borrowed node must
+ * keep going there. This one is for a node built in the call, which
+ * nobody else frees. json_builder_get_root(), venture_serializable_to_json()
+ * and the report to_json helpers all return a node the caller owns.
+ *
+ * Returns: (transfer full): the JSON response
+ */
+static HtmxResponse *
+venture_web_json_response_take(
+	JsonNode	*node,
+	guint		 status
+){
+	g_autoptr(JsonNode) owned = node;
+
+	return venture_web_json_response(owned, status);
+}
+
 /* Seconds a client refused with VENTURE_ERROR_BUSY (503) is told to wait:
  * the work that holds the capacity is bounded by query.timeout_ms, and a
  * typical query takes milliseconds. */
@@ -16767,7 +16790,7 @@ venture_web_ui_ticket_move(
 		json_builder_add_string_value(builder, status_nick);
 		json_builder_end_object(builder);
 
-		return venture_web_json_response(json_builder_get_root(builder), 200);
+		return venture_web_json_response_take(json_builder_get_root(builder), 200);
 	}
 
 	return venture_web_redirect_to("/tickets");
@@ -19517,7 +19540,7 @@ venture_web_api_settings(
 	described = venture_config_describe(
 		venture_context_get_config(self->context));
 
-	return venture_web_json_response(g_steal_pointer(&described), 200);
+	return venture_web_json_response(described, 200);
 }
 
 /* --- MCP over HTTPS ------------------------------------------------------- */
@@ -19985,7 +20008,7 @@ venture_web_api_forge_repo_resolve(
 			json_builder_add_string_value(builder, wanted);
 			json_builder_end_object(builder);
 
-			return venture_web_json_response(json_builder_get_root(builder),
+			return venture_web_json_response_take(json_builder_get_root(builder),
 			                                 200);
 		}
 	}
@@ -20191,7 +20214,7 @@ venture_web_api_whoami(
 
 	json_builder_end_object(builder);
 
-	return venture_web_json_response(json_builder_get_root(builder), 200);
+	return venture_web_json_response_take(json_builder_get_root(builder), 200);
 }
 
 /* --- Metrics ------------------------------------------------------------- */
@@ -27442,7 +27465,7 @@ static HtmxResponse *venture_web_api_forge_settings(HtmxRequest *request, GHashT
 	venture_auth_to_actor(principal, &actor);
 	result = venture_forge_settings_apply(venture_context_get_database(self->context), venture_entity_get_id(VENTURE_ENTITY(forge)), json_parser_get_root(parser), &actor, &error);
 	if (!result) return venture_web_error_response(error);
-	return venture_web_json_response(g_steal_pointer(&result), 200);
+	return venture_web_json_response(result, 200);
 }
 
 /* Retained authenticated legacy endpoint: plaintext setters fail closed. */
@@ -27556,7 +27579,7 @@ venture_web_api_forge_verify(
 	json_builder_end_object(builder);
 	node = json_builder_get_root(builder);
 
-	return venture_web_json_response(g_steal_pointer(&node), 200);
+	return venture_web_json_response(node, 200);
 }
 
 /*
@@ -27646,7 +27669,7 @@ venture_web_api_restore(
 
 	node = venture_serializable_to_json(VENTURE_SERIALIZABLE(record), FALSE);
 
-	return venture_web_json_response(g_steal_pointer(&node), 200);
+	return venture_web_json_response(node, 200);
 }
 
 /*
@@ -36504,7 +36527,7 @@ venture_web_api_external_run(
 		                                 &actor, &error))
 			return venture_web_error_response(error);
 
-		return venture_web_json_response(venture_serializable_to_json(
+		return venture_web_json_response_take(venture_serializable_to_json(
 			VENTURE_SERIALIZABLE(record), FALSE), 200);
 	}
 
@@ -36537,7 +36560,7 @@ venture_web_api_external_run(
 		if (NULL == record)
 			return venture_web_error_response(error);
 
-		return venture_web_json_response(venture_serializable_to_json(
+		return venture_web_json_response_take(venture_serializable_to_json(
 			VENTURE_SERIALIZABLE(record), FALSE), 201);
 	}
 }

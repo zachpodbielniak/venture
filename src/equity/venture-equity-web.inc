@@ -93,7 +93,7 @@ equity_post(HtmxRequest *request, GHashTable *params, gpointer data)
 	if (row == NULL)
 		return venture_web_error_response(error);
 	if (api)
-		return venture_web_json_response(venture_serializable_to_json(VENTURE_SERIALIZABLE(row), FALSE), 201);
+		return venture_web_json_response_take(venture_serializable_to_json(VENTURE_SERIALIZABLE(row), FALSE), 201);
 	{
 		g_autofree gchar *path = g_strdup_printf("/e/equity_transaction/%" G_GINT64_FORMAT, venture_entity_get_id(row));
 		return venture_web_redirect_to(path);

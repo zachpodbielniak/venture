@@ -47,7 +47,7 @@ budgets_report(HtmxRequest *request, GHashTable *params, gpointer data)
 	if (result == NULL)
 		return venture_web_error_response(error);
 	if (api)
-		return venture_web_json_response(venture_report_result_to_json(result), 200);
+		return venture_web_json_response_take(venture_report_result_to_json(result), 200);
 	content = g_string_new("<div class=\"page-head\"><h1>Budgets</h1>"
 		"<p class=\"muted\">Monthly envelopes show what is left to spend. Warnings start at 80% used.</p></div>"
 		"<section class=\"card\"><form method=\"get\" action=\"/budgets\">"

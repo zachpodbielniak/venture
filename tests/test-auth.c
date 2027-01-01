@@ -10513,6 +10513,80 @@ test_auth_settings_routes(ServerFixture *fixture, gconstpointer unused)
 		"{\"value\":\"off\"}", NULL, NULL), ==, SOUP_STATUS_FORBIDDEN);
 }
 
+/*
+ * whoami, forge-repo resolve and one report each build a JsonNode in the
+ * call to venture_web_json_response(). That helper only reads the node.
+ * ASan with detect_leaks=1 fails this test while those trees are leaked
+ * and passes once the caller frees them.
+ */
+static void
+test_auth_json_response_nodes_freed(
+	ServerFixture	*fixture,
+	gconstpointer	 user_data
+){
+	g_autoptr(VentureAccount) category = NULL;
+	g_autoptr(VentureBudget) budget = NULL;
+	g_autoptr(VentureBudgetLine) line = NULL;
+	g_autoptr(VentureMoney) money = NULL;
+	g_autofree gchar *editor = NULL;
+	g_autofree gchar *whoami = NULL;
+	g_autofree gchar *resolved = NULL;
+	g_autofree gchar *report = NULL;
+	gint64 editor_id = 0;
+	gint64 home;
+	gint64 forge;
+	gint64 repo;
+
+	(void)user_data;
+
+	server_fixture_create_member(fixture, "json-agent", "a-long-password",
+		VENTURE_USER_ROLE_EDITOR, &editor_id);
+	server_fixture_set_organization_role(fixture, editor_id,
+		VENTURE_ORGANIZATION_ROLE_EDITOR);
+	editor = server_fixture_login(fixture, "json-agent", "a-long-password");
+
+	g_assert_cmpuint(server_fixture_request(fixture, "GET", "/api/v1/whoami",
+		editor, NULL, &whoami, NULL), ==, SOUP_STATUS_OK);
+	g_assert_nonnull(strstr(whoami, "\"actor\""));
+
+	home = venture_context_get_default_organization_id(fixture->context);
+	forge = auth_forge_create(fixture, home, "Our forge",
+		"https://git.example.test");
+	repo = auth_repo_create(fixture, home, forge, "acme/site", NULL);
+	g_assert_cmpuint(server_fixture_request(fixture, "GET",
+		"/api/v1/forge_repo/resolve?url=https%3A%2F%2Fgit.example.test%2Facme%2Fsite.git",
+		editor, NULL, &resolved, NULL), ==, SOUP_STATUS_OK);
+	g_assert_nonnull(strstr(resolved, "\"clone_url\""));
+	(void)repo;
+
+	category = venture_account_new();
+	budget = venture_budget_new();
+	line = venture_budget_line_new();
+	money = venture_money_new_for_currency(10000, "USD");
+	g_object_set(category, "organization-id", home, "code", "JSON-FOOD",
+		"name", "Food", "kind", VENTURE_ACCOUNT_KIND_EXPENSE, NULL);
+	g_assert_true(venture_database_save(fixture->database,
+		VENTURE_ENTITY(category), NULL, NULL));
+	g_object_set(budget, "organization-id", home, "name", "Monthly",
+		"period", "2027-01", "currency", "USD", "status", "active", NULL);
+	g_assert_true(venture_database_save(fixture->database,
+		VENTURE_ENTITY(budget), NULL, NULL));
+	g_object_set(line, "organization-id", home, "budget-id",
+		venture_entity_get_id(VENTURE_ENTITY(budget)), "account-id",
+		venture_entity_get_id(VENTURE_ENTITY(category)), "period", "2027-01",
+		"amount", money, "envelope", TRUE, "rollover", TRUE, NULL);
+	g_assert_true(venture_database_save(fixture->database,
+		VENTURE_ENTITY(line), NULL, NULL));
+	g_assert_cmpuint(server_fixture_request(fixture, "GET",
+		"/api/v1/budget_reports?kind=envelopes&period=2027-01",
+		editor, NULL, &report, NULL), ==, SOUP_STATUS_OK);
+	/* The envelope row is not required. The route still builds the
+	 * report tree (title, columns, an empty rows array) and that is
+	 * the allocation this test is here to free. */
+	g_assert_nonnull(strstr(report, "Monthly envelopes"));
+	g_assert_nonnull(strstr(report, "\"rows\""));
+}
+
 int
 main(
 	int	  argc,
@@ -10687,6 +10761,9 @@ main(
 	           server_fixture_tear_down);
 	g_test_add("/auth/forge-repo-resolve", ServerFixture, NULL,
 	           server_fixture_set_up, test_auth_forge_repo_resolve,
+	           server_fixture_tear_down);
+	g_test_add("/auth/json-response-nodes-freed", ServerFixture, NULL,
+	           server_fixture_set_up, test_auth_json_response_nodes_freed,
 	           server_fixture_tear_down);
 	g_test_add("/auth/forge-records-are-owner-only", ServerFixture, NULL,
 

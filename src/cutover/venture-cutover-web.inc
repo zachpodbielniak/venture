@@ -43,7 +43,7 @@ venture_cutover_web_preview(HtmxRequest *request, GHashTable *params, gpointer u
 		g_autofree gchar *path = g_strdup_printf("/e/accounting_cutover/%" G_GINT64_FORMAT, venture_entity_get_id(result));
 		return venture_web_redirect_to(path);
 	}
-	return venture_web_json_response(venture_serializable_to_json(VENTURE_SERIALIZABLE(result), FALSE), 200);
+	return venture_web_json_response_take(venture_serializable_to_json(VENTURE_SERIALIZABLE(result), FALSE), 200);
 }
 
 static HtmxResponse *
@@ -77,7 +77,7 @@ venture_cutover_web_action(HtmxRequest *request, GHashTable *params, gpointer us
 		g_autofree gchar *path = g_strdup_printf("/e/accounting_cutover/%" G_GINT64_FORMAT, venture_entity_get_id(result));
 		return venture_web_redirect_to(path);
 	}
-	return venture_web_json_response(venture_serializable_to_json(VENTURE_SERIALIZABLE(result), FALSE), 200);
+	return venture_web_json_response_take(venture_serializable_to_json(VENTURE_SERIALIZABLE(result), FALSE), 200);
 }
 
 /* GET template: the header row of one CSV section, ready to fill in. */
@@ -228,7 +228,8 @@ venture_cutover_web_csv(HtmxRequest *request, GHashTable *params, gpointer user_
 		return venture_web_error_response(error);
 	if (build_only)
 	{
-		JsonNode *node = json_node_new(JSON_NODE_OBJECT);
+		g_autoptr(JsonNode) node = json_node_new(JSON_NODE_OBJECT);
+
 		json_node_set_object(node, payload);
 		return venture_web_json_response(node, 200);
 	}
@@ -240,7 +241,7 @@ venture_cutover_web_csv(HtmxRequest *request, GHashTable *params, gpointer user_
 		g_autofree gchar *path = g_strdup_printf("/e/accounting_cutover/%" G_GINT64_FORMAT, venture_entity_get_id(result));
 		return venture_web_redirect_to(path);
 	}
-	return venture_web_json_response(venture_serializable_to_json(VENTURE_SERIALIZABLE(result), FALSE), 200);
+	return venture_web_json_response_take(venture_serializable_to_json(VENTURE_SERIALIZABLE(result), FALSE), 200);
 }
 
 static void
