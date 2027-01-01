@@ -9,6 +9,7 @@
 #include "core/venture-fiber-private.h"
 #include "db/venture-database-context-private.h"
 #include "forge/venture-forge-git-private.h"
+#include "forge/venture-work-service-private.h"
 
 #include <ai-glib.h>
 #include <glib/gstdio.h>
@@ -1234,6 +1235,18 @@ venture_work_run_free(gpointer user_data)
 
 /* --- The thread ---------------------------------------------------------- */
 
+static VentureWorkServiceTestHook	 service_hook;
+static gpointer				 service_hook_data;
+
+void
+venture_work_service_set_test_hook(
+	VentureWorkServiceTestHook	 hook,
+	gpointer			 user_data
+){
+	service_hook = hook;
+	service_hook_data = user_data;
+}
+
 static gpointer
 venture_work_service_thread(gpointer user_data)
 {
@@ -1241,6 +1254,8 @@ venture_work_service_thread(gpointer user_data)
 
 	g_main_context_push_thread_default(self->agent_context);
 	g_async_queue_push(self->started, GINT_TO_POINTER(1));
+	if (NULL != service_hook)
+		service_hook(VENTURE_WORK_TEST_BEFORE_LOOP, service_hook_data);
 	g_main_loop_run(self->agent_loop);
 	g_main_context_pop_thread_default(self->agent_context);
 
@@ -1364,6 +1379,15 @@ venture_work_service_reconcile(VentureContext *context)
 	}
 }
 
+/* Quits the agent thread's loop, from inside it. */
+static gboolean
+venture_work_service_quit(gpointer user_data)
+{
+	g_main_loop_quit(user_data);
+
+	return G_SOURCE_REMOVE;
+}
+
 static void
 venture_work_service_finalize(GObject *object)
 {
@@ -1371,11 +1395,27 @@ venture_work_service_finalize(GObject *object)
 
 	self->stopping = TRUE;
 
-	if (NULL != self->agent_loop)
-		g_main_loop_quit(self->agent_loop);
-
 	if (NULL != self->thread)
 	{
+		g_autoptr(GSource) source = g_idle_source_new();
+
+		/*
+		 * The quit has to be delivered inside the loop. The thread
+		 * reports itself started before it calls g_main_loop_run(), and
+		 * that call sets the loop running again, so a quit made from
+		 * here in between was lost and the join never returned. An
+		 * explicit source, not g_main_context_invoke_full(), which may
+		 * run the callback on the calling thread. At default priority
+		 * it is dispatched after, and in the same iteration as, what
+		 * was already waiting on the context.
+		 */
+		g_source_set_priority(source, G_PRIORITY_DEFAULT);
+		g_source_set_callback(source, venture_work_service_quit,
+		                      self->agent_loop, NULL);
+		g_source_attach(source, self->agent_context);
+		if (NULL != service_hook)
+			service_hook(VENTURE_WORK_TEST_QUIT_SENT, service_hook_data);
+
 		g_thread_join(self->thread);
 		self->thread = NULL;
 	}

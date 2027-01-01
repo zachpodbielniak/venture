@@ -17,6 +17,8 @@
 #include <libsoup/soup.h>
 #include <string.h>
 
+#include "forge/venture-work-service-private.h"
+
 #include "venture-test-util.h"
 #include "venture-test-forge.h"
 #include "venture-test-accounting.h"
@@ -396,6 +398,79 @@ test_work_reconciles_interrupted_runs(
 
 	g_object_get(reloaded, "state", &state, NULL);
 	g_assert_cmpint(state, ==, VENTURE_FORGE_RUN_STATE_INTERRUPTED);
+}
+
+/* Holds the agent thread until the finalizing thread has asked it to quit. */
+typedef struct
+{
+	GMutex		 lock;
+	GCond		 cond;
+	gboolean	 quit_sent;
+} QuitGate;
+
+static void
+quit_gate_hook(
+	VentureWorkServiceTestStage	 stage,
+	gpointer			 user_data
+){
+	QuitGate *gate = user_data;
+
+	g_mutex_lock(&gate->lock);
+
+	if (VENTURE_WORK_TEST_QUIT_SENT == stage)
+	{
+		gate->quit_sent = TRUE;
+		g_cond_signal(&gate->cond);
+	}
+	else
+	{
+		while (!gate->quit_sent)
+			g_cond_wait(&gate->cond, &gate->lock);
+	}
+
+	g_mutex_unlock(&gate->lock);
+}
+
+/*
+ * A service finalized before its thread has reached g_main_loop_run() still
+ * ends.
+ *
+ * What breaks if this regresses: the quit is made while the loop is not yet
+ * running, g_main_loop_run() sets it running again, and finalize joins a
+ * thread that never returns. The work is done in a subprocess so that a hang
+ * fails this test after a minute instead of stopping the suite.
+ */
+static void
+test_work_quit_before_the_loop_runs(void)
+{
+	Fixture fixture = { NULL, NULL, NULL, NULL, 0, 0 };
+	g_autoptr(VentureWorkService) service = NULL;
+	g_autoptr(GError) error = NULL;
+	QuitGate gate;
+
+	if (!g_test_subprocess())
+	{
+		g_test_trap_subprocess(NULL, 60 * G_USEC_PER_SEC,
+		                       G_TEST_SUBPROCESS_DEFAULT);
+		g_test_trap_assert_passed();
+		return;
+	}
+
+	fixture_set_up(&fixture, NULL);
+	g_mutex_init(&gate.lock);
+	g_cond_init(&gate.cond);
+	gate.quit_sent = FALSE;
+	venture_work_service_set_test_hook(quit_gate_hook, &gate);
+
+	service = venture_work_service_new(fixture.context, &error);
+	g_assert_no_error(error);
+	g_clear_object(&service);
+	g_assert_true(gate.quit_sent);
+
+	venture_work_service_set_test_hook(NULL, NULL);
+	g_cond_clear(&gate.cond);
+	g_mutex_clear(&gate.lock);
+	fixture_tear_down(&fixture, NULL);
 }
 
 /*
@@ -1672,6 +1747,8 @@ main(
 	ADD("/work/refuses-without-a-rule", test_work_refuses_without_a_rule);
 	ADD("/work/reconciles-interrupted-runs",
 	    test_work_reconciles_interrupted_runs);
+	g_test_add_func("/work/quit-before-the-loop-runs",
+	                test_work_quit_before_the_loop_runs);
 
 	ADD("/work/reconciles-running-runs", test_work_reconciles_running_runs);
 	ADD("/work/run-timeout", test_work_run_timeout);
